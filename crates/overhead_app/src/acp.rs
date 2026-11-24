@@ -153,11 +153,12 @@ impl Shared {
         let _ = self.updates.send(update);
     }
 
-    /// The app's MCP servers to declare for a new or forked session: the
-    /// verdict tool for loop judges, if the agent can take it.
-    fn app_servers_for(&self, target: &Target, defaults: &AgentDefaults) -> Vec<McpServer> {
+    /// Register the app's MCP server for a new or forked session, returning
+    /// its id: the verdict tool for loop judges, if the agent can take it.
+    /// Each transport wraps the id in its own `McpServer::Acp`.
+    fn offer_app_server(&self, target: &Target, defaults: &AgentDefaults) -> Option<String> {
         if !defaults.verdict_tool || !self.mcp_over_acp.load(Ordering::Relaxed) {
-            return Vec::new();
+            return None;
         }
         // Ids are never reused on a connection.
         let id = format!(
@@ -168,15 +169,20 @@ impl Shared {
             .lock()
             .unwrap()
             .insert(id.clone(), target.clone());
-        vec![McpServer::Acp(McpServerAcp::new(
-            crate::app_tools::SERVER_NAME,
-            id,
-        ))]
+        Some(id)
     }
 
-    /// Whether a permission request is for the app's own MCP tool, on a
-    /// branch we offered it to.
-    fn is_app_tool(&self, target: &Target, request: &RequestPermissionRequest) -> bool {
+    /// v1 session/new and session/fork `mcp_servers`.
+    fn app_servers_for(&self, target: &Target, defaults: &AgentDefaults) -> Vec<McpServer> {
+        self.offer_app_server(target, defaults)
+            .map(|id| McpServer::Acp(McpServerAcp::new(crate::app_tools::SERVER_NAME, id)))
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether a permission request (its title and the tool call as JSON) is
+    /// for the app's own MCP tool, on a branch we offered it to.
+    fn is_app_tool(&self, target: &Target, title: Option<&str>, tool_call_json: &str) -> bool {
         let offered = self
             .app_servers
             .lock()
@@ -189,29 +195,38 @@ impl Shared {
         let tool = crate::app_tools::VERDICT_TOOL;
         let full = format!("mcp__{}__{tool}", crate::app_tools::SERVER_NAME);
         let shown = format!("{}: {tool}", crate::app_tools::SERVER_NAME);
-        request.tool_call.fields.title.as_deref() == Some(shown.as_str())
-            || serde_json::to_string(&request.tool_call).is_ok_and(|json| json.contains(&full))
+        title == Some(shown.as_str()) || tool_call_json.contains(&full)
     }
 
-    /// One inner MCP request from the agent to an app server.
-    fn on_mcp_message(&self, request: MessageMcpRequest) -> MessageMcpResponse {
-        let target = self
-            .app_servers
-            .lock()
-            .unwrap()
-            .get(&*request.server_id.0)
-            .cloned();
+    /// One inner MCP request from the agent to an app server, either
+    /// transport. `None` server: not one of ours.
+    fn handle_mcp(
+        &self,
+        server_id: &str,
+        method: &str,
+        params: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> crate::app_tools::Reply {
+        let target = self.app_servers.lock().unwrap().get(server_id).cloned();
         let Some(target) = target else {
-            return MessageMcpResponse::error(McpError::new(-32001, "Unknown server"));
+            return crate::app_tools::Reply::Error(-32001, "Unknown server".into());
         };
-        let (reply, verdict) = crate::app_tools::handle(&request.method, request.params.as_ref());
+        let (reply, verdict) = crate::app_tools::handle(method, params);
         if std::env::var_os("OVERHEAD_DEBUG_MCP").is_some() {
-            eprintln!("[mcp] {} {:?} -> {reply:?}", request.method, request.params);
+            eprintln!("[mcp] {method} {params:?} -> {reply:?}");
         }
         if let Some(verdict) = verdict {
             self.send(AgentUpdate::Verdict { target, verdict });
         }
-        match reply {
+        reply
+    }
+
+    /// v1 `mcp/message`.
+    fn on_mcp_message(&self, request: MessageMcpRequest) -> MessageMcpResponse {
+        match self.handle_mcp(
+            &request.server_id.0,
+            &request.method,
+            request.params.as_ref(),
+        ) {
             crate::app_tools::Reply::Result(value) => MessageMcpResponse::success(value),
             crate::app_tools::Reply::Error(code, message) => {
                 MessageMcpResponse::error(McpError::new(code, message))
@@ -431,7 +446,11 @@ impl Shared {
             return;
         };
         // The app's own tool (a judge's verdict) never needs a human.
-        if self.is_app_tool(&target, &request) {
+        if self.is_app_tool(
+            &target,
+            request.tool_call.fields.title.as_deref(),
+            &serde_json::to_string(&request.tool_call).unwrap_or_default(),
+        ) {
             let allow = request
                 .options
                 .iter()
@@ -1122,11 +1141,45 @@ mod v2 {
         }
     }
 
+    /// v2 session/new and session/fork `mcp_servers`.
+    fn app_servers(
+        shared: &Shared,
+        target: &Target,
+        defaults: &AgentDefaults,
+    ) -> Vec<s2::McpServer> {
+        shared
+            .offer_app_server(target, defaults)
+            .map(|id| s2::McpServer::Acp(s2::McpServerAcp::new(crate::app_tools::SERVER_NAME, id)))
+            .into_iter()
+            .collect()
+    }
+
     fn on_permission(shared: &Shared, request: s2::RequestPermissionRequest, answer: Answer) {
         let Some(target) = shared.target_of(&v1_sid(&request.session_id)) else {
             answer(None);
             return;
         };
+        // The app's own tool (a judge's verdict) never needs a human.
+        if shared.is_app_tool(
+            &target,
+            Some(request.title.as_str()),
+            &serde_json::to_string(&request).unwrap_or_default(),
+        ) {
+            let allow = request
+                .options
+                .iter()
+                .find(|o| o.kind == s2::PermissionOptionKind::AllowOnce)
+                .or_else(|| {
+                    request
+                        .options
+                        .iter()
+                        .find(|o| o.kind == s2::PermissionOptionKind::AllowAlways)
+                });
+            if let Some(allow) = allow {
+                answer(Some(allow.option_id.0.to_string()));
+                return;
+            }
+        }
         let options = request
             .options
             .iter()
@@ -1178,6 +1231,7 @@ mod v2 {
         let notify = shared.clone();
         let ask = shared.clone();
         let ask_form = shared.clone();
+        let mcp = shared.clone();
         let program = config.command.display().to_string();
 
         let result = futures::executor::block_on(
@@ -1224,6 +1278,25 @@ mod v2 {
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |request: s2::MessageMcpRequest, responder, _cx| {
+                        let reply = mcp.handle_mcp(
+                            &request.server_id.0,
+                            &request.method,
+                            request.params.as_ref(),
+                        );
+                        let _ = responder.respond(match reply {
+                            crate::app_tools::Reply::Result(value) => {
+                                s2::MessageMcpResponse::success(value)
+                            }
+                            crate::app_tools::Reply::Error(code, message) => {
+                                s2::MessageMcpResponse::error(s2::McpError::new(code, message))
+                            }
+                        });
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
                     let init = cx
                         .send_request(
@@ -1256,6 +1329,14 @@ mod v2 {
                                 .data("agent does not support ACP v2"));
                         }
                     };
+                    shared.mcp_over_acp.store(
+                        init.capabilities
+                            .session
+                            .as_ref()
+                            .and_then(|c| c.mcp.as_ref())
+                            .is_some_and(|m| m.acp.is_some()),
+                        Ordering::Relaxed,
+                    );
                     let name = format!(
                         "{} {} · ACP v2",
                         init.info.title.clone().unwrap_or(init.info.name.clone()),
@@ -1397,7 +1478,10 @@ mod v2 {
                 defaults,
             } => cx.spawn(async move {
                 match cx2
-                    .send_request(s2::NewSessionRequest::new(cwd(dir)))
+                    .send_request(
+                        s2::NewSessionRequest::new(cwd(dir))
+                            .mcp_servers(app_servers(&shared, &target, &defaults)),
+                    )
                     .block_task()
                     .await
                 {
@@ -1437,7 +1521,8 @@ mod v2 {
                     );
                     return Ok(());
                 };
-                let mut request = s2::ForkSessionRequest::new(sid(&parent_id), cwd(dir));
+                let mut request = s2::ForkSessionRequest::new(sid(&parent_id), cwd(dir))
+                    .mcp_servers(app_servers(&shared, &target, &defaults));
                 if let Some(cursor) = cursor {
                     request = request.cursor_id(s2::CursorId::new(cursor));
                 }

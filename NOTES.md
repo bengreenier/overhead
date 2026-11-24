@@ -181,7 +181,11 @@ feedback}` (`app_tools.rs`). A call becomes `AgentUpdate::Verdict`, stored
   Verified live (Sonnet, Implement ↔ Review): the judge called
   `submit_verdict` (pass) with no prompt, its reply had no VERDICT line,
   and the run completed.
-- [ ] v2 transport doesn't offer the verdict tool yet (falls back to text).
+- v2 transport offers the verdict tool too (2026-11-24): the MCP logic in
+  `Shared` is transport-neutral (`offer_app_server`, `handle_mcp`,
+  `is_app_tool`); v2 reads `capabilities.session.mcp.acp`. Verified live with
+  `--features acp-v2`: discover → list → `submit_verdict(pass)`, no prompt,
+  run completed.
 - Worktree cleanup (2026-11-24): `loops::cleanup_plan` lists a finished
   run's app-made candidate worktrees (`.claude/worktrees/`, `overhead/`
   branches only) and deletes every candidate branch except the final

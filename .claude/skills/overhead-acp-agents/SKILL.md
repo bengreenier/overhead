@@ -103,7 +103,9 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
   the agent advertised `mcp_capabilities.acp` (crate feature
   `unstable_mcp_over_acp`). The agent sends `mcp/message` requests back to
   us; `Shared::on_mcp_message` answers them and turns a valid call into
-  `AgentUpdate::Verdict`. v1 transport only; v2 judges fall back to text.
+  `AgentUpdate::Verdict`. Both transports (`Shared::offer_app_server` /
+  `handle_mcp` / `is_app_tool` are shared; v2's capability is at
+  `capabilities.session.mcp.acp`).
 - claude-agent-acp bridges the server to a local HTTP endpoint that speaks
   **stateless MCP `2026-07-28` only**: no `initialize`, the handshake is
   `server/discover` (`{supportedVersions, capabilities}`), and every request
