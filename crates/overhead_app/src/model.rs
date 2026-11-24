@@ -163,6 +163,10 @@ pub struct ReasoningNode {
     /// persisted: the agent process that asked doesn't survive a restart.
     #[serde(skip)]
     pub permission: Option<PermissionRequest>,
+    /// Set while the agent waits for answers to a form (AskUserQuestion, MCP
+    /// elicitation). Not persisted, like `permission`.
+    #[serde(skip)]
+    pub question: Option<Box<QuestionForm>>,
     #[serde(default)]
     pub usage: Option<Usage>,
     /// The agent's own session id for this branch (e.g. an ACP session), so
@@ -186,6 +190,7 @@ impl ReasoningNode {
             forks: Vec::new(),
             collapsed: false,
             permission: None,
+            question: None,
             usage: None,
             agent_session: None,
             agent_cursor: None,
@@ -305,6 +310,9 @@ pub enum EntryKind {
     Thought,
     Tool,
     Message,
+    /// Something the agent's harness reports outside the conversation, e.g.
+    /// hook output ("Stop hook: …") or warnings.
+    Notice,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,6 +377,162 @@ pub struct PermissionChoice {
     pub allows: bool,
     /// "Always" options persist beyond this request.
     pub always: bool,
+}
+
+impl ReasoningNode {
+    /// Status for display: a blocked branch is either waiting on an approval
+    /// or on answers.
+    pub fn status_label(&self) -> &'static str {
+        match self.status {
+            Status::Blocked if self.question.is_some() && self.permission.is_none() => {
+                "needs answer"
+            }
+            status => status.label(),
+        }
+    }
+}
+
+/// An agent asking the human to fill in a form: Claude's AskUserQuestion
+/// tool, or an MCP server's elicitation. Picks are collected on the form until
+/// the human submits or skips it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestionForm {
+    /// The overall question / instructions.
+    pub message: String,
+    pub fields: Vec<FormField>,
+    /// Answers so far, by field key.
+    pub answers: std::collections::BTreeMap<String, FormAnswer>,
+    /// URL-mode elicitation: the human should open this link instead.
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormField {
+    /// Key the answer is sent back under.
+    pub key: String,
+    pub title: Option<String>,
+    /// The field's own question text (multi-question forms).
+    pub prompt: Option<String>,
+    pub kind: FieldKind,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldKind {
+    Choice {
+        options: Vec<FormOption>,
+        multi: bool,
+    },
+    Text,
+    Number {
+        integer: bool,
+    },
+    Boolean,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormOption {
+    /// Sent back as the answer.
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormAnswer {
+    Text(String),
+    Choices(Vec<String>),
+    Number(f64),
+    Bool(bool),
+}
+
+/// How the human responded to a form.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormResponse {
+    Accept(std::collections::BTreeMap<String, FormAnswer>),
+    /// "Skip": the agent continues without answers.
+    Decline,
+    /// Abort the request (the agent's tool call fails).
+    Cancel,
+}
+
+impl QuestionForm {
+    /// A single single-choice question with nothing else required: picking an
+    /// option is the whole answer, so it can be submitted right away.
+    pub fn answers_on_pick(&self) -> bool {
+        let choices: Vec<&FormField> = self
+            .fields
+            .iter()
+            .filter(|f| matches!(f.kind, FieldKind::Choice { .. }))
+            .collect();
+        choices.len() == 1
+            && matches!(choices[0].kind, FieldKind::Choice { multi: false, .. })
+            && self
+                .fields
+                .iter()
+                .all(|f| std::ptr::eq(f, choices[0]) || !f.required)
+    }
+
+    /// Toggle (multi) or set (single) an option.
+    pub fn pick(&mut self, key: &str, value: &str) {
+        let Some(field) = self.fields.iter().find(|f| f.key == key) else {
+            return;
+        };
+        let answer = match &field.kind {
+            FieldKind::Choice { multi: true, .. } => {
+                let mut picks = match self.answers.get(key) {
+                    Some(FormAnswer::Choices(p)) => p.clone(),
+                    _ => Vec::new(),
+                };
+                if let Some(i) = picks.iter().position(|p| p == value) {
+                    picks.remove(i);
+                } else {
+                    picks.push(value.to_string());
+                }
+                FormAnswer::Choices(picks)
+            }
+            FieldKind::Choice { .. } => FormAnswer::Choices(vec![value.to_string()]),
+            FieldKind::Boolean => FormAnswer::Bool(value == "true"),
+            FieldKind::Number { .. } => match value.trim().parse() {
+                Ok(n) => FormAnswer::Number(n),
+                Err(_) => return,
+            },
+            FieldKind::Text => FormAnswer::Text(value.to_string()),
+        };
+        self.answers.insert(key.to_string(), answer);
+    }
+
+    pub fn is_picked(&self, key: &str, value: &str) -> bool {
+        match self.answers.get(key) {
+            Some(FormAnswer::Choices(p)) => p.iter().any(|v| v == value),
+            Some(FormAnswer::Bool(b)) => (value == "true") == *b,
+            _ => false,
+        }
+    }
+
+    /// Put free text into the form: the first text field without an answer
+    /// (e.g. AskUserQuestion's "Other" box), else the first text field.
+    pub fn type_text(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let texts: Vec<&FormField> = self
+            .fields
+            .iter()
+            .filter(|f| f.kind == FieldKind::Text)
+            .collect();
+        let Some(field) = texts
+            .iter()
+            .find(|f| !self.answers.contains_key(&f.key))
+            .or(texts.first())
+        else {
+            return false;
+        };
+        let key = field.key.clone();
+        self.answers.insert(key, FormAnswer::Text(text.to_string()));
+        true
+    }
 }
 
 /// Context window and spend reported by the agent for one branch.
@@ -458,6 +622,20 @@ pub enum AgentUpdate {
     /// The pending request was answered (or withdrawn).
     PermissionResolved {
         target: Target,
+    },
+    /// The agent asked the human to fill in a form.
+    QuestionAsked {
+        target: Target,
+        form: QuestionForm,
+    },
+    /// The form was answered, skipped or withdrawn.
+    QuestionResolved {
+        target: Target,
+    },
+    /// A harness notice (hook output, warnings), shown inline on the branch.
+    Notice {
+        target: Target,
+        text: String,
     },
     Usage {
         target: Target,
@@ -579,6 +757,7 @@ impl Board {
                 SessionBody::Agent(agent) => {
                     fn settle(node: &mut ReasoningNode) {
                         node.permission = None;
+                        node.question = None;
                         if matches!(node.status, Status::Running | Status::Blocked) {
                             node.status = Status::Waiting;
                         }
@@ -897,6 +1076,7 @@ impl Board {
             forks: std::mem::take(&mut node.forks),
             collapsed: false,
             permission: node.permission.take(),
+            question: node.question.take(),
             usage: node.usage.take(),
             agent_session: node.agent_session.clone(),
             agent_cursor: node.agent_cursor.clone(),
@@ -925,6 +1105,36 @@ impl Board {
         };
         self.refresh_status(target.session);
         Some(result)
+    }
+
+    /// Record a pick on the branch's pending form. Returns true if the form
+    /// is now complete enough to submit on its own (single choice).
+    pub fn pick_answer(&mut self, target: &Target, key: &str, value: &str) -> bool {
+        let Some(form) = self.node_mut(target).and_then(|n| n.question.as_mut()) else {
+            return false;
+        };
+        form.pick(key, value);
+        form.answers_on_pick()
+    }
+
+    /// Free text typed for the branch's pending form (see
+    /// [`QuestionForm::type_text`]).
+    pub fn type_answer(&mut self, target: &Target, text: &str) -> bool {
+        self.node_mut(target)
+            .and_then(|n| n.question.as_mut())
+            .is_some_and(|form| form.type_text(text))
+    }
+
+    /// The answers collected on the branch's pending form.
+    #[cfg(test)]
+    pub fn form_answers(
+        &self,
+        target: &Target,
+    ) -> Option<std::collections::BTreeMap<String, FormAnswer>> {
+        self.node(target)?
+            .question
+            .as_ref()
+            .map(|f| f.answers.clone())
     }
 
     /// Where a fork from `target` should start in the agent: the branch's
@@ -1073,6 +1283,35 @@ impl Board {
                     node.status = Status::Running;
                 }
                 self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::QuestionAsked { target, form } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.question = Some(Box::new(form));
+                node.status = Status::Blocked;
+                self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::QuestionResolved { target } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                if node.question.take().is_none() {
+                    return false;
+                }
+                if node.status == Status::Blocked && node.permission.is_none() {
+                    node.status = Status::Running;
+                }
+                self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::Notice { target, text } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.entries.push(Entry::new(EntryKind::Notice, text));
                 true
             }
             AgentUpdate::Usage { target, usage } => {
@@ -1546,6 +1785,103 @@ mod tests {
         let mut board = Board::default();
         let t = board.create_agent_session(Placement::default(), "first", "m");
         assert!(board.fork_at(&t, 0, "x").is_none());
+    }
+
+    fn ask_form() -> QuestionForm {
+        QuestionForm {
+            message: "Which cache?".into(),
+            fields: vec![
+                FormField {
+                    key: "question_0".into(),
+                    title: Some("Cache".into()),
+                    prompt: None,
+                    kind: FieldKind::Choice {
+                        options: vec![
+                            FormOption {
+                                value: "Redis".into(),
+                                label: "Redis".into(),
+                                description: None,
+                            },
+                            FormOption {
+                                value: "Memcached".into(),
+                                label: "Memcached".into(),
+                                description: None,
+                            },
+                        ],
+                        multi: false,
+                    },
+                    required: false,
+                },
+                FormField {
+                    key: "question_0_custom".into(),
+                    title: Some("Other".into()),
+                    prompt: None,
+                    kind: FieldKind::Text,
+                    required: false,
+                },
+            ],
+            answers: Default::default(),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn questions_block_the_branch_and_collect_answers() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        board.apply(AgentUpdate::QuestionAsked {
+            target: t.clone(),
+            form: ask_form(),
+        });
+        assert_eq!(board.node(&t).unwrap().status, Status::Blocked);
+        assert_eq!(board.waiting_targets(), vec![t.clone()]);
+
+        // A lone single-choice question is answered by picking.
+        assert!(board.pick_answer(&t, "question_0", "Redis"));
+        assert!(board.type_answer(&t, "  with persistence "));
+        let answers = board.form_answers(&t).unwrap();
+        assert_eq!(
+            answers["question_0"],
+            FormAnswer::Choices(vec!["Redis".into()])
+        );
+        assert_eq!(
+            answers["question_0_custom"],
+            FormAnswer::Text("with persistence".into())
+        );
+
+        board.apply(AgentUpdate::QuestionResolved { target: t.clone() });
+        let node = board.node(&t).unwrap();
+        assert!(node.question.is_none());
+        assert_eq!(node.status, Status::Running);
+    }
+
+    #[test]
+    fn multi_select_picks_toggle() {
+        let mut form = ask_form();
+        form.fields[0].kind = FieldKind::Choice {
+            options: vec![],
+            multi: true,
+        };
+        form.pick("question_0", "a");
+        form.pick("question_0", "b");
+        form.pick("question_0", "a");
+        assert_eq!(
+            form.answers["question_0"],
+            FormAnswer::Choices(vec!["b".into()])
+        );
+        assert!(!form.answers_on_pick());
+    }
+
+    #[test]
+    fn notices_become_entries() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        board.apply(AgentUpdate::Notice {
+            target: t.clone(),
+            text: "⚠ Stop hook: blocked".into(),
+        });
+        let last = board.node(&t).unwrap().entries.last().unwrap();
+        assert_eq!(last.kind, EntryKind::Notice);
     }
 
     #[test]

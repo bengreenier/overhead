@@ -65,6 +65,13 @@ screencapture -x $SCRATCH/shot.png                     # full screen (pixels)
 screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (half the pixel coords on Retina)
 ```
 
+- In `--demo`, a new session whose prompt contains "ask me" makes the mock
+  agent ask an AskUserQuestion-style form, then emit a hook notice on answer.
+- **Clicking:** System Events' `click at` doesn't reach gpui. Compile a tiny
+  CGEvent helper (`swiftc` a script that posts mouseMoved/leftMouseDown/
+  leftMouseUp at a point) and click in *points* (screenshot pixels ÷ 2).
+- Something else may grab focus (e.g. Mission Control); if a screenshot looks
+  wrong, press Esc and refocus the app before retrying.
 - Leave enough `delay` after each step; screenshots taken while keystrokes are
   still being delivered show stale state.
 - To catch an animation mid-flight: set Settings → Animations → Slow, finish

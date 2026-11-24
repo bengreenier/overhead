@@ -54,12 +54,52 @@ project.
   and render agent text as **markdown** (currently plain text).
 - [ ] Settings → Agents: show resolved agent path/status; let the user pick
   the agent command. Cost on the card header is truncated on narrow cards.
+- [ ] Question forms: number/boolean fields have no direct input besides
+  typed text / Yes-No rows; multiple text fields all take composer text in
+  order. Fine for AskUserQuestion, thin for rich MCP forms.
 - [ ] Terminal sessions are still placeholders under the ACP backend.
 - [ ] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
   deliberately; v0.110.1 shipped without binaries.
 - [ ] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
   main don't run release-plz; re-enable `push: main` once a crate is meant
   for crates.io.
+
+## Elicitation (AskUserQuestion) and notices (2026-11-23)
+
+- Claude's **AskUserQuestion** reaches ACP clients only as `elicitation/create`
+  (form mode), and only if the client declares `elicitation.form`; otherwise
+  the adapter adds AskUserQuestion to `disallowedTools`. We declare form + url
+  in v1 and v2. MCP servers' elicitations come through the same request.
+- Adapter form shape: `question_<n>` = string with `oneOf [{const,title,
+  description}]` (array with `items.anyOf` for multiSelect) plus
+  `question_<n>_custom` ("Other", free text). Response `accept` +
+  `{key: value}`, `decline` = skip, `cancel` = fail the tool call.
+- `forms.rs` maps request/response **via JSON**, so the v1 and v2 schema types
+  (different Rust types, same wire shape) share one mapping. Tests round-trip
+  through the typed v1 schema.
+- Board: `ReasoningNode.question: Option<Box<QuestionForm>>` (not persisted,
+  like `permission`; boxed to keep `SessionBody` small), status `Blocked`,
+  label "needs answer". `AgentUpdate::QuestionAsked/QuestionResolved`,
+  `AgentCommand::Answer { FormResponse }`.
+- UI: question card in the node (exactly measured: `QuestionFrame::height`);
+  click an option to pick (a lone single-choice question submits on pick);
+  Submit / Skip / Cancel; typed composer text fills the "Other" field and
+  submits; ⌘Y submits, ⌘⇧Y skips; ⌘K → "Answer question…". URL-mode forms
+  show the link and open it on Submit.
+- **Notices**: a hook's `systemMessage` arrives as `session/update` `notice`
+  (v1 needs the `session.notices` client capability; v2 needs none) and
+  becomes an `EntryKind::Notice` entry (italic, amber, ℹ/⚠/⛔). Hook lifecycle
+  events themselves are not forwarded by the adapter, and clients can't
+  register hooks over ACP.
+- Turn end / interrupt withdraws a pending form with `cancel`
+  (`Shared::withdraw`).
+- Fixed while verifying: attached cards (permission and question) were
+  under-measured by ~6px (layout used `entry_gap`; render uses `node_padding`
+  margin + 1px borders); `CARD_BORDER` now accounts for it.
+- Verified live with Sonnet: v1 (pick → "Blue"), v2 (pick → "Blue", and a
+  real Stop hook's systemMessage shown as "ℹ Stop says: formatted 2 files").
+  ~$0.13 per run. v1 notices not exercised live (same code path as v2 after
+  JSON). URL-mode forms tested only by unit test.
 
 ## Stable node ids (2026-11-24)
 
