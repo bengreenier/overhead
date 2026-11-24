@@ -74,6 +74,8 @@ pub struct Workspace {
     canvas: Entity<CanvasView>,
     composer: Entity<Composer>,
     backend: Box<dyn AgentBackend>,
+    /// The Settings agent choice the running backend was started with.
+    agent_command: Option<String>,
     overlay: Option<Overlay>,
     persistence: Option<Persistence>,
     /// The board changed since it was last saved.
@@ -118,6 +120,13 @@ impl Workspace {
         let composer = cx.new(|cx| Composer::new(board.clone(), canvas.clone(), window, cx));
 
         let subscriptions = vec![
+            // Choosing another agent in Settings restarts the backend.
+            cx.observe_global::<Settings>(|this, cx| {
+                let wanted = cx.global::<Settings>().agent_command.clone();
+                if wanted != this.agent_command {
+                    this.switch_agent(wanted, cx);
+                }
+            }),
             cx.observe(&board, |this, board, cx| {
                 this.board_dirty = true;
                 // A branch that newly needs input starts the pulse.
@@ -180,6 +189,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(BACKEND_POLL).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.publish_agent_status(cx);
                     if !cx.global::<Settings>().simulate_activity {
                         return;
                     }
@@ -244,6 +254,7 @@ impl Workspace {
             canvas,
             composer,
             backend,
+            agent_command: cx.global::<Settings>().agent_command.clone(),
             overlay: None,
             persistence,
             board_dirty: false,
@@ -957,6 +968,71 @@ impl Workspace {
     }
 
     /// Show `message` in the status bar for a few seconds.
+    /// Restart the agent backend with a different binary (Settings →
+    /// Agents). Saved branches are re-attached and resume lazily, as after a
+    /// restart. Refused (and the setting reverted) while agents are running.
+    fn switch_agent(&mut self, wanted: Option<String>, cx: &mut Context<Self>) {
+        if cx
+            .try_global::<crate::settings::AgentInfo>()
+            .is_none_or(|i| i.demo)
+        {
+            self.agent_command = wanted;
+            return;
+        }
+        let running = self.board.read(cx).sessions.iter().any(|s| match &s.body {
+            crate::model::SessionBody::Agent(agent) => agent.root.count_live() > 0,
+            _ => false,
+        });
+        if running {
+            let previous = self.agent_command.clone();
+            self.flash("Stop running agents before switching to another agent.", cx);
+            cx.defer(move |cx| {
+                cx.dispatch_action(&crate::commands::UpdateSetting(
+                    crate::settings::SettingChange::AgentCommand(previous),
+                ));
+            });
+            return;
+        }
+        let (mut backend, info) = crate::acp::spawn_agent(wanted.as_deref());
+        if self.persistence.is_some() {
+            let board = self.board.read(cx);
+            let defaults = Self::agent_defaults(cx);
+            for (target, agent_session) in board.agent_sessions() {
+                let cwd = cwd_for(board, target.session);
+                backend.submit(AgentCommand::Attach {
+                    target,
+                    agent_session,
+                    cwd,
+                    defaults: defaults.clone(),
+                });
+            }
+        }
+        let message = match (&info.path, &info.error) {
+            (_, Some(e)) => e.clone(),
+            (Some(path), None) => format!("Switched agent to {path}"),
+            _ => "Switched agent".into(),
+        };
+        self.backend = Box::new(backend);
+        self.agent_command = wanted;
+        cx.set_global(info);
+        self.flash(message, cx);
+    }
+
+    /// Keep Settings → Agents' status line current.
+    fn publish_agent_status(&self, cx: &mut Context<Self>) {
+        let status = match self.backend.status() {
+            BackendStatus::Starting => "starting…".to_string(),
+            BackendStatus::Ready { name } => format!("running · {name}"),
+            BackendStatus::Failed(e) => format!("failed · {e}"),
+        };
+        if cx
+            .try_global::<crate::settings::AgentInfo>()
+            .is_some_and(|i| i.status != status)
+        {
+            cx.update_global::<crate::settings::AgentInfo, _>(|i, _| i.status = status);
+        }
+    }
+
     fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.flash = Some((message.into(), std::time::Instant::now()));
         cx.notify();

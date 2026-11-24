@@ -132,6 +132,8 @@ pub enum SettingChange {
     AnimationDuration(f32),
     AgentMode(AgentMode),
     AgentModel(&'static str),
+    /// The ACP agent to run (`None`: find it automatically).
+    AgentCommand(Option<String>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -157,6 +159,10 @@ pub struct Settings {
     /// Merge a completed Best-of-N run's winning branch into the branch the
     /// run started from.
     pub merge_winner: bool,
+    /// The ACP agent binary to run. `None`: `claude-agent-acp` on PATH, then
+    /// the bundled copy. `$OVERHEAD_AGENT` still wins over this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_command: Option<String>,
 }
 
 impl Default for Settings {
@@ -175,9 +181,28 @@ impl Default for Settings {
             agent_model: "default".into(),
             cleanup_worktrees: true,
             merge_winner: false,
+            agent_command: None,
         }
     }
 }
+
+/// Which agent the app resolved, for Settings → Agents. Display only; set
+/// by the workspace.
+#[derive(Clone, Debug, Default)]
+pub struct AgentInfo {
+    /// The binary, when one was found.
+    pub path: Option<String>,
+    /// Where it came from ("$OVERHEAD_AGENT", "Settings", "PATH", …).
+    pub source: String,
+    /// Why there's no agent, or why it isn't running.
+    pub error: Option<String>,
+    /// The backend's status line ("Claude Agent 0.110.0", "starting…").
+    pub status: String,
+    /// The demo's mock agent: nothing to choose.
+    pub demo: bool,
+}
+
+impl Global for AgentInfo {}
 
 impl Global for Settings {}
 
@@ -206,7 +231,7 @@ impl Settings {
 
     /// The one place settings are mutated.
     pub fn apply(&mut self, change: &SettingChange) {
-        match *change {
+        match change.clone() {
             SettingChange::Toggle(field) => {
                 let value = match field {
                     BoolSetting::ShowGrid => &mut self.show_grid,
@@ -231,13 +256,16 @@ impl Settings {
             SettingChange::AnimationDuration(v) => self.animation_duration = v,
             SettingChange::AgentMode(m) => self.agent_mode = m,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
+            SettingChange::AgentCommand(c) => {
+                self.agent_command = c.filter(|c| !c.trim().is_empty());
+            }
         }
     }
 
     /// Whether `change` (a choice option) matches the current value.
     pub fn is_current(&self, change: &SettingChange) -> bool {
         let eq = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        match *change {
+        match change.clone() {
             SettingChange::Toggle(_) => false,
             SettingChange::Grouping(i) => self.grouping == i,
             SettingChange::Flow(flow) => self.flow == flow,
@@ -247,6 +275,7 @@ impl Settings {
             SettingChange::AnimationDuration(v) => eq(self.animation_duration, v),
             SettingChange::AgentMode(m) => self.agent_mode == m,
             SettingChange::AgentModel(m) => self.agent_model == m,
+            SettingChange::AgentCommand(c) => self.agent_command == c,
         }
     }
 }
@@ -457,6 +486,7 @@ impl SettingsOverlay {
         theme: &Theme,
         settings: &Settings,
         window: &Window,
+        cx: &App,
     ) -> gpui::AnyElement {
         match self.section {
             Section::Terminals => placeholder(
@@ -503,6 +533,9 @@ impl SettingsOverlay {
                 .flex()
                 .flex_col()
                 .gap_5()
+                .when(section == Section::Agents, |d| {
+                    d.child(render_agent_choice(settings, theme, cx))
+                })
                 .children(
                     definitions()
                         .into_iter()
@@ -513,6 +546,107 @@ impl SettingsOverlay {
                 .into_any_element(),
         }
     }
+}
+
+/// Settings → Agents: which agent runs, where it came from, its status,
+/// and a way to choose another binary.
+fn render_agent_choice(settings: &Settings, theme: &Theme, cx: &App) -> gpui::AnyElement {
+    let info = cx.try_global::<AgentInfo>().cloned().unwrap_or_default();
+    let button = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .text_sm()
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(|d| d.border_color(theme.accent))
+            .child(label)
+    };
+    let mono = |text: String, color| {
+        div()
+            .text_xs()
+            .font_family(crate::text::MONO_FONT)
+            .text_color(color)
+            .overflow_hidden()
+            .child(text)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(label_block(
+            "Agent",
+            "The ACP agent overhead runs. $OVERHEAD_AGENT wins, then your choice here, then claude-agent-acp on PATH, then the bundled copy. Switching restarts it; saved branches resume.",
+            theme,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(theme.surface_raised)
+                .when_some(info.path.clone(), |d, path| d.child(mono(path, theme.text)))
+                .when(!info.source.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(format!("from {}", info.source)),
+                    )
+                })
+                .when(!info.status.is_empty() && info.error.is_none(), |d| {
+                    d.child(div().text_xs().text_color(theme.text_muted).child(info.status.clone()))
+                })
+                .when_some(info.error.clone(), |d, e| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.status(crate::model::Status::Failed))
+                            .child(e),
+                    )
+                }),
+        )
+        .when(!info.demo, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button("agent-choose", "Choose…").on_click(
+                        |_, _, cx| {
+                            let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some("Use as agent".into()),
+                            });
+                            cx.spawn(async move |cx| {
+                                if let Ok(Ok(Some(paths))) = paths.await
+                                    && let Some(path) = paths.into_iter().next()
+                                {
+                                    let change = SettingChange::AgentCommand(Some(
+                                        path.display().to_string(),
+                                    ));
+                                    let _ = cx.update(|cx| cx.dispatch_action(&UpdateSetting(change)));
+                                }
+                            })
+                            .detach();
+                        },
+                    ))
+                    .when(settings.agent_command.is_some(), |d| {
+                        d.child(button("agent-default", "Use default").on_click(
+                            dispatch(UpdateSetting(SettingChange::AgentCommand(None))),
+                        ))
+                    }),
+            )
+        })
+        .into_any_element()
 }
 
 fn dispatch(action: impl Action) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
@@ -674,7 +808,7 @@ impl Render for SettingsOverlay {
                             .overflow_y_scroll()
                             .px_6()
                             .pb_6()
-                            .child(self.render_section(&theme, &settings, window)),
+                            .child(self.render_section(&theme, &settings, window, cx)),
                     ),
             );
 
@@ -784,6 +918,21 @@ fn chip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_command_is_optional_and_blank_means_default() {
+        // Older settings files have no agent_command.
+        let s: Settings = toml::from_str("show_grid = false").unwrap();
+        assert_eq!(s.agent_command, None);
+        let mut s = Settings::default();
+        s.apply(&SettingChange::AgentCommand(Some("/opt/agent".into())));
+        assert_eq!(s.agent_command.as_deref(), Some("/opt/agent"));
+        assert!(s.is_current(&SettingChange::AgentCommand(Some("/opt/agent".into()))));
+        s.apply(&SettingChange::AgentCommand(Some("  ".into())));
+        assert_eq!(s.agent_command, None);
+        // Not written when unset.
+        assert!(!toml::to_string(&s).unwrap().contains("agent_command"));
+    }
 
     #[test]
     fn zoom_limits_stay_ordered() {

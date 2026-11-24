@@ -49,17 +49,54 @@ pub struct AgentConfig {
     pub env: Vec<(String, String)>,
 }
 
-/// Find the agent to run: `$OVERHEAD_AGENT`, then `claude-agent-acp` on
-/// `PATH`, then the copy `scripts/fetch-claude-acp.sh` puts under `target/`.
-/// Points the adapter at the installed `claude` when there is one.
-pub fn resolve_agent() -> Result<AgentConfig, String> {
-    let command = std::env::var_os("OVERHEAD_AGENT")
-        .map(PathBuf::from)
-        .or_else(|| which("claude-agent-acp"))
-        .or_else(dev_adapter)
-        .ok_or_else(|| {
-            "No ACP agent found. Run scripts/fetch-claude-acp.sh or set OVERHEAD_AGENT.".to_string()
-        })?;
+/// Where the agent binary came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentSource {
+    Env,
+    Setting,
+    Path,
+    Bundled,
+}
+
+impl AgentSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentSource::Env => "$OVERHEAD_AGENT",
+            AgentSource::Setting => "Settings",
+            AgentSource::Path => "claude-agent-acp on PATH",
+            AgentSource::Bundled => "bundled (scripts/fetch-claude-acp.sh)",
+        }
+    }
+}
+
+/// Find the agent to run: `$OVERHEAD_AGENT`, then the Settings choice
+/// (`setting`), then `claude-agent-acp` on `PATH`, then the copy
+/// `scripts/fetch-claude-acp.sh` puts under `target/`. A Settings choice
+/// that doesn't exist is an error, not a silent fallback. Points the adapter
+/// at the installed `claude` when there is one.
+pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource), String> {
+    let env = std::env::var_os("OVERHEAD_AGENT").map(PathBuf::from);
+    let (command, source) = if let Some(path) = env {
+        (path, AgentSource::Env)
+    } else if let Some(path) = setting {
+        let path = expand_home(path);
+        if !path.is_file() {
+            return Err(format!(
+                "The agent chosen in Settings doesn't exist: {}",
+                path.display()
+            ));
+        }
+        (path, AgentSource::Setting)
+    } else if let Some(path) = which("claude-agent-acp") {
+        (path, AgentSource::Path)
+    } else if let Some(path) = dev_adapter() {
+        (path, AgentSource::Bundled)
+    } else {
+        return Err(
+            "No ACP agent found. Choose one in Settings → Agents, run scripts/fetch-claude-acp.sh, or set OVERHEAD_AGENT."
+                .to_string(),
+        );
+    };
     let mut env = Vec::new();
     let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
         .ok()
@@ -67,7 +104,36 @@ pub fn resolve_agent() -> Result<AgentConfig, String> {
     if let Some(claude) = claude {
         env.push(("CLAUDE_CODE_EXECUTABLE".into(), claude));
     }
-    Ok(AgentConfig { command, env })
+    Ok((AgentConfig { command, env }, source))
+}
+
+/// Resolve and start the agent; also what Settings → Agents shows.
+pub fn spawn_agent(setting: Option<&str>) -> (AcpBackend, crate::settings::AgentInfo) {
+    match resolve_agent(setting) {
+        Ok((config, source)) => {
+            let info = crate::settings::AgentInfo {
+                path: Some(config.command.display().to_string()),
+                source: source.label().into(),
+                ..Default::default()
+            };
+            (AcpBackend::spawn(Ok(config)), info)
+        }
+        Err(e) => {
+            let info = crate::settings::AgentInfo {
+                error: Some(e.clone()),
+                ..Default::default()
+            };
+            (AcpBackend::spawn(Err(e)), info)
+        }
+    }
+}
+
+/// `~/x` → `$HOME/x`.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -1604,5 +1670,31 @@ mod v2 {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_choice_must_exist_and_is_reported_as_the_source() {
+        // $OVERHEAD_AGENT wins over everything; nothing to test then.
+        if std::env::var_os("OVERHEAD_AGENT").is_some() {
+            return;
+        }
+        let err = resolve_agent(Some("/definitely/not/an/agent")).unwrap_err();
+        assert!(err.contains("doesn't exist"), "{err}");
+        let (config, source) = resolve_agent(Some("/bin/sh")).unwrap();
+        assert_eq!(config.command, PathBuf::from("/bin/sh"));
+        assert_eq!(source, AgentSource::Setting);
+    }
+
+    #[test]
+    fn home_is_expanded() {
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(expand_home("~/x"), PathBuf::from(home).join("x"));
+        }
+        assert_eq!(expand_home("/abs"), PathBuf::from("/abs"));
     }
 }

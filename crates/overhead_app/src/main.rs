@@ -204,6 +204,11 @@ fn main() {
                     // The demo always starts fresh and is never saved.
                     Launch::Demo => {
                         let (board, backend) = mock::seed();
+                        cx.set_global(settings::AgentInfo {
+                            source: "the demo's simulated agent".into(),
+                            demo: true,
+                            ..Default::default()
+                        });
                         (board, Box::new(backend), None)
                     }
                     Launch::Repo(dir) => {
@@ -218,7 +223,12 @@ fn main() {
                             .unwrap_or_else(|| model::Board::for_worktrees(worktrees));
                         (
                             board,
-                            Box::new(acp::AcpBackend::spawn(acp::resolve_agent())),
+                            {
+                                let setting = cx.global::<Settings>().agent_command.clone();
+                                let (backend, info) = acp::spawn_agent(setting.as_deref());
+                                cx.set_global(info);
+                                Box::new(backend)
+                            },
                             persistence,
                         )
                     }
