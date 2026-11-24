@@ -9,20 +9,21 @@
 use std::time::Duration;
 
 use gpui::{
-    Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, Render, Subscription, Task,
-    Window, div, prelude::*, px,
+    Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 
 use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
 use crate::canvas::CanvasView;
 use crate::commands::{
     self, ActualSize, AllowSelected, AnswerWithText, BlurTerminal, BranchAt, ChooseSelectedBranch,
-    CommandContext, ComposeBranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn,
-    ComposeReply, DeleteSelectedSession, ExploreAlternatives, FocusSession, FocusTarget,
-    FocusTerminal, ForkWithPrompt, FormDecision, InterruptSelected, MoveSelectedToNewSwarm,
-    MoveSelectedToSwarm, NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected,
-    ResizeTerminal, ResolvePermission, RespondToForm, RestartSelectedTerminal, SendMessage,
-    StartSession, TerminalPaste, ToggleCommandPalette, ToggleSettings, ZoomIn, ZoomOut, ZoomToFit,
+    CommandContext, ComposeBranchAt, ComposeFork, ComposeLoopGoal, ComposeLoopPrompt,
+    ComposeNewSession, ComposeNewSessionIn, ComposeReply, ControlLoop, DeleteSelectedSession,
+    ExploreAlternatives, FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision,
+    InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm, NewTerminalSession,
+    NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal, ResolvePermission, RespondToForm,
+    RestartSelectedTerminal, SendMessage, StartSession, TerminalPaste, ToggleCommandPalette,
+    ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
@@ -55,9 +56,13 @@ pub struct Persistence {
 
 /// Save at most this often while the board changes (streaming changes it a lot).
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a status-bar message stays.
+const FLASH_FOR: Duration = Duration::from_secs(5);
 
 pub struct Workspace {
     focus_handle: FocusHandle,
+    /// A short message in the status bar (e.g. why a loop couldn't start).
+    flash: Option<(SharedString, std::time::Instant)>,
     /// Held while keystrokes go to a terminal (`active_terminal`).
     terminal_focus: FocusHandle,
     active_terminal: Option<SessionId>,
@@ -170,18 +175,18 @@ impl Workspace {
                         return;
                     }
                     let updates = this.backend.poll();
-                    if updates.is_empty() {
-                        return;
+                    if !updates.is_empty() {
+                        this.board.update(cx, |board, cx| {
+                            let mut changed = false;
+                            for update in updates {
+                                changed |= board.apply(update);
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
                     }
-                    this.board.update(cx, |board, cx| {
-                        let mut changed = false;
-                        for update in updates {
-                            changed |= board.apply(update);
-                        }
-                        if changed {
-                            cx.notify();
-                        }
-                    });
+                    this.run_loops(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -221,6 +226,7 @@ impl Workspace {
 
         let mut this = Self {
             focus_handle,
+            flash: None,
             terminal_focus,
             active_terminal: None,
             terminals,
@@ -252,6 +258,107 @@ impl Workspace {
             this.start_terminal(id, cx);
         }
         this
+    }
+
+    // --- loops -------------------------------------------------------------
+
+    fn model_label(defaults: &AgentDefaults) -> String {
+        match defaults.model.as_str() {
+            "default" => "claude".to_string(),
+            m => format!("claude · {m}"),
+        }
+    }
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// Advance running loops (finished iterations, guards, next iteration).
+    fn run_loops(&mut self, cx: &mut Context<Self>) {
+        let any = self.board.read(cx).swarms.iter().any(|s| {
+            s.run
+                .as_ref()
+                .is_some_and(|r| !matches!(r.state, crate::loops::RunState::Finished(_)))
+        });
+        if !any {
+            return;
+        }
+        let defaults = Self::agent_defaults(cx);
+        let label = Self::model_label(&defaults);
+        let env = crate::loops::LoopEnv {
+            defaults: &defaults,
+            model_label: &label,
+            now: Self::now_unix(),
+            cwd_for: &cwd_for,
+        };
+        let commands = self.board.update(cx, |board, cx| {
+            let before: Vec<_> = board.swarms.iter().map(|s| s.run.clone()).collect();
+            let commands = crate::loops::tick(board, &env);
+            let after: Vec<_> = board.swarms.iter().map(|s| s.run.clone()).collect();
+            if before != after {
+                cx.notify();
+            }
+            commands
+        });
+        for command in commands {
+            self.backend.submit(command);
+        }
+    }
+
+    fn control_loop(&mut self, a: &ControlLoop, _: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Self::agent_defaults(cx);
+        let label = Self::model_label(&defaults);
+        let env = crate::loops::LoopEnv {
+            defaults: &defaults,
+            model_label: &label,
+            now: Self::now_unix(),
+            cwd_for: &cwd_for,
+        };
+        let result = self.board.update(cx, |board, cx| {
+            let result = crate::loops::control(board, a.0, a.1, &env);
+            cx.notify();
+            result
+        });
+        match result {
+            Ok(commands) => {
+                for command in commands {
+                    self.backend.submit(command);
+                }
+                // Show the iteration that just started.
+                let active = self
+                    .board
+                    .read(cx)
+                    .swarm(a.0)
+                    .and_then(|s| s.run.as_ref())
+                    .and_then(|r| r.active.as_ref())
+                    .map(|a| a.target.clone());
+                if let Some(target) = active {
+                    self.with_canvas(cx, |c, cx| c.focus(target, cx));
+                }
+            }
+            Err(message) => self.flash(message, cx),
+        }
+    }
+
+    fn update_loop(&mut self, a: &UpdateLoop, _: &mut Window, cx: &mut Context<Self>) {
+        self.board.update(cx, |board, cx| {
+            if board.update_loop(a.0, &a.1) {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Show `message` in the status bar for a few seconds.
+    fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.flash = Some((message.into(), std::time::Instant::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH_FOR).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     // --- terminals ---------------------------------------------------------
@@ -573,10 +680,7 @@ impl Workspace {
     fn start_session(&mut self, action: &StartSession, _: &mut Window, cx: &mut Context<Self>) {
         let StartSession(placement, prompt) = action;
         let defaults = Self::agent_defaults(cx);
-        let model = match defaults.model.as_str() {
-            "default" => "claude".to_string(),
-            m => format!("claude · {m}"),
-        };
+        let model = Self::model_label(&defaults);
         let trunk = self.board.update(cx, |board, cx| {
             let t = board.create_agent_session(*placement, prompt, &model);
             cx.notify();
@@ -860,6 +964,17 @@ impl Workspace {
         self.move_to_swarm(&MoveSelectedToSwarm(Some(swarm)), window, cx);
     }
 
+    fn new_swarm(&mut self, _: &NewSwarm, window: &mut Window, cx: &mut Context<Self>) {
+        let swarm = self.board.update(cx, |board, cx| {
+            let n = board.swarms.len() + 1;
+            let id = board.create_swarm(format!("swarm-{n}"));
+            cx.notify();
+            id
+        });
+        self.with_canvas(cx, |c, cx| c.focus_swarm(swarm, cx));
+        self.compose(ComposerMode::LoopGoal(swarm), window, cx);
+    }
+
     // --- rendering ---------------------------------------------------------
 
     /// Breathing rings over branches that need input, painted above the
@@ -955,6 +1070,16 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .children(
+                self.flash
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < FLASH_FOR)
+                    .map(|(message, _)| {
+                        div()
+                            .text_color(theme.status(crate::model::Status::Blocked))
+                            .child(message.clone())
+                    }),
+            )
             .child(match self.backend.status() {
                 BackendStatus::Starting => {
                     div().text_color(theme.text_faint).child("agent starting…")
@@ -1038,6 +1163,14 @@ impl Render for Workspace {
                 cx.listener(|this, _: &BlurTerminal, window, cx| this.leave_terminal(window, cx)),
             )
             .on_action(cx.listener(Self::terminal_paste))
+            .on_action(cx.listener(Self::control_loop))
+            .on_action(cx.listener(Self::update_loop))
+            .on_action(cx.listener(|this, a: &ComposeLoopGoal, window, cx| {
+                this.compose(ComposerMode::LoopGoal(a.0), window, cx)
+            }))
+            .on_action(cx.listener(|this, a: &ComposeLoopPrompt, window, cx| {
+                this.compose(ComposerMode::LoopPrompt(a.0), window, cx)
+            }))
             .on_action(cx.listener(Self::resize_terminal))
             .on_action(
                 cx.listener(|this, _: &RestartSelectedTerminal, window, cx| {
@@ -1089,6 +1222,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::delete_selected))
             .on_action(cx.listener(Self::move_to_swarm))
             .on_action(cx.listener(Self::move_to_new_swarm))
+            .on_action(cx.listener(Self::new_swarm))
             .relative()
             .size_full()
             .flex()

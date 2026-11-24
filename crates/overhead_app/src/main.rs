@@ -11,6 +11,7 @@ mod forms;
 mod grouping;
 mod input;
 mod layout;
+mod loops;
 mod mock;
 mod model;
 mod palette;

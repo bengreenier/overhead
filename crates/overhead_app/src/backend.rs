@@ -148,6 +148,37 @@ impl MockBackend {
     }
 }
 
+/// A scripted loop iteration for prompts rendered by `loops::LoopPlan`
+/// ("iteration N of at most M … end your reply with MARKER"): steady
+/// progress, done on iteration 3.
+fn demo_iteration(prompt: &str) -> Option<Vec<Entry>> {
+    use EntryKind::*;
+    let rest = prompt.split("This is iteration ").nth(1)?;
+    let n: u32 = rest.split_whitespace().next()?.parse().ok()?;
+    let marker = prompt
+        .split("end your reply with ")
+        .nth(1)
+        .map(|m| m.trim().trim_end_matches('.'))
+        .unwrap_or("");
+    let ms = [742, 512, 288].get(n as usize - 1).copied().unwrap_or(288);
+    let mut entries = vec![
+        Entry::new(
+            Thought,
+            format!("Iteration {n}: measure, then remove the biggest cost."),
+        ),
+        Entry::new(Tool, "hyperfine --warmup 3 ./target/release/overhead"),
+    ];
+    entries.push(Entry::new(
+        Message,
+        if n >= 3 {
+            format!("Cold start is {ms}ms, under the 300ms goal. Verified across 10 runs. {marker}")
+        } else {
+            format!("Cold start is {ms}ms (deferred font loading). Not under 300ms yet.")
+        },
+    ));
+    Some(entries)
+}
+
 /// The form the demo agent asks (shaped like Claude's AskUserQuestion).
 fn demo_question() -> QuestionForm {
     let choice = |v: &str, d: &str| FormOption {
@@ -197,6 +228,26 @@ fn excerpt(text: &str) -> String {
 impl AgentBackend for MockBackend {
     fn submit(&mut self, command: AgentCommand) {
         use EntryKind::*;
+        // Loop iterations (any way they arrive) get a scripted iteration.
+        let loop_prompt = match &command {
+            AgentCommand::Start { target, prompt, .. }
+            | AgentCommand::Send {
+                target,
+                text: prompt,
+            }
+            | AgentCommand::Fork {
+                target,
+                prompt: Some(prompt),
+                ..
+            } => demo_iteration(prompt).map(|entries| (target.clone(), entries)),
+            _ => None,
+        };
+        if let Some((target, entries)) = loop_prompt {
+            let reuse = matches!(command, AgentCommand::Send { .. });
+            self.acknowledge_message(&target, reuse);
+            self.script(target, entries, Status::Waiting);
+            return;
+        }
         match command {
             AgentCommand::Start { target, prompt, .. } if prompt.contains("ask me") => {
                 // Demo of AskUserQuestion: think, then ask.

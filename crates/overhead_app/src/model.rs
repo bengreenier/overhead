@@ -50,6 +50,12 @@ pub struct Swarm {
     pub id: SwarmId,
     pub name: String,
     pub goal: String,
+    /// How the swarm loops toward its goal (every swarm has one).
+    #[serde(default)]
+    pub plan: crate::loops::LoopPlan,
+    /// The current or last run of the loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::loops::LoopRun>,
 }
 
 /// A git worktree a session operates in.
@@ -392,6 +398,14 @@ impl ReasoningNode {
     }
 }
 
+/// The `"↺ 3 · "` prefix loop iterations put on their session titles.
+fn loop_prefix(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix("↺ ")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    (digits > 0 && rest[digits..].starts_with(" · "))
+        .then(|| &title[.."↺ ".len() + digits + " · ".len()])
+}
+
 /// An agent asking the human to fill in a form: Claude's AskUserQuestion
 /// tool, or an MCP server's elicitation. Picks are collected on the form until
 /// the human submits or skips it.
@@ -573,14 +587,14 @@ fn default_terminal_rows() -> u16 {
 
 /// Where input goes: one branch of one session. Terminal sessions have no
 /// branches and use `NodeId(0)`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Target {
     pub session: SessionId,
     pub node: NodeId,
 }
 
 /// Where a new session goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Placement {
     pub swarm: Option<SwarmId>,
     pub worktree: Option<WorktreeId>,
@@ -758,6 +772,11 @@ impl Board {
     /// After loading from disk: nothing can still be running or awaiting an
     /// approval, since the agent processes didn't survive.
     pub fn settle_after_load(&mut self) {
+        for swarm in &mut self.swarms {
+            if let Some(run) = &mut swarm.run {
+                crate::loops::settle_after_load(run);
+            }
+        }
         for session in &mut self.sessions {
             match &mut session.body {
                 SessionBody::Agent(agent) => {
@@ -804,6 +823,32 @@ impl Board {
             });
         }
         out
+    }
+
+    /// Edit a swarm's loop plan or goal.
+    pub fn update_loop(&mut self, id: SwarmId, change: &crate::loops::LoopChange) -> bool {
+        let Some(swarm) = self.swarm_mut(id) else {
+            return false;
+        };
+        match change {
+            crate::loops::LoopChange::Goal(goal) => swarm.goal = goal.trim().to_string(),
+            other => swarm.plan.apply(other),
+        }
+        true
+    }
+
+    pub fn swarm_mut(&mut self, id: SwarmId) -> Option<&mut Swarm> {
+        self.swarms.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn retitle(&mut self, id: SessionId, title: String) -> bool {
+        match self.session_mut(id) {
+            Some(s) if s.title != title => {
+                s.title = title;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn swarm(&self, id: SwarmId) -> Option<&Swarm> {
@@ -1016,7 +1061,9 @@ impl Board {
         self.swarms.push(Swarm {
             id,
             name: name.into(),
-            goal: "New swarm".into(),
+            goal: String::new(),
+            plan: Default::default(),
+            run: None,
         });
         id
     }
@@ -1389,7 +1436,11 @@ impl Board {
                 let Some(session) = self.session_mut(target.session) else {
                     return false;
                 };
-                session.title = title;
+                // Loop iterations keep their "↺ n · " prefix.
+                session.title = match loop_prefix(&session.title) {
+                    Some(prefix) => format!("{prefix}{title}"),
+                    None => title,
+                };
                 true
             }
             AgentUpdate::Error { target, message } => {
@@ -1905,6 +1956,27 @@ mod tests {
             FormAnswer::Choices(vec!["b".into()])
         );
         assert!(!form.answers_on_pick());
+    }
+
+    #[test]
+    fn agent_titles_keep_the_loop_prefix() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        board.retitle(t.session, "↺ 12 · Cut cold start".into());
+        board.apply(AgentUpdate::Title {
+            target: t.clone(),
+            title: "Startup profiling".into(),
+        });
+        assert_eq!(
+            board.session(t.session).unwrap().title,
+            "↺ 12 · Startup profiling"
+        );
+        board.retitle(t.session, "plain".into());
+        board.apply(AgentUpdate::Title {
+            target: t.clone(),
+            title: "Renamed".into(),
+        });
+        assert_eq!(board.session(t.session).unwrap().title, "Renamed");
     }
 
     #[test]
