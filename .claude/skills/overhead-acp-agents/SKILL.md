@@ -95,6 +95,25 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
 - Unknown session ids in notifications (e.g. subagents we haven't opted into)
   must be ignored, never panic.
 
+## App-hosted MCP tools (MCP over ACP)
+
+- Loop judges get the app's `overhead` MCP server (`app_tools.rs`, one tool:
+  `submit_verdict`). It's declared as `McpServer::Acp { name, server_id }` on
+  `session/new` / `session/fork` when `AgentDefaults.verdict_tool` is set and
+  the agent advertised `mcp_capabilities.acp` (crate feature
+  `unstable_mcp_over_acp`). The agent sends `mcp/message` requests back to
+  us; `Shared::on_mcp_message` answers them and turns a valid call into
+  `AgentUpdate::Verdict`. v1 transport only; v2 judges fall back to text.
+- claude-agent-acp bridges the server to a local HTTP endpoint that speaks
+  **stateless MCP `2026-07-28` only**: no `initialize`, the handshake is
+  `server/discover` (`{supportedVersions, capabilities}`), and every request
+  carries `_meta["io.modelcontextprotocol/protocolVersion"]`. Without
+  `server/discover` the agent shows "MCP server failed to start".
+- Claude Code finds the tool via ToolSearch (deferred) and asks permission
+  for it like any MCP tool; `Shared::is_app_tool` auto-allows our own tool on
+  branches we offered it to.
+- `OVERHEAD_DEBUG_MCP=1` logs every inner MCP request and our reply to stderr.
+
 ## Adding agent capabilities
 
 1. Probe first: extend `examples/acp_probe.rs`, run it in a temp dir with

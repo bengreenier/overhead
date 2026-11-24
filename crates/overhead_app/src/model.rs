@@ -670,6 +670,11 @@ pub enum AgentUpdate {
         target: Target,
         usage: Usage,
     },
+    /// A loop judge submitted its verdict with the app's tool.
+    Verdict {
+        target: Target,
+        verdict: crate::loops::Verdict,
+    },
     /// The agent named the conversation.
     Title {
         target: Target,
@@ -1432,6 +1437,19 @@ impl Board {
                     return false;
                 };
                 node.entries.push(Entry::new(EntryKind::Notice, text));
+                true
+            }
+            AgentUpdate::Verdict { target, verdict } => {
+                // Kept on the run whose judge this is; read when it finishes.
+                let Some(run) = self
+                    .swarms
+                    .iter_mut()
+                    .filter_map(|s| s.run.as_mut())
+                    .find(|r| r.judge().is_some_and(|j| j.target == target))
+                else {
+                    return false;
+                };
+                run.verdict = Some(verdict);
                 true
             }
             AgentUpdate::Usage { target, usage } => {

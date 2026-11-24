@@ -157,8 +157,17 @@ project.
   refuses with the first problem. The camera re-frames when an edit resizes
   the diagram. Verified live in `--demo` (perf-sweep: add a Check, start is
   refused with "“Check” has no command.").
-- [ ] Structured verdicts: an app-hosted MCP tool (MCP-over-ACP) instead of
-  parsing `VERDICT:` lines. Next PR.
+- Structured verdicts (2026-11-24): judges get the app's `overhead` MCP
+  server over ACP with one tool, `submit_verdict {verdict, winner?,
+  feedback}` (`app_tools.rs`). A call becomes `AgentUpdate::Verdict`, stored
+  on `LoopRun.verdict` and preferred over parsing the reply; text lines stay
+  as the fallback (mock backend, v2 transport, agents without
+  `mcp_capabilities.acp`). The adapter bridges to stateless MCP 2026-07-28
+  (`server/discover`, not `initialize`). Our own tool is auto-allowed.
+  Verified live (Sonnet, Implement ↔ Review): the judge called
+  `submit_verdict` (pass) with no prompt, its reply had no VERDICT line,
+  and the run completed.
+- [ ] v2 transport doesn't offer the verdict tool yet (falls back to text).
 - Worktree cleanup (2026-11-24): `loops::cleanup_plan` lists a finished
   run's app-made candidate worktrees (`.claude/worktrees/`, `overhead/`
   branches only) and deletes every candidate branch except the final

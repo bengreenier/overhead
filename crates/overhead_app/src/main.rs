@@ -3,6 +3,7 @@
 
 mod acp;
 mod anim;
+mod app_tools;
 mod backend;
 mod canvas;
 mod commands;
