@@ -106,6 +106,16 @@ Read `overhead-architecture` first for the why. This is the how.
 
 ## gpui (0.2.2) gotchas we've hit
 
+- **Keybindings resolve before `on_key_down`.** An element only sees keys no
+  binding matched, so a terminal gets every plain key as long as non-⌘
+  bindings stay scoped to their own key context. ⌘⎋ never reaches the app on
+  macOS (we use ⌘E to leave a terminal).
+- For monospace grids, `text_system().shape_line(text, size, runs,
+  Some(cell_width))` forces every glyph onto the cell grid; use the same
+  cell width layout used (`SessionFrame::cell_width × zoom`).
+- `on_focus_out` didn't fire when focus moved to the workspace root from a
+  child; clear focus-derived state explicitly when you move focus yourself.
+
 - `cx.notify()` anywhere redraws the whole window; use `AnyView::cached` for
   heavy subtrees and keep render work proportional to what changed.
 - `Pixels` has no public field: use `f32::from(px)`.

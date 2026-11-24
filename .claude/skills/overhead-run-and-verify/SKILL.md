@@ -70,6 +70,11 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
 - **Clicking:** System Events' `click at` doesn't reach gpui. Compile a tiny
   CGEvent helper (`swiftc` a script that posts mouseMoved/leftMouseDown/
   leftMouseUp at a point) and click in *points* (screenshot pixels ÷ 2).
+- **Scrolling:** same idea: a CGEvent `scrollWheelEvent2Source` helper
+  (`units: .line`) at a point. Terminal tests: ⌘T opens one focused; type
+  with `keystroke`, Ctrl-C with `using control down`, vim for app-cursor and
+  the alternate screen, `exit 3` for the exit status, `tput cols` after a
+  resize.
 - Something else may grab focus (e.g. Mission Control); if a screenshot looks
   wrong, press Esc and refocus the app before retrying.
 - Leave enough `delay` after each step; screenshots taken while keystrokes are

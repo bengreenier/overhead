@@ -107,8 +107,8 @@ pub struct LayoutConfig {
     pub fork_gap_x: f32,
     pub fork_gap_y: f32,
 
-    pub terminal_width: f32,
-    pub terminal_line_height: f32,
+    /// Inset of a terminal's grid inside its card.
+    pub terminal_padding: f32,
     /// Height of the row of approve/reject buttons on a permission card.
     pub permission_buttons: f32,
     /// Height of one option / text row on a question card.
@@ -132,8 +132,7 @@ impl Default for LayoutConfig {
             line_height: 17.0,
             fork_gap_x: 18.0,
             fork_gap_y: 34.0,
-            terminal_width: 500.0,
-            terminal_line_height: 16.0,
+            terminal_padding: 10.0,
             permission_buttons: 26.0,
             form_row: 22.0,
         }
@@ -275,6 +274,9 @@ pub struct SessionFrame {
     pub rect: Rect,
     /// Reasoning nodes for agent sessions (empty for terminals).
     pub nodes: Vec<NodeFrame>,
+    /// Terminals: width of one cell in canvas units (0 for agents). The grid
+    /// is drawn with exactly this advance so it matches the card.
+    pub cell_width: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -428,14 +430,21 @@ fn layout_session(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
                 id,
                 rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header + h + pad),
                 nodes,
+                cell_width: 0.0,
             }
         }
         SessionBody::Terminal(term) => {
-            let body = term.visible_lines as f32 * config.terminal_line_height + 2.0 * pad;
+            // Exact: the grid is cols × rows cells, plus padding and the
+            // card's 1px border on each side.
+            let cell_width = cx.measure.cell_width();
+            let inset = 2.0 * (config.terminal_padding + 1.0);
+            let w = f32::from(term.cols) * cell_width + inset;
+            let h = f32::from(term.rows) * crate::terminal::LINE_HEIGHT + inset;
             SessionFrame {
                 id,
-                rect: Rect::new(0.0, 0.0, config.terminal_width, config.card_header + body),
+                rect: Rect::new(0.0, 0.0, w, config.card_header + h),
                 nodes: Vec::new(),
+                cell_width,
             }
         }
     };
