@@ -1,0 +1,198 @@
+# Notes
+
+Running log of decisions, findings and follow-ups for overhead. Newest
+sections first within each heading.
+
+## Running
+
+```sh
+./scripts/fetch-claude-acp.sh            # once: pinned, checksummed adapter
+cargo run -p overhead_app -- [repo-dir]  # real agents over ACP (default: cwd)
+cargo run -p overhead_app -- --demo      # scripted demo board, no agent
+```
+
+The agent is found via `$OVERHEAD_AGENT`, then `claude-agent-acp` on `PATH`,
+then `target/agents/claude-agent-acp/<version>/`. The adapter is pointed at the
+installed `claude` (`CLAUDE_CODE_EXECUTABLE`) when one is on `PATH`.
+
+## Onboarding
+
+`README.md` is the entry point. Development guides live as project skills in
+`.claude/skills/` (`overhead-architecture`, `-writing-code`, `-testing`,
+`-run-and-verify`, `-acp-agents`, `-workflow`). Keep them current when an
+invariant, recipe or workflow changes — they're how future agents learn the
+project.
+
+## Follow-ups
+
+- [ ] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
+  We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
+  ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The
+  goal is a workspace crate that speaks ACP (agent side, via the
+  `agent-client-protocol` crate) and drives the native `claude` CLI with
+  `claude -p --input-format stream-json --output-format stream-json`, so the
+  stack has no JavaScript at all. The app only talks ACP, so this swap doesn't
+  touch the app.
+  - Easy parts: session new/prompt/cancel, streaming text/thinking/tool calls,
+    permission prompts (`--permission-prompts host`), whole-session fork
+    (`--resume <id> --fork-session`).
+  - Hard parts: forking mid-conversation (the SDK does it by rewriting the
+    session JSONL transcript, an undocumented format); the SDK↔CLI stream-json
+    control protocol is semi-internal and may change between CLI versions.
+- [ ] Persistence keeps full transcripts in the board TOML; very long sessions
+  will make it large (and it's rewritten up to once a second). Consider
+  splitting entries out per session or trimming, or replaying via
+  `session/load` instead of storing text.
+- [ ] ACP v2 is opt-in (`--features acp-v2`) while it's Preview in both the
+  Rust crate and the adapter. Make it the default once it stabilizes.
+- [ ] The hover "⑂ branch" button on user messages hasn't been exercised with
+  a real mouse yet (tested via ⌘K → "Branch from earlier message…").
+- [ ] Opt into **subagents** (`subagents` client capability) and render
+  Claude's child sessions as read-only live forks. Today their updates are
+  ignored (unknown session ids).
+- [ ] Show tool call **output/diffs** (`tool_call_update.content`), plans,
+  and render agent text as **markdown** (currently plain text).
+- [ ] Settings → Agents: show resolved agent path/status; let the user pick
+  the agent command. Cost on the card header is truncated on narrow cards.
+- [ ] Terminal sessions are still placeholders under the ACP backend.
+- [ ] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
+  deliberately; v0.110.1 shipped without binaries.
+- [ ] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
+  main don't run release-plz; re-enable `push: main` once a crate is meant
+  for crates.io.
+- [ ] Linux CI: gpui needs system packages (xkbcommon, wayland, x11 dev libs)
+  for `cargo test` on ubuntu; PR validation will fail until added.
+- [ ] `Cargo.lock` is gitignored (template default) but this repo now ships an
+  app; probably commit it.
+
+## Stable node ids (2026-11-24)
+
+- Every reasoning node has a `NodeId`, unique across the board, assigned by
+  `Board::alloc_node` (or `Board::assign_ids` for built trees / older saved
+  files — the migration is automatic on load). `Target` is
+  `{ session, node: NodeId }`; tree paths are only used for traversal.
+- Splitting a branch keeps the original id on the *continuation* (it keeps
+  the agent session, selection and animation track, so it slides into place);
+  the prefix and the new branch get fresh ids. The backend needed no change
+  for splits, so `AgentCommand::Remap` was removed.
+- Branching before a branch's first message (e.g. "continued" after a
+  split) adds a sibling under the parent instead of splitting.
+- Why it wasn't done earlier: until branch splitting, branches only ever
+  appended, so path == identity held. Lesson: introduce stable ids before the
+  first structural edit, not after.
+
+## ACP v2 + branch from any message (2026-11-24)
+
+- Cargo feature `acp-v2` (→ `agent-client-protocol/unstable_protocol_v2`).
+  With it, the backend initializes with protocol v2 and falls back to v1 if
+  the agent doesn't advertise v2 sessions. Status bar shows "· ACP v2".
+- v2 specifics handled in `acp.rs` `mod v2`: prompt response = accepted (it
+  returns the user message id); a turn ends with `state_update: idle` (only
+  if the turn was seen active — idles can be stale); message snapshots
+  replace streamed chunks; permission mode and model are both config options
+  (`mode`, `model`); updates during `session/resume` are dropped (it replays
+  history we already have).
+- Cursors: the Claude adapter sends `user_message` (id) then a
+  `cursor_update` `before:<user message id>`. Board stores the cursor on the
+  user entry. "Branch from here" (canvas ⑂ on hover, ⌘K → "Branch from
+  earlier message…", composer "branch before …" mode) splits the node:
+  prefix stays (remembers agent session + cursor), the original continuation
+  moves under it as fork 0 (keeps its agent session), the new branch is fork
+  1, forked at the cursor. The backend is told via `AgentCommand::Remap`
+  so its target→session maps follow the moved branches.
+- Forks now carry their source (agent session + optional cursor) from the
+  board, so forking works from prefixes and from not-yet-resumed branches.
+- The mock backend emits fake message ids/cursors, so branching also works in
+  `--demo` without the feature.
+- Verified live (Sonnet): v2 negotiated; A→B conversation; branched before
+  the B message with "say C"; asking each branch "which letters have you
+  said": continuation → "A, B", new branch → "A, C".
+
+## Persistence (2026-11-24)
+
+- serde + toml (no serialization lib existed before). `src/persist.rs`.
+- Files in the platform data dir (macOS: `~/Library/Application
+  Support/overhead/`; override `$OVERHEAD_DATA_DIR`), never in the repo:
+  `settings.toml` (saved on every change) and
+  `boards/<repo-name>-<fnv64 of path>.toml` (FNV, not `DefaultHasher`, so the
+  name is stable across Rust versions).
+- Board saves are debounced (≤1/s, serialize on the main thread, write on a
+  background thread, atomic temp+rename) and flushed on quit. `--demo` is
+  never saved.
+- Each branch stores its ACP session id (`agent_session`). On launch the
+  backend gets `Attach` per branch; the first prompt resumes it via
+  `session/resume` and re-applies our permission mode. Forks can start from a
+  dormant (not yet resumed) parent.
+- On load: running/blocked branches become "waiting" (agent processes died
+  with the app); pending permission requests are dropped (not persisted).
+  Worktrees are re-matched by path because `git worktree list` ids are
+  positional. A board file that fails to parse is moved aside to
+  `*.toml.bad-<unix time>`, never overwritten.
+- Verified live: start session → quit → relaunch → board restored → reply
+  resumed the same Claude session (it remembered the earlier turn).
+
+## ACP backend in the app (2026-11-24)
+
+- `src/acp.rs`: one adapter process, connection on its own thread
+  (`futures::executor::block_on`), commands in / updates out over channels.
+  Each canvas branch is its own ACP session; forks are `session/fork`.
+- Every new or forked session gets our permission mode and model
+  (`session/set_mode`, `model` config option) from Settings → Agents.
+  Default is "Ask first" — never inherit the user's global `defaultMode`.
+- Verified live against a throwaway repo: start, streamed text, tool calls
+  (◌ → ✓/✗), approve (⌘Y) and reject (⌘⇧Y) permission requests (reject left
+  the repo untouched), fork with prompt (context carried over), auto titles,
+  Sonnet selection.
+- The user's `rtk` hook rewrites shell commands, so permission titles show
+  `rtk …` — that's the hook, not us.
+- `usage_update.cost` is a running total per agent *process*: it grows each
+  turn and restarts at zero when a session is resumed. Board accumulates the
+  increases (and treats a drop as a restart) into a per-branch total.
+- Layout reserves `BORDER_ALLOWANCE` per side and node borders scale with
+  zoom; otherwise 2px selected/waiting borders clipped full-width lines.
+
+## Claude ACP adapter — probe findings (2026-11-24)
+
+From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
+`claude-agent-acp` v0.110.0 + `claude` 2.1.325, ACP protocol v1:
+
+- Works end to end: `initialize`, `session/new` (cwd per session),
+  `session/prompt`, streamed `agent_message_chunk` (with `message_id`),
+  `tool_call` / `tool_call_update` with ids and status lifecycle,
+  `usage_update` (context used/size, **cost in USD**, rate-limit info),
+  `session_info_update` (auto titles), `available_commands_update`.
+- `session/fork` of a whole session works; the fork keeps full history.
+- **Fork cursors (fork mid-conversation) are only announced on the adapter's
+  protocol v2 path**; v1 never sends `cursor_update`. v2 is "Preview" in the
+  Rust crate (`unstable_protocol_v2`). A v1 alternative is the adapter's
+  JetBrains-specific `_meta.jetbrains.air.fork.messageId` fork point — vendor
+  specific, avoid unless needed.
+- **Permission mode comes from the user's Claude settings.** With
+  `defaultMode: "auto"` in `~/.claude/settings.json` no permission request was
+  sent and the agent ran `printf 'hi' > hello.txt` directly. The app must set
+  the mode explicitly per session (`session/set_mode`: `default` = Manual,
+  `acceptEdits`, `plan`, `auto`, …) rather than inherit it.
+- Model is a session config option (`model`: default/opus/sonnet/fable).
+- Base context was ~20k tokens (user plugins/skills/CLAUDE.md load), so even
+  trivial turns on Opus cost ~$0.02–0.20. The 3-turn probe cost ~$0.31. Use
+  `sonnet` for probes.
+- Set `CLAUDE_CODE_EXECUTABLE` to use the installed `claude` instead of the
+  copy bundled with the adapter.
+
+## Decisions
+
+- **Agents via ACP, no Node.** The app is an ACP client; agents are
+  configurable commands. Claude: prebuilt standalone adapter now, own Rust
+  adapter later (see follow-ups). Codex has `codex-acp` if wanted.
+- **Exact text wrapping.** Canvas text is wrapped by gpui's `LineWrapper` at
+  world size and drawn as pre-broken lines. The UI font must not use optical
+  sizing (SF Pro does and overflowed when zoomed out), hence Helvetica Neue.
+- **Command pattern.** Every operation is a gpui action with one handler;
+  menus, keybindings, the ⌘K palette, settings overlay and composer only
+  dispatch. Settings are defined once in `settings::definitions()`.
+- **Performance.** gpui redraws the whole window on any notify, so the canvas
+  is a cached view and only re-runs layout when the board/settings change. The
+  "needs input" ring pulses for 5s then rests (an always-on pulse cost ~15%
+  CPU in release).
+- **Metal shaders compiled at runtime** (`runtime-shaders` feature, default)
+  because the Xcode Metal Toolchain isn't installed here.

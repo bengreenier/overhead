@@ -1,0 +1,1288 @@
+//! [`AgentBackend`] over the Agent Client Protocol.
+//!
+//! One agent process (e.g. the Claude ACP adapter) hosts every session. The
+//! connection runs on its own thread with a small futures executor; the UI
+//! talks to it through channels:
+//!
+//! - [`AgentCommand`]s go in. Each becomes a task on the connection, so many
+//!   branches can stream at once.
+//! - [`AgentUpdate`]s come out, mapped from ACP `session/update`
+//!   notifications and permission requests, keyed by our [`Target`].
+//!
+//! Every branch of our tree is its own ACP session; forks use `session/fork`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::schema::MaybeUndefined;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, CursorId,
+    ForkSessionRequest, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigValueId,
+    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
+};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
+use futures::StreamExt;
+use futures::channel::mpsc as fmpsc;
+
+use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
+use crate::model::{
+    AgentUpdate, EntryKind, PermissionChoice, PermissionRequest, Status, Target, ToolStatus, Usage,
+};
+
+/// How to launch the agent process.
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub command: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+/// Find the agent to run: `$OVERHEAD_AGENT`, then `claude-agent-acp` on
+/// `PATH`, then the copy `scripts/fetch-claude-acp.sh` puts under `target/`.
+/// Points the adapter at the installed `claude` when there is one.
+pub fn resolve_agent() -> Result<AgentConfig, String> {
+    let command = std::env::var_os("OVERHEAD_AGENT")
+        .map(PathBuf::from)
+        .or_else(|| which("claude-agent-acp"))
+        .or_else(dev_adapter)
+        .ok_or_else(|| {
+            "No ACP agent found. Run scripts/fetch-claude-acp.sh or set OVERHEAD_AGENT.".to_string()
+        })?;
+    let mut env = Vec::new();
+    let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
+        .ok()
+        .or_else(|| which("claude").map(|p| p.display().to_string()));
+    if let Some(claude) = claude {
+        env.push(("CLAUDE_CODE_EXECUTABLE".into(), claude));
+    }
+    Ok(AgentConfig { command, env })
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|p| p.join(name))
+        .find(|p| p.is_file())
+}
+
+/// `target/agents/claude-agent-acp/<newest version>/claude-agent-acp`, found
+/// relative to our own executable (`target/<profile>/overhead_app`).
+fn dev_adapter() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let target = exe.parent()?.parent()?;
+    let root = target.join("agents/claude-agent-acp");
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    versions.sort();
+    versions
+        .into_iter()
+        .rev()
+        .map(|v| v.join("claude-agent-acp"))
+        .find(|p| p.is_file())
+}
+
+/// Callback that answers one pending permission request.
+type Answer = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// State shared by the connection's handlers and command tasks.
+struct Shared {
+    updates: mpsc::Sender<AgentUpdate>,
+    /// ACP session id → our branch.
+    targets: Mutex<HashMap<String, Target>>,
+    /// Our branch → ACP session id.
+    sessions: Mutex<HashMap<Target, AcpSessionId>>,
+    permissions: Mutex<HashMap<Target, Answer>>,
+    /// Sessions from a previous run, resumed on first use.
+    dormant: Mutex<HashMap<Target, Dormant>>,
+    /// v2: branches whose current turn has been seen running (so an `idle`
+    /// state ends it), and branches replaying history during a resume.
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    active: Mutex<std::collections::HashSet<Target>>,
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    replaying: Mutex<std::collections::HashSet<Target>>,
+}
+
+/// A saved branch whose agent session hasn't been resumed yet.
+struct Dormant {
+    id: AcpSessionId,
+    cwd: PathBuf,
+    defaults: AgentDefaults,
+}
+
+impl Shared {
+    fn send(&self, update: AgentUpdate) {
+        let _ = self.updates.send(update);
+    }
+
+    fn error(&self, target: &Target, message: impl std::fmt::Display) {
+        self.send(AgentUpdate::Error {
+            target: target.clone(),
+            message: message.to_string(),
+        });
+    }
+
+    fn bind(&self, target: &Target, id: AcpSessionId) {
+        self.targets
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), target.clone());
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(target.clone(), id.clone());
+        // Record it on the board so the branch can be resumed after a restart.
+        self.send(AgentUpdate::Bound {
+            target: target.clone(),
+            agent_session: id.to_string(),
+        });
+    }
+
+    /// The branch's live session, resuming a dormant one if needed.
+    async fn live_session(
+        &self,
+        cx: &ConnectionTo<Agent>,
+        target: &Target,
+    ) -> Option<AcpSessionId> {
+        if let Some(id) = self.session_of(target) {
+            return Some(id);
+        }
+        let dormant = self.dormant.lock().unwrap().remove(target)?;
+        match cx
+            .send_request(ResumeSessionRequest::new(dormant.id.clone(), dormant.cwd))
+            .block_task()
+            .await
+        {
+            Ok(_) => {
+                self.bind(target, dormant.id.clone());
+                // A resumed session must not fall back to the agent's own
+                // default mode.
+                configure(cx, self, target, &dormant.id, &dormant.defaults).await;
+                Some(dormant.id)
+            }
+            Err(e) => {
+                self.error(
+                    target,
+                    format!("Couldn't resume this branch's session: {e}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// What to fork for a new branch off `parent`: the board's (session,
+    /// cursor) when known, else the parent's live or dormant session.
+    fn fork_source(
+        &self,
+        parent: &Target,
+        source: Option<(String, Option<String>)>,
+    ) -> Option<(AcpSessionId, Option<String>)> {
+        match source {
+            Some((id, cursor)) => Some((AcpSessionId::new(id), cursor)),
+            None => self.forkable_session(parent).map(|id| (id, None)),
+        }
+    }
+
+    /// A session id to fork from: live or dormant (forking reads the stored
+    /// transcript, so the parent needn't be resumed).
+    fn forkable_session(&self, target: &Target) -> Option<AcpSessionId> {
+        self.session_of(target).or_else(|| {
+            self.dormant
+                .lock()
+                .unwrap()
+                .get(target)
+                .map(|d| d.id.clone())
+        })
+    }
+
+    fn session_of(&self, target: &Target) -> Option<AcpSessionId> {
+        self.sessions.lock().unwrap().get(target).cloned()
+    }
+
+    fn target_of(&self, id: &AcpSessionId) -> Option<Target> {
+        self.targets.lock().unwrap().get(&id.to_string()).cloned()
+    }
+
+    /// Answer (or withdraw) a pending permission request.
+    fn resolve(&self, target: &Target, option: Option<String>) {
+        if let Some(answer) = self.permissions.lock().unwrap().remove(target) {
+            answer(option);
+            self.send(AgentUpdate::PermissionResolved {
+                target: target.clone(),
+            });
+        }
+    }
+
+    fn on_notification(&self, n: SessionNotification) {
+        // Unknown sessions (e.g. subagents we haven't opted into) are ignored.
+        let Some(target) = self.target_of(&n.session_id) else {
+            return;
+        };
+        match n.update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let ContentBlock::Text(t) = chunk.content {
+                    self.send(AgentUpdate::Chunk {
+                        target,
+                        kind: EntryKind::Message,
+                        id: chunk.message_id.map(|m| m.to_string()),
+                        text: t.text,
+                    });
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let ContentBlock::Text(t) = chunk.content {
+                    self.send(AgentUpdate::Chunk {
+                        target,
+                        kind: EntryKind::Thought,
+                        id: chunk.message_id.map(|m| m.to_string()),
+                        text: t.text,
+                    });
+                }
+            }
+            SessionUpdate::ToolCall(call) => self.send(AgentUpdate::ToolCall {
+                target,
+                id: call.tool_call_id.to_string(),
+                title: Some(call.title),
+                status: Some(tool_status(call.status)),
+            }),
+            SessionUpdate::ToolCallUpdate(update) => self.send(AgentUpdate::ToolCall {
+                target,
+                id: update.tool_call_id.to_string(),
+                title: update.fields.title,
+                status: update.fields.status.map(tool_status),
+            }),
+            SessionUpdate::UsageUpdate(usage) => self.send(AgentUpdate::Usage {
+                target,
+                usage: Usage {
+                    context_used: usage.used,
+                    context_size: usage.size,
+                    cost_usd: usage.cost.map(|c| c.amount),
+                    reported_cost: None,
+                },
+            }),
+            SessionUpdate::SessionInfoUpdate(info) => {
+                if let MaybeUndefined::Value(title) = info.title {
+                    self.send(AgentUpdate::Title { target, title });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_permission(&self, request: RequestPermissionRequest, answer: Answer) {
+        let Some(target) = self.target_of(&request.session_id) else {
+            answer(None);
+            return;
+        };
+        let title = request
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "use a tool".into());
+        let options = request
+            .options
+            .iter()
+            .map(|o| PermissionChoice {
+                id: o.option_id.to_string(),
+                label: o.name.clone(),
+                allows: matches!(
+                    o.kind,
+                    PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+                ),
+                always: matches!(
+                    o.kind,
+                    PermissionOptionKind::AllowAlways | PermissionOptionKind::RejectAlways
+                ),
+            })
+            .collect();
+        // A newer request replaces (and withdraws) an unanswered one.
+        if let Some(previous) = self
+            .permissions
+            .lock()
+            .unwrap()
+            .insert(target.clone(), answer)
+        {
+            previous(None);
+        }
+        self.send(AgentUpdate::PermissionRequested {
+            target,
+            request: PermissionRequest { title, options },
+        });
+    }
+}
+
+fn tool_status(status: ToolCallStatus) -> ToolStatus {
+    match status {
+        ToolCallStatus::Pending => ToolStatus::Pending,
+        ToolCallStatus::InProgress => ToolStatus::Running,
+        ToolCallStatus::Completed => ToolStatus::Done,
+        ToolCallStatus::Failed => ToolStatus::Failed,
+        _ => ToolStatus::Running,
+    }
+}
+
+fn text(prompt: &str) -> Vec<ContentBlock> {
+    vec![ContentBlock::Text(TextContent::new(prompt))]
+}
+
+const EXPLORE_PROMPT: &str = "Explore one alternative approach to the problem above, different from \
+     what has been tried so far. Keep it concise and say how it compares.";
+
+pub struct AcpBackend {
+    commands: fmpsc::UnboundedSender<AgentCommand>,
+    updates: mpsc::Receiver<AgentUpdate>,
+    status: Arc<Mutex<BackendStatus>>,
+}
+
+impl AcpBackend {
+    /// Start the agent on a background thread. With `Err`, every command is
+    /// answered with that error so the UI can say what's wrong.
+    pub fn spawn(config: Result<AgentConfig, String>) -> Self {
+        let (cmd_tx, cmd_rx) = fmpsc::unbounded();
+        let (upd_tx, upd_rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(BackendStatus::Starting));
+        let shared = Arc::new(Shared {
+            updates: upd_tx,
+            targets: Mutex::default(),
+            sessions: Mutex::default(),
+            permissions: Mutex::default(),
+            dormant: Mutex::default(),
+            active: Mutex::default(),
+            replaying: Mutex::default(),
+        });
+
+        let thread_status = status.clone();
+        std::thread::Builder::new()
+            .name("acp-agent".into())
+            .spawn(move || {
+                #[cfg(feature = "acp-v2")]
+                let (config, cmd_rx) = match config {
+                    // Prefer protocol v2; fall back to v1 if the agent doesn't speak it.
+                    Ok(config) => match v2::run(
+                        config.clone(),
+                        cmd_rx,
+                        shared.clone(),
+                        thread_status.clone(),
+                    ) {
+                        v2::Outcome::Done(error) => {
+                            *thread_status.lock().unwrap() = BackendStatus::Failed(error);
+                            return;
+                        }
+                        v2::Outcome::Rejected(error, rx) => {
+                            reject_all(rx, &shared, &error);
+                            return;
+                        }
+                        v2::Outcome::NotSupported(rx) => (Ok(config), rx),
+                    },
+                    Err(e) => (Err(e), cmd_rx),
+                };
+                let error = match config {
+                    Ok(config) => {
+                        match run(config, cmd_rx, shared.clone(), thread_status.clone()) {
+                            Ok(()) => "The agent connection closed.".to_string(),
+                            Err((e, rx)) => {
+                                // Keep answering commands so the UI isn't left hanging.
+                                reject_all(rx, &shared, &e);
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => e,
+                };
+                *thread_status.lock().unwrap() = BackendStatus::Failed(error);
+            })
+            .expect("spawn acp thread");
+
+        Self {
+            commands: cmd_tx,
+            updates: upd_rx,
+            status,
+        }
+    }
+}
+
+/// After a failed start, report the failure on every branch that asks.
+fn reject_all(mut rx: fmpsc::UnboundedReceiver<AgentCommand>, shared: &Shared, error: &str) {
+    futures::executor::block_on(async {
+        while let Some(cmd) = rx.next().await {
+            match cmd {
+                AgentCommand::Start { target, .. }
+                | AgentCommand::Send { target, .. }
+                | AgentCommand::Fork { target, .. } => shared.error(&target, error),
+                _ => {}
+            }
+        }
+    });
+}
+
+type RunError = (String, fmpsc::UnboundedReceiver<AgentCommand>);
+
+fn run(
+    config: AgentConfig,
+    commands: fmpsc::UnboundedReceiver<AgentCommand>,
+    shared: Arc<Shared>,
+    status: Arc<Mutex<BackendStatus>>,
+) -> Result<(), RunError> {
+    let mut agent_config = AcpAgentConfig::new(config.command.clone());
+    for (k, v) in &config.env {
+        agent_config = agent_config.env(k.clone(), v.clone());
+    }
+    let agent = AcpAgent::new(agent_config);
+
+    // The receiver moves into the connection; if connecting fails before it's
+    // taken, hand it back so failures can still be reported.
+    let commands = Arc::new(Mutex::new(Some(commands)));
+    let commands_for_run = commands.clone();
+    let notify = shared.clone();
+    let ask = shared.clone();
+    let program = config.command.display().to_string();
+
+    let result = futures::executor::block_on(
+        Client
+            .v1()
+            .name("overhead")
+            .on_receive_notification(
+                async move |n: SessionNotification, _cx| {
+                    notify.on_notification(n);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, _cx| {
+                    let answer: Answer = Box::new(move |option: Option<String>| {
+                        let outcome = match option {
+                            Some(id) => RequestPermissionOutcome::Selected(
+                                SelectedPermissionOutcome::new(id),
+                            ),
+                            None => RequestPermissionOutcome::Cancelled,
+                        };
+                        let _ = responder.respond(RequestPermissionResponse::new(outcome));
+                    });
+                    ask.on_permission(request, answer);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+                let init = cx
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(ClientCapabilities::new()),
+                    )
+                    .block_task()
+                    .await?;
+                let name = init
+                    .agent_info
+                    .map(|i| format!("{} {}", i.title.unwrap_or(i.name), i.version))
+                    .unwrap_or_else(|| "agent".into());
+                *status.lock().unwrap() = BackendStatus::Ready { name };
+
+                let mut rx = commands_for_run
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("command receiver");
+                while let Some(command) = rx.next().await {
+                    dispatch(&cx, &shared, command)?;
+                }
+                Ok(())
+            }),
+    );
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let message = format!("Couldn't run the agent ({program}): {e}");
+            let rx = commands.lock().unwrap().take();
+            match rx {
+                Some(rx) => Err((message, rx)),
+                None => {
+                    // The connection died after starting.
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Turn one command into a task on the connection.
+fn dispatch(
+    cx: &ConnectionTo<Agent>,
+    shared: &Arc<Shared>,
+    command: AgentCommand,
+) -> Result<(), agent_client_protocol::Error> {
+    let cx2 = cx.clone();
+    let shared = shared.clone();
+    match command {
+        AgentCommand::Start {
+            target,
+            prompt,
+            cwd,
+            defaults,
+        } => cx.spawn(async move {
+            match cx2
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await
+            {
+                Ok(session) => {
+                    shared.bind(&target, session.session_id.clone());
+                    configure(&cx2, &shared, &target, &session.session_id, &defaults).await;
+                    run_prompt(&cx2, &shared, target, session.session_id, &prompt).await;
+                }
+                Err(e) => shared.error(&target, format!("Couldn't start a session: {e}")),
+            }
+            Ok(())
+        }),
+        AgentCommand::Send { target, text } => cx.spawn(async move {
+            match shared.live_session(&cx2, &target).await {
+                Some(id) => run_prompt(&cx2, &shared, target, id, &text).await,
+                None => {
+                    if shared.forkable_session(&target).is_none() {
+                        shared.error(&target, "This branch has no agent session to continue.");
+                    }
+                }
+            }
+            Ok(())
+        }),
+        AgentCommand::Fork {
+            parent,
+            target,
+            source,
+            prompt,
+            cwd,
+            defaults,
+        } => cx.spawn(async move {
+            let Some((parent_id, cursor)) = shared.fork_source(&parent, source) else {
+                shared.error(
+                    &target,
+                    "Can't fork: the parent branch has no agent session.",
+                );
+                return Ok(());
+            };
+            let mut request = ForkSessionRequest::new(parent_id, cwd);
+            if let Some(cursor) = cursor {
+                request = request.cursor_id(CursorId::new(cursor));
+            }
+            match cx2.send_request(request).block_task().await {
+                Ok(fork) => {
+                    shared.bind(&target, fork.session_id.clone());
+                    configure(&cx2, &shared, &target, &fork.session_id, &defaults).await;
+                    let prompt = prompt.as_deref().unwrap_or(EXPLORE_PROMPT);
+                    run_prompt(&cx2, &shared, target, fork.session_id, prompt).await;
+                }
+                Err(e) => shared.error(&target, format!("Couldn't fork: {e}")),
+            }
+            Ok(())
+        }),
+        AgentCommand::Interrupt { target } | AgentCommand::Cancel { target } => {
+            shared.resolve(&target, None);
+            if let Some(id) = shared.session_of(&target) {
+                cx.send_notification(CancelNotification::new(id))?;
+            }
+            Ok(())
+        }
+        AgentCommand::Resolve { target, option } => {
+            shared.resolve(&target, option);
+            Ok(())
+        }
+        AgentCommand::Attach {
+            target,
+            agent_session,
+            cwd,
+            defaults,
+        } => {
+            shared.dormant.lock().unwrap().insert(
+                target,
+                Dormant {
+                    id: AcpSessionId::new(agent_session),
+                    cwd,
+                    defaults,
+                },
+            );
+            Ok(())
+        }
+        AgentCommand::Close { session } => {
+            shared
+                .dormant
+                .lock()
+                .unwrap()
+                .retain(|t, _| t.session != session);
+            let ids: Vec<(Target, AcpSessionId)> = shared
+                .sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t.session == session)
+                .map(|(t, id)| (t.clone(), id.clone()))
+                .collect();
+            for (target, id) in ids {
+                shared.resolve(&target, None);
+                shared.sessions.lock().unwrap().remove(&target);
+                shared.targets.lock().unwrap().remove(&id.to_string());
+                cx.send_notification(CancelNotification::new(id.clone()))?;
+                let cx3 = cx.clone();
+                cx.spawn(async move {
+                    let _ = cx3
+                        .send_request(CloseSessionRequest::new(id))
+                        .block_task()
+                        .await;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+        AgentCommand::OpenTerminal { session } => {
+            shared.send(AgentUpdate::TerminalLine {
+                session,
+                line: "Terminals aren't connected to a shell yet.".into(),
+            });
+            shared.send(AgentUpdate::TerminalStatus {
+                session,
+                status: Status::Idle,
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Apply our permission mode and model to a new (or forked) session. Never
+/// inherit the user's global default mode: it may be fully automatic.
+async fn configure(
+    cx: &ConnectionTo<Agent>,
+    shared: &Shared,
+    target: &Target,
+    id: &AcpSessionId,
+    defaults: &AgentDefaults,
+) {
+    if let Err(e) = cx
+        .send_request(SetSessionModeRequest::new(
+            id.clone(),
+            defaults.mode.clone(),
+        ))
+        .block_task()
+        .await
+    {
+        shared.error(
+            target,
+            format!("Couldn't set permission mode '{}': {e}", defaults.mode),
+        );
+    }
+    if defaults.model != "default"
+        && let Err(e) = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                "model",
+                SessionConfigValueId::new(defaults.model.clone()),
+            ))
+            .block_task()
+            .await
+    {
+        shared.error(
+            target,
+            format!("Couldn't select model '{}': {e}", defaults.model),
+        );
+    }
+}
+
+async fn run_prompt(
+    cx: &ConnectionTo<Agent>,
+    shared: &Shared,
+    target: Target,
+    id: AcpSessionId,
+    prompt: &str,
+) {
+    let result = cx
+        .send_request(PromptRequest::new(id, text(prompt)))
+        .block_task()
+        .await;
+    // Whatever happened, nothing is waiting on an approval anymore.
+    shared.resolve(&target, None);
+    match result {
+        Ok(response) => {
+            let status = match response.stop_reason {
+                StopReason::Refusal => Status::Failed,
+                _ => Status::Waiting,
+            };
+            shared.send(AgentUpdate::SetStatus { target, status });
+        }
+        Err(e) => shared.error(&target, e),
+    }
+}
+
+impl AgentBackend for AcpBackend {
+    fn submit(&mut self, command: AgentCommand) {
+        let _ = self.commands.unbounded_send(command);
+    }
+
+    fn poll(&mut self) -> Vec<AgentUpdate> {
+        self.updates.try_iter().collect()
+    }
+
+    fn status(&self) -> BackendStatus {
+        self.status.lock().unwrap().clone()
+    }
+}
+
+/// Where sessions for a placement run.
+pub fn cwd_for(path: Option<&str>) -> PathBuf {
+    path.map(PathBuf::from)
+        .filter(|p| p.is_absolute() && Path::new(p).is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// ACP protocol v2 (Preview), behind the `acp-v2` feature.
+///
+/// Differences from v1 that matter here: a prompt response only means
+/// "accepted" — output and the end of the turn arrive as `state_update`s;
+/// agents announce fork cursors before user messages; messages can arrive as
+/// whole snapshots; there are no session modes (the permission mode is the
+/// `mode` config option).
+#[cfg(feature = "acp-v2")]
+mod v2 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
+    use agent_client_protocol::v2::{ConnectionTo, schema as s2};
+
+    use super::*;
+
+    pub enum Outcome {
+        /// The connection ran and ended (the message says why).
+        Done(String),
+        /// Couldn't start the agent at all.
+        Rejected(String, fmpsc::UnboundedReceiver<AgentCommand>),
+        /// The agent doesn't speak v2; try v1 with these commands.
+        NotSupported(fmpsc::UnboundedReceiver<AgentCommand>),
+    }
+
+    fn sid(id: &AcpSessionId) -> s2::SessionId {
+        s2::SessionId::new(id.0.clone())
+    }
+
+    fn v1_sid(id: &s2::SessionId) -> AcpSessionId {
+        AcpSessionId::new(id.0.clone())
+    }
+
+    fn content_text(blocks: &[s2::ContentBlock]) -> String {
+        blocks
+            .iter()
+            .filter_map(|b| match b {
+                s2::ContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_status(status: s2::ToolCallStatus) -> ToolStatus {
+        match status {
+            s2::ToolCallStatus::Pending => ToolStatus::Pending,
+            s2::ToolCallStatus::InProgress => ToolStatus::Running,
+            s2::ToolCallStatus::Completed => ToolStatus::Done,
+            s2::ToolCallStatus::Failed => ToolStatus::Failed,
+            _ => ToolStatus::Running,
+        }
+    }
+
+    fn on_notification(shared: &Shared, n: s2::UpdateSessionNotification) {
+        let Some(target) = shared.target_of(&v1_sid(&n.session_id)) else {
+            return;
+        };
+        // A resume replays history we already have; skip it.
+        if shared.replaying.lock().unwrap().contains(&target) {
+            return;
+        }
+        use s2::SessionUpdate as U;
+        match n.update {
+            U::UserMessage(m) => shared.send(AgentUpdate::UserMessageId {
+                target,
+                id: m.message_id.0.to_string(),
+            }),
+            U::AgentMessageChunk(chunk) => {
+                if let s2::ContentBlock::Text(t) = chunk.content {
+                    shared.send(AgentUpdate::Chunk {
+                        target,
+                        kind: EntryKind::Message,
+                        id: Some(chunk.message_id.0.to_string()),
+                        text: t.text,
+                    });
+                }
+            }
+            U::AgentThoughtChunk(chunk) => {
+                if let s2::ContentBlock::Text(t) = chunk.content {
+                    shared.send(AgentUpdate::Chunk {
+                        target,
+                        kind: EntryKind::Thought,
+                        id: Some(chunk.message_id.0.to_string()),
+                        text: t.text,
+                    });
+                }
+            }
+            U::AgentMessage(m) => {
+                if let MaybeUndefined::Value(blocks) = m.content {
+                    shared.send(AgentUpdate::Replace {
+                        target,
+                        kind: EntryKind::Message,
+                        id: m.message_id.0.to_string(),
+                        text: content_text(&blocks),
+                    });
+                }
+            }
+            U::AgentThought(m) => {
+                if let MaybeUndefined::Value(blocks) = m.content {
+                    shared.send(AgentUpdate::Replace {
+                        target,
+                        kind: EntryKind::Thought,
+                        id: m.message_id.0.to_string(),
+                        text: content_text(&blocks),
+                    });
+                }
+            }
+            U::ToolCallUpdate(call) => shared.send(AgentUpdate::ToolCall {
+                target,
+                id: call.tool_call_id.0.to_string(),
+                title: match call.title {
+                    MaybeUndefined::Value(t) => Some(t),
+                    _ => None,
+                },
+                status: match call.status {
+                    MaybeUndefined::Value(s) => Some(tool_status(s)),
+                    _ => None,
+                },
+            }),
+            U::StateUpdate(state) => match state {
+                s2::StateUpdate::Idle(idle) => {
+                    // Only end a turn we saw start (an idle can be stale).
+                    if shared.active.lock().unwrap().remove(&target) {
+                        let status = match idle.stop_reason {
+                            Some(s2::StopReason::Refusal) => Status::Failed,
+                            _ => Status::Waiting,
+                        };
+                        shared.send(AgentUpdate::SetStatus { target, status });
+                    }
+                }
+                _ => {
+                    shared.active.lock().unwrap().insert(target);
+                }
+            },
+            U::UsageUpdate(usage) => shared.send(AgentUpdate::Usage {
+                target,
+                usage: Usage {
+                    context_used: usage.used,
+                    context_size: usage.size,
+                    cost_usd: match usage.cost {
+                        MaybeUndefined::Value(c) => Some(c.amount),
+                        _ => None,
+                    },
+                    reported_cost: None,
+                },
+            }),
+            U::SessionInfoUpdate(info) => {
+                if let MaybeUndefined::Value(title) = info.title {
+                    shared.send(AgentUpdate::Title { target, title });
+                }
+            }
+            U::CursorUpdate(cursor) => {
+                // Cursor ids from the Claude adapter are `before:<message id>`.
+                let id = cursor.cursor_id.0.to_string();
+                if let Some(message_id) = id.strip_prefix("before:") {
+                    shared.send(AgentUpdate::Cursor {
+                        target,
+                        message_id: message_id.to_string(),
+                        cursor: id.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_permission(shared: &Shared, request: s2::RequestPermissionRequest, answer: Answer) {
+        let Some(target) = shared.target_of(&v1_sid(&request.session_id)) else {
+            answer(None);
+            return;
+        };
+        let options = request
+            .options
+            .iter()
+            .map(|o| PermissionChoice {
+                id: o.option_id.0.to_string(),
+                label: o.name.clone(),
+                allows: matches!(
+                    o.kind,
+                    s2::PermissionOptionKind::AllowOnce | s2::PermissionOptionKind::AllowAlways
+                ),
+                always: matches!(
+                    o.kind,
+                    s2::PermissionOptionKind::AllowAlways | s2::PermissionOptionKind::RejectAlways
+                ),
+            })
+            .collect();
+        if let Some(previous) = shared
+            .permissions
+            .lock()
+            .unwrap()
+            .insert(target.clone(), answer)
+        {
+            previous(None);
+        }
+        shared.send(AgentUpdate::PermissionRequested {
+            target,
+            request: PermissionRequest {
+                title: request.title,
+                options,
+            },
+        });
+    }
+
+    pub fn run(
+        config: AgentConfig,
+        commands: fmpsc::UnboundedReceiver<AgentCommand>,
+        shared: Arc<Shared>,
+        status: Arc<Mutex<BackendStatus>>,
+    ) -> Outcome {
+        let mut agent_config = AcpAgentConfig::new(config.command.clone());
+        for (k, v) in &config.env {
+            agent_config = agent_config.env(k.clone(), v.clone());
+        }
+        let agent = AcpAgent::new(agent_config);
+        let commands = Arc::new(Mutex::new(Some(commands)));
+        let commands_for_run = commands.clone();
+        let not_v2 = Arc::new(AtomicBool::new(false));
+        let not_v2_flag = not_v2.clone();
+        let notify = shared.clone();
+        let ask = shared.clone();
+        let program = config.command.display().to_string();
+
+        let result = futures::executor::block_on(
+            Client
+                .v2()
+                .name("overhead")
+                .on_receive_notification(
+                    async move |n: s2::UpdateSessionNotification, _cx| {
+                        on_notification(&notify, n);
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |request: s2::RequestPermissionRequest, responder, _cx| {
+                        let answer: Answer = Box::new(move |option: Option<String>| {
+                            let outcome: s2::RequestPermissionOutcome = match option {
+                                Some(id) => s2::RequestPermissionOutcome::Selected(
+                                    s2::SelectedPermissionOutcome::new(id),
+                                ),
+                                None => s2::CancelledPermissionOutcome::new().into(),
+                            };
+                            let _ = responder.respond(s2::RequestPermissionResponse::new(outcome));
+                        });
+                        on_permission(&ask, request, answer);
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+                    let init = cx
+                        .send_request(s2::InitializeRequest::new(
+                            ProtocolVersion::V2,
+                            s2::Implementation::new("overhead", env!("CARGO_PKG_VERSION")),
+                        ))
+                        .block_task()
+                        .await;
+                    let init = match init {
+                        Ok(init)
+                            if init.protocol_version == ProtocolVersion::V2
+                                && init.capabilities.session.is_some() =>
+                        {
+                            init
+                        }
+                        Ok(_) | Err(_) => {
+                            not_v2_flag.store(true, Ordering::SeqCst);
+                            return Err(agent_client_protocol::Error::invalid_params()
+                                .data("agent does not support ACP v2"));
+                        }
+                    };
+                    let name = format!(
+                        "{} {} · ACP v2",
+                        init.info.title.clone().unwrap_or(init.info.name.clone()),
+                        init.info.version
+                    );
+                    *status.lock().unwrap() = BackendStatus::Ready { name };
+
+                    let mut rx = commands_for_run
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("command receiver");
+                    while let Some(command) = rx.next().await {
+                        dispatch(&cx, &shared, command)?;
+                    }
+                    Ok(())
+                }),
+        );
+
+        let rx = commands.lock().unwrap().take();
+        match (result, rx) {
+            (_, Some(rx)) if not_v2.load(Ordering::SeqCst) => Outcome::NotSupported(rx),
+            (Err(e), Some(rx)) => {
+                Outcome::Rejected(format!("Couldn't run the agent ({program}): {e}"), rx)
+            }
+            (Err(e), None) => Outcome::Done(format!("The agent connection failed: {e}")),
+            (Ok(()), _) => Outcome::Done("The agent connection closed.".into()),
+        }
+    }
+
+    fn text(prompt: &str) -> Vec<s2::ContentBlock> {
+        vec![s2::ContentBlock::Text(s2::TextContent::new(prompt))]
+    }
+
+    fn cwd(path: PathBuf) -> s2::AbsolutePath {
+        s2::AbsolutePath::new(path)
+    }
+
+    /// Apply permission mode and model (both are config options in v2).
+    async fn configure(
+        cx: &ConnectionTo<Agent>,
+        shared: &Shared,
+        target: &Target,
+        id: &AcpSessionId,
+        defaults: &AgentDefaults,
+    ) {
+        let mut options = vec![("mode", defaults.mode.clone())];
+        if defaults.model != "default" {
+            options.push(("model", defaults.model.clone()));
+        }
+        for (option, value) in options {
+            if let Err(e) = cx
+                .send_request(s2::SetSessionConfigOptionRequest::new(
+                    sid(id),
+                    option,
+                    s2::SessionConfigValueId::new(value.clone()),
+                ))
+                .block_task()
+                .await
+            {
+                shared.error(target, format!("Couldn't set {option} to '{value}': {e}"));
+            }
+        }
+    }
+
+    /// Send a prompt. Accepted is all the response means in v2; the turn ends
+    /// with an `idle` state update.
+    async fn prompt(
+        cx: &ConnectionTo<Agent>,
+        shared: &Shared,
+        target: Target,
+        id: AcpSessionId,
+        prompt: &str,
+    ) {
+        match cx
+            .send_request(s2::PromptRequest::new(sid(&id), text(prompt)))
+            .block_task()
+            .await
+        {
+            Ok(response) => {
+                shared.active.lock().unwrap().insert(target.clone());
+                shared.send(AgentUpdate::UserMessageId {
+                    target,
+                    id: response.message_id.0.to_string(),
+                });
+            }
+            Err(e) => shared.error(&target, e),
+        }
+    }
+
+    /// The branch's live session, resuming a dormant one (without replaying
+    /// its history into the board) if needed.
+    async fn live_session(
+        cx: &ConnectionTo<Agent>,
+        shared: &Shared,
+        target: &Target,
+    ) -> Option<AcpSessionId> {
+        if let Some(id) = shared.session_of(target) {
+            return Some(id);
+        }
+        let dormant = shared.dormant.lock().unwrap().remove(target)?;
+        shared.bind(target, dormant.id.clone());
+        shared.replaying.lock().unwrap().insert(target.clone());
+        let resumed = cx
+            .send_request(s2::ResumeSessionRequest::new(
+                sid(&dormant.id),
+                cwd(dormant.cwd),
+            ))
+            .block_task()
+            .await;
+        shared.replaying.lock().unwrap().remove(target);
+        match resumed {
+            Ok(_) => {
+                configure(cx, shared, target, &dormant.id, &dormant.defaults).await;
+                Some(dormant.id)
+            }
+            Err(e) => {
+                shared.error(
+                    target,
+                    format!("Couldn't resume this branch's session: {e}"),
+                );
+                None
+            }
+        }
+    }
+
+    fn dispatch(
+        cx: &ConnectionTo<Agent>,
+        shared: &Arc<Shared>,
+        command: AgentCommand,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let cx2 = cx.clone();
+        let shared = shared.clone();
+        match command {
+            AgentCommand::Start {
+                target,
+                prompt: text,
+                cwd: dir,
+                defaults,
+            } => cx.spawn(async move {
+                match cx2
+                    .send_request(s2::NewSessionRequest::new(cwd(dir)))
+                    .block_task()
+                    .await
+                {
+                    Ok(session) => {
+                        let id = v1_sid(&session.session_id);
+                        shared.bind(&target, id.clone());
+                        configure(&cx2, &shared, &target, &id, &defaults).await;
+                        prompt(&cx2, &shared, target, id, &text).await;
+                    }
+                    Err(e) => shared.error(&target, format!("Couldn't start a session: {e}")),
+                }
+                Ok(())
+            }),
+            AgentCommand::Send { target, text } => cx.spawn(async move {
+                match live_session(&cx2, &shared, &target).await {
+                    Some(id) => prompt(&cx2, &shared, target, id, &text).await,
+                    None => {
+                        if shared.forkable_session(&target).is_none() {
+                            shared.error(&target, "This branch has no agent session to continue.");
+                        }
+                    }
+                }
+                Ok(())
+            }),
+            AgentCommand::Fork {
+                parent,
+                target,
+                source,
+                prompt: text,
+                cwd: dir,
+                defaults,
+            } => cx.spawn(async move {
+                let Some((parent_id, cursor)) = shared.fork_source(&parent, source) else {
+                    shared.error(
+                        &target,
+                        "Can't fork: the parent branch has no agent session.",
+                    );
+                    return Ok(());
+                };
+                let mut request = s2::ForkSessionRequest::new(sid(&parent_id), cwd(dir));
+                if let Some(cursor) = cursor {
+                    request = request.cursor_id(s2::CursorId::new(cursor));
+                }
+                match cx2.send_request(request).block_task().await {
+                    Ok(fork) => {
+                        let id = v1_sid(&fork.session_id);
+                        shared.bind(&target, id.clone());
+                        configure(&cx2, &shared, &target, &id, &defaults).await;
+                        let text = text.as_deref().unwrap_or(EXPLORE_PROMPT);
+                        prompt(&cx2, &shared, target, id, text).await;
+                    }
+                    Err(e) => shared.error(&target, format!("Couldn't fork: {e}")),
+                }
+                Ok(())
+            }),
+            AgentCommand::Interrupt { target } | AgentCommand::Cancel { target } => {
+                shared.resolve(&target, None);
+                if let Some(id) = shared.session_of(&target) {
+                    cx.send_notification(s2::CancelSessionNotification::new(sid(&id)))?;
+                }
+                Ok(())
+            }
+            AgentCommand::Close { session } => {
+                shared
+                    .dormant
+                    .lock()
+                    .unwrap()
+                    .retain(|t, _| t.session != session);
+                let ids: Vec<(Target, AcpSessionId)> = shared
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(t, _)| t.session == session)
+                    .map(|(t, id)| (t.clone(), id.clone()))
+                    .collect();
+                for (target, id) in ids {
+                    shared.resolve(&target, None);
+                    shared.sessions.lock().unwrap().remove(&target);
+                    shared.targets.lock().unwrap().remove(&id.to_string());
+                    let cx3 = cx.clone();
+                    cx.spawn(async move {
+                        let _ = cx3
+                            .send_request(s2::CloseSessionRequest::new(sid(&id)))
+                            .block_task()
+                            .await;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }
+            // Bookkeeping is the same as v1.
+            other @ (AgentCommand::Resolve { .. }
+            | AgentCommand::Attach { .. }
+            | AgentCommand::OpenTerminal { .. }) => local(&shared, other),
+        }
+    }
+
+    /// Commands that only touch local state.
+    fn local(shared: &Shared, command: AgentCommand) -> Result<(), agent_client_protocol::Error> {
+        match command {
+            AgentCommand::Resolve { target, option } => shared.resolve(&target, option),
+            AgentCommand::Attach {
+                target,
+                agent_session,
+                cwd,
+                defaults,
+            } => {
+                shared.dormant.lock().unwrap().insert(
+                    target,
+                    Dormant {
+                        id: AcpSessionId::new(agent_session),
+                        cwd,
+                        defaults,
+                    },
+                );
+            }
+            AgentCommand::OpenTerminal { session } => {
+                shared.send(AgentUpdate::TerminalLine {
+                    session,
+                    line: "Terminals aren't connected to a shell yet.".into(),
+                });
+                shared.send(AgentUpdate::TerminalStatus {
+                    session,
+                    status: Status::Idle,
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

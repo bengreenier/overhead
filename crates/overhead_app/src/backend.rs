@@ -1,0 +1,394 @@
+//! The seam between the UI and whatever runs agents and terminals.
+//!
+//! The UI submits [`AgentCommand`]s after it has already recorded the human
+//! side on the board (the user's message, a new branch). The backend produces
+//! [`AgentUpdate`]s — streamed text and status changes — which the workspace
+//! drains with [`AgentBackend::poll`] and applies via `Board::apply`.
+//!
+//! [`MockBackend`] scripts plausible output so the UI can be built before real
+//! agents are wired in.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use crate::model::{AgentUpdate, Entry, EntryKind, SessionId, Status, Target};
+
+/// Per-session agent settings applied when a session is created or forked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentDefaults {
+    /// ACP session mode id (e.g. `default` = ask before acting).
+    pub mode: String,
+    /// Value for the agent's `model` config option (`default` = agent's choice).
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentCommand {
+    /// A new session's trunk was created with its first prompt.
+    Start {
+        target: Target,
+        prompt: String,
+        cwd: PathBuf,
+        defaults: AgentDefaults,
+    },
+    /// A user message was added to `target`; respond on that branch.
+    Send { target: Target, text: String },
+    /// `target` is a new branch forked from `parent`. With a prompt, the human
+    /// steered it; without, the agent explores an alternative on its own.
+    Fork {
+        parent: Target,
+        target: Target,
+        /// The agent session to fork, and the cursor to cut it at (from the
+        /// board). Falls back to the parent's live session when `None`.
+        source: Option<(String, Option<String>)>,
+        prompt: Option<String>,
+        cwd: PathBuf,
+        defaults: AgentDefaults,
+    },
+    /// Stop work on a branch and hand control back to the human.
+    Interrupt { target: Target },
+    /// Silently drop work on a branch (e.g. it lost to a chosen sibling).
+    Cancel { target: Target },
+    /// Answer the branch's pending permission request (`None` = cancel it).
+    Resolve {
+        target: Target,
+        option: Option<String>,
+    },
+    /// After a restart: `target` was bound to the agent's `agent_session`.
+    /// Backends resume it lazily, the first time the branch is used.
+    Attach {
+        target: Target,
+        agent_session: String,
+        cwd: PathBuf,
+        defaults: AgentDefaults,
+    },
+    /// A terminal session was opened.
+    OpenTerminal { session: SessionId },
+    /// The session was deleted; drop any in-flight work.
+    Close { session: SessionId },
+}
+
+/// Whether the backend can take work.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackendStatus {
+    Starting,
+    Ready { name: String },
+    Failed(String),
+}
+
+pub trait AgentBackend {
+    fn submit(&mut self, command: AgentCommand);
+    /// Output produced since the last poll.
+    fn poll(&mut self) -> Vec<AgentUpdate>;
+    fn status(&self) -> BackendStatus;
+}
+
+/// A scripted branch: entries streamed a few characters per poll, then a final
+/// status.
+struct Script {
+    target: Target,
+    entries: VecDeque<Entry>,
+    started_entry: bool,
+    end: Status,
+}
+
+struct TerminalScript {
+    session: SessionId,
+    lines: VecDeque<String>,
+}
+
+#[derive(Default)]
+pub struct MockBackend {
+    scripts: Vec<Script>,
+    terminals: Vec<TerminalScript>,
+    queued: Vec<AgentUpdate>,
+    /// For fake user message ids.
+    next_message: u64,
+}
+
+const CHARS_PER_POLL: usize = 6;
+
+impl MockBackend {
+    /// Like a real agent: give the user message an id and, when there's
+    /// history before it, a fork cursor.
+    fn acknowledge_message(&mut self, target: &Target, has_history: bool) {
+        self.next_message += 1;
+        let id = format!("mock-u{}", self.next_message);
+        self.queued.push(AgentUpdate::UserMessageId {
+            target: target.clone(),
+            id: id.clone(),
+        });
+        if has_history {
+            self.queued.push(AgentUpdate::Cursor {
+                target: target.clone(),
+                message_id: id.clone(),
+                cursor: format!("before:{id}"),
+            });
+        }
+    }
+
+    /// Stream `entries` into `target`, then set `end`.
+    pub fn script(
+        &mut self,
+        target: Target,
+        entries: impl IntoIterator<Item = Entry>,
+        end: Status,
+    ) {
+        self.scripts.retain(|s| s.target != target);
+        self.scripts.push(Script {
+            target,
+            entries: entries.into_iter().collect(),
+            started_entry: false,
+            end,
+        });
+    }
+
+    pub fn script_terminal(&mut self, session: SessionId, lines: impl IntoIterator<Item = String>) {
+        self.terminals.push(TerminalScript {
+            session,
+            lines: lines.into_iter().collect(),
+        });
+    }
+}
+
+fn excerpt(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let cut: String = line.chars().take(60).collect();
+    if cut.len() < line.len() {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
+impl AgentBackend for MockBackend {
+    fn submit(&mut self, command: AgentCommand) {
+        use EntryKind::*;
+        match command {
+            AgentCommand::Start { target, prompt, .. } => {
+                self.acknowledge_message(&target, false);
+                self.script(
+                target,
+                [
+                    Entry::new(Thought, format!("Planning: {}", excerpt(&prompt))),
+                    Entry::new(Tool, "git status --short"),
+                    Entry::new(Tool, "rg --files | head -40"),
+                    Entry::new(
+                        Message,
+                        "I have a plan in three steps. Want me to proceed, or explore alternatives first?",
+                    ),
+                ],
+                Status::Waiting,
+            );
+            }
+            AgentCommand::Send { target, text } => {
+                self.acknowledge_message(&target, true);
+                self.script(
+                    target,
+                    [
+                        Entry::new(
+                            Thought,
+                            format!("Taking that into account: “{}”", excerpt(&text)),
+                        ),
+                        Entry::new(Tool, "read_file src/lib.rs"),
+                        Entry::new(Message, "Updated the approach accordingly. What next?"),
+                    ],
+                    Status::Waiting,
+                );
+            }
+            AgentCommand::Fork {
+                target,
+                prompt: Some(text),
+                ..
+            } => {
+                self.acknowledge_message(&target, true);
+                self.script(
+                    target,
+                    [
+                        Entry::new(
+                            Thought,
+                            format!("Taking that into account: “{}”", excerpt(&text)),
+                        ),
+                        Entry::new(Tool, "read_file src/lib.rs"),
+                        Entry::new(Message, "Updated the approach accordingly. What next?"),
+                    ],
+                    Status::Waiting,
+                );
+            }
+            AgentCommand::Fork {
+                target,
+                prompt: None,
+                ..
+            } => self.script(
+                target,
+                [
+                    Entry::new(
+                        Thought,
+                        "Exploring this alternative in parallel with its siblings.",
+                    ),
+                    Entry::new(Tool, "read_file src/lib.rs"),
+                    Entry::new(Message, "Viable. Summarized trade-offs for comparison."),
+                ],
+                Status::Done,
+            ),
+            AgentCommand::Interrupt { target } => {
+                let was_running = self.scripts.iter().any(|s| s.target == target);
+                self.scripts.retain(|s| s.target != target);
+                if was_running {
+                    self.queued.push(AgentUpdate::BeginEntry {
+                        target: target.clone(),
+                        kind: Message,
+                    });
+                    self.queued.push(AgentUpdate::AppendText {
+                        target: target.clone(),
+                        text: "Interrupted.".into(),
+                    });
+                }
+                self.queued.push(AgentUpdate::SetStatus {
+                    target,
+                    status: Status::Waiting,
+                });
+            }
+            AgentCommand::Cancel { target } => self.scripts.retain(|s| s.target != target),
+            AgentCommand::Resolve { .. } | AgentCommand::Attach { .. } => {}
+            AgentCommand::OpenTerminal { session } => self.script_terminal(
+                session,
+                [
+                    "    Checking overhead v0.1.0",
+                    "    Checking overhead_app v0.1.0",
+                    "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.31s",
+                    "$ ",
+                ]
+                .map(String::from),
+            ),
+            AgentCommand::Close { session } => {
+                self.scripts.retain(|s| s.target.session != session);
+                self.terminals.retain(|t| t.session != session);
+            }
+        }
+    }
+
+    fn status(&self) -> BackendStatus {
+        BackendStatus::Ready {
+            name: "demo".into(),
+        }
+    }
+
+    fn poll(&mut self) -> Vec<AgentUpdate> {
+        let mut out = std::mem::take(&mut self.queued);
+
+        self.scripts.retain_mut(|script| {
+            let Some(entry) = script.entries.front_mut() else {
+                out.push(AgentUpdate::SetStatus {
+                    target: script.target.clone(),
+                    status: script.end,
+                });
+                return false;
+            };
+            if !script.started_entry {
+                out.push(AgentUpdate::BeginEntry {
+                    target: script.target.clone(),
+                    kind: entry.kind,
+                });
+                script.started_entry = true;
+            }
+            let split = entry
+                .text
+                .char_indices()
+                .nth(CHARS_PER_POLL)
+                .map_or(entry.text.len(), |(i, _)| i);
+            let chunk: String = entry.text.drain(..split).collect();
+            out.push(AgentUpdate::AppendText {
+                target: script.target.clone(),
+                text: chunk,
+            });
+            if entry.text.is_empty() {
+                script.entries.pop_front();
+                script.started_entry = false;
+            }
+            true
+        });
+
+        self.terminals
+            .retain_mut(|term| match term.lines.pop_front() {
+                Some(line) => {
+                    out.push(AgentUpdate::TerminalLine {
+                        session: term.session,
+                        line,
+                    });
+                    true
+                }
+                None => {
+                    out.push(AgentUpdate::TerminalStatus {
+                        session: term.session,
+                        status: Status::Idle,
+                    });
+                    false
+                }
+            });
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Board, Placement};
+
+    fn test_defaults() -> AgentDefaults {
+        AgentDefaults {
+            mode: "default".into(),
+            model: "default".into(),
+        }
+    }
+
+    fn drain(backend: &mut MockBackend, board: &mut Board) {
+        for _ in 0..500 {
+            for update in backend.poll() {
+                board.apply(update);
+            }
+        }
+    }
+
+    #[test]
+    fn start_streams_a_reply_and_waits_for_input() {
+        let mut board = Board::default();
+        let mut backend = MockBackend::default();
+        let trunk = board.create_agent_session(Placement::default(), "Refactor auth", "m");
+        backend.submit(AgentCommand::Start {
+            target: trunk.clone(),
+            prompt: "Refactor auth".into(),
+            cwd: PathBuf::new(),
+            defaults: test_defaults(),
+        });
+        drain(&mut backend, &mut board);
+        let node = board.node(&trunk).unwrap();
+        assert_eq!(node.status, Status::Waiting);
+        assert_eq!(node.entries.len(), 5);
+        assert!(node.entries[1].text.contains("Refactor auth"));
+        assert_eq!(board.waiting_targets(), vec![trunk]);
+    }
+
+    #[test]
+    fn interrupt_stops_streaming() {
+        let mut board = Board::default();
+        let mut backend = MockBackend::default();
+        let trunk = board.create_agent_session(Placement::default(), "x", "m");
+        backend.submit(AgentCommand::Start {
+            target: trunk.clone(),
+            prompt: "x".into(),
+            cwd: PathBuf::new(),
+            defaults: test_defaults(),
+        });
+        for u in backend.poll() {
+            board.apply(u);
+        }
+        backend.submit(AgentCommand::Interrupt {
+            target: trunk.clone(),
+        });
+        drain(&mut backend, &mut board);
+        let node = board.node(&trunk).unwrap();
+        assert_eq!(node.status, Status::Waiting);
+        assert_eq!(node.entries.last().unwrap().text, "Interrupted.");
+    }
+}

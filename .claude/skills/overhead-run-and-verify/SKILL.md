@@ -1,0 +1,92 @@
+---
+name: overhead-run-and-verify
+description: How to build, run and actually verify overhead_app — demo vs real-repo mode, a throwaway git repo, isolated data dirs, driving the UI with keystrokes and screenshots on macOS, capturing animations, measuring CPU/render rates, and keeping real-agent costs low. Use when you need to see a change working, before reporting UI/agent work as done, or when diagnosing lag/perf.
+---
+
+# Running and verifying overhead_app
+
+Unit tests don't cover rendering, input or real agents. Anything user-visible
+must be seen working in the running app before you call it done — and say
+what you verified and how.
+
+## Build and run
+
+```sh
+cargo build -p overhead_app [--features acp-v2]
+./target/debug/overhead_app --demo                 # scripted board, mock agent, never saved
+./target/debug/overhead_app <repo-dir>             # real worktrees + ACP agent (default: cwd)
+./scripts/fetch-claude-acp.sh                      # once, for real agents (pinned + checksummed)
+```
+
+Environment:
+
+| Var | Effect |
+|---|---|
+| `OVERHEAD_DATA_DIR` | where settings/boards are saved (use a scratch dir when testing!) |
+| `OVERHEAD_AGENT` | ACP agent binary (else `claude-agent-acp` on PATH, else `target/agents/...`) |
+| `CLAUDE_CODE_EXECUTABLE` | which `claude` the adapter runs (defaults to the one on PATH) |
+
+Release builds take minutes; use debug unless you're measuring performance.
+Debug builds can lag behind very fast synthetic typing — that's not a bug if
+release keeps up.
+
+## Safe real-agent testing
+
+- **Never point the app at a real repo for testing.** Make a throwaway one:
+  ```sh
+  mkdir -p $SCRATCH/demo-repo && cd $SCRATCH/demo-repo && git init -q -b main
+  printf '# demo\n' > README.md && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+  git worktree add -q ../demo-repo-feature -b feature
+  ```
+- Use a scratch `OVERHEAD_DATA_DIR` so your test boards don't mix with real ones.
+- Keep permission mode at "Ask first" (default) and approve only reads.
+- **Cost discipline:** switch the model to Sonnet first (⌘K → "model" → Sonnet),
+  use tiny deterministic prompts ("Reply with just: A"), and tell the user
+  roughly what the run cost. Every turn carries ~20k tokens of base context.
+- Design prompts that *prove* behavior (e.g. fork at a cursor, then ask each
+  branch "list every letter you have said" → "A, B" vs "A, C").
+
+## Driving the UI (macOS)
+
+Needs Accessibility (keystrokes) and Screen Recording (screenshots) for the
+terminal; ask the user to grant them if `osascript` or `screencapture` fail.
+
+```sh
+osascript <<'AS'
+tell application "System Events"
+  set frontmost of (first process whose name is "overhead_app") to true
+  keystroke "k" using command down      -- ⌘K
+  delay 0.4
+  keystroke "branch from"
+  key code 36                           -- Enter (125 = down, 53 = Esc)
+end tell
+AS
+screencapture -x $SCRATCH/shot.png                     # full screen (pixels)
+screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (half the pixel coords on Retina)
+```
+
+- Leave enough `delay` after each step; screenshots taken while keystrokes are
+  still being delivered show stale state.
+- To catch an animation mid-flight: set Settings → Animations → Slow, finish
+  typing, send Enter in a separate `osascript`, then `screencapture`
+  immediately and again ~150ms later.
+- Read screenshots back and check specifics (labels, statuses, exact answers),
+  not just "something rendered".
+- `pkill -x overhead_app` between runs; quit with ⌘Q when you want the board
+  flushed to disk.
+
+## Performance checks
+
+- Idle CPU: `top -l 3 -pid $(pgrep -x overhead_app) -stats pid,cpu | tail -1`.
+  Expect ~0–2% idle once animations/pulse settle. Debug builds are ~3–4×
+  slower than release.
+- Render rate: temporarily count renders with an `AtomicUsize` per view and a
+  thread printing per-second counts (tag lines `// PROBE-TEMP`), confirm the
+  canvas renders 0×/s when idle, then remove every `PROBE-TEMP` line.
+- Anything that notifies on a timer must stop when there's nothing to animate.
+
+## Agent protocol probing
+
+`examples/acp_probe.rs` talks to an ACP agent and prints every update. Use it
+(with Sonnet-sized prompts, in a temp dir) before building on assumptions
+about agent behavior, and record findings in `NOTES.md`.

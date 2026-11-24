@@ -1,0 +1,14 @@
+[package]
+name = "overhead"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "the overhead crate."
+readme = "../../README.md"
+authors = ["bengreenier"]
+keywords = []
+documentation = "https://docs.rs/overhead"
+repository = "https://github.com/bengreenier/overhead"
+categories = []
+
+[dependencies]

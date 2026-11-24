@@ -1,0 +1,34 @@
+[package]
+name = "overhead_app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The overhead desktop application (gpui) for interacting with agents and terminals."
+readme = "../../README.md"
+authors = ["bengreenier"]
+repository = "https://github.com/bengreenier/overhead"
+publish = false
+
+[dependencies]
+# Pinned exactly: fork/cursors are unstable protocol features.
+agent-client-protocol = { version = "=5.5.1", features = [
+    "process",
+    "unstable_session_fork",
+    "unstable_session_cursors",
+] }
+futures = "0.3"
+gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+unicode-segmentation = "1.13.3"
+
+[features]
+default = ["runtime-shaders"]
+# Compile Metal shaders at runtime instead of build time, so building doesn't
+# require the separately-downloaded Xcode Metal Toolchain. Disable for release
+# builds (`--no-default-features`) once the toolchain is available.
+runtime-shaders = ["gpui/runtime_shaders"]
+# Speak ACP protocol v2 (Preview) to agents that support it, falling back to
+# v1. Enables fork-from-any-message (cursors) and agent-reported turn state.
+acp-v2 = ["agent-client-protocol/unstable_protocol_v2"]
+

@@ -1,0 +1,34 @@
+name: PR Validation
+
+permissions:
+  checks: write
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  pr_validation:
+    name: PR Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable sccache-cache
+        if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
+        uses: mozilla-actions/sccache-action@v0.0.3
+      - name: Enable sccache for rust
+        if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
+          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: auguwu/clippy-action@1.2.1
+        with:
+          token: ${{secrets.GITHUB_TOKEN}}
+      - run: cargo test --all-features
+      - name: Check sscache stats
+        if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
+        shell: bash
+        run: ${SCCACHE_PATH} --show-stats

@@ -1,0 +1,297 @@
+//! The docked composer: where the human talks to agents.
+//!
+//! It always shows what it's aimed at — the canvas selection (a branch) for
+//! replies and forks, or a placement for a new session. Submitting turns the
+//! text into an action (`SendMessage`, `ForkWithPrompt`, `StartSession`) and
+//! dispatches it; the composer never touches the board itself.
+
+use gpui::{
+    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    Window, div, prelude::*, px,
+};
+
+use crate::canvas::CanvasView;
+use crate::commands::{
+    BranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn, ComposeReply, ForkWithPrompt,
+    SendMessage, StartSession, placements, target_label,
+};
+use crate::input::{InputEvent, TextInput};
+use crate::model::{Board, Placement, SessionBody, Target};
+use crate::text::UI_FONT;
+use crate::theme::Theme;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComposerMode {
+    /// Continue the selected branch.
+    Reply,
+    /// Start a new branch off the selected one.
+    Fork,
+    /// Start a new agent session.
+    NewSession(Placement),
+    /// Branch from just before a user message on a branch.
+    BranchAt(Target, usize),
+}
+
+pub enum ComposerEvent {
+    /// Escape: hand focus back to the canvas.
+    Blur,
+}
+
+pub struct Composer {
+    input: Entity<TextInput>,
+    mode: ComposerMode,
+    board: Entity<Board>,
+    canvas: Entity<CanvasView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ComposerEvent> for Composer {}
+
+impl Focusable for Composer {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+impl Composer {
+    pub fn new(
+        board: Entity<Board>,
+        canvas: Entity<CanvasView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = cx.global::<Theme>().clone();
+        let input = cx.new(|cx| {
+            TextInput::new(cx).multiline(8).colors(
+                theme.text_faint,
+                theme.accent.opacity(0.3),
+                theme.accent,
+            )
+        });
+        let subscriptions =
+            vec![
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::Submit => this.submit(window, cx),
+                        InputEvent::Cancel => cx.emit(ComposerEvent::Blur),
+                        InputEvent::Changed | InputEvent::BackspaceAtStart => {}
+                    }
+                }),
+                // Re-render when the target (selection) or its label changes.
+                cx.observe(&canvas, |_, _, cx| cx.notify()),
+                cx.observe(&board, |_, _, cx| cx.notify()),
+            ];
+        Self {
+            input,
+            mode: ComposerMode::Reply,
+            board,
+            canvas,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: ComposerMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.input.focus_handle(cx).focus(window);
+        cx.notify();
+    }
+
+    fn target(&self, cx: &App) -> Option<Target> {
+        let target = self.canvas.read(cx).selected()?.clone();
+        // Terminals take keystrokes directly (later); the composer is for agents.
+        match self.board.read(cx).session(target.session)?.body {
+            SessionBody::Agent(_) => Some(target),
+            SessionBody::Terminal(_) => None,
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let action: Box<dyn Action> = match self.mode.clone() {
+            ComposerMode::Reply => match self.target(cx) {
+                Some(target) => Box::new(SendMessage(target, text)),
+                None => return,
+            },
+            ComposerMode::Fork => match self.target(cx) {
+                Some(target) => Box::new(ForkWithPrompt(target, text)),
+                None => return,
+            },
+            ComposerMode::NewSession(placement) => Box::new(StartSession(placement, text)),
+            ComposerMode::BranchAt(target, entry) => Box::new(BranchAt(target, entry, text)),
+        };
+        self.input.update(cx, |input, cx| input.clear(cx));
+        // After starting or forking, the natural next step is replying.
+        self.mode = ComposerMode::Reply;
+        window.dispatch_action(action, cx);
+        cx.notify();
+    }
+}
+
+impl Render for Composer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let board = self.board.read(cx);
+        let target = self.target(cx);
+        let focused = self.input.focus_handle(cx).contains_focused(window, cx);
+
+        // What the composer is aimed at.
+        let (aim, ready) = match (self.mode.clone(), &target) {
+            (ComposerMode::BranchAt(t, entry), _) => {
+                let excerpt: String = board
+                    .node(&t)
+                    .and_then(|n| n.entries.get(entry))
+                    .map(|e| {
+                        e.text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(48)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    format!("{} · branch before “{excerpt}”", target_label(board, &t)),
+                    true,
+                )
+            }
+            (ComposerMode::NewSession(p), _) => {
+                let label = placements(board)
+                    .into_iter()
+                    .find(|(_, q)| *q == p)
+                    .map_or_else(|| "No swarm".to_string(), |(l, _)| l);
+                (format!("New agent in {label}"), true)
+            }
+            (_, Some(t)) => {
+                let status = board.node(t).map(|n| n.status.label()).unwrap_or("");
+                (format!("{} · {status}", target_label(board, t)), true)
+            }
+            (_, None) => (
+                "Select a branch on the canvas, or start a new session".into(),
+                false,
+            ),
+        };
+        let placeholder = match self.mode {
+            ComposerMode::Reply if ready => "Reply…",
+            ComposerMode::Fork if ready => "Describe the alternative to explore…",
+            ComposerMode::NewSession(_) => "What should the new agent work on?",
+            ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
+            _ => "",
+        };
+        self.input
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+
+        let next_placement = {
+            let all = placements(self.board.read(cx));
+            let current = match self.mode {
+                ComposerMode::NewSession(p) => all.iter().position(|(_, q)| *q == p),
+                _ => None,
+            };
+            all.get(current.map_or(0, |i| (i + 1) % all.len()))
+                .map(|(_, p)| *p)
+                .unwrap_or_default()
+        };
+
+        let mode_chip =
+            |id: &'static str, label: &'static str, active: bool, action: Box<dyn Action>| {
+                div()
+                    .id(id)
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(if active { theme.text } else { theme.text_faint })
+                    .when(active, |d| d.bg(theme.surface_raised))
+                    .hover(|d| d.text_color(theme.text))
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                    .child(label)
+            };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(mode_chip(
+                "mode-reply",
+                "Reply",
+                self.mode == ComposerMode::Reply,
+                Box::new(ComposeReply),
+            ))
+            .child(mode_chip(
+                "mode-fork",
+                "Fork",
+                self.mode == ComposerMode::Fork,
+                Box::new(ComposeFork),
+            ))
+            .child(mode_chip(
+                "mode-new",
+                "New session",
+                matches!(self.mode, ComposerMode::NewSession(_)),
+                Box::new(ComposeNewSession),
+            ))
+            .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+            .child(
+                div()
+                    .id("composer-target")
+                    .flex_1()
+                    .truncate()
+                    .text_color(if ready {
+                        theme.text_muted
+                    } else {
+                        theme.text_faint
+                    })
+                    .when(matches!(self.mode, ComposerMode::NewSession(_)), |d| {
+                        // Click to cycle where the new session goes.
+                        d.cursor_pointer()
+                            .hover(|d| d.text_color(theme.text))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(ComposeNewSessionIn(next_placement)),
+                                    cx,
+                                )
+                            })
+                    })
+                    .child(aim),
+            )
+            .child(div().text_color(theme.text_faint).child(if focused {
+                "↵ send · ⇧↵ newline · esc canvas"
+            } else {
+                "⌘L to reply"
+            }));
+
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(if focused {
+                theme.accent.opacity(0.5)
+            } else {
+                theme.border
+            })
+            .bg(theme.surface)
+            .font_family(UI_FONT)
+            .child(header)
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(theme.text)
+                    .when(!ready, |d| d.opacity(0.6))
+                    .child(self.input.clone()),
+            )
+    }
+}

@@ -1,0 +1,130 @@
+# overhead
+
+A desktop app for watching and steering swarms of coding agents on an
+infinite canvas. Built in Rust with [gpui](https://gpui.rs); agents are
+reached over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP),
+with Claude Code as the first agent.
+
+- **Infinite canvas.** Sessions cluster by swarm and git worktree (or any
+  grouping you pick); pan, scroll-to-zoom, level-of-detail, everything
+  animated with springs.
+- **Branching conversations.** Each agent session is a tree. Fork with a
+  prompt, let the agent explore alternatives in parallel, branch from any
+  earlier message, choose a winner and fold the rest.
+- **Talk to agents.** A docked composer aimed at a branch; permission
+  requests as inline cards (approve ⌘Y / reject ⌘⇧Y); a "needs input" queue
+  (⌘J).
+- **Command palette.** Everything is a command: ⌘K reaches every action and
+  setting; menus, keybindings, buttons and the composer all dispatch the same
+  actions.
+- **Persistent.** Boards (including which Claude session backs each branch)
+  survive restarts and resume where you left off.
+
+> Status: early. macOS is the only platform exercised so far. Terminal
+> sessions are placeholders.
+
+## Quick start
+
+Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,
+and for real agents an installed, logged-in [Claude Code](https://claude.com/claude-code)
+(`claude`). **No Node required.**
+
+```sh
+# Try the UI with a scripted demo board (no agent, nothing saved):
+cargo run -p overhead_app -- --demo
+
+# Real agents: fetch the pinned, checksummed Claude ACP adapter once…
+./scripts/fetch-claude-acp.sh
+# …then open a repository (defaults to the current directory):
+cargo run -p overhead_app -- /path/to/repo
+
+# Opt into ACP protocol v2 (preview): branch from any earlier message,
+# agent-reported turn state. Falls back to v1 if the agent lacks it.
+cargo run -p overhead_app --features acp-v2 -- /path/to/repo
+```
+
+New agent sessions default to **"Ask first"** permissions and your chosen
+model (Settings → Agents), regardless of your global Claude Code settings.
+
+### Keys
+
+| | |
+|---|---|
+| ⌘K | command palette (everything is in here) |
+| ⌘N / ⌘L / ⌘⇧D | composer: new session / reply / fork with prompt |
+| ⌘J | next branch needing input |
+| ⌘Y / ⌘⇧Y | allow / reject the selected permission request |
+| ⌘D | let the agent explore alternatives |
+| ⌘⇧↵ | choose the selected branch (fold its siblings) |
+| ⌘. | interrupt the selected branch |
+| ⌘, | settings |
+| scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
+| ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |
+
+## Configuration and data
+
+| | |
+|---|---|
+| `OVERHEAD_AGENT` | ACP agent binary (default: `claude-agent-acp` on PATH, then `target/agents/…`) |
+| `CLAUDE_CODE_EXECUTABLE` | the `claude` the adapter runs (default: the one on PATH) |
+| `OVERHEAD_DATA_DIR` | where settings and boards are saved |
+
+Data lives in `~/Library/Application Support/overhead/` on macOS
+(`$XDG_DATA_HOME/overhead` on Linux): `settings.toml` and one
+`boards/<repo>-<hash>.toml` per repository. Never inside your repo.
+
+## Repository layout
+
+```
+crates/
+  overhead_app/        the gpui app (this is where the work happens)
+    src/
+      main.rs          app setup, keybindings, menus, launch mode
+      workspace.rs     root view; the single home of action handlers
+      canvas.rs        infinite canvas (camera, animation, hit testing)
+      layout.rs        pure layout with exact text measurement (text.rs)
+      grouping.rs      clustering sessions by swarm/worktree/kind/status
+      anim.rs          springs and keyed enter/move/exit tracks
+      model.rs         Board, sessions, branch trees, NodeId, AgentUpdate
+      commands.rs      every action + the ⌘K registry
+      settings.rs      settings, their single definitions table, overlay
+      composer.rs      docked composer; palette.rs ⌘K; input.rs text input
+      backend.rs       AgentBackend trait, AgentCommand, MockBackend
+      acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
+      persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo
+    examples/acp_probe.rs  print everything an ACP agent sends
+  overhead/            template library crate (placeholder)
+scripts/fetch-claude-acp.sh   pinned standalone Claude ACP adapter
+NOTES.md               decisions, findings and follow-ups (the project log)
+.claude/skills/        guides for agents working on this repo (see below)
+```
+
+## Development
+
+```sh
+cargo test  -p overhead_app [--features acp-v2]
+cargo clippy -p overhead_app --all-targets [--features acp-v2]
+cargo fmt   -p overhead_app
+```
+
+Run both feature sets before calling anything done. Features:
+`runtime-shaders` (default; compiles Metal shaders at runtime so the Xcode
+Metal Toolchain isn't needed) and `acp-v2`.
+
+### For agents (and humans) coming up to speed
+
+Start with **`NOTES.md`** (why things are the way they are, open follow-ups),
+then the skills in `.claude/skills/`:
+
+| Skill | Read it when |
+|---|---|
+| `overhead-architecture` | designing or placing any change; the invariants |
+| `overhead-writing-code` | writing Rust here: recipes for actions, settings, board ops, agent updates; gpui gotchas |
+| `overhead-testing` | adding behavior or fixing bugs; fixtures and commands |
+| `overhead-run-and-verify` | seeing changes in the running app, driving it, perf and cost checks |
+| `overhead-acp-agents` | anything touching agents, ACP, the adapter, v1/v2 |
+| `overhead-workflow` | always: NOTES.md each turn, no Node, definition of done |
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, at your option.

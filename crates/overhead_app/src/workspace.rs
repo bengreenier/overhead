@@ -1,0 +1,857 @@
+//! Root view: status bar, infinite canvas and docked composer, with overlays
+//! (settings, command palette) on top.
+//!
+//! This is where canvas, board and agent actions are handled — once. Menus,
+//! keybindings, the palette, the composer and buttons all reach these handlers
+//! by dispatching actions. Board edits that start agent work are mirrored to
+//! the [`AgentBackend`]; its output is polled and applied on a timer.
+
+use std::time::Duration;
+
+use gpui::{
+    Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, Render, Subscription, Task,
+    Window, div, prelude::*, px,
+};
+
+use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
+use crate::canvas::CanvasView;
+use crate::commands::{
+    self, ActualSize, AllowSelected, BranchAt, ChooseSelectedBranch, CommandContext,
+    ComposeBranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn, ComposeReply,
+    DeleteSelectedSession, ExploreAlternatives, FocusSession, FocusTarget, ForkWithPrompt,
+    InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewTerminalSession,
+    NextNeedsInput, RejectSelected, ResolvePermission, SendMessage, StartSession,
+    ToggleCommandPalette, ToggleSettings, ZoomIn, ZoomOut, ZoomToFit,
+};
+use crate::composer::{Composer, ComposerEvent, ComposerMode};
+use crate::model::{Board, BoardEvent, Placement, SessionBody};
+use crate::palette::{CommandPalette, PaletteEvent};
+use crate::settings::{Settings, SettingsOverlay};
+use crate::theme::Theme;
+
+const BACKEND_POLL: Duration = Duration::from_millis(90);
+/// Frame interval for the "needs input" ring animation.
+const PULSE_INTERVAL: Duration = Duration::from_millis(50);
+/// How long rings breathe after a branch starts waiting, before settling
+/// (an always-on pulse costs a redraw every frame).
+const PULSE_DURATION: Duration = Duration::from_secs(5);
+const ZOOM_STEP: f32 = 1.25;
+
+/// An open overlay. The subscription lives as long as the overlay.
+enum Overlay {
+    Settings(Entity<SettingsOverlay>, #[allow(dead_code)] Subscription),
+    Palette(Entity<CommandPalette>, #[allow(dead_code)] Subscription),
+}
+
+/// Where this workspace's board is saved.
+pub struct Persistence {
+    pub path: std::path::PathBuf,
+    pub repo: std::path::PathBuf,
+}
+
+/// Save at most this often while the board changes (streaming changes it a lot).
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct Workspace {
+    focus_handle: FocusHandle,
+    board: Entity<Board>,
+    canvas: Entity<CanvasView>,
+    composer: Entity<Composer>,
+    backend: Box<dyn AgentBackend>,
+    overlay: Option<Overlay>,
+    persistence: Option<Persistence>,
+    /// The board changed since it was last saved.
+    board_dirty: bool,
+    started: std::time::Instant,
+    /// Rings breathe until this instant; set when a new branch starts waiting.
+    pulse_until: std::time::Instant,
+    /// Branches that were waiting at the last board change.
+    known_waiting: Vec<crate::model::Target>,
+    _poll: Task<()>,
+    _pulse: Task<()>,
+    _save: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(
+        board: Board,
+        mut backend: Box<dyn AgentBackend>,
+        persistence: Option<Persistence>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Branches saved by a previous run get their agent sessions back,
+        // lazily, the first time they're used.
+        if persistence.is_some() {
+            let defaults = Self::agent_defaults(cx);
+            for (target, agent_session) in board.agent_sessions() {
+                let cwd = cwd_for(&board, target.session);
+                backend.submit(AgentCommand::Attach {
+                    target,
+                    agent_session,
+                    cwd,
+                    defaults: defaults.clone(),
+                });
+            }
+        }
+        let board = cx.new(|_| board);
+        let canvas = cx.new(|cx| CanvasView::new(board.clone(), cx));
+        let composer = cx.new(|cx| Composer::new(board.clone(), canvas.clone(), window, cx));
+
+        let subscriptions = vec![
+            cx.observe(&board, |this, board, cx| {
+                this.board_dirty = true;
+                // A branch that newly needs input starts the pulse.
+                let waiting = board.read(cx).waiting_targets();
+                if waiting.iter().any(|t| !this.known_waiting.contains(t)) {
+                    this.pulse_until = std::time::Instant::now() + PULSE_DURATION;
+                }
+                this.known_waiting = waiting;
+                cx.notify()
+            }),
+            cx.observe(&canvas, |_, _, cx| cx.notify()),
+            // Don't lose the last second of changes on quit.
+            cx.on_app_quit(|this: &mut Self, cx| {
+                this.save_now(cx);
+                async {}
+            }),
+            cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event: &ComposerEvent, window, _| match event {
+                    ComposerEvent::Blur => this.focus_handle.focus(window),
+                },
+            ),
+        ];
+
+        // Drain backend output into the board.
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BACKEND_POLL).await;
+                let alive = this.update(cx, |this, cx| {
+                    if !cx.global::<Settings>().simulate_activity {
+                        return;
+                    }
+                    let updates = this.backend.poll();
+                    if updates.is_empty() {
+                        return;
+                    }
+                    this.board.update(cx, |board, cx| {
+                        let mut changed = false;
+                        for update in updates {
+                            changed |= board.apply(update);
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Animate the pulse rings by re-rendering only the workspace (cheap);
+        // the canvas is a cached view and stays untouched.
+        let rings = canvas.read(cx).pulse_rings();
+        let pulse = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PULSE_INTERVAL).await;
+                let any = !rings.borrow().is_empty();
+                let alive = this.update(cx, |this, cx| {
+                    if any && std::time::Instant::now() < this.pulse_until {
+                        cx.notify()
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let known_waiting = board.read(cx).waiting_targets();
+        let save = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SAVE_INTERVAL).await;
+                if this.update(cx, |this, cx| this.save_if_dirty(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window);
+
+        Self {
+            focus_handle,
+            board,
+            canvas,
+            composer,
+            backend,
+            overlay: None,
+            persistence,
+            board_dirty: false,
+            started: std::time::Instant::now(),
+            pulse_until: std::time::Instant::now() + PULSE_DURATION,
+            known_waiting,
+            _poll: poll,
+            _pulse: pulse,
+            _save: save,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    // --- overlays ----------------------------------------------------------
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn toggle_settings(&mut self, _: &ToggleSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Settings(..))) {
+            return self.close_overlay(window, cx);
+        }
+        let overlay = cx.new(SettingsOverlay::new);
+        let sub = cx.subscribe_in(&overlay, window, |this, _, _: &DismissEvent, window, cx| {
+            this.close_overlay(window, cx);
+        });
+        overlay.focus_handle(cx).focus(window);
+        self.overlay = Some(Overlay::Settings(overlay, sub));
+        cx.notify();
+    }
+
+    fn toggle_palette(
+        &mut self,
+        _: &ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some(Overlay::Palette(..))) {
+            return self.close_overlay(window, cx);
+        }
+        let items = commands::palette_items(&CommandContext {
+            board: self.board.read(cx),
+            settings: cx.global::<Settings>(),
+            selected: self.canvas.read(cx).selected(),
+        });
+        let palette = cx.new(|cx| CommandPalette::new(items, cx));
+        let sub = cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| {
+                let action = match event {
+                    PaletteEvent::Dismiss => None,
+                    PaletteEvent::Run(action) => Some(action.boxed_clone()),
+                };
+                this.close_overlay(window, cx);
+                if let Some(action) = action {
+                    // Same path as a keybinding or menu item.
+                    window.dispatch_action(action, cx);
+                }
+            },
+        );
+        palette.focus_handle(cx).focus(window);
+        self.overlay = Some(Overlay::Palette(palette, sub));
+        cx.notify();
+    }
+
+    // --- helpers -----------------------------------------------------------
+
+    fn with_canvas(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut CanvasView, &mut Context<CanvasView>),
+    ) {
+        self.canvas.update(cx, f);
+    }
+
+    /// Where new sessions go by default: alongside the selected session.
+    fn default_placement(&self, cx: &App) -> Placement {
+        let board = self.board.read(cx);
+        match self
+            .canvas
+            .read(cx)
+            .selected_session()
+            .and_then(|id| board.session(id))
+        {
+            Some(s) => Placement {
+                swarm: s.swarm,
+                worktree: s.worktree,
+            },
+            None => Placement {
+                swarm: board.swarms.first().map(|s| s.id),
+                worktree: board.worktrees.first().map(|w| w.id),
+            },
+        }
+    }
+
+    fn compose(&mut self, mode: ComposerMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |c, cx| c.set_mode(mode, window, cx));
+    }
+
+    // --- agent actions -----------------------------------------------------
+
+    /// Permission mode and model for new agent sessions, from settings.
+    fn agent_defaults(cx: &App) -> AgentDefaults {
+        let settings = cx.global::<Settings>();
+        AgentDefaults {
+            mode: settings.agent_mode.acp_id().into(),
+            model: settings.agent_model.clone(),
+        }
+    }
+
+    /// The directory a session's agent works in: its worktree.
+    fn cwd_for(&self, session: crate::model::SessionId, cx: &App) -> std::path::PathBuf {
+        cwd_for(self.board.read(cx), session)
+    }
+
+    // --- persistence -------------------------------------------------------
+
+    fn board_toml(&self, cx: &App) -> Option<(std::path::PathBuf, String)> {
+        let p = self.persistence.as_ref()?;
+        match crate::persist::board_to_toml(self.board.read(cx), &p.repo) {
+            Ok(toml) => Some((p.path.clone(), toml)),
+            Err(e) => {
+                eprintln!("overhead: couldn't serialize board: {e}");
+                None
+            }
+        }
+    }
+
+    /// Serialize now (cheap) and write on a background thread.
+    fn save_if_dirty(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.board_dirty) {
+            return;
+        }
+        if let Some((path, toml)) = self.board_toml(cx) {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = crate::persist::save_board_toml(&path, &toml) {
+                        eprintln!("overhead: couldn't save {}: {e}", path.display());
+                    }
+                })
+                .detach();
+        }
+    }
+
+    /// Write synchronously (on quit).
+    fn save_now(&mut self, cx: &mut Context<Self>) {
+        self.board_dirty = false;
+        if let Some((path, toml)) = self.board_toml(cx)
+            && let Err(e) = crate::persist::save_board_toml(&path, &toml)
+        {
+            eprintln!("overhead: couldn't save {}: {e}", path.display());
+        }
+    }
+
+    fn send_message(&mut self, action: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
+        let SendMessage(target, text) = action;
+        let Some(reply_on) = self.board.update(cx, |board, cx| {
+            let t = board.send(target, text);
+            cx.notify();
+            t
+        }) else {
+            return;
+        };
+        if &reply_on == target {
+            self.backend.submit(AgentCommand::Send {
+                target: reply_on,
+                text: text.clone(),
+            });
+        } else {
+            // Replying to a branch that already forked starts a new fork; follow it.
+            self.backend.submit(AgentCommand::Fork {
+                source: self.board.read(cx).fork_source(target),
+                parent: target.clone(),
+                target: reply_on.clone(),
+                prompt: Some(text.clone()),
+                cwd: self.cwd_for(target.session, cx),
+                defaults: Self::agent_defaults(cx),
+            });
+            self.with_canvas(cx, |c, cx| c.focus(reply_on, cx));
+        }
+    }
+
+    fn fork_with_prompt(
+        &mut self,
+        action: &ForkWithPrompt,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ForkWithPrompt(target, text) = action;
+        let Some(fork) = self.board.update(cx, |board, cx| {
+            let t = board.fork_with_prompt(target, text);
+            cx.notify();
+            t
+        }) else {
+            return;
+        };
+        self.backend.submit(AgentCommand::Fork {
+            source: self.board.read(cx).fork_source(target),
+            parent: target.clone(),
+            target: fork.clone(),
+            prompt: Some(text.clone()),
+            cwd: self.cwd_for(target.session, cx),
+            defaults: Self::agent_defaults(cx),
+        });
+        self.with_canvas(cx, |c, cx| c.focus(fork, cx));
+    }
+
+    fn start_session(&mut self, action: &StartSession, _: &mut Window, cx: &mut Context<Self>) {
+        let StartSession(placement, prompt) = action;
+        let defaults = Self::agent_defaults(cx);
+        let model = match defaults.model.as_str() {
+            "default" => "claude".to_string(),
+            m => format!("claude · {m}"),
+        };
+        let trunk = self.board.update(cx, |board, cx| {
+            let t = board.create_agent_session(*placement, prompt, &model);
+            cx.notify();
+            t
+        });
+        self.backend.submit(AgentCommand::Start {
+            target: trunk.clone(),
+            prompt: prompt.clone(),
+            cwd: self.cwd_for(trunk.session, cx),
+            defaults,
+        });
+        self.with_canvas(cx, |c, cx| c.focus(trunk, cx));
+    }
+
+    fn explore_alternatives(
+        &mut self,
+        _: &ExploreAlternatives,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.canvas.read(cx).selected_session() else {
+            return;
+        };
+        let Some((parent, forks)) = self.board.update(cx, |board, cx| {
+            let forks = board.fork_alternatives(id, 2);
+            cx.notify();
+            forks
+        }) else {
+            return;
+        };
+        let cwd = self.cwd_for(id, cx);
+        let source = self.board.read(cx).fork_source(&parent);
+        for target in forks {
+            self.backend.submit(AgentCommand::Fork {
+                source: source.clone(),
+                parent: parent.clone(),
+                target,
+                prompt: None,
+                cwd: cwd.clone(),
+                defaults: Self::agent_defaults(cx),
+            });
+        }
+    }
+
+    /// Branch from just before a user message: split the node on the board,
+    /// then fork the agent session at the message's cursor. The original
+    /// branch keeps its id through the split, so nothing else needs to know.
+    fn branch_at(&mut self, action: &BranchAt, _: &mut Window, cx: &mut Context<Self>) {
+        let BranchAt(target, entry, text) = action;
+        let Some(split) = self.board.update(cx, |board, cx| {
+            let split = board.fork_at(target, *entry, text);
+            cx.notify();
+            split
+        }) else {
+            return;
+        };
+        self.backend.submit(AgentCommand::Fork {
+            parent: split.prefix.clone(),
+            target: split.fork.clone(),
+            source: split
+                .source
+                .clone()
+                .map(|s| (s, Some(split.cursor.clone()))),
+            prompt: Some(text.clone()),
+            cwd: self.cwd_for(target.session, cx),
+            defaults: Self::agent_defaults(cx),
+        });
+        let fork = split.fork;
+        self.with_canvas(cx, |c, cx| c.focus(fork, cx));
+    }
+
+    /// Answer the selected branch's request with the first option matching
+    /// `allow`, preferring one-time over "always".
+    fn answer_selected(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let Some(target) = self.canvas.read(cx).selected().cloned() else {
+            return;
+        };
+        let option = self.board.read(cx).node(&target).and_then(|n| {
+            let request = n.permission.as_ref()?;
+            request
+                .options
+                .iter()
+                .filter(|o| o.allows == allow)
+                .min_by_key(|o| o.always)
+                .map(|o| o.id.clone())
+        });
+        if let Some(option) = option {
+            self.backend.submit(AgentCommand::Resolve {
+                target,
+                option: Some(option),
+            });
+        }
+    }
+
+    fn interrupt_selected(
+        &mut self,
+        _: &InterruptSelected,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.canvas.read(cx).selected().cloned() {
+            self.backend.submit(AgentCommand::Interrupt { target });
+        }
+    }
+
+    fn choose_selected(
+        &mut self,
+        _: &ChooseSelectedBranch,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.canvas.read(cx).selected().cloned() else {
+            return;
+        };
+        let stopped = self.board.update(cx, |board, cx| {
+            let stopped = board.choose_branch(&target);
+            cx.notify();
+            stopped
+        });
+        for target in stopped {
+            self.backend.submit(AgentCommand::Cancel { target });
+        }
+    }
+
+    fn next_needs_input(
+        &mut self,
+        _: &NextNeedsInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = self.board.read(cx).waiting_targets();
+        if waiting.is_empty() {
+            return;
+        }
+        // Cycle: the one after the current selection, wrapping around.
+        let current = self.canvas.read(cx).selected();
+        let next = current
+            .and_then(|t| waiting.iter().position(|w| w == t))
+            .map_or(0, |i| (i + 1) % waiting.len());
+        let target = waiting[next].clone();
+        self.with_canvas(cx, |c, cx| c.focus(target, cx));
+        self.compose(ComposerMode::Reply, window, cx);
+    }
+
+    // --- session actions ---------------------------------------------------
+
+    fn new_terminal(&mut self, _: &NewTerminalSession, _: &mut Window, cx: &mut Context<Self>) {
+        let placement = self.default_placement(cx);
+        let id = self.board.update(cx, |board, cx| {
+            let id = board.create_terminal_session(placement);
+            cx.notify();
+            id
+        });
+        self.backend
+            .submit(AgentCommand::OpenTerminal { session: id });
+        self.with_canvas(cx, |c, cx| c.focus_session(id, cx));
+    }
+
+    fn delete_selected(
+        &mut self,
+        _: &DeleteSelectedSession,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.canvas.read(cx).selected_session() else {
+            return;
+        };
+        self.backend.submit(AgentCommand::Close { session: id });
+        self.board.update(cx, |board, cx| {
+            if let Some(session) = board.remove_session(id) {
+                cx.emit(BoardEvent::SessionRemoved(Box::new(session)));
+                cx.notify();
+            }
+        });
+    }
+
+    fn move_to_swarm(
+        &mut self,
+        action: &MoveSelectedToSwarm,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.canvas.read(cx).selected_session() else {
+            return;
+        };
+        self.board.update(cx, |board, cx| {
+            if board.reswarm(id, action.0) {
+                cx.notify();
+            }
+        });
+    }
+
+    fn move_to_new_swarm(
+        &mut self,
+        _: &MoveSelectedToNewSwarm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.canvas.read(cx).selected_session().is_none() {
+            return;
+        }
+        let swarm = self.board.update(cx, |board, _| {
+            let n = board.swarms.len() + 1;
+            board.create_swarm(format!("swarm-{n}"))
+        });
+        self.move_to_swarm(&MoveSelectedToSwarm(Some(swarm)), window, cx);
+    }
+
+    // --- rendering ---------------------------------------------------------
+
+    /// Breathing rings over branches that need input, painted above the
+    /// (cached) canvas.
+    fn render_pulse_rings(&self, cx: &App) -> impl IntoElement {
+        let rings = self.canvas.read(cx).pulse_rings();
+        // Breathe while pulsing, then rest as a steady ring.
+        let phase = if std::time::Instant::now() < self.pulse_until {
+            0.5 + 0.5 * (self.started.elapsed().as_secs_f32() * 4.0).sin()
+        } else {
+            0.6
+        };
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for ring in rings.borrow().iter() {
+                    let grow = 2.0 + 3.0 * phase;
+                    let r = ring.rect;
+                    window.paint_quad(gpui::quad(
+                        gpui::Bounds::new(
+                            bounds.origin + gpui::point(px(r.x - grow), px(r.y - grow)),
+                            gpui::size(px(r.w + 2.0 * grow), px(r.h + 2.0 * grow)),
+                        ),
+                        px(ring.radius + grow),
+                        gpui::transparent_black(),
+                        px(2.),
+                        ring.color.opacity(0.15 + 0.6 * (1.0 - phase)),
+                        Default::default(),
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let settings = cx.global::<Settings>();
+        let board = self.board.read(cx);
+        let live: usize = board
+            .sessions
+            .iter()
+            .map(|s| match &s.body {
+                SessionBody::Agent(a) => a.root.count_live(),
+                SessionBody::Terminal(_) => usize::from(s.status.is_live()),
+            })
+            .sum();
+        let waiting = board.waiting_targets().len();
+        let zoom = self.canvas.read(cx).zoom();
+        let palette_keys = window.keystroke_text_for(&ToggleCommandPalette);
+        let next_keys = window.keystroke_text_for(&NextNeedsInput);
+
+        let pill = |id: &'static str, label: String, action: Box<dyn Action>| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(2.))
+                .rounded_md()
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.surface_raised).text_color(theme.text))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(32.))
+            .px_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .text_xs()
+            .child(div().text_color(theme.text).child("overhead"))
+            .child(
+                div()
+                    .text_color(theme.text_faint)
+                    .child(format!("{} sessions · {live} live", board.sessions.len())),
+            )
+            .when(waiting > 0, |d| {
+                let color = theme.status(crate::model::Status::Waiting);
+                d.child(
+                    pill(
+                        "needs-input",
+                        format!("● {waiting} need input  {next_keys}"),
+                        Box::new(NextNeedsInput),
+                    )
+                    .text_color(color),
+                )
+            })
+            .child(div().flex_1())
+            .child(match self.backend.status() {
+                BackendStatus::Starting => {
+                    div().text_color(theme.text_faint).child("agent starting…")
+                }
+                BackendStatus::Ready { name } => div().text_color(theme.text_faint).child(name),
+                BackendStatus::Failed(e) => div()
+                    .max_w(px(420.))
+                    .truncate()
+                    .text_color(theme.status(crate::model::Status::Failed))
+                    .child(e),
+            })
+            .child(
+                div()
+                    .text_color(theme.text_faint)
+                    .child(settings.grouping_label()),
+            )
+            .child(pill(
+                "zoom",
+                format!("{:.0}%", zoom * 100.0),
+                Box::new(ZoomToFit),
+            ))
+            .child(pill(
+                "palette",
+                format!("{palette_keys}  Commands"),
+                Box::new(ToggleCommandPalette),
+            ))
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let overlay = match &self.overlay {
+            Some(Overlay::Settings(view, _)) => Some(view.clone().into_any_element()),
+            Some(Overlay::Palette(view, _)) => Some(view.clone().into_any_element()),
+            None => None,
+        };
+
+        div()
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.with_canvas(cx, |c, cx| c.zoom_by(ZOOM_STEP, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.with_canvas(cx, |c, cx| c.zoom_by(1.0 / ZOOM_STEP, cx))
+            }))
+            .on_action(
+                cx.listener(|this, _: &ZoomToFit, _, cx| this.with_canvas(cx, |c, cx| c.fit(cx))),
+            )
+            .on_action(cx.listener(|this, _: &ActualSize, _, cx| {
+                this.with_canvas(cx, |c, cx| c.actual_size(cx))
+            }))
+            .on_action(cx.listener(|this, a: &FocusSession, _, cx| {
+                let id = a.0;
+                this.with_canvas(cx, |c, cx| c.focus_session(id, cx))
+            }))
+            .on_action(cx.listener(|this, a: &FocusTarget, _, cx| {
+                let target = a.0.clone();
+                this.with_canvas(cx, |c, cx| c.focus(target, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ComposeReply, window, cx| {
+                this.compose(ComposerMode::Reply, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ComposeFork, window, cx| {
+                this.compose(ComposerMode::Fork, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ComposeNewSession, window, cx| {
+                let placement = this.default_placement(cx);
+                this.compose(ComposerMode::NewSession(placement), window, cx)
+            }))
+            .on_action(cx.listener(|this, a: &ComposeNewSessionIn, window, cx| {
+                this.compose(ComposerMode::NewSession(a.0), window, cx)
+            }))
+            .on_action(cx.listener(Self::send_message))
+            .on_action(cx.listener(Self::fork_with_prompt))
+            .on_action(cx.listener(Self::start_session))
+            .on_action(cx.listener(Self::explore_alternatives))
+            .on_action(cx.listener(Self::interrupt_selected))
+            .on_action(cx.listener(Self::choose_selected))
+            .on_action(cx.listener(Self::branch_at))
+            .on_action(cx.listener(|this, a: &ComposeBranchAt, window, cx| {
+                let mode = ComposerMode::BranchAt(a.0.clone(), a.1);
+                this.with_canvas(cx, |c, cx| c.select_target(a.0.clone(), cx));
+                this.compose(mode, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AllowSelected, _, cx| this.answer_selected(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &RejectSelected, _, cx| this.answer_selected(false, cx)),
+            )
+            .on_action(cx.listener(|this, a: &ResolvePermission, _, _| {
+                this.backend.submit(AgentCommand::Resolve {
+                    target: a.0.clone(),
+                    option: Some(a.1.clone()),
+                });
+            }))
+            .on_action(cx.listener(Self::next_needs_input))
+            .on_action(cx.listener(Self::new_terminal))
+            .on_action(cx.listener(Self::delete_selected))
+            .on_action(cx.listener(Self::move_to_swarm))
+            .on_action(cx.listener(Self::move_to_new_swarm))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .child(self.render_status_bar(window, cx))
+            // Cached: typing in the composer or opening overlays doesn't
+            // re-render the canvas; it re-renders when it notifies itself.
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        gpui::AnyView::from(self.canvas.clone())
+                            .cached(gpui::StyleRefinement::default().size_full()),
+                    )
+                    .child(self.render_pulse_rings(cx)),
+            )
+            .child(self.composer.clone())
+            .children(overlay)
+    }
+}
+
+/// The directory a session's agent works in: its worktree, else the cwd.
+fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::path::PathBuf {
+    let path = board
+        .session(session)
+        .and_then(|s| s.worktree)
+        .and_then(|w| board.worktree(w))
+        .map(|w| w.path.as_str());
+    crate::acp::cwd_for(path)
+}

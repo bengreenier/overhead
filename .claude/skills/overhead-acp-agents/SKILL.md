@@ -1,0 +1,103 @@
+---
+name: overhead-acp-agents
+description: How overhead talks to agents over ACP (Agent Client Protocol) — the Node-free adapter setup, v1 vs v2 (acp-v2 feature), how canvas branches map to ACP sessions/forks/cursors/resume, permission modes, cost reporting, and the protocol gotchas we found live. Use when touching acp.rs, backend.rs, agent-facing commands/updates, the adapter script, or when debugging agent behavior.
+---
+
+# Agents over ACP
+
+The app is an ACP *client*; agents are external processes speaking JSON-RPC
+over stdio. Code: `crates/overhead_app/src/acp.rs` (`AcpBackend`, v1 path,
+`mod v2` behind `--features acp-v2`), `backend.rs` (`AgentBackend`,
+`AgentCommand`, `MockBackend`).
+
+## Hard rules
+
+- **No Node.** The Claude side is the prebuilt, standalone
+  `claude-agent-acp` binary (Bun-compiled, from
+  github.com/agentclientprotocol/claude-agent-acp releases), fetched by
+  `scripts/fetch-claude-acp.sh` with pinned version + per-platform sha256.
+  The planned replacement is our own Rust adapter around the native `claude`
+  CLI (see NOTES.md follow-ups). Never propose npm/npx.
+- **Never inherit the user's permission mode.** Every new, forked or resumed
+  session gets our mode (Settings → Agents → Permissions, default "Ask first")
+  and model applied. The user's own Claude settings may say
+  `defaultMode: "auto"`, which would run tools without asking.
+- **Pin protocol crates exactly** (`agent-client-protocol = "=5.5.1"`); fork
+  and cursors are unstable features.
+
+## Process model
+
+One agent process hosts every session. `AcpBackend::spawn` starts a thread
+that runs the connection under `futures::executor::block_on` (the crate is
+runtime-agnostic; no tokio). The UI talks to it via channels: `AgentCommand`
+in (each becomes `cx.spawn` task so many branches stream at once),
+`AgentUpdate` out (workspace polls every 90ms and applies to the board).
+`BackendStatus` (Starting / Ready{name} / Failed) shows in the status bar.
+
+Agent discovery (`acp::resolve_agent`): `$OVERHEAD_AGENT` → `claude-agent-acp`
+on PATH → `target/agents/claude-agent-acp/<newest>/` relative to the exe. Sets
+`CLAUDE_CODE_EXECUTABLE` to the installed `claude` when found.
+
+## How the canvas maps to ACP
+
+| Canvas | ACP |
+|---|---|
+| a branch (`ReasoningNode`) | one ACP session; id stored as `node.agent_session` (persisted) |
+| new session (⌘N) | `session/new { cwd: worktree }` → configure mode+model → `session/prompt` |
+| reply | `session/prompt` on the branch's session (resuming it first if dormant) |
+| fork with prompt / explore / reply to a forked branch | `session/fork` of the board-supplied source, then prompt |
+| branch before a message | `session/fork { cursorId }` (v2 only announces cursors) |
+| interrupt / losing sibling | `session/cancel` |
+| permission card | `session/request_permission` held until the user picks an option |
+| after restart | `AgentCommand::Attach` registers dormant sessions; first use → `session/resume` |
+| delete session | cancel + `session/close` for all its branches |
+
+Forks carry `source: (agent_session, Option<cursor>)` from the board
+(`Board::fork_source`), so prefixes left by a split (`agent_cursor`) and
+not-yet-resumed branches can be forked.
+
+## v1 vs v2 (`--features acp-v2`)
+
+With the feature, the backend initializes with protocol v2 and falls back to
+v1 if the agent doesn't advertise v2 sessions. Differences that matter:
+
+- **Prompt response = accepted** (and returns the user message id). The turn
+  ends with `state_update: idle { stopReason }`. Only honor an idle for a turn
+  you saw become active — idles can be stale.
+- **Cursors:** the Claude adapter sends `user_message { messageId }` then
+  `cursor_update "before:<messageId>"`; v1 never sends cursors.
+- **Snapshots:** `agent_message`/`agent_thought` replace streamed text for that
+  message id (`AgentUpdate::Replace`).
+- **No session modes:** mode is the `mode` config option (same ids:
+  `default`, `acceptEdits`, `plan`, `auto`); model is the `model` option.
+- **Resume replays history:** drop updates for a target while its
+  `session/resume` is in flight (`Shared::replaying`).
+- v1 and v2 schema types are distinct (`SessionId`, `CursorId`,
+  `AbsolutePath` is `#[non_exhaustive]` → `AbsolutePath::new`); convert via the
+  shared `Arc<str>`.
+
+## Findings from live probes (don't relearn these)
+
+- Usage `cost` is a running total **per agent process**; it restarts at zero
+  on resume. The board accumulates increases and treats a drop as a restart.
+- Base context is ~20k tokens (user plugins/skills/CLAUDE.md), so even tiny
+  turns cost a few cents on Opus; use Sonnet for testing.
+- The user's `rtk` hook rewrites shell commands, so permission titles may
+  show `rtk …` — that's not us.
+- Agents auto-title sessions (`session_info_update`); only the trunk's title
+  renames the session.
+- Unknown session ids in notifications (e.g. subagents we haven't opted into)
+  must be ignored, never panic.
+
+## Adding agent capabilities
+
+1. Probe first: extend `examples/acp_probe.rs`, run it in a temp dir with
+   Sonnet, record what the agent actually sends in NOTES.md.
+2. Add the board-side `AgentUpdate`/`AgentCommand` (see
+   `overhead-writing-code`), map it in both v1 and v2 paths, and make
+   `MockBackend` emit/handle it so `--demo` and unit tests cover it.
+3. Verify live (see `overhead-run-and-verify`) with a prompt designed to prove
+   the behavior.
+4. Check the adapter's advertised capabilities before relying on optional ones
+   (`initialize` response), and only advertise client capabilities we handle —
+   unrecognized update variants won't deserialize.

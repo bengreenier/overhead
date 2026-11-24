@@ -1,0 +1,498 @@
+//! The command layer.
+//!
+//! Every user-facing operation is a gpui [`Action`]. Menus, keybindings, the
+//! settings overlay, toolbar buttons and the command palette all *dispatch*
+//! actions; each action has exactly one handler (settings: in `main.rs` via
+//! [`Settings::apply`]; canvas/board: in `Workspace`). Nothing re-implements
+//! an operation for a particular surface.
+//!
+//! [`palette_items`] is the registry the palette reads. Settings entries are
+//! generated from [`settings::definitions`], the same table the settings
+//! overlay renders, so a new setting shows up in both automatically.
+//!
+//! [`Settings::apply`]: crate::settings::Settings::apply
+
+use gpui::{Action, SharedString, actions};
+
+use crate::model::{Board, Placement, SessionBody, SessionId, SwarmId, Target};
+use crate::settings::{self, Control, SettingChange, Settings};
+
+actions!(
+    overhead,
+    [
+        ToggleSettings,
+        ToggleCommandPalette,
+        ZoomIn,
+        ZoomOut,
+        ZoomToFit,
+        ActualSize,
+        Quit,
+        NewTerminalSession,
+        DeleteSelectedSession,
+        ExploreAlternatives,
+        MoveSelectedToNewSwarm,
+        /// Focus the composer to reply to the selected branch.
+        ComposeReply,
+        /// Focus the composer to fork the selected branch with a prompt.
+        ComposeFork,
+        /// Focus the composer to start a new agent session.
+        ComposeNewSession,
+        /// Jump to the next branch waiting on a human.
+        NextNeedsInput,
+        InterruptSelected,
+        /// Keep the selected branch and fold its siblings.
+        ChooseSelectedBranch,
+        /// Approve the selected branch's pending request (narrowest "allow").
+        AllowSelected,
+        /// Reject the selected branch's pending request.
+        RejectSelected,
+    ]
+);
+
+/// Open the composer to branch from just before user message `.1` of `.0`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeBranchAt(pub Target, pub usize);
+
+/// Branch from just before user message `.1` of `.0`, with a new prompt.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct BranchAt(pub Target, pub usize, pub String);
+
+/// Answer a branch's pending permission request with a specific option.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ResolvePermission(pub Target, pub String);
+
+/// Add a user message to a branch.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SendMessage(pub Target, pub String);
+
+/// Start a new branch off `Target` beginning with the given prompt.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ForkWithPrompt(pub Target, pub String);
+
+/// Create an agent session with a first prompt.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct StartSession(pub Placement, pub String);
+
+/// Open the composer in "new session" mode for a specific placement.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeNewSessionIn(pub Placement);
+
+/// Select a branch and bring it into view.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FocusTarget(pub Target);
+
+/// Change one setting. The only way settings are mutated.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct UpdateSetting(pub SettingChange);
+
+/// Select a session and bring it into view.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FocusSession(pub SessionId);
+
+/// Move the selected session to a swarm (`None` = no swarm).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct MoveSelectedToSwarm(pub Option<SwarmId>);
+
+/// One row in the command palette.
+pub struct PaletteItem {
+    pub category: &'static str,
+    pub title: SharedString,
+    /// Secondary text, e.g. a setting's current value.
+    pub detail: Option<SharedString>,
+    /// Marks the current value inside a choice page.
+    pub checked: bool,
+    pub kind: PaletteKind,
+}
+
+pub enum PaletteKind {
+    Run(Box<dyn Action>),
+    /// Opens a nested page of items (e.g. choosing a setting's value).
+    Page(Vec<PaletteItem>),
+}
+
+impl PaletteItem {
+    fn run(category: &'static str, title: impl Into<SharedString>, action: impl Action) -> Self {
+        Self {
+            category,
+            title: title.into(),
+            detail: None,
+            checked: false,
+            kind: PaletteKind::Run(Box::new(action)),
+        }
+    }
+
+    fn page(
+        category: &'static str,
+        title: impl Into<SharedString>,
+        items: Vec<PaletteItem>,
+    ) -> Self {
+        Self {
+            category,
+            title: title.into(),
+            detail: None,
+            checked: false,
+            kind: PaletteKind::Page(items),
+        }
+    }
+
+    fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    /// Text the palette filters against.
+    pub fn search_text(&self) -> String {
+        format!("{} {}", self.category, self.title)
+    }
+}
+
+/// Top-level commands that take no arguments, with display labels. The
+/// palette lists these and the Keybindings settings page shows their bindings.
+pub fn keybound_commands() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("Command palette", Box::new(ToggleCommandPalette)),
+        ("Open settings", Box::new(ToggleSettings)),
+        ("Zoom in", Box::new(ZoomIn)),
+        ("Zoom out", Box::new(ZoomOut)),
+        ("Zoom to fit", Box::new(ZoomToFit)),
+        ("Actual size", Box::new(ActualSize)),
+        ("New agent session", Box::new(ComposeNewSession)),
+        ("New terminal session", Box::new(NewTerminalSession)),
+        ("Reply to selected branch", Box::new(ComposeReply)),
+        ("Fork selected branch with prompt", Box::new(ComposeFork)),
+        ("Explore alternatives", Box::new(ExploreAlternatives)),
+        ("Next branch needing input", Box::new(NextNeedsInput)),
+        ("Interrupt selected branch", Box::new(InterruptSelected)),
+        ("Choose selected branch", Box::new(ChooseSelectedBranch)),
+        ("Allow selected request", Box::new(AllowSelected)),
+        ("Reject selected request", Box::new(RejectSelected)),
+        ("Delete selected session", Box::new(DeleteSelectedSession)),
+        ("Quit", Box::new(Quit)),
+    ]
+}
+
+/// What the palette needs to know to build context-sensitive commands.
+pub struct CommandContext<'a> {
+    pub board: &'a Board,
+    pub settings: &'a Settings,
+    pub selected: Option<&'a Target>,
+}
+
+/// Places a new session could go: every swarm/worktree pair in use, plus
+/// each swarm on its own. Labels are "swarm › branch".
+pub fn placements(board: &Board) -> Vec<(String, Placement)> {
+    let mut out: Vec<(String, Placement)> = Vec::new();
+    let mut push = |p: Placement| {
+        if out.iter().any(|(_, q)| *q == p) {
+            return;
+        }
+        let swarm = p
+            .swarm
+            .and_then(|id| board.swarm(id))
+            .map_or("No swarm", |s| s.name.as_str());
+        let label = match p.worktree.and_then(|id| board.worktree(id)) {
+            Some(w) => format!("{swarm} › {}", w.branch),
+            None => swarm.to_string(),
+        };
+        out.push((label, p));
+    };
+    for s in &board.sessions {
+        push(Placement {
+            swarm: s.swarm,
+            worktree: s.worktree,
+        });
+    }
+    for s in &board.swarms {
+        push(Placement {
+            swarm: Some(s.id),
+            worktree: None,
+        });
+    }
+    for w in &board.worktrees {
+        push(Placement {
+            swarm: None,
+            worktree: Some(w.id),
+        });
+    }
+    out
+}
+
+/// Label for a target, e.g. "Design token refresh › Proposal C".
+pub fn target_label(board: &Board, target: &Target) -> String {
+    match board.describe(target) {
+        Some((session, Some(branch))) => format!("{session} › {branch}"),
+        Some((session, None)) => session,
+        None => "?".into(),
+    }
+}
+
+/// Every command the palette offers, in display order.
+pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
+    let mut items = vec![
+        PaletteItem::run("View", "Open settings", ToggleSettings),
+        PaletteItem::run("View", "Zoom in", ZoomIn),
+        PaletteItem::run("View", "Zoom out", ZoomOut),
+        PaletteItem::run("View", "Zoom to fit", ZoomToFit),
+        PaletteItem::run("View", "Actual size", ActualSize),
+        PaletteItem::run(
+            "View",
+            "Next grouping",
+            UpdateSetting(SettingChange::Grouping(cx.settings.grouping + 1)),
+        )
+        .detail(cx.settings.grouping_label()),
+        PaletteItem::page(
+            "View",
+            "Go to session…",
+            cx.board
+                .sessions
+                .iter()
+                .map(|s| {
+                    PaletteItem::run("Session", s.title.clone(), FocusSession(s.id))
+                        .detail(s.status.label())
+                        .checked(cx.selected.is_some_and(|t| t.session == s.id))
+                })
+                .collect(),
+        ),
+        PaletteItem::run("Agent", "New agent session…", ComposeNewSession),
+        PaletteItem::page(
+            "Agent",
+            "New agent session in…",
+            placements(cx.board)
+                .into_iter()
+                .map(|(label, p)| PaletteItem::run("Agent", label, ComposeNewSessionIn(p)))
+                .collect(),
+        ),
+        PaletteItem::run("Session", "New terminal session", NewTerminalSession),
+    ];
+
+    let waiting = cx.board.waiting_targets();
+    if !waiting.is_empty() {
+        items.push(
+            PaletteItem::run("Agent", "Next branch needing input", NextNeedsInput)
+                .detail(format!("{} waiting", waiting.len())),
+        );
+        items.push(PaletteItem::page(
+            "Agent",
+            "Needs input…",
+            waiting
+                .iter()
+                .map(|t| {
+                    PaletteItem::run("Agent", target_label(cx.board, t), FocusTarget(t.clone()))
+                        .checked(cx.selected == Some(t))
+                })
+                .collect(),
+        ));
+    }
+
+    if let Some(target) = cx.selected
+        && let Some(SessionBody::Agent(_)) = cx.board.session(target.session).map(|s| &s.body)
+    {
+        let label = target_label(cx.board, target);
+        items.push(
+            PaletteItem::run("Agent", "Reply to selected branch", ComposeReply)
+                .detail(label.clone()),
+        );
+        items.push(
+            PaletteItem::run("Agent", "Fork selected branch with prompt…", ComposeFork)
+                .detail(label.clone()),
+        );
+        items.push(
+            PaletteItem::run("Agent", "Explore alternatives", ExploreAlternatives)
+                .detail(label.clone()),
+        );
+        if let Some(node) = cx.board.node(target) {
+            let branchable: Vec<PaletteItem> = node
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.cursor.is_some())
+                .map(|(i, e)| {
+                    let excerpt: String = e
+                        .text
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(60)
+                        .collect();
+                    PaletteItem::run("Agent", excerpt, ComposeBranchAt(target.clone(), i))
+                })
+                .collect();
+            if !branchable.is_empty() {
+                items.push(
+                    PaletteItem::page("Agent", "Branch from earlier message…", branchable)
+                        .detail(label.clone()),
+                );
+            }
+            if let Some(request) = &node.permission {
+                items.push(
+                    PaletteItem::page(
+                        "Agent",
+                        "Answer request…",
+                        request
+                            .options
+                            .iter()
+                            .map(|o| {
+                                PaletteItem::run(
+                                    "Agent",
+                                    o.label.clone(),
+                                    ResolvePermission(target.clone(), o.id.clone()),
+                                )
+                            })
+                            .collect(),
+                    )
+                    .detail(request.title.clone()),
+                );
+            }
+            if node.status.is_live() {
+                items.push(
+                    PaletteItem::run("Agent", "Interrupt selected branch", InterruptSelected)
+                        .detail(label.clone()),
+                );
+            }
+            if cx.board.root_target(target.session).as_ref() != Some(target) {
+                items.push(
+                    PaletteItem::run("Agent", "Choose selected branch", ChooseSelectedBranch)
+                        .detail(label.clone()),
+                );
+            }
+        }
+    }
+
+    if let Some(selected) = cx.selected.and_then(|t| cx.board.session(t.session)) {
+        let mut swarms: Vec<PaletteItem> = cx
+            .board
+            .swarms
+            .iter()
+            .map(|s| {
+                PaletteItem::run("Swarm", s.name.clone(), MoveSelectedToSwarm(Some(s.id)))
+                    .checked(selected.swarm == Some(s.id))
+            })
+            .collect();
+        swarms.push(
+            PaletteItem::run("Swarm", "No swarm", MoveSelectedToSwarm(None))
+                .checked(selected.swarm.is_none()),
+        );
+        swarms.push(PaletteItem::run(
+            "Swarm",
+            "New swarm",
+            MoveSelectedToNewSwarm,
+        ));
+        items.push(
+            PaletteItem::page("Session", "Move selected to swarm…", swarms)
+                .detail(selected.title.clone()),
+        );
+        items.push(
+            PaletteItem::run("Session", "Delete selected session", DeleteSelectedSession)
+                .detail(selected.title.clone()),
+        );
+    }
+
+    for def in settings::definitions() {
+        let item = match def.control {
+            Control::Toggle(field) => {
+                let on = cx.settings.get_bool(field);
+                PaletteItem::run(
+                    "Settings",
+                    format!("Toggle {}", def.title.to_lowercase()),
+                    UpdateSetting(SettingChange::Toggle(field)),
+                )
+                .detail(if on { "on" } else { "off" })
+            }
+            Control::Choice(options) => {
+                let options = options();
+                let current = options
+                    .iter()
+                    .find(|(_, c)| cx.settings.is_current(c))
+                    .map(|(label, _)| label.clone());
+                let page = options
+                    .into_iter()
+                    .map(|(label, change)| {
+                        let checked = cx.settings.is_current(&change);
+                        PaletteItem::run("Settings", label, UpdateSetting(change)).checked(checked)
+                    })
+                    .collect();
+                let mut item = PaletteItem::page("Settings", format!("{}…", def.title), page);
+                if let Some(current) = current {
+                    item = item.detail(current);
+                }
+                item
+            }
+        };
+        items.push(item);
+    }
+
+    items.push(PaletteItem::run("App", "Quit", Quit));
+    items
+}
+
+/// Score `candidate` against `query` as a case-insensitive subsequence match.
+/// Higher is better; `None` means no match. Rewards contiguous runs and
+/// matches at word starts.
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let candidate: Vec<char> = candidate.to_lowercase().chars().collect();
+    let mut score = 0;
+    let mut ci = 0;
+    let mut prev_match: Option<usize> = None;
+    for q in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let found = (ci..candidate.len()).find(|&i| candidate[i] == q)?;
+        score += 1;
+        if prev_match.is_some_and(|p| p + 1 == found) {
+            score += 4;
+        }
+        if found == 0 || !candidate[found - 1].is_alphanumeric() {
+            score += 3;
+        }
+        score -= (found - ci).min(4) as i32;
+        prev_match = Some(found);
+        ci = found + 1;
+    }
+    Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_prefers_word_starts_and_runs() {
+        assert!(fuzzy_score("zf", "View Zoom to fit").is_some());
+        assert!(fuzzy_score("xyz", "View Zoom to fit").is_none());
+        let fit = fuzzy_score("fit", "View Zoom to fit").unwrap();
+        let scattered =
+            fuzzy_score("fit", "Settings Toggle simulate live activity").unwrap_or(i32::MIN);
+        assert!(fit > scattered);
+    }
+
+    #[test]
+    fn every_setting_appears_in_the_palette() {
+        let board = crate::mock::board();
+        let settings = Settings::default();
+        let items = palette_items(&CommandContext {
+            board: &board,
+            settings: &settings,
+            selected: None,
+        });
+        let settings_items = items.iter().filter(|i| i.category == "Settings").count();
+        assert_eq!(settings_items, settings::definitions().len());
+    }
+}

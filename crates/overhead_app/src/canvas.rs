@@ -1,0 +1,1262 @@
+//! The infinite canvas: a pannable, zoomable, animated view over the board.
+//!
+//! gpui has no transform on element subtrees, so the camera is applied by hand:
+//! every frame/card/node is placed absolutely at `(world - camera) * zoom` and
+//! text sizes are scaled by `zoom`.
+//!
+//! Layout produces *targets*; [`Tracks`] springs each item from where it is to
+//! where layout wants it. Clusters and cards animate in world space; reasoning
+//! nodes animate relative to their card so a moving card carries its nodes
+//! rigidly. Removed items linger as fading ghosts.
+//!
+//! The canvas also owns *selection*: a [`Target`] (session + branch) that the
+//! composer sends to.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use gpui::{
+    Action, AnyElement, Bounds, Context, Entity, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Window, canvas, div, point,
+    prelude::*, px, quad,
+};
+
+use crate::anim::{Animated, Spring, Tracks, omega_for};
+use crate::commands::{ComposeBranchAt, ResolvePermission};
+use crate::grouping::{ClusterKey, build_clusters};
+use crate::layout::{ClusterFrame, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout};
+use crate::model::{
+    Board, BoardEvent, EntryKind, NodeId, Session, SessionBody, SessionId, Status, Target,
+    TerminalBody,
+};
+use crate::settings::Settings;
+use crate::text::{GpuiTextMeasure, MONO_FONT, TextStyle, UI_FONT};
+use crate::theme::Theme;
+
+/// Below this zoom (with level of detail on) cards render as outlines.
+const LOD_ZOOM: f32 = 0.45;
+/// Longest frame step fed to the springs, so a stall doesn't teleport.
+const MAX_DT: f32 = 1.0 / 30.0;
+/// A branch waiting on a human, in canvas-local screen space. The workspace
+/// paints a breathing ring over these without re-rendering the canvas.
+#[derive(Clone, Copy, Debug)]
+pub struct PulseRing {
+    pub rect: Rect,
+    pub radius: f32,
+    pub color: Hsla,
+}
+
+/// Stable identity of an animated item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Cluster(Vec<ClusterKey>),
+    Session(SessionId),
+    /// Rect is relative to the session card's origin. Keyed by the node's
+    /// stable id, so a branch that moves in the tree slides rather than
+    /// fading out and back in.
+    Node(SessionId, NodeId),
+}
+
+/// The view transform for one frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    /// World coordinate shown at the canvas' top-left.
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+impl Camera {
+    fn to_screen(self, r: Rect) -> Rect {
+        Rect::new(
+            (r.x - self.x) * self.zoom,
+            (r.y - self.y) * self.zoom,
+            r.w * self.zoom,
+            r.h * self.zoom,
+        )
+    }
+
+    fn to_world(self, x: f32, y: f32) -> (f32, f32) {
+        (self.x + x / self.zoom, self.y + y / self.zoom)
+    }
+
+    fn visible(self, w: f32, h: f32) -> Rect {
+        Rect::new(self.x, self.y, w / self.zoom, h / self.zoom)
+    }
+}
+
+/// Camera as springs on (world center, zoom), so animated zooms stay centered.
+///
+/// Zoom springs in log space (scaled so spring epsilons are meaningful): equal
+/// zoom ratios animate at equal speed, and small zoom changes don't snap.
+struct CameraRig {
+    cx: Spring,
+    cy: Spring,
+    log_zoom: Spring,
+}
+
+const LOG_ZOOM_SCALE: f32 = 1000.0;
+
+fn to_log(zoom: f32) -> f32 {
+    zoom.ln() * LOG_ZOOM_SCALE
+}
+
+fn from_log(v: f32) -> f32 {
+    (v / LOG_ZOOM_SCALE).exp()
+}
+
+impl CameraRig {
+    fn new(cx: f32, cy: f32, zoom: f32) -> Self {
+        Self {
+            cx: Spring::new(cx),
+            cy: Spring::new(cy),
+            log_zoom: Spring::new(to_log(zoom)),
+        }
+    }
+
+    fn zoom(&self) -> f32 {
+        from_log(self.log_zoom.value)
+    }
+
+    fn zoom_target(&self) -> f32 {
+        from_log(self.log_zoom.target)
+    }
+
+    fn set_zoom_target(&mut self, zoom: f32) {
+        self.log_zoom.target = to_log(zoom);
+    }
+
+    fn camera(&self, w: f32, h: f32) -> Camera {
+        let zoom = self.zoom();
+        Camera {
+            x: self.cx.value - w / 2.0 / zoom,
+            y: self.cy.value - h / 2.0 / zoom,
+            zoom,
+        }
+    }
+
+    fn animate_to(&mut self, cx: f32, cy: f32, zoom: f32) {
+        self.cx.target = cx;
+        self.cy.target = cy;
+        self.set_zoom_target(zoom);
+    }
+
+    fn snap_to(&mut self, cx: f32, cy: f32, zoom: f32) {
+        self.cx.snap(cx);
+        self.cy.snap(cy);
+        self.log_zoom.snap(to_log(zoom));
+    }
+
+    fn step(&mut self, dt: f32, omega: Option<f32>) {
+        self.cx.step(dt, omega);
+        self.cy.step(dt, omega);
+        self.log_zoom.step(dt, omega);
+    }
+
+    fn is_settled(&self) -> bool {
+        self.cx.is_settled() && self.cy.is_settled() && self.log_zoom.is_settled()
+    }
+}
+
+struct GhostSession {
+    session: Session,
+    frame: SessionFrame,
+}
+
+/// Per-frame drawing state shared by the render helpers.
+struct Paint<'a> {
+    cam: Camera,
+    theme: &'a Theme,
+    lod: bool,
+    selected: Option<&'a Target>,
+}
+
+pub struct CanvasView {
+    board: Entity<Board>,
+    layout_config: LayoutConfig,
+    measure: GpuiTextMeasure,
+    scene: Scene,
+    tracks: Tracks<Key>,
+    rig: CameraRig,
+    /// Sessions removed from the board, waiting to be turned into ghosts.
+    removed: HashMap<SessionId, Session>,
+    ghost_sessions: HashMap<SessionId, GhostSession>,
+    ghost_clusters: HashMap<Vec<ClusterKey>, ClusterFrame>,
+    /// Branches that left a live session (e.g. folded away); rect relative
+    /// to the card.
+    ghost_nodes: HashMap<(SessionId, NodeId), NodeFrame>,
+    /// Where cards and branches were drawn last frame (world), for hit testing.
+    hit_cards: Vec<(SessionId, Rect)>,
+    hit_nodes: Vec<(Target, Rect)>,
+    selected: Option<Target>,
+    pending_focus: Option<Target>,
+    drag_last: Option<Point<Pixels>>,
+    /// Fit the whole board on the next frame; `snap` skips the animation.
+    pending_fit: Option<bool>,
+    last_frame: Option<Instant>,
+    /// Waiting branches on screen, for the workspace's pulse overlay.
+    rings: Rc<RefCell<Vec<PulseRing>>>,
+    /// Board or settings changed since the last layout. Camera motion and the
+    /// pulse only repaint; they don't re-run layout.
+    layout_dirty: bool,
+    /// Canvas bounds in window coordinates, captured during prepaint.
+    viewport: Rc<Cell<Bounds<Pixels>>>,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl CanvasView {
+    pub fn new(board: Entity<Board>, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&board, |this, _, cx| {
+                this.layout_dirty = true;
+                cx.notify()
+            }),
+            cx.observe_global::<Settings>(|this, cx| {
+                this.layout_dirty = true;
+                cx.notify()
+            }),
+            cx.subscribe(&board, |this, _, event: &BoardEvent, cx| match event {
+                BoardEvent::SessionRemoved(session) => {
+                    if this
+                        .selected
+                        .as_ref()
+                        .is_some_and(|t| t.session == session.id)
+                    {
+                        this.selected = None;
+                    }
+                    this.removed.insert(session.id, (**session).clone());
+                    cx.notify();
+                }
+            }),
+        ];
+        Self {
+            board,
+            layout_config: LayoutConfig::default(),
+            measure: GpuiTextMeasure::new(cx.text_system().clone()),
+            scene: Scene::default(),
+            tracks: Tracks::default(),
+            rig: CameraRig::new(0.0, 0.0, 1.0),
+            removed: HashMap::new(),
+            ghost_sessions: HashMap::new(),
+            ghost_clusters: HashMap::new(),
+            ghost_nodes: HashMap::new(),
+            hit_cards: Vec::new(),
+            hit_nodes: Vec::new(),
+            selected: None,
+            pending_focus: None,
+            drag_last: None,
+            pending_fit: Some(true),
+            last_frame: None,
+            rings: Rc::default(),
+            layout_dirty: true,
+            viewport: Rc::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Shared list of waiting branches on screen (canvas-local coordinates).
+    pub fn pulse_rings(&self) -> Rc<RefCell<Vec<PulseRing>>> {
+        self.rings.clone()
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.rig.zoom_target()
+    }
+
+    /// The branch input goes to.
+    pub fn selected(&self) -> Option<&Target> {
+        self.selected.as_ref()
+    }
+
+    pub fn selected_session(&self) -> Option<SessionId> {
+        self.selected.as_ref().map(|t| t.session)
+    }
+
+    /// Select a branch without moving the camera.
+    pub fn select_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.selected = Some(target);
+        cx.notify();
+    }
+
+    /// Select a branch and animate the camera to it once it's laid out.
+    pub fn focus(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.selected = Some(target.clone());
+        self.pending_focus = Some(target);
+        cx.notify();
+    }
+
+    /// Focus a session's active branch.
+    pub fn focus_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if let Some(target) = self.board.read(cx).active_target(id) {
+            self.focus(target, cx);
+        }
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let zoom = cx
+            .global::<Settings>()
+            .clamp_zoom(self.rig.zoom_target() * factor);
+        self.rig.set_zoom_target(zoom);
+        cx.notify();
+    }
+
+    pub fn actual_size(&mut self, cx: &mut Context<Self>) {
+        let zoom = cx.global::<Settings>().clamp_zoom(1.0);
+        self.rig.set_zoom_target(zoom);
+        cx.notify();
+    }
+
+    pub fn fit(&mut self, cx: &mut Context<Self>) {
+        self.pending_fit = Some(false);
+        cx.notify();
+    }
+
+    fn viewport_size(&self) -> (f32, f32) {
+        let size = self.viewport.get().size;
+        (f32::from(size.width), f32::from(size.height))
+    }
+
+    fn local(&self, position: Point<Pixels>) -> (f32, f32) {
+        let origin = self.viewport.get().origin;
+        (
+            f32::from(position.x - origin.x),
+            f32::from(position.y - origin.y),
+        )
+    }
+
+    fn current_camera(&self) -> Camera {
+        let (w, h) = self.viewport_size();
+        self.rig.camera(w, h)
+    }
+
+    /// Camera target that frames `rect` in the viewport.
+    fn frame_rect(&self, rect: Rect, settings: &Settings, max_zoom: f32) -> (f32, f32, f32) {
+        let (w, h) = self.viewport_size();
+        let margin = 48.0;
+        let zoom = ((w - 2.0 * margin) / rect.w.max(1.0))
+            .min((h - 2.0 * margin) / rect.h.max(1.0))
+            .min(max_zoom);
+        (
+            rect.x + rect.w / 2.0,
+            rect.y + rect.h / 2.0,
+            settings.clamp_zoom(zoom),
+        )
+    }
+
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(16.));
+        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+        let camera = self.current_camera();
+        let settings = cx.global::<Settings>();
+
+        if event.modifiers.shift || event.modifiers.platform {
+            // Modified scroll pans (handy on trackpads).
+            self.rig.snap_to(
+                self.rig.cx.value - dx / camera.zoom,
+                self.rig.cy.value - dy / camera.zoom,
+                camera.zoom,
+            );
+        } else {
+            // Plain scroll zooms around the cursor, within the configured limits.
+            let factor = (dy * 0.0025 * settings.zoom_sensitivity).exp();
+            let zoom = settings.clamp_zoom(camera.zoom * factor);
+            let (ax, ay) = self.local(event.position);
+            let (wx, wy) = camera.to_world(ax, ay);
+            let (w, h) = self.viewport_size();
+            self.rig
+                .snap_to(wx - (ax - w / 2.0) / zoom, wy - (ay - h / 2.0) / zoom, zoom);
+        }
+        cx.notify();
+    }
+
+    /// Clicking a branch targets it; clicking elsewhere on a card targets the
+    /// session's active branch; clicking empty canvas clears the target.
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (x, y) = self.local(event.position);
+        let (wx, wy) = self.current_camera().to_world(x, y);
+        let node = self
+            .hit_nodes
+            .iter()
+            .rev()
+            .find(|(_, r)| r.contains_point(wx, wy))
+            .map(|(t, _)| t.clone());
+        self.selected = node.or_else(|| {
+            let (id, _) = self
+                .hit_cards
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains_point(wx, wy))?;
+            self.board.read(cx).active_target(*id)
+        });
+        self.drag_last = Some(event.position);
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self.drag_last else { return };
+        if event.pressed_button.is_none() {
+            self.drag_last = None;
+            return;
+        }
+        let delta = event.position - last;
+        let zoom = self.rig.zoom();
+        self.rig.snap_to(
+            self.rig.cx.value - f32::from(delta.x) / zoom,
+            self.rig.cy.value - f32::from(delta.y) / zoom,
+            zoom,
+        );
+        self.drag_last = Some(event.position);
+        cx.notify();
+    }
+
+    fn end_drag(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.drag_last = None;
+    }
+
+    /// Recompute layout and remember what disappeared so it can fade out.
+    fn relayout(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        self.layout_config.axes = settings.flow.axes();
+        let board = self.board.read(cx);
+        let clusters = build_clusters(board, settings.grouping_levels());
+        let scene = layout(board, &clusters, &self.layout_config, &mut self.measure);
+        let previous = std::mem::replace(&mut self.scene, scene);
+
+        for frame in previous.clusters {
+            if !self.scene.clusters.iter().any(|c| c.path == frame.path) {
+                self.ghost_clusters.insert(frame.path.clone(), frame);
+            }
+        }
+        for frame in previous.sessions {
+            match self.scene.sessions.iter().find(|s| s.id == frame.id) {
+                Some(current) => {
+                    // Session still here: remember branches that went away.
+                    let live: HashSet<NodeId> = current.nodes.iter().map(|n| n.id).collect();
+                    for node in &frame.nodes {
+                        if !live.contains(&node.id) {
+                            let mut ghost = node.clone();
+                            ghost.rect = ghost.rect.translate(-frame.rect.x, -frame.rect.y);
+                            self.ghost_nodes.insert((frame.id, node.id), ghost);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(session) = self.removed.remove(&frame.id) {
+                        self.ghost_sessions
+                            .insert(frame.id, GhostSession { session, frame });
+                    }
+                }
+            }
+        }
+        self.removed.clear();
+        // Anything that came back is live again, not a ghost.
+        let scene = &self.scene;
+        self.ghost_clusters
+            .retain(|path, _| !scene.clusters.iter().any(|c| &c.path == path));
+        self.ghost_nodes.retain(|(id, node), _| {
+            !scene
+                .sessions
+                .iter()
+                .any(|s| s.id == *id && s.nodes.iter().any(|n| n.id == *node))
+        });
+
+        // Keep the selection pointing at something that exists.
+        if let Some(target) = &self.selected {
+            let exists = match board.session(target.session).map(|s| &s.body) {
+                Some(SessionBody::Agent(_)) => board.node(target).is_some_and(|n| !n.collapsed),
+                Some(SessionBody::Terminal(_)) => true,
+                None => false,
+            };
+            if !exists {
+                self.selected = board.active_target(target.session);
+            }
+        }
+    }
+}
+
+impl Render for CanvasView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let settings = cx.global::<Settings>().clone();
+
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(MAX_DT));
+        self.last_frame = Some(now);
+        let omega = omega_for(settings.animation_duration);
+        self.tracks.step(dt, omega);
+        self.rig.step(dt, omega);
+
+        if std::mem::take(&mut self.layout_dirty) {
+            self.relayout(&settings, cx);
+        }
+
+        let (vw, vh) = self.viewport_size();
+        let measured = vw > 0.0 && vh > 0.0;
+        if measured {
+            if let Some(snap) = self.pending_fit.take() {
+                let (x, y, z) = self.frame_rect(self.scene.bounds, &settings, 1.0);
+                if snap {
+                    self.rig.snap_to(x, y, z);
+                } else {
+                    self.rig.animate_to(x, y, z);
+                }
+            }
+            if let Some(target) = self.pending_focus.take()
+                && let Some(frame) = self.scene.sessions.iter().find(|s| s.id == target.session)
+            {
+                // Frame the branch itself; fall back to the whole card.
+                let rect = frame
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == target.node)
+                    .map_or(frame.rect, |n| n.rect);
+                let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(0.9));
+                self.rig.animate_to(x, y, z);
+            }
+        }
+        // Keep the camera inside the (possibly just changed) zoom limits.
+        let clamped = settings.clamp_zoom(self.rig.zoom_target());
+        self.rig.set_zoom_target(clamped);
+
+        let cam = self.rig.camera(vw.max(1.0), vh.max(1.0));
+        let z = cam.zoom;
+        let window_size = window.viewport_size();
+        let visible = cam.visible(f32::from(window_size.width), f32::from(window_size.height));
+        let board = self.board.read(cx);
+        let paint = Paint {
+            cam,
+            theme: &theme,
+            lod: settings.level_of_detail && z < LOD_ZOOM,
+            selected: self.selected.as_ref(),
+        };
+
+        let mut cluster_layer: Vec<AnyElement> = Vec::new();
+        let mut card_layer: Vec<AnyElement> = Vec::new();
+        let mut connectors: Vec<(Point<Pixels>, Point<Pixels>, Hsla)> = Vec::new();
+        let mut hit_cards = Vec::new();
+        let mut hit_nodes = Vec::new();
+        let mut card_rects: HashMap<SessionId, Animated> = HashMap::new();
+        let mut rings = Vec::new();
+
+        self.tracks.begin();
+
+        for frame in &self.scene.clusters {
+            let a = self
+                .tracks
+                .place(&Key::Cluster(frame.path.clone()), frame.rect);
+            if a.rect.intersects(&visible) {
+                cluster_layer.push(render_cluster(frame, a, &cam, &theme));
+            }
+        }
+
+        for frame in &self.scene.sessions {
+            let Some(session) = board.session(frame.id) else {
+                continue;
+            };
+            let card = self.tracks.place(&Key::Session(frame.id), frame.rect);
+            card_rects.insert(frame.id, card);
+            // Nodes must be placed every frame (even when culled) to stay tracked.
+            let nodes: Vec<(Animated, &NodeFrame)> = frame
+                .nodes
+                .iter()
+                .map(|n| {
+                    let rel = n.rect.translate(-frame.rect.x, -frame.rect.y);
+                    let a = self.tracks.place(&Key::Node(frame.id, n.id), rel);
+                    let rect = a.rect.translate(card.rect.x, card.rect.y);
+                    (
+                        Animated {
+                            rect,
+                            opacity: a.opacity * card.opacity,
+                        },
+                        n,
+                    )
+                })
+                .collect();
+
+            hit_cards.push((frame.id, card.rect));
+            for (a, n) in &nodes {
+                hit_nodes.push((
+                    Target {
+                        session: frame.id,
+                        node: n.id,
+                    },
+                    a.rect,
+                ));
+            }
+            if !card.rect.intersects(&visible) {
+                continue;
+            }
+            for (a, n) in &nodes {
+                if n.status.needs_input() && !n.collapsed && !paint.lod {
+                    rings.push(PulseRing {
+                        rect: cam.to_screen(a.rect),
+                        radius: 8.0 * z,
+                        color: theme.status(n.status),
+                    });
+                }
+            }
+            push_session(
+                session,
+                card,
+                &nodes,
+                &paint,
+                &mut card_layer,
+                &mut connectors,
+            );
+        }
+
+        // Ghosts: things that left the layout and are fading out.
+        for (key, a) in self.tracks.end() {
+            match key {
+                Key::Cluster(path) => {
+                    if let Some(frame) = self.ghost_clusters.get(&path) {
+                        cluster_layer.insert(0, render_cluster(frame, a, &cam, &theme));
+                    }
+                }
+                Key::Session(id) => {
+                    if let Some(ghost) = self.ghost_sessions.get(&id) {
+                        let nodes: Vec<(Animated, &NodeFrame)> = ghost
+                            .frame
+                            .nodes
+                            .iter()
+                            .map(|n| {
+                                let rect = n.rect.translate(
+                                    a.rect.x - ghost.frame.rect.x,
+                                    a.rect.y - ghost.frame.rect.y,
+                                );
+                                (
+                                    Animated {
+                                        rect,
+                                        opacity: a.opacity,
+                                    },
+                                    n,
+                                )
+                            })
+                            .collect();
+                        let mut ghost_layer = Vec::new();
+                        push_session(
+                            &ghost.session,
+                            a,
+                            &nodes,
+                            &Paint {
+                                selected: None,
+                                ..paint
+                            },
+                            &mut ghost_layer,
+                            &mut connectors,
+                        );
+                        card_layer.splice(0..0, ghost_layer);
+                    }
+                }
+                Key::Node(id, node) => {
+                    // A branch left a session that's still on screen.
+                    if let (Some(ghost), Some(card)) =
+                        (self.ghost_nodes.get(&(id, node)), card_rects.get(&id))
+                    {
+                        let a = Animated {
+                            rect: a.rect.translate(card.rect.x, card.rect.y),
+                            opacity: a.opacity * card.opacity,
+                        };
+                        card_layer.push(render_node(id, ghost, a, &paint));
+                    }
+                }
+            }
+        }
+        let tracks = &self.tracks;
+        self.ghost_clusters
+            .retain(|path, _| tracks.contains(&Key::Cluster(path.clone())));
+        self.ghost_sessions
+            .retain(|id, _| tracks.contains(&Key::Session(*id)));
+        self.ghost_nodes
+            .retain(|(id, node), _| tracks.contains(&Key::Node(*id, *node)));
+        self.hit_cards = hit_cards;
+        self.hit_nodes = hit_nodes;
+        *self.rings.borrow_mut() = rings;
+
+        if !measured || self.tracks.is_animating() || !self.rig.is_settled() {
+            window.request_animation_frame();
+        }
+
+        let viewport = self.viewport.clone();
+        let show_grid = settings.show_grid;
+        let grid_color = theme.grid;
+        let background = canvas(
+            move |bounds, _, _| viewport.set(bounds),
+            move |bounds, _, window, _| {
+                if show_grid {
+                    paint_grid(bounds, &cam, grid_color, window);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        // Connectors run between nodes, over the card background, so they
+        // paint above the card layer.
+        let connector_layer = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for (from, to, color) in connectors {
+                    paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+
+        div()
+            .id("canvas")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme.background)
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::end_drag))
+            .child(background)
+            .children(cluster_layer)
+            .children(card_layer)
+            .child(connector_layer)
+    }
+}
+
+/// Render a session card plus (for agents) its reasoning nodes and fork
+/// connectors.
+fn push_session(
+    session: &Session,
+    card: Animated,
+    nodes: &[(Animated, &NodeFrame)],
+    paint: &Paint,
+    out: &mut Vec<AnyElement>,
+    connectors: &mut Vec<(Point<Pixels>, Point<Pixels>, Hsla)>,
+) {
+    let selected = paint.selected.is_some_and(|t| t.session == session.id);
+    out.push(render_card(
+        session,
+        card,
+        selected,
+        paint.lod,
+        &paint.cam,
+        paint.theme,
+    ));
+    for (a, frame) in nodes {
+        if let Some(parent) = frame.parent
+            && let Some((pa, _)) = nodes.get(parent)
+        {
+            let from = paint.cam.to_screen(pa.rect);
+            let to = paint.cam.to_screen(a.rect);
+            let fade = if frame.collapsed { 0.3 } else { 0.7 };
+            connectors.push((
+                point(px(from.x + from.w / 2.0), px(from.bottom())),
+                point(px(to.x + to.w / 2.0), px(to.y)),
+                paint.theme.status(frame.status).opacity(fade * a.opacity),
+            ));
+        }
+        out.push(render_node(session.id, frame, *a, paint));
+    }
+}
+
+/// Absolutely position a div at an animated world rect.
+fn placed(a: Animated, cam: &Camera) -> gpui::Div {
+    let s = cam.to_screen(a.rect);
+    div()
+        .absolute()
+        .left(px(s.x))
+        .top(px(s.y))
+        .w(px(s.w))
+        .h(px(s.h))
+        .when(a.opacity < 0.999, |d| d.opacity(a.opacity))
+}
+
+fn render_cluster(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> AnyElement {
+    let z = cam.zoom;
+    let kind = frame.key.group().label().to_uppercase();
+
+    placed(a, cam)
+        .rounded(px(14. * z))
+        .border_1()
+        .border_color(theme.cluster_border(frame.depth))
+        .bg(theme.cluster_fill(frame.depth))
+        .overflow_hidden()
+        .font_family(UI_FONT)
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(8. * z))
+                .px(px(16. * z))
+                .pt(px(10. * z))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(10. * z))
+                        .text_color(theme.cluster_border(frame.depth))
+                        .child(kind),
+                )
+                .child(
+                    div()
+                        .text_size(px(15. * z))
+                        .text_color(theme.text)
+                        .child(frame.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11. * z))
+                        .text_color(theme.text_faint)
+                        .child(format!("{} sessions", frame.session_count)),
+                )
+                .when_some(frame.subtitle.clone(), |d, sub| {
+                    d.child(
+                        div()
+                            .text_size(px(11. * z))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(sub),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn status_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(theme.status(status))
+}
+
+fn render_card(
+    session: &Session,
+    a: Animated,
+    selected: bool,
+    lod: bool,
+    cam: &Camera,
+    theme: &Theme,
+) -> AnyElement {
+    let z = cam.zoom;
+    let (badge, detail) = match &session.body {
+        SessionBody::Agent(agent) => {
+            let live = agent.root.count_live();
+            let mut detail = agent.model.clone();
+            if live > 1 {
+                detail.push_str(&format!(" · {live} live branches"));
+            }
+            if let Some(cost) = agent.root.total_cost() {
+                detail.push_str(&format!(" · ${cost:.2}"));
+            }
+            ("AGENT", detail)
+        }
+        SessionBody::Terminal(term) => ("TERM", format!("{} · {}", term.shell, term.cwd)),
+    };
+
+    let border = if selected { theme.accent } else { theme.border };
+    let card = placed(a, cam)
+        .rounded(px(10. * z))
+        .border(px(if selected { 2. } else { 1. }))
+        .border_color(border)
+        .bg(theme.surface)
+        .shadow_md()
+        .overflow_hidden()
+        .font_family(UI_FONT);
+
+    if lod {
+        // Big, zoom-independent title so the overview stays legible.
+        return card
+            .flex()
+            .items_start()
+            .p(px(10. * z))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .text_color(theme.text)
+                    .whitespace_nowrap()
+                    .child(status_dot(session.status, 8., theme))
+                    .child(session.title.clone()),
+            )
+            .into_any_element();
+    }
+
+    let header = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8. * z))
+        .h(px(44. * z))
+        .px(px(12. * z))
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(theme.surface_raised)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(status_dot(session.status, 8. * z, theme))
+        .child(
+            div()
+                .text_size(px(13. * z))
+                .text_color(theme.text)
+                .child(session.title.clone()),
+        )
+        .child(
+            div()
+                .px(px(5. * z))
+                .rounded(px(3. * z))
+                .bg(theme.background)
+                .text_size(px(9. * z))
+                .text_color(theme.text_muted)
+                .child(badge),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(11. * z))
+                .text_color(theme.text_faint)
+                .truncate()
+                .child(detail),
+        );
+
+    let card = card.flex().flex_col().child(header);
+    match &session.body {
+        SessionBody::Terminal(term) => card
+            .child(render_terminal(term, cam, theme))
+            .into_any_element(),
+        // Agent nodes are positioned separately (see `render_node`).
+        SessionBody::Agent(_) => card.into_any_element(),
+    }
+}
+
+fn render_terminal(term: &TerminalBody, cam: &Camera, theme: &Theme) -> impl IntoElement {
+    let z = cam.zoom;
+    let start = term.lines.len().saturating_sub(term.visible_lines);
+    div()
+        .flex_1()
+        .m(px(1. * z))
+        .p(px(12. * z))
+        .bg(theme.terminal_bg)
+        .font_family(MONO_FONT)
+        .text_size(px(11.5 * z))
+        .line_height(px(16. * z))
+        .text_color(theme.terminal_text)
+        .overflow_hidden()
+        .children(term.lines[start..].iter().map(|line| {
+            // Terminals have fixed columns: clip, never wrap.
+            div()
+                .h(px(16. * z))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.clone()
+                })
+        }))
+}
+
+fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint) -> AnyElement {
+    let z = paint.cam.zoom;
+    let theme = paint.theme;
+    let status = frame.status;
+    let live = status.is_live();
+    let waiting = status.needs_input() && !frame.collapsed;
+    let status_color = theme.status(status);
+    let selected = paint
+        .selected
+        .is_some_and(|t| t.session == session && t.node == frame.id);
+    // Same constants layout used; see `LayoutConfig::default`.
+    let config = LayoutConfig::default();
+
+    let border = if selected {
+        theme.accent
+    } else if waiting {
+        // The workspace overlay adds a breathing ring on top.
+        status_color.opacity(0.5)
+    } else if live {
+        status_color
+    } else {
+        theme.border
+    };
+    let opacity = if frame.collapsed { 0.5 } else { 1.0 };
+
+    let panel = placed(
+        Animated {
+            opacity: a.opacity * opacity,
+            ..a
+        },
+        &paint.cam,
+    )
+    .rounded(px(8. * z))
+    // Borders scale with zoom so they never eat into the text width layout
+    // measured (see `layout::BORDER_ALLOWANCE`).
+    .border(px((if selected || waiting { 2. } else { 1. } * z).max(0.5)))
+    .border_color(border)
+    .bg(theme.background)
+    .overflow_hidden()
+    .font_family(UI_FONT);
+
+    if paint.lod {
+        return panel
+            .border_t(px(3. * z))
+            .border_color(if selected { theme.accent } else { status_color })
+            .into_any_element();
+    }
+
+    let header =
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6. * z))
+            .h(px(config.node_header * z))
+            .px(px(10. * z))
+            .when(!frame.collapsed, |d| d.border_b_1())
+            .border_color(theme.border)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(status_dot(status, 6. * z, theme))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11. * z))
+                    .text_color(theme.text_muted)
+                    .truncate()
+                    .when(frame.collapsed, |d| d.line_through())
+                    .child(frame.label.clone()),
+            )
+            .child(div().text_size(px(10. * z)).text_color(status_color).child(
+                if frame.collapsed {
+                    "folded"
+                } else if status == Status::Waiting {
+                    "needs input"
+                } else {
+                    status.label()
+                },
+            ));
+
+    let line_h = config.line_height * z;
+    let entries = div()
+        .flex()
+        .flex_col()
+        .gap(px(config.entry_gap * z))
+        .p(px(config.node_padding * z))
+        .children(frame.entries.iter().map(|entry| {
+            // Lines were broken by layout with gpui's line wrapper; draw them
+            // exactly, without re-wrapping, so heights match layout.
+            let base = div()
+                .p(px(config.entry_padding * z))
+                .rounded(px(5. * z))
+                .font_family(entry.style.family())
+                .text_size(px(entry.style.size() * z))
+                .line_height(px(line_h))
+                .text_color(theme.entry_text(entry.kind))
+                .when(entry.style == TextStyle::Italic, |d| d.italic())
+                .when(entry.kind == EntryKind::User, |d| {
+                    d.bg(theme.surface_raised)
+                })
+                .when(entry.kind == EntryKind::Tool, |d| d.bg(theme.surface));
+            // "Branch from here": fork the agent just before this message.
+            let base = if entry.branchable {
+                let group =
+                    SharedString::from(format!("entry-{session}-{}-{}", frame.id, entry.index));
+                let action = ComposeBranchAt(
+                    Target {
+                        session,
+                        node: frame.id,
+                    },
+                    entry.index,
+                );
+                base.relative().group(group.clone()).child(
+                    div()
+                        .id(SharedString::from(format!("{group}-branch")))
+                        .absolute()
+                        .top(px(2. * z))
+                        .right(px(2. * z))
+                        .px(px(5. * z))
+                        .rounded(px(3. * z))
+                        .bg(theme.background)
+                        .text_size(px(11. * z))
+                        .line_height(px(16. * z))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover(group, |s| s.opacity(1.))
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(action.boxed_clone(), cx)
+                        })
+                        .child("⑂ branch"),
+                )
+            } else {
+                base
+            };
+            base.children(entry.lines.iter().map(|line| {
+                div()
+                    .h(px(line_h))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(line.clone())
+            }))
+        }));
+
+    let permission = frame
+        .permission
+        .as_ref()
+        .filter(|_| !frame.collapsed)
+        .map(|p| {
+            let target = Target {
+                session,
+                node: frame.id,
+            };
+            let warn = theme.status(Status::Blocked);
+            div()
+                .mx(px(config.node_padding * z))
+                .mb(px(config.node_padding * z))
+                .p(px(config.entry_padding * z))
+                .rounded(px(5. * z))
+                .border(px(z.max(0.5)))
+                .border_color(warn)
+                .bg(warn.opacity(0.08))
+                .text_size(px(TextStyle::Body.size() * z))
+                .line_height(px(line_h))
+                .text_color(theme.text)
+                .children(p.lines.iter().map(|line| {
+                    div()
+                        .h(px(line_h))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(line.clone())
+                }))
+                .child(
+                    div()
+                        .h(px(config.permission_buttons * z))
+                        .flex()
+                        .items_end()
+                        .gap(px(6. * z))
+                        .overflow_hidden()
+                        .children(p.options.iter().map(|option| {
+                            let action = ResolvePermission(target.clone(), option.id.clone());
+                            let color = if option.allows {
+                                theme.status(Status::Done)
+                            } else {
+                                theme.status(Status::Failed)
+                            };
+                            div()
+                                .id(SharedString::from(format!(
+                                    "perm-{session}-{}-{}",
+                                    frame.id, option.id
+                                )))
+                                .px(px(8. * z))
+                                .py(px(2. * z))
+                                .rounded(px(4. * z))
+                                .border(px(z.max(0.5)))
+                                .border_color(color)
+                                .text_size(px(11. * z))
+                                .text_color(color)
+                                // Long agent labels shrink with an ellipsis so
+                                // every option stays visible; short ones don't.
+                                .map(|d| {
+                                    if option.label.chars().count() > 12 {
+                                        d.min_w_0().flex_shrink().truncate()
+                                    } else {
+                                        d.flex_none().whitespace_nowrap()
+                                    }
+                                })
+                                .cursor_pointer()
+                                .hover(|d| d.bg(color.opacity(0.15)))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(action.boxed_clone(), cx)
+                                })
+                                .child(option.label.clone())
+                        })),
+                )
+        });
+
+    panel
+        .child(header)
+        .when(!frame.collapsed, |d| d.child(entries))
+        .children(permission)
+        .into_any_element()
+}
+
+fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Window) {
+    // Pick a world spacing that keeps dots >= 18px apart on screen.
+    let mut spacing = 24.0f32;
+    while spacing * cam.zoom < 18.0 {
+        spacing *= 2.0;
+    }
+    let step = spacing * cam.zoom;
+    let dot = (1.6 * cam.zoom.sqrt()).clamp(1.0, 2.0);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let start_x = (-cam.x * cam.zoom).rem_euclid(step);
+    let start_y = (-cam.y * cam.zoom).rem_euclid(step);
+
+    let mut y = start_y;
+    while y < h {
+        let mut x = start_x;
+        while x < w {
+            window.paint_quad(quad(
+                Bounds::new(
+                    bounds.origin + point(px(x), px(y)),
+                    gpui::size(px(dot), px(dot)),
+                ),
+                px(dot / 2.0),
+                color,
+                px(0.),
+                gpui::transparent_black(),
+                Default::default(),
+            ));
+            x += step;
+        }
+        y += step;
+    }
+}
+
+fn paint_connector(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    color: Hsla,
+    zoom: f32,
+    window: &mut Window,
+) {
+    let mid = (f32::from(to.y) - f32::from(from.y)) / 2.0;
+    let mut builder = PathBuilder::stroke(px((1.5 * zoom).max(1.0)));
+    builder.move_to(from);
+    builder.cubic_bezier_to(
+        to,
+        point(from.x, from.y + px(mid)),
+        point(to.x, to.y - px(mid)),
+    );
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_rig_keeps_center() {
+        let rig = CameraRig::new(500.0, 300.0, 2.0);
+        let cam = rig.camera(800.0, 600.0);
+        let (wx, wy) = cam.to_world(400.0, 300.0);
+        assert!((wx - 500.0).abs() < 1e-3 && (wy - 300.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn small_zoom_changes_animate_instead_of_snapping() {
+        let mut rig = CameraRig::new(0.0, 0.0, 0.5);
+        rig.set_zoom_target(0.7);
+        rig.step(1.0 / 60.0, omega_for(0.35));
+        let z = rig.zoom();
+        assert!(z > 0.5 && z < 0.7, "zoom jumped to {z}");
+    }
+}

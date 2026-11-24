@@ -1,0 +1,649 @@
+//! World-space layout for the canvas.
+//!
+//! Pure geometry: given a cluster tree and the board, compute where every
+//! cluster frame, session card and reasoning node sits in world units. The
+//! canvas view applies the camera transform on top. Keeping this free of gpui
+//! means it's testable and easy to swap for a smarter algorithm later
+//! (persisted positions, force-directed, etc).
+
+use std::sync::Arc;
+
+use gpui::SharedString;
+
+use crate::grouping::{Cluster, ClusterKey};
+use crate::model::{Board, EntryKind, ReasoningNode, SessionBody, SessionId, Status};
+use crate::text::{TextMeasure, TextStyle};
+
+/// World units reserved on each side of text for borders drawn inside the
+/// node (up to 2 for a selected/waiting node plus 1 for a permission card).
+/// Borders scale with zoom, so this holds at every zoom level.
+pub const BORDER_ALLOWANCE: f32 = 3.0;
+
+/// Appended to the last entry of a live node.
+pub const LIVE_CURSOR: char = '▍';
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn translate(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
+    }
+
+    #[cfg(test)]
+    pub fn union(self, other: Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect::new(
+            x,
+            y,
+            self.right().max(other.right()) - x,
+            self.bottom().max(other.bottom()) - y,
+        )
+    }
+
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+/// Tunables for layout. Everything here is in world units (1.0 == 1px at
+/// 100% zoom).
+#[derive(Clone, Debug)]
+pub struct LayoutConfig {
+    /// Direction children flow in, indexed by cluster depth (0 == canvas
+    /// root). Depths past the end use the last entry.
+    pub axes: Vec<Axis>,
+    pub gap: f32,
+    pub cluster_padding: f32,
+    pub cluster_header: f32,
+
+    pub card_header: f32,
+    pub card_padding: f32,
+
+    pub node_width: f32,
+    pub node_header: f32,
+    pub node_padding: f32,
+    pub entry_gap: f32,
+    pub entry_padding: f32,
+    pub line_height: f32,
+    pub fork_gap_x: f32,
+    pub fork_gap_y: f32,
+
+    pub terminal_width: f32,
+    pub terminal_line_height: f32,
+    /// Height of the row of approve/reject buttons on a permission card.
+    pub permission_buttons: f32,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            axes: vec![Axis::Vertical, Axis::Horizontal],
+            gap: 32.0,
+            cluster_padding: 20.0,
+            cluster_header: 46.0,
+            card_header: 44.0,
+            card_padding: 12.0,
+            node_width: 300.0,
+            node_header: 26.0,
+            node_padding: 10.0,
+            entry_gap: 6.0,
+            entry_padding: 6.0,
+            line_height: 17.0,
+            fork_gap_x: 18.0,
+            fork_gap_y: 34.0,
+            terminal_width: 500.0,
+            terminal_line_height: 16.0,
+            permission_buttons: 26.0,
+        }
+    }
+}
+
+impl LayoutConfig {
+    fn axis(&self, depth: usize) -> Axis {
+        self.axes
+            .get(depth)
+            .or(self.axes.last())
+            .copied()
+            .unwrap_or(Axis::Horizontal)
+    }
+
+    /// Width available to text inside an entry.
+    pub fn entry_text_width(&self) -> f32 {
+        self.node_width - 2.0 * (self.node_padding + self.entry_padding + BORDER_ALLOWANCE)
+    }
+
+    fn entry_height(&self, lines: usize) -> f32 {
+        lines.max(1) as f32 * self.line_height + 2.0 * self.entry_padding
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClusterFrame {
+    /// Keys from the outermost cluster down to this one; stable identity for
+    /// animation.
+    pub path: Vec<ClusterKey>,
+    pub key: ClusterKey,
+    pub title: SharedString,
+    pub subtitle: Option<SharedString>,
+    pub depth: usize,
+    pub rect: Rect,
+    pub session_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeFrame {
+    /// The node's stable id (identity for selection, animation and actions).
+    pub id: crate::model::NodeId,
+    pub rect: Rect,
+    /// Index (into the same `nodes` vec) of the node this one forked from.
+    pub parent: Option<usize>,
+    pub label: SharedString,
+    pub status: Status,
+    /// Folded because a sibling was chosen: header only, no children.
+    pub collapsed: bool,
+    pub entries: Vec<EntryFrame>,
+    /// A pending approval request, drawn below the entries.
+    pub permission: Option<PermissionFrame>,
+}
+
+/// The approval card: the request text, wrapped, and the agent's options.
+#[derive(Clone, Debug)]
+pub struct PermissionFrame {
+    pub lines: Arc<[SharedString]>,
+    pub options: Vec<crate::model::PermissionChoice>,
+}
+
+/// One entry's text, already broken into the exact lines to draw.
+#[derive(Clone, Debug)]
+pub struct EntryFrame {
+    /// Position in the node's entries (for actions on the entry).
+    pub index: usize,
+    /// A user message the agent can fork just before ("Branch from here").
+    pub branchable: bool,
+    pub kind: EntryKind,
+    pub style: TextStyle,
+    pub lines: Arc<[SharedString]>,
+}
+
+impl EntryKind {
+    pub fn text_style(self) -> TextStyle {
+        match self {
+            EntryKind::Thought => TextStyle::Italic,
+            EntryKind::Tool => TextStyle::Mono,
+            EntryKind::User | EntryKind::Message => TextStyle::Body,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionFrame {
+    pub id: SessionId,
+    pub rect: Rect,
+    /// Reasoning nodes for agent sessions (empty for terminals).
+    pub nodes: Vec<NodeFrame>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    /// Outer clusters first, so painting in order nests correctly.
+    pub clusters: Vec<ClusterFrame>,
+    pub sessions: Vec<SessionFrame>,
+    pub bounds: Rect,
+}
+
+impl Scene {
+    fn translate(&mut self, dx: f32, dy: f32) {
+        for c in &mut self.clusters {
+            c.rect = c.rect.translate(dx, dy);
+        }
+        for s in &mut self.sessions {
+            s.rect = s.rect.translate(dx, dy);
+            for n in &mut s.nodes {
+                n.rect = n.rect.translate(dx, dy);
+            }
+        }
+        self.bounds = self.bounds.translate(dx, dy);
+    }
+
+    fn append(&mut self, mut other: Scene) {
+        self.clusters.append(&mut other.clusters);
+        self.sessions.append(&mut other.sessions);
+    }
+}
+
+pub fn layout(
+    board: &Board,
+    root: &Cluster,
+    config: &LayoutConfig,
+    measure: &mut dyn TextMeasure,
+) -> Scene {
+    let mut cx = LayoutCx {
+        board,
+        config,
+        measure,
+    };
+    layout_cluster(&mut cx, root, 0, &mut Vec::new())
+}
+
+struct LayoutCx<'a> {
+    board: &'a Board,
+    config: &'a LayoutConfig,
+    measure: &'a mut dyn TextMeasure,
+}
+
+/// Lay out `cluster` with its top-left at the origin.
+fn layout_cluster(
+    cx: &mut LayoutCx,
+    cluster: &Cluster,
+    depth: usize,
+    path: &mut Vec<ClusterKey>,
+) -> Scene {
+    let config = cx.config;
+    let framed = cluster.key.is_some();
+    let (inset_x, inset_y) = if framed {
+        (config.cluster_padding, config.cluster_header)
+    } else {
+        (0.0, 0.0)
+    };
+    let axis = config.axis(depth);
+
+    let mut scene = Scene::default();
+    let mut cursor = 0.0f32;
+    let mut cross = 0.0f32;
+
+    let place =
+        |item: Scene, w: f32, h: f32, scene: &mut Scene, cursor: &mut f32, cross: &mut f32| {
+            let mut item = item;
+            let (dx, dy) = match axis {
+                Axis::Horizontal => (inset_x + *cursor, inset_y),
+                Axis::Vertical => (inset_x, inset_y + *cursor),
+            };
+            item.translate(dx, dy);
+            scene.append(item);
+            match axis {
+                Axis::Horizontal => {
+                    *cursor += w + config.gap;
+                    *cross = cross.max(h);
+                }
+                Axis::Vertical => {
+                    *cursor += h + config.gap;
+                    *cross = cross.max(w);
+                }
+            }
+        };
+
+    for child in &cluster.children {
+        if let Some(key) = child.key {
+            path.push(key);
+        }
+        let sub = layout_cluster(cx, child, depth + 1, path);
+        if child.key.is_some() {
+            path.pop();
+        }
+        let (w, h) = (sub.bounds.w, sub.bounds.h);
+        place(sub, w, h, &mut scene, &mut cursor, &mut cross);
+    }
+    for &id in &cluster.sessions {
+        let Some(frame) = layout_session(cx, id) else {
+            continue;
+        };
+        let (w, h) = (frame.rect.w, frame.rect.h);
+        let item = Scene {
+            sessions: vec![frame],
+            ..Default::default()
+        };
+        place(item, w, h, &mut scene, &mut cursor, &mut cross);
+    }
+
+    let main = (cursor - config.gap).max(0.0);
+    let (content_w, content_h) = match axis {
+        Axis::Horizontal => (main, cross),
+        Axis::Vertical => (cross, main),
+    };
+    let w = content_w + 2.0 * inset_x;
+    let h = content_h + inset_y + if framed { config.cluster_padding } else { 0.0 };
+    scene.bounds = Rect::new(0.0, 0.0, w, h);
+
+    if let Some(key) = cluster.key {
+        // Parent frames must paint before children.
+        scene.clusters.insert(
+            0,
+            ClusterFrame {
+                path: path.clone(),
+                key,
+                title: key.title(cx.board).into(),
+                subtitle: key.subtitle(cx.board).map(Into::into),
+                depth,
+                rect: scene.bounds,
+                session_count: cluster.session_count(),
+            },
+        );
+    }
+    scene
+}
+
+fn layout_session(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
+    let config = cx.config;
+    let session = cx.board.session(id)?;
+    let pad = config.card_padding;
+    let frame = match &session.body {
+        SessionBody::Agent(agent) => {
+            let mut nodes = Vec::new();
+            let (w, h) = layout_node(cx, &agent.root, pad, config.card_header, None, &mut nodes);
+            SessionFrame {
+                id,
+                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header + h + pad),
+                nodes,
+            }
+        }
+        SessionBody::Terminal(term) => {
+            let body = term.visible_lines as f32 * config.terminal_line_height + 2.0 * pad;
+            SessionFrame {
+                id,
+                rect: Rect::new(0.0, 0.0, config.terminal_width, config.card_header + body),
+                nodes: Vec::new(),
+            }
+        }
+    };
+    Some(frame)
+}
+
+/// Wrap every entry of `node` into exact lines.
+fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
+    if node.collapsed {
+        return Vec::new();
+    }
+    let width = cx.config.entry_text_width();
+    let last = node.entries.len().saturating_sub(1);
+    node.entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let style = entry.kind.text_style();
+            let mut text = match (entry.kind, entry.tool) {
+                (EntryKind::Tool, Some(status)) => format!("{} {}", status.glyph(), entry.text),
+                (EntryKind::Tool, None) => format!("$ {}", entry.text),
+                _ => entry.text.clone(),
+            };
+            if node.status.is_live() && i == last {
+                text.push(LIVE_CURSOR);
+            }
+            EntryFrame {
+                index: i,
+                branchable: entry.kind == EntryKind::User && entry.cursor.is_some(),
+                kind: entry.kind,
+                style,
+                lines: cx.measure.wrap(&text, style, width),
+            }
+        })
+        .collect()
+}
+
+fn measure_permission(cx: &mut LayoutCx, node: &ReasoningNode) -> Option<PermissionFrame> {
+    let request = node.permission.as_ref().filter(|_| !node.collapsed)?;
+    let text = format!("Wants to: {}", request.title);
+    Some(PermissionFrame {
+        lines: cx
+            .measure
+            .wrap(&text, TextStyle::Body, cx.config.entry_text_width()),
+        options: request.options.clone(),
+    })
+}
+
+/// Size of a subtree without recording frames.
+fn measure_subtree(cx: &mut LayoutCx, node: &ReasoningNode) -> (f32, f32) {
+    let config = cx.config;
+    let permission = measure_permission(cx, node);
+    let node_h = node_height(
+        config,
+        node.collapsed,
+        &measure_entries(cx, node),
+        permission.as_ref(),
+    );
+    let sizes: Vec<_> = visible_forks(node)
+        .map(|f| measure_subtree(cx, f))
+        .collect();
+    let children_w = sizes.iter().map(|s| s.0).sum::<f32>()
+        + config.fork_gap_x * sizes.len().saturating_sub(1) as f32;
+    let children_h = sizes.iter().map(|s| s.1).fold(0.0, f32::max);
+    if sizes.is_empty() {
+        (config.node_width, node_h)
+    } else {
+        (
+            config.node_width.max(children_w),
+            node_h + config.fork_gap_y + children_h,
+        )
+    }
+}
+
+/// Children shown under a node; a folded node hides its subtree.
+fn visible_forks(node: &ReasoningNode) -> impl Iterator<Item = &ReasoningNode> {
+    node.forks.iter().filter(move |_| !node.collapsed)
+}
+
+fn node_height(
+    config: &LayoutConfig,
+    collapsed: bool,
+    entries: &[EntryFrame],
+    permission: Option<&PermissionFrame>,
+) -> f32 {
+    if collapsed {
+        return config.node_header;
+    }
+    let permission_h = permission.map_or(0.0, |p| {
+        config.entry_height(p.lines.len())
+            + config.permission_buttons
+            + if entries.is_empty() {
+                0.0
+            } else {
+                config.entry_gap
+            }
+    });
+    let entries_h: f32 = entries
+        .iter()
+        .map(|e| config.entry_height(e.lines.len()))
+        .sum::<f32>()
+        + config.entry_gap * entries.len().saturating_sub(1) as f32;
+    config.node_header + entries_h + permission_h + 2.0 * config.node_padding
+}
+
+/// Lays out `node` and its forks with the subtree's top-left at (x, y).
+/// Returns the subtree's (width, height).
+fn layout_node(
+    cx: &mut LayoutCx,
+    node: &ReasoningNode,
+    x: f32,
+    y: f32,
+    parent: Option<usize>,
+    out: &mut Vec<NodeFrame>,
+) -> (f32, f32) {
+    let config = cx.config;
+    let entries = measure_entries(cx, node);
+    let permission = measure_permission(cx, node);
+    let node_h = node_height(config, node.collapsed, &entries, permission.as_ref());
+
+    // Measure children first so the parent can center over them.
+    let child_sizes: Vec<_> = visible_forks(node)
+        .map(|f| measure_subtree(cx, f))
+        .collect();
+    let children_w = child_sizes.iter().map(|s| s.0).sum::<f32>()
+        + config.fork_gap_x * child_sizes.len().saturating_sub(1) as f32;
+    let children_h = child_sizes.iter().map(|s| s.1).fold(0.0, f32::max);
+    let subtree_w = config.node_width.max(children_w);
+
+    let index = out.len();
+    out.push(NodeFrame {
+        id: node.id,
+        rect: Rect::new(
+            x + (subtree_w - config.node_width) / 2.0,
+            y,
+            config.node_width,
+            node_h,
+        ),
+        parent,
+        label: node.label.clone().into(),
+        status: node.status,
+        collapsed: node.collapsed,
+        entries,
+        permission,
+    });
+
+    let mut child_x = x + (subtree_w - children_w) / 2.0;
+    let child_y = y + node_h + config.fork_gap_y;
+    for fork in visible_forks(node) {
+        let (w, _) = layout_node(cx, fork, child_x, child_y, Some(index), out);
+        child_x += w + config.fork_gap_x;
+    }
+
+    let subtree_h = if child_sizes.is_empty() {
+        node_h
+    } else {
+        node_h + config.fork_gap_y + children_h
+    };
+    (subtree_w, subtree_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grouping::{GroupKey, build_clusters};
+    use crate::mock;
+    use crate::text::FixedTextMeasure;
+
+    fn scene(levels: &[GroupKey]) -> Scene {
+        let board = mock::board();
+        layout(
+            &board,
+            &build_clusters(&board, levels),
+            &LayoutConfig::default(),
+            &mut FixedTextMeasure { advance: 6.5 },
+        )
+    }
+
+    #[test]
+    fn node_height_matches_measured_lines() {
+        let config = LayoutConfig::default();
+        let s = scene(&[]);
+        for session in &s.sessions {
+            for node in session.nodes.iter().filter(|n| !n.collapsed) {
+                let lines: usize = node.entries.iter().map(|e| e.lines.len()).sum();
+                let expected = config.node_header
+                    + 2.0 * config.node_padding
+                    + lines as f32 * config.line_height
+                    + node.entries.len() as f32 * 2.0 * config.entry_padding
+                    + config.entry_gap * node.entries.len().saturating_sub(1) as f32;
+                assert!((node.rect.h - expected).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn every_session_is_placed_inside_its_clusters() {
+        let s = scene(&[GroupKey::Swarm, GroupKey::Worktree]);
+        assert_eq!(s.sessions.len(), mock::board().sessions.len());
+        for session in &s.sessions {
+            let containing = s
+                .clusters
+                .iter()
+                .filter(|c| c.rect.union(session.rect) == c.rect)
+                .count();
+            assert_eq!(
+                containing, 2,
+                "session {} should be nested in swarm + worktree",
+                session.id
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_do_not_overlap() {
+        let s = scene(&[GroupKey::Swarm, GroupKey::Worktree]);
+        for (i, a) in s.sessions.iter().enumerate() {
+            for b in &s.sessions[i + 1..] {
+                assert!(!a.rect.intersects(&b.rect), "{} overlaps {}", a.id, b.id);
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_branches_fold_to_a_header_and_hide_children() {
+        let mut board = mock::board();
+        let force_relogin = board.target_at(SessionId(2), &[1]).unwrap();
+        let backfill = board.target_at(SessionId(2), &[0]).unwrap();
+        let backfill_children: Vec<_> = [&[0usize, 0][..], &[0, 1]]
+            .iter()
+            .map(|p| board.target_at(SessionId(2), p).unwrap().node)
+            .collect();
+        board.choose_branch(&force_relogin);
+        let config = LayoutConfig::default();
+        let s = layout(
+            &board,
+            &build_clusters(&board, &[]),
+            &config,
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        let frame = s.sessions.iter().find(|f| f.id == SessionId(2)).unwrap();
+        let folded = frame.nodes.iter().find(|n| n.id == backfill.node).unwrap();
+        assert!(folded.collapsed);
+        assert_eq!(folded.rect.h, config.node_header);
+        // "Online backfill"'s own forks are hidden.
+        assert!(
+            frame
+                .nodes
+                .iter()
+                .all(|n| !backfill_children.contains(&n.id))
+        );
+    }
+
+    #[test]
+    fn forks_sit_below_parent_and_inside_card() {
+        let s = scene(&[]);
+        let forked = s
+            .sessions
+            .iter()
+            .find(|f| f.nodes.iter().any(|n| n.parent.is_some()))
+            .expect("mock has a forked session");
+        for node in &forked.nodes {
+            assert_eq!(forked.rect.union(node.rect), forked.rect);
+            if let Some(p) = node.parent {
+                assert!(node.rect.y > forked.nodes[p].rect.bottom());
+            }
+        }
+    }
+}

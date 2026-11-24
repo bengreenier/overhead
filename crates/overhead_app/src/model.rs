@@ -1,0 +1,1558 @@
+//! Domain model for the canvas: sessions (agent or terminal), the swarms and
+//! worktrees they belong to, and the forkable reasoning tree an agent session
+//! grows.
+//!
+//! The board only changes through its methods. User-initiated edits (send,
+//! fork, choose) are methods called by workspace action handlers; output from
+//! agents arrives as [`AgentUpdate`]s applied with [`Board::apply`].
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+macro_rules! id_type {
+    ($name:ident, $prefix:literal) => {
+        #[derive(
+            Clone,
+            Copy,
+            Debug,
+            Default,
+            PartialEq,
+            Eq,
+            Hash,
+            PartialOrd,
+            Ord,
+            Serialize,
+            Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub u64);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!($prefix, "{}"), self.0)
+            }
+        }
+    };
+}
+
+id_type!(SessionId, "session-");
+id_type!(SwarmId, "swarm-");
+id_type!(WorktreeId, "worktree-");
+// Stable identity of a branch (reasoning node) for its whole life, unique
+// across the board. Moving a branch (e.g. splitting one) never changes it.
+// `NodeId(0)` means "not assigned yet".
+id_type!(NodeId, "node-");
+
+/// A coordinated group of agents working toward one goal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Swarm {
+    pub id: SwarmId,
+    pub name: String,
+    pub goal: String,
+}
+
+/// A git worktree a session operates in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Worktree {
+    pub id: WorktreeId,
+    pub branch: String,
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Status {
+    Idle,
+    Running,
+    /// The turn ended; the agent is waiting for the human's next message.
+    Waiting,
+    /// Mid-turn, blocked on a permission decision from the human.
+    Blocked,
+    Done,
+    Failed,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Idle => "idle",
+            Status::Running => "running",
+            Status::Waiting => "waiting",
+            Status::Blocked => "needs approval",
+            Status::Done => "done",
+            Status::Failed => "failed",
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, Status::Running)
+    }
+
+    /// Waiting on the human: either for a reply or for an approval.
+    pub fn needs_input(self) -> bool {
+        matches!(self, Status::Waiting | Status::Blocked)
+    }
+}
+
+/// Something that lives on the canvas. Agents and terminals share placement
+/// (swarm / worktree) and status so they cluster together; only the body
+/// differs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub id: SessionId,
+    pub title: String,
+    pub status: Status,
+    pub swarm: Option<SwarmId>,
+    pub worktree: Option<WorktreeId>,
+    pub body: SessionBody,
+}
+
+impl Session {
+    pub fn kind(&self) -> SessionKind {
+        match self.body {
+            SessionBody::Agent(_) => SessionKind::Agent,
+            SessionBody::Terminal(_) => SessionKind::Terminal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SessionKind {
+    Agent,
+    Terminal,
+}
+
+impl SessionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionKind::Agent => "Agents",
+            SessionKind::Terminal => "Terminals",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SessionBody {
+    Agent(AgentBody),
+    Terminal(TerminalBody),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentBody {
+    pub model: String,
+    /// The trunk of the conversation. Forks hang off the end of any node.
+    pub root: ReasoningNode,
+}
+
+/// One strand of reasoning. A node is a linear run of entries; when the agent
+/// explores alternatives (proposal A / B / C) the node gains `forks`, each of
+/// which is itself a node that can stream and fork independently.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReasoningNode {
+    /// Assigned by the board (see [`Board::alloc_node`]); 0 until then.
+    #[serde(default)]
+    pub id: NodeId,
+    pub label: String,
+    pub status: Status,
+    pub entries: Vec<Entry>,
+    pub forks: Vec<ReasoningNode>,
+    /// A sibling was chosen over this branch; it renders folded.
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Set while the agent waits for an approval (status is `Blocked`). Not
+    /// persisted: the agent process that asked doesn't survive a restart.
+    #[serde(skip)]
+    pub permission: Option<PermissionRequest>,
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// The agent's own session id for this branch (e.g. an ACP session), so
+    /// the branch can be resumed after a restart.
+    #[serde(default)]
+    pub agent_session: Option<String>,
+    /// When set, this branch's conversation is `agent_session` truncated at
+    /// this cursor — a prefix left behind when a branch was split mid-way.
+    /// Forks from this branch fork the session at the cursor.
+    #[serde(default)]
+    pub agent_cursor: Option<String>,
+}
+
+impl ReasoningNode {
+    pub fn new(label: impl Into<String>, status: Status) -> Self {
+        Self {
+            id: NodeId(0),
+            label: label.into(),
+            status,
+            entries: Vec::new(),
+            forks: Vec::new(),
+            collapsed: false,
+            permission: None,
+            usage: None,
+            agent_session: None,
+            agent_cursor: None,
+        }
+    }
+
+    /// Total reported spend for this branch and everything forked from it.
+    pub fn total_cost(&self) -> Option<f64> {
+        let own = self.usage.and_then(|u| u.cost_usd);
+        self.forks
+            .iter()
+            .filter_map(Self::total_cost)
+            .chain(own)
+            .reduce(|a, b| a + b)
+    }
+
+    pub fn with_entries(mut self, entries: impl IntoIterator<Item = Entry>) -> Self {
+        self.entries.extend(entries);
+        self
+    }
+
+    pub fn with_forks(mut self, forks: impl IntoIterator<Item = ReasoningNode>) -> Self {
+        self.forks.extend(forks);
+        self
+    }
+
+    pub fn at(&self, path: &[usize]) -> Option<&ReasoningNode> {
+        path.iter().try_fold(self, |node, &i| node.forks.get(i))
+    }
+
+    /// The node with `id` in this subtree.
+    pub fn find(&self, id: NodeId) -> Option<&ReasoningNode> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.forks.iter().find_map(|f| f.find(id))
+    }
+
+    pub fn find_mut(&mut self, id: NodeId) -> Option<&mut ReasoningNode> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.forks.iter_mut().find_map(|f| f.find_mut(id))
+    }
+
+    /// The parent of `id` and `id`'s index among its siblings.
+    fn parent_of_mut(&mut self, id: NodeId) -> Option<(&mut ReasoningNode, usize)> {
+        if let Some(i) = self.forks.iter().position(|f| f.id == id) {
+            return Some((self, i));
+        }
+        self.forks.iter_mut().find_map(|f| f.parent_of_mut(id))
+    }
+
+    /// Give every unassigned node in this subtree a fresh id.
+    fn assign_ids(&mut self, next: &mut u64) {
+        if self.id.0 == 0 {
+            self.id = NodeId(*next);
+            *next += 1;
+        }
+        for fork in &mut self.forks {
+            fork.assign_ids(next);
+        }
+    }
+
+    fn max_id(&self) -> u64 {
+        self.forks
+            .iter()
+            .map(Self::max_id)
+            .fold(self.id.0, u64::max)
+    }
+
+    /// Visit every node depth-first with its path.
+    pub fn walk(&self, path: &mut Vec<usize>, f: &mut impl FnMut(&[usize], &ReasoningNode)) {
+        f(path, self);
+        for (i, fork) in self.forks.iter().enumerate() {
+            path.push(i);
+            fork.walk(path, f);
+            path.pop();
+        }
+    }
+
+    /// The branch new work continues on: the first live leaf, else the first
+    /// waiting leaf, else the last non-collapsed leaf.
+    pub fn active_node(&self) -> NodeId {
+        let mut leaves: Vec<(NodeId, Status)> = Vec::new();
+        self.walk(&mut Vec::new(), &mut |_, node| {
+            if node.forks.is_empty() && !node.collapsed {
+                leaves.push((node.id, node.status));
+            }
+        });
+        leaves
+            .iter()
+            .find(|(_, s)| s.is_live())
+            .or_else(|| leaves.iter().find(|(_, s)| s.needs_input()))
+            .or(leaves.last())
+            .map_or(self.id, |(id, _)| *id)
+    }
+
+    pub fn count_live(&self) -> usize {
+        let own = usize::from(self.status.is_live() && !self.collapsed);
+        own + self.forks.iter().map(Self::count_live).sum::<usize>()
+    }
+
+    fn any_waiting(&self) -> bool {
+        (self.status.needs_input() && !self.collapsed) || self.forks.iter().any(Self::any_waiting)
+    }
+
+    /// Fold this branch and everything under it.
+    fn collapse(&mut self) {
+        self.collapsed = true;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryKind {
+    User,
+    Thought,
+    Tool,
+    Message,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub kind: EntryKind,
+    pub text: String,
+    /// Backend id (message id or tool call id) used to append/update in place.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// For tool calls from a real agent: where the call is in its lifecycle.
+    #[serde(default)]
+    pub tool: Option<ToolStatus>,
+    /// For user messages: the agent's fork point just before this message,
+    /// if it announced one. "Branch from here" forks the agent session there.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl Entry {
+    pub fn new(kind: EntryKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            id: None,
+            tool: None,
+            cursor: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+impl ToolStatus {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            ToolStatus::Pending => "◌",
+            ToolStatus::Running => "●",
+            ToolStatus::Done => "✓",
+            ToolStatus::Failed => "✗",
+        }
+    }
+}
+
+/// An agent asking the human before it acts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionRequest {
+    /// What the agent wants to do, e.g. a command line or a file edit.
+    pub title: String,
+    pub options: Vec<PermissionChoice>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionChoice {
+    pub id: String,
+    pub label: String,
+    pub allows: bool,
+    /// "Always" options persist beyond this request.
+    pub always: bool,
+}
+
+/// Context window and spend reported by the agent for one branch.
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub context_used: u64,
+    pub context_size: u64,
+    /// Total spend on this branch, across agent restarts/resumes.
+    pub cost_usd: Option<f64>,
+    /// The agent's last raw cost figure. Agents report a running total per
+    /// process, which restarts at zero when a session is resumed.
+    #[serde(default)]
+    pub reported_cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TerminalBody {
+    pub shell: String,
+    pub cwd: String,
+    pub lines: Vec<String>,
+    /// How many trailing lines the card shows.
+    pub visible_lines: usize,
+}
+
+/// Where input goes: one branch of one session. Terminal sessions have no
+/// branches and use `NodeId(0)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub session: SessionId,
+    pub node: NodeId,
+}
+
+/// Where a new session goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Placement {
+    pub swarm: Option<SwarmId>,
+    pub worktree: Option<WorktreeId>,
+}
+
+/// Output from an agent or terminal backend.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentUpdate {
+    /// The agent's id for the user message we just sent on a branch. Attached
+    /// to the newest user entry that doesn't have one yet.
+    UserMessageId {
+        target: Target,
+        id: String,
+    },
+    /// A fork point just before the user message `message_id`.
+    Cursor {
+        target: Target,
+        message_id: String,
+        cursor: String,
+    },
+    /// A full snapshot of a message, replacing what was streamed so far.
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    Replace {
+        target: Target,
+        kind: EntryKind,
+        id: String,
+        text: String,
+    },
+    /// The backend created (or resumed) its own session for a branch.
+    Bound {
+        target: Target,
+        agent_session: String,
+    },
+    /// Streamed text. Appends to the branch's last entry when it has the same
+    /// kind and id; otherwise starts a new entry.
+    Chunk {
+        target: Target,
+        kind: EntryKind,
+        id: Option<String>,
+        text: String,
+    },
+    /// Create or update a tool call entry, matched by `id`.
+    ToolCall {
+        target: Target,
+        id: String,
+        title: Option<String>,
+        status: Option<ToolStatus>,
+    },
+    PermissionRequested {
+        target: Target,
+        request: PermissionRequest,
+    },
+    /// The pending request was answered (or withdrawn).
+    PermissionResolved {
+        target: Target,
+    },
+    Usage {
+        target: Target,
+        usage: Usage,
+    },
+    /// The agent named the conversation.
+    Title {
+        target: Target,
+        title: String,
+    },
+    /// Something went wrong on a branch; shown inline.
+    Error {
+        target: Target,
+        message: String,
+    },
+    /// Start a new (empty) entry on a branch.
+    BeginEntry {
+        target: Target,
+        kind: EntryKind,
+    },
+    /// Append to the branch's last entry.
+    AppendText {
+        target: Target,
+        text: String,
+    },
+    SetStatus {
+        target: Target,
+        status: Status,
+    },
+    TerminalLine {
+        session: SessionId,
+        line: String,
+    },
+    TerminalStatus {
+        session: SessionId,
+        status: Status,
+    },
+}
+
+/// Everything on the canvas.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Board {
+    pub swarms: Vec<Swarm>,
+    pub worktrees: Vec<Worktree>,
+    pub sessions: Vec<Session>,
+    /// Next node id to hand out; derived from the tree, not stored.
+    #[serde(skip)]
+    next_node: u64,
+}
+
+impl Board {
+    pub fn new(swarms: Vec<Swarm>, worktrees: Vec<Worktree>, sessions: Vec<Session>) -> Self {
+        let mut board = Self {
+            swarms,
+            worktrees,
+            sessions,
+            next_node: 0,
+        };
+        board.assign_ids();
+        board
+    }
+
+    /// An empty board for a repository: one entry per git worktree.
+    pub fn for_worktrees(worktrees: Vec<Worktree>) -> Self {
+        Self::new(Vec::new(), worktrees, Vec::new())
+    }
+
+    /// Give every node without an id one (built boards, older saved files).
+    pub fn assign_ids(&mut self) {
+        let max = self
+            .sessions
+            .iter()
+            .filter_map(|s| match &s.body {
+                SessionBody::Agent(agent) => Some(agent.root.max_id()),
+                SessionBody::Terminal(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut next = max.max(self.next_node.saturating_sub(1)) + 1;
+        for session in &mut self.sessions {
+            if let SessionBody::Agent(agent) = &mut session.body {
+                agent.root.assign_ids(&mut next);
+            }
+        }
+        self.next_node = next;
+    }
+
+    /// A fresh node id.
+    pub fn alloc_node(&mut self) -> NodeId {
+        if self.next_node == 0 {
+            self.assign_ids();
+        }
+        let id = NodeId(self.next_node);
+        self.next_node += 1;
+        id
+    }
+
+    /// The target for the node at `path` (fork indices) in a session.
+    pub fn target_at(&self, session: SessionId, path: &[usize]) -> Option<Target> {
+        match &self.session(session)?.body {
+            SessionBody::Agent(agent) => Some(Target {
+                session,
+                node: agent.root.at(path)?.id,
+            }),
+            SessionBody::Terminal(_) => None,
+        }
+    }
+
+    /// The trunk of an agent session.
+    pub fn root_target(&self, session: SessionId) -> Option<Target> {
+        self.target_at(session, &[])
+    }
+
+    /// After loading from disk: nothing can still be running or awaiting an
+    /// approval, since the agent processes didn't survive.
+    pub fn settle_after_load(&mut self) {
+        for session in &mut self.sessions {
+            match &mut session.body {
+                SessionBody::Agent(agent) => {
+                    fn settle(node: &mut ReasoningNode) {
+                        node.permission = None;
+                        if matches!(node.status, Status::Running | Status::Blocked) {
+                            node.status = Status::Waiting;
+                        }
+                        node.forks.iter_mut().for_each(settle);
+                    }
+                    settle(&mut agent.root);
+                }
+                SessionBody::Terminal(_) => {
+                    if session.status.is_live() {
+                        session.status = Status::Idle;
+                    }
+                }
+            }
+        }
+        let ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
+        for id in ids {
+            self.refresh_status(id);
+        }
+    }
+
+    /// Every branch that has an agent session to resume, with its id.
+    pub fn agent_sessions(&self) -> Vec<(Target, String)> {
+        let mut out = Vec::new();
+        for session in &self.sessions {
+            let SessionBody::Agent(agent) = &session.body else {
+                continue;
+            };
+            agent.root.walk(&mut Vec::new(), &mut |_, node| {
+                if let Some(id) = &node.agent_session {
+                    out.push((
+                        Target {
+                            session: session.id,
+                            node: node.id,
+                        },
+                        id.clone(),
+                    ));
+                }
+            });
+        }
+        out
+    }
+
+    pub fn swarm(&self, id: SwarmId) -> Option<&Swarm> {
+        self.swarms.iter().find(|s| s.id == id)
+    }
+
+    pub fn worktree(&self, id: WorktreeId) -> Option<&Worktree> {
+        self.worktrees.iter().find(|w| w.id == id)
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn node(&self, target: &Target) -> Option<&ReasoningNode> {
+        match &self.session(target.session)?.body {
+            SessionBody::Agent(agent) => agent.root.find(target.node),
+            SessionBody::Terminal(_) => None,
+        }
+    }
+
+    fn node_mut(&mut self, target: &Target) -> Option<&mut ReasoningNode> {
+        match &mut self.session_mut(target.session)?.body {
+            SessionBody::Agent(agent) => agent.root.find_mut(target.node),
+            SessionBody::Terminal(_) => None,
+        }
+    }
+
+    /// The branch `target` forked from.
+    pub fn parent_target(&self, target: &Target) -> Option<Target> {
+        let SessionBody::Agent(agent) = &self.session(target.session)?.body else {
+            return None;
+        };
+        let mut parent = None;
+        agent.root.walk(&mut Vec::new(), &mut |_, node| {
+            if node.forks.iter().any(|f| f.id == target.node) {
+                parent = Some(node.id);
+            }
+        });
+        Some(Target {
+            session: target.session,
+            node: parent?,
+        })
+    }
+
+    fn is_root(&self, target: &Target) -> bool {
+        self.root_target(target.session).as_ref() == Some(target)
+    }
+
+    /// The branch a session-level action (click on a card, "go to session")
+    /// should target.
+    pub fn active_target(&self, session: SessionId) -> Option<Target> {
+        let node = match &self.session(session)?.body {
+            SessionBody::Agent(agent) => agent.root.active_node(),
+            SessionBody::Terminal(_) => NodeId(0),
+        };
+        Some(Target { session, node })
+    }
+
+    /// Every branch waiting on a human, in board order.
+    pub fn waiting_targets(&self) -> Vec<Target> {
+        let mut out = Vec::new();
+        for session in &self.sessions {
+            let SessionBody::Agent(agent) = &session.body else {
+                continue;
+            };
+            agent.root.walk(&mut Vec::new(), &mut |_, node| {
+                if node.status.needs_input() && !node.collapsed {
+                    out.push(Target {
+                        session: session.id,
+                        node: node.id,
+                    });
+                }
+            });
+        }
+        out
+    }
+
+    /// Human-readable "Session › branch" for a target.
+    pub fn describe(&self, target: &Target) -> Option<(String, Option<String>)> {
+        let session = self.session(target.session)?;
+        let branch = (!self.is_root(target))
+            .then(|| self.node(target).map(|n| n.label.clone()))
+            .flatten();
+        Some((session.title.clone(), branch))
+    }
+
+    fn next_session_id(&self) -> SessionId {
+        SessionId(self.sessions.iter().map(|s| s.id.0).max().unwrap_or(0) + 1)
+    }
+
+    /// Create an agent session whose trunk starts with `prompt`. Returns the
+    /// trunk's target; the caller hands it to the backend.
+    pub fn create_agent_session(
+        &mut self,
+        placement: Placement,
+        prompt: &str,
+        model: &str,
+    ) -> Target {
+        let id = self.next_session_id();
+        let node = self.alloc_node();
+        let mut root = ReasoningNode::new("trunk", Status::Running)
+            .with_entries([Entry::new(EntryKind::User, prompt)]);
+        root.id = node;
+        self.sessions.push(Session {
+            id,
+            title: title_from(prompt),
+            status: Status::Running,
+            swarm: placement.swarm,
+            worktree: placement.worktree,
+            body: SessionBody::Agent(AgentBody {
+                model: model.into(),
+                root,
+            }),
+        });
+        Target { session: id, node }
+    }
+
+    pub fn create_terminal_session(&mut self, placement: Placement) -> SessionId {
+        let id = self.next_session_id();
+        let cwd = placement
+            .worktree
+            .and_then(|w| self.worktree(w))
+            .map_or_else(|| "~".into(), |w| w.path.clone());
+        self.sessions.push(Session {
+            id,
+            title: format!("shell {}", id.0),
+            status: Status::Running,
+            swarm: placement.swarm,
+            worktree: placement.worktree,
+            body: SessionBody::Terminal(TerminalBody {
+                shell: "zsh".into(),
+                cwd,
+                lines: vec!["$ cargo check".into()],
+                visible_lines: 6,
+            }),
+        });
+        id
+    }
+
+    pub fn remove_session(&mut self, id: SessionId) -> Option<Session> {
+        let ix = self.sessions.iter().position(|s| s.id == id)?;
+        Some(self.sessions.remove(ix))
+    }
+
+    /// Move a session to another swarm (or out of any swarm).
+    pub fn reswarm(&mut self, id: SessionId, swarm: Option<SwarmId>) -> bool {
+        match self.session_mut(id) {
+            Some(s) if s.swarm != swarm => {
+                s.swarm = swarm;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn create_swarm(&mut self, name: impl Into<String>) -> SwarmId {
+        let id = SwarmId(self.swarms.iter().map(|s| s.id.0).max().unwrap_or(0) + 1);
+        self.swarms.push(Swarm {
+            id,
+            name: name.into(),
+            goal: "New swarm".into(),
+        });
+        id
+    }
+
+    /// Add a user message to a branch. A leaf continues in place; a branch
+    /// that has already forked gets a new "Reply" fork so its children stay
+    /// intact. Returns the branch that will receive the agent's response.
+    pub fn send(&mut self, target: &Target, text: &str) -> Option<Target> {
+        let node = self.node_mut(target)?;
+        let target = if node.forks.is_empty() {
+            node.entries.push(Entry::new(EntryKind::User, text));
+            node.status = Status::Running;
+            node.collapsed = false;
+            target.clone()
+        } else {
+            return self.fork_with_prompt(target, text);
+        };
+        self.refresh_status(target.session);
+        Some(target)
+    }
+
+    /// Start a new branch off `target` that begins with `prompt`.
+    pub fn fork_with_prompt(&mut self, target: &Target, prompt: &str) -> Option<Target> {
+        self.node(target)?;
+        let id = self.alloc_node();
+        let node = self.node_mut(target)?;
+        let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
+            .with_entries([Entry::new(EntryKind::User, prompt)]);
+        fork.id = id;
+        node.forks.push(fork);
+        // The parent paused to branch; it no longer waits on its own.
+        if node.status.needs_input() || node.status.is_live() {
+            node.status = Status::Done;
+        }
+        self.refresh_status(target.session);
+        Some(Target {
+            session: target.session,
+            node: id,
+        })
+    }
+
+    /// Let the agent explore `count` empty alternatives from a session's
+    /// active branch. Returns that branch and the new ones.
+    pub fn fork_alternatives(
+        &mut self,
+        session: SessionId,
+        count: usize,
+    ) -> Option<(Target, Vec<Target>)> {
+        let base = self.active_target(session)?;
+        self.node(&base)?;
+        let ids: Vec<NodeId> = (0..count).map(|_| self.alloc_node()).collect();
+        let node = self.node_mut(&base)?;
+        let first = node.forks.len();
+        if node.status.is_live() || node.status.needs_input() {
+            node.status = Status::Done;
+        }
+        let targets = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let letter = (b'A' + ((first + i) % 26) as u8) as char;
+                let mut fork = ReasoningNode::new(format!("Proposal {letter}"), Status::Running);
+                fork.id = id;
+                node.forks.push(fork);
+                Target { session, node: id }
+            })
+            .collect();
+        self.refresh_status(session);
+        Some((base, targets))
+    }
+
+    /// Branch from just before the user message at `entry` on `target`.
+    ///
+    /// Our tree only forks at the end of a node, so the node is split: the
+    /// entries before the message become a new prefix node in its place; the
+    /// original branch — same id, so selection, animation and its agent
+    /// session follow it — moves under the prefix as the first fork, keeping
+    /// the rest of its entries; the new branch, starting with `prompt`, is the
+    /// second.
+    pub fn fork_at(&mut self, target: &Target, entry: usize, prompt: &str) -> Option<ForkAt> {
+        let original = self.node(target)?;
+        let cursor = original.entries.get(entry)?.cursor.clone()?;
+        if entry == 0 {
+            // Nothing above the message on this branch: branching before it
+            // is a new sibling under the parent, forked at the same point.
+            let source = original.agent_session.clone();
+            let parent = self.parent_target(target)?;
+            let fork = self.fork_with_prompt(&parent, prompt)?;
+            return Some(ForkAt {
+                prefix: parent,
+                continuation: target.clone(),
+                fork,
+                source,
+                cursor,
+            });
+        }
+        let prefix_id = self.alloc_node();
+        let fork_id = self.alloc_node();
+        let node = self.node_mut(target)?;
+        let tail = node.entries.split_off(entry);
+        let continuation = ReasoningNode {
+            id: node.id,
+            label: if node.label == "trunk" {
+                "continued".into()
+            } else {
+                node.label.clone()
+            },
+            status: node.status,
+            entries: tail,
+            forks: std::mem::take(&mut node.forks),
+            collapsed: false,
+            permission: node.permission.take(),
+            usage: node.usage.take(),
+            agent_session: node.agent_session.clone(),
+            agent_cursor: node.agent_cursor.clone(),
+        };
+        let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
+            .with_entries([Entry::new(EntryKind::User, prompt)]);
+        fork.id = fork_id;
+        // The node in place becomes the prefix.
+        node.id = prefix_id;
+        node.status = Status::Done;
+        node.collapsed = false;
+        node.agent_cursor = Some(cursor.clone());
+        node.forks = vec![continuation, fork];
+        let source = node.agent_session.clone();
+
+        let at = |node| Target {
+            session: target.session,
+            node,
+        };
+        let result = ForkAt {
+            prefix: at(prefix_id),
+            continuation: target.clone(),
+            fork: at(fork_id),
+            source,
+            cursor,
+        };
+        self.refresh_status(target.session);
+        Some(result)
+    }
+
+    /// Where a fork from `target` should start in the agent: the branch's
+    /// session, cut at its cursor if it's a prefix.
+    pub fn fork_source(&self, target: &Target) -> Option<(String, Option<String>)> {
+        let node = self.node(target)?;
+        Some((node.agent_session.clone()?, node.agent_cursor.clone()))
+    }
+
+    /// Keep `target` and fold its siblings. Returns siblings that were still
+    /// running, so the caller can interrupt them.
+    pub fn choose_branch(&mut self, target: &Target) -> Vec<Target> {
+        let Some(SessionBody::Agent(agent)) = self.session_mut(target.session).map(|s| &mut s.body)
+        else {
+            return Vec::new();
+        };
+        let Some((parent, index)) = agent.root.parent_of_mut(target.node) else {
+            return Vec::new();
+        };
+        let mut stopped = Vec::new();
+        for (i, sibling) in parent.forks.iter_mut().enumerate() {
+            if i == index {
+                sibling.collapsed = false;
+                continue;
+            }
+            if sibling.status.is_live() || sibling.status.needs_input() {
+                stopped.push(Target {
+                    session: target.session,
+                    node: sibling.id,
+                });
+                sibling.status = Status::Done;
+            }
+            sibling.collapse();
+        }
+        self.refresh_status(target.session);
+        stopped
+    }
+
+    /// Apply backend output. Returns true if anything changed.
+    pub fn apply(&mut self, update: AgentUpdate) -> bool {
+        match update {
+            AgentUpdate::BeginEntry { target, kind } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.entries.push(Entry::new(kind, String::new()));
+                true
+            }
+            AgentUpdate::AppendText { target, text } => {
+                let Some(entry) = self.node_mut(&target).and_then(|n| n.entries.last_mut()) else {
+                    return false;
+                };
+                entry.text.push_str(&text);
+                true
+            }
+            AgentUpdate::SetStatus { target, status } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.status = status;
+                self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::TerminalLine { session, line } => {
+                let Some(Session {
+                    body: SessionBody::Terminal(term),
+                    ..
+                }) = self.session_mut(session)
+                else {
+                    return false;
+                };
+                term.lines.push(line);
+                true
+            }
+            AgentUpdate::Chunk {
+                target,
+                kind,
+                id,
+                text,
+            } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                match node.entries.last_mut() {
+                    Some(last) if last.kind == kind && last.id == id && last.tool.is_none() => {
+                        last.text.push_str(&text);
+                    }
+                    _ => node.entries.push(Entry {
+                        kind,
+                        text,
+                        id,
+                        tool: None,
+                        cursor: None,
+                    }),
+                }
+                true
+            }
+            AgentUpdate::ToolCall {
+                target,
+                id,
+                title,
+                status,
+            } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                let existing = node
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.kind == EntryKind::Tool && e.id.as_deref() == Some(&id));
+                match existing {
+                    Some(entry) => {
+                        if let Some(title) = title {
+                            entry.text = title;
+                        }
+                        if status.is_some() {
+                            entry.tool = status;
+                        }
+                    }
+                    None => node.entries.push(Entry {
+                        kind: EntryKind::Tool,
+                        text: title.unwrap_or_else(|| "tool".into()),
+                        id: Some(id),
+                        tool: Some(status.unwrap_or(ToolStatus::Pending)),
+                        cursor: None,
+                    }),
+                }
+                true
+            }
+            AgentUpdate::PermissionRequested { target, request } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.permission = Some(request);
+                node.status = Status::Blocked;
+                self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::PermissionResolved { target } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.permission = None;
+                if node.status == Status::Blocked {
+                    node.status = Status::Running;
+                }
+                self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::Usage { target, usage } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                // Agents report a running total that restarts with the agent
+                // process: accumulate increases, and treat a drop as a restart.
+                let previous = node.usage.unwrap_or_default();
+                let (total, reported) = match usage.cost_usd {
+                    Some(raw) => {
+                        let delta = match previous.reported_cost {
+                            Some(last) if raw >= last => raw - last,
+                            _ => raw,
+                        };
+                        (Some(previous.cost_usd.unwrap_or(0.0) + delta), Some(raw))
+                    }
+                    None => (previous.cost_usd, previous.reported_cost),
+                };
+                node.usage = Some(Usage {
+                    context_used: usage.context_used,
+                    context_size: usage.context_size,
+                    cost_usd: total,
+                    reported_cost: reported,
+                });
+                true
+            }
+            AgentUpdate::Title { target, title } => {
+                // Only the trunk names the session; forks keep their labels.
+                if !self.is_root(&target) {
+                    return false;
+                }
+                let Some(session) = self.session_mut(target.session) else {
+                    return false;
+                };
+                session.title = title;
+                true
+            }
+            AgentUpdate::Error { target, message } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.entries
+                    .push(Entry::new(EntryKind::Message, format!("⚠ {message}")));
+                node.permission = None;
+                node.status = Status::Failed;
+                self.refresh_status(target.session);
+                true
+            }
+            AgentUpdate::UserMessageId { target, id } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                if node.entries.iter().any(|e| e.id.as_deref() == Some(&id)) {
+                    return false;
+                }
+                let Some(entry) = node
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.kind == EntryKind::User && e.id.is_none())
+                else {
+                    return false;
+                };
+                entry.id = Some(id);
+                true
+            }
+            AgentUpdate::Cursor {
+                target,
+                message_id,
+                cursor,
+            } => {
+                let Some(entry) = self.node_mut(&target).and_then(|n| {
+                    n.entries
+                        .iter_mut()
+                        .find(|e| e.kind == EntryKind::User && e.id.as_deref() == Some(&message_id))
+                }) else {
+                    return false;
+                };
+                entry.cursor = Some(cursor);
+                true
+            }
+            AgentUpdate::Replace {
+                target,
+                kind,
+                id,
+                text,
+            } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                match node
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.kind == kind && e.id.as_deref() == Some(&id))
+                {
+                    Some(entry) => entry.text = text,
+                    None => node.entries.push(Entry {
+                        kind,
+                        text,
+                        id: Some(id),
+                        tool: None,
+                        cursor: None,
+                    }),
+                }
+                true
+            }
+            AgentUpdate::Bound {
+                target,
+                agent_session,
+            } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                node.agent_session = Some(agent_session);
+                true
+            }
+            AgentUpdate::TerminalStatus { session, status } => {
+                let Some(s) = self.session_mut(session) else {
+                    return false;
+                };
+                s.status = status;
+                true
+            }
+        }
+    }
+
+    /// An agent session's status summarizes its branches.
+    fn refresh_status(&mut self, session: SessionId) {
+        let Some(s) = self.session_mut(session) else {
+            return;
+        };
+        let SessionBody::Agent(agent) = &s.body else {
+            return;
+        };
+        s.status = if agent.root.count_live() > 0 {
+            Status::Running
+        } else if agent.root.any_waiting() {
+            Status::Waiting
+        } else if s.status == Status::Idle {
+            Status::Idle
+        } else {
+            Status::Done
+        };
+    }
+}
+
+/// A short title from the first line of a prompt.
+fn title_from(prompt: &str) -> String {
+    const MAX: usize = 40;
+    let line = prompt.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= MAX {
+        return if line.is_empty() {
+            "Untitled".into()
+        } else {
+            line.into()
+        };
+    }
+    let cut: String = line.chars().take(MAX).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{cut}…")
+}
+
+/// The result of [`Board::fork_at`]: which branches moved where.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForkAt {
+    /// The split point (same path as the original branch).
+    pub prefix: Target,
+    /// Where the original branch's continuation now lives (`prefix` + 0).
+    pub continuation: Target,
+    /// The new branch (`prefix` + 1).
+    pub fork: Target,
+    /// The agent session the new branch forks from.
+    pub source: Option<String>,
+    pub cursor: String,
+}
+
+/// Board changes the UI needs more than a re-render for.
+pub enum BoardEvent {
+    /// Carries the removed session so the canvas can animate it out.
+    SessionRemoved(Box<Session>),
+}
+
+impl gpui::EventEmitter<BoardEvent> for Board {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent_with_forks() -> (Board, SessionId) {
+        let mut board = Board::default();
+        let trunk = board.create_agent_session(Placement::default(), "Plan the migration", "m");
+        let (_, forks) = board.fork_alternatives(trunk.session, 3).unwrap();
+        assert_eq!(forks.len(), 3);
+        (board, trunk.session)
+    }
+
+    #[test]
+    fn send_to_leaf_continues_in_place() {
+        let mut board = Board::default();
+        let trunk = board.create_agent_session(Placement::default(), "hi", "m");
+        let reply = board.send(&trunk, "more detail please").unwrap();
+        assert_eq!(reply, trunk);
+        assert_eq!(board.node(&trunk).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn send_to_forked_branch_starts_a_new_fork() {
+        let (mut board, id) = agent_with_forks();
+        let root = board.root_target(id).unwrap();
+        let reply = board.send(&root, "actually, reconsider").unwrap();
+        assert_eq!(Some(reply.clone()), board.target_at(id, &[3]));
+        assert_eq!(
+            board.node(&reply).unwrap().entries[0].text,
+            "actually, reconsider"
+        );
+    }
+
+    #[test]
+    fn choosing_a_branch_folds_and_stops_siblings() {
+        let (mut board, id) = agent_with_forks();
+        let chosen = board.target_at(id, &[1]).unwrap();
+        let stopped = board.choose_branch(&chosen);
+        assert_eq!(stopped.len(), 2);
+        let root = board.node(&board.root_target(id).unwrap()).unwrap();
+        assert!(root.forks[0].collapsed && root.forks[2].collapsed);
+        assert!(!root.forks[1].collapsed);
+        assert_eq!(board.active_target(id).unwrap(), chosen);
+    }
+
+    #[test]
+    fn waiting_branches_are_queued_and_drive_session_status() {
+        let (mut board, id) = agent_with_forks();
+        for i in 0..3 {
+            let t = board.target_at(id, &[i]).unwrap();
+            let status = if i == 2 {
+                Status::Waiting
+            } else {
+                Status::Done
+            };
+            board.apply(AgentUpdate::SetStatus { target: t, status });
+        }
+        assert_eq!(board.session(id).unwrap().status, Status::Waiting);
+        assert_eq!(
+            board.waiting_targets(),
+            vec![board.target_at(id, &[2]).unwrap()]
+        );
+    }
+
+    #[test]
+    fn node_ids_are_unique_and_assigned_to_built_trees() {
+        let board = crate::mock::board();
+        let mut ids = Vec::new();
+        for s in &board.sessions {
+            if let SessionBody::Agent(a) = &s.body {
+                a.root.walk(&mut Vec::new(), &mut |_, n| ids.push(n.id));
+            }
+        }
+        assert!(ids.iter().all(|id| id.0 != 0));
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+
+        // Newly allocated ids don't collide with existing ones.
+        let mut board = board;
+        let fresh = board.alloc_node();
+        assert!(!ids.contains(&fresh));
+    }
+
+    #[test]
+    fn splitting_keeps_the_original_branch_identity() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u1".into(),
+        });
+        board.send(&t, "second").unwrap();
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u2".into(),
+        });
+        board.apply(AgentUpdate::Cursor {
+            target: t.clone(),
+            message_id: "u2".into(),
+            cursor: "before:u2".into(),
+        });
+        let split = board.fork_at(&t, 1, "other").unwrap();
+        // The original id now names the continuation, under a new prefix.
+        assert_eq!(split.continuation, t);
+        assert_ne!(split.prefix, t);
+        assert_eq!(board.target_at(t.session, &[]), Some(split.prefix.clone()));
+        assert_eq!(board.target_at(t.session, &[0]), Some(t.clone()));
+        assert_eq!(board.target_at(t.session, &[1]), Some(split.fork.clone()));
+        assert_eq!(board.node(&t).unwrap().entries[0].text, "second");
+        // The prefix is now the trunk, so it names the session.
+        board.apply(AgentUpdate::Title {
+            target: split.prefix,
+            title: "Renamed".into(),
+        });
+        assert_eq!(board.session(t.session).unwrap().title, "Renamed");
+    }
+
+    #[test]
+    fn chunks_merge_by_message_id_and_tool_calls_update_in_place() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        let chunk = |id: &str, text: &str| AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some(id.into()),
+            text: text.into(),
+        };
+        board.apply(chunk("m1", "Hel"));
+        board.apply(chunk("m1", "lo"));
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "tool1".into(),
+            title: Some("Terminal".into()),
+            status: Some(ToolStatus::Pending),
+        });
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "tool1".into(),
+            title: Some("ls -la".into()),
+            status: Some(ToolStatus::Done),
+        });
+        board.apply(chunk("m2", "Done."));
+        let entries = &board.node(&t).unwrap().entries;
+        let summary: Vec<_> = entries
+            .iter()
+            .map(|e| (e.kind, e.text.as_str(), e.tool))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (EntryKind::User, "hi", None),
+                (EntryKind::Message, "Hello", None),
+                (EntryKind::Tool, "ls -la", Some(ToolStatus::Done)),
+                (EntryKind::Message, "Done.", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn permission_requests_block_and_queue_for_input() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        board.apply(AgentUpdate::PermissionRequested {
+            target: t.clone(),
+            request: PermissionRequest {
+                title: "rm -rf build".into(),
+                options: vec![],
+            },
+        });
+        assert_eq!(board.node(&t).unwrap().status, Status::Blocked);
+        assert_eq!(board.waiting_targets(), vec![t.clone()]);
+        board.apply(AgentUpdate::PermissionResolved { target: t.clone() });
+        let node = board.node(&t).unwrap();
+        assert_eq!(node.status, Status::Running);
+        assert!(node.permission.is_none());
+    }
+
+    #[test]
+    fn cost_accumulates_across_agent_restarts() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        let report = |board: &mut Board, raw: Option<f64>| {
+            board.apply(AgentUpdate::Usage {
+                target: t.clone(),
+                usage: Usage {
+                    context_used: 1,
+                    context_size: 2,
+                    cost_usd: raw,
+                    reported_cost: None,
+                },
+            });
+        };
+        report(&mut board, Some(0.10)); // turn 1
+        report(&mut board, None); // mid-turn update without cost
+        report(&mut board, Some(0.25)); // turn 2 (running total)
+        report(&mut board, Some(0.05)); // resumed: process total restarted
+        let cost = board.node(&t).unwrap().usage.unwrap().cost_usd.unwrap();
+        assert!((cost - 0.30).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn fork_at_splits_a_branch_before_a_message() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        board.apply(AgentUpdate::Bound {
+            target: t.clone(),
+            agent_session: "s1".into(),
+        });
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u1".into(),
+        });
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("a1".into()),
+            text: "answer one".into(),
+        });
+        board.send(&t, "second").unwrap();
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u2".into(),
+        });
+        board.apply(AgentUpdate::Cursor {
+            target: t.clone(),
+            message_id: "u2".into(),
+            cursor: "before:u2".into(),
+        });
+
+        let split = board.fork_at(&t, 2, "different second").unwrap();
+        assert_eq!(split.cursor, "before:u2");
+        assert_eq!(split.source.as_deref(), Some("s1"));
+
+        let prefix = board.node(&split.prefix).unwrap();
+        let texts =
+            |n: &ReasoningNode| n.entries.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(prefix), ["first", "answer one"]);
+        assert_eq!(
+            board.fork_source(&split.prefix),
+            Some(("s1".into(), Some("before:u2".into())))
+        );
+
+        let cont = board.node(&split.continuation).unwrap();
+        assert_eq!(texts(cont), ["second"]);
+        assert_eq!(cont.agent_session.as_deref(), Some("s1"));
+        assert!(cont.agent_cursor.is_none());
+
+        let fork = board.node(&split.fork).unwrap();
+        assert_eq!(texts(fork), ["different second"]);
+        assert_eq!(fork.status, Status::Running);
+    }
+
+    #[test]
+    fn branching_before_a_branch_first_message_adds_a_sibling() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        board.apply(AgentUpdate::Bound {
+            target: t.clone(),
+            agent_session: "s1".into(),
+        });
+        board.send(&t, "second").unwrap();
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u2".into(),
+        });
+        board.apply(AgentUpdate::Cursor {
+            target: t.clone(),
+            message_id: "u2".into(),
+            cursor: "before:u2".into(),
+        });
+        let split = board.fork_at(&t, 1, "other").unwrap();
+        // `t` is now the continuation whose first message is "second".
+        let again = board.fork_at(&t, 0, "third way").unwrap();
+        assert_eq!(again.prefix, split.prefix);
+        assert_eq!(again.cursor, "before:u2");
+        assert_eq!(again.source.as_deref(), Some("s1"));
+        assert_eq!(board.node(&split.prefix).unwrap().forks.len(), 3);
+        assert_eq!(board.parent_target(&again.fork), Some(split.prefix));
+    }
+
+    #[test]
+    fn fork_at_needs_a_cursor() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        assert!(board.fork_at(&t, 0, "x").is_none());
+    }
+
+    #[test]
+    fn titles_are_trimmed_at_a_word() {
+        assert_eq!(title_from("Short"), "Short");
+        let long =
+            title_from("Investigate why the release build takes forty minutes on CI runners");
+        assert!(long.ends_with('…') && long.chars().count() <= 41);
+    }
+}

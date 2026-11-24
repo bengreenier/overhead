@@ -1,0 +1,57 @@
+---
+name: overhead-workflow
+description: Working agreements for developing overhead — keeping NOTES.md current every turn, the no-Node rule, verifying before claiming done, reporting cost and test counts honestly, research-before-building, and how to scope and finish a change. Use at the start of any task in this repo and before reporting results.
+---
+
+# Working on overhead
+
+## Every turn
+
+- **Update `NOTES.md`** at the repo root when the turn produced anything worth
+  keeping: a decision and its reason, a finding about an external system
+  (gpui, ACP, Claude), a follow-up, a gotcha. Edit existing entries rather
+  than duplicating; tick or remove follow-ups that are done. Sections:
+  *Running*, *Follow-ups*, dated feature/finding sections, *Decisions*.
+- **Don't add Node** (or anything that needs it at runtime). Prefer Rust or
+  self-contained binaries.
+
+## Before building on an assumption
+
+- Read the dependency's real source, not memory: gpui examples under
+  `~/.cargo/registry/src/*/gpui-0.2.2/examples/`, crate sources via
+  `curl https://crates.io/api/v1/crates/<name>/<ver>/download`, npm packages
+  via `npm pack` into a scratch dir (read only — don't run them).
+- For agent behavior, run a small probe (`examples/acp_probe.rs`) before
+  writing app code against it.
+- Check freshness: packages get renamed/deprecated (e.g.
+  `@zed-industries/claude-code-acp` → `@agentclientprotocol/claude-agent-acp`).
+
+## Definition of done
+
+1. `cargo fmt`, clippy (`--all-targets`) and tests clean for default **and**
+   `--features acp-v2` (see `overhead-testing`).
+2. Anything user-visible verified in the running app, with screenshots read
+   back (see `overhead-run-and-verify`). If you couldn't verify something,
+   say so explicitly.
+3. Bugs found while verifying are fixed *and* get a regression test.
+4. NOTES.md updated.
+5. The report says what changed, what was verified and how, what wasn't, real
+   test counts, and approximate agent cost if real agents were used.
+
+## Scope and design
+
+- Prefer fixing the root cause over patching symptoms; when you do take a
+  shortcut (e.g. a temporary remap instead of stable ids), say so at the time
+  and log it as a follow-up.
+- Introduce stable identities and abstractions *before* the first feature
+  that needs them, not after.
+- Gate unstable protocol features behind Cargo features (`acp-v2`) with a
+  fallback, until they stabilize.
+- Keep `--demo` working: the mock backend should exercise new agent features
+  so UI work doesn't require paid agent calls.
+
+## Git
+
+Commit only when asked. If committing, branch off `main` first and end the
+message with the attribution line from the session instructions.
+`Cargo.lock` is currently gitignored (template default) — see NOTES.md.

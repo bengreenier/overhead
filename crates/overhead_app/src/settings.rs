@@ -1,0 +1,774 @@
+//! Settings state, the single table of setting definitions, and the settings
+//! overlay.
+//!
+//! - [`Settings`] is a gpui global. It only changes through
+//!   [`Settings::apply`], which is invoked by the `UpdateSetting` action.
+//! - [`definitions`] describes every user-facing setting once. The overlay
+//!   renders it and the command palette generates commands from it.
+
+use gpui::{
+    Action, App, Context, DismissEvent, ElementId, EventEmitter, FocusHandle, Focusable, Global,
+    IntoElement, MouseButton, ParentElement, Render, SharedString, Styled, Window, actions, div,
+    prelude::*, px,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::commands::{self, UpdateSetting};
+use crate::grouping::GroupKey;
+use crate::layout::Axis;
+use crate::theme::Theme;
+
+actions!(settings, [CloseSettings]);
+
+/// Ways to nest sessions on the canvas. The first entry is the default.
+pub const GROUPING_PRESETS: &[(&str, &[GroupKey])] = &[
+    ("Swarm → Worktree", &[GroupKey::Swarm, GroupKey::Worktree]),
+    ("Worktree → Swarm", &[GroupKey::Worktree, GroupKey::Swarm]),
+    ("Swarm", &[GroupKey::Swarm]),
+    ("Worktree", &[GroupKey::Worktree]),
+    ("Kind → Swarm", &[GroupKey::Kind, GroupKey::Swarm]),
+    ("Status", &[GroupKey::Status]),
+    ("None", &[]),
+];
+
+/// How clusters flow on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClusterFlow {
+    /// Top-level clusters stack vertically; their contents run horizontally.
+    Rows,
+    /// Top-level clusters sit side by side; their contents stack vertically.
+    Columns,
+    /// Everything runs horizontally.
+    Strip,
+}
+
+impl ClusterFlow {
+    pub const ALL: [ClusterFlow; 3] = [ClusterFlow::Rows, ClusterFlow::Columns, ClusterFlow::Strip];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClusterFlow::Rows => "Rows",
+            ClusterFlow::Columns => "Columns",
+            ClusterFlow::Strip => "Strip",
+        }
+    }
+
+    pub fn axes(self) -> Vec<Axis> {
+        match self {
+            ClusterFlow::Rows => vec![Axis::Vertical, Axis::Horizontal],
+            ClusterFlow::Columns => vec![Axis::Horizontal, Axis::Vertical, Axis::Horizontal],
+            ClusterFlow::Strip => vec![Axis::Horizontal],
+        }
+    }
+}
+
+/// How much an agent may do before asking. Maps to ACP session mode ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentMode {
+    /// Ask before every change.
+    Manual,
+    AcceptEdits,
+    Plan,
+    /// Let the agent decide; asks only for risky actions.
+    Auto,
+}
+
+impl AgentMode {
+    pub const ALL: [AgentMode; 4] = [
+        AgentMode::Manual,
+        AgentMode::AcceptEdits,
+        AgentMode::Plan,
+        AgentMode::Auto,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentMode::Manual => "Ask first",
+            AgentMode::AcceptEdits => "Accept edits",
+            AgentMode::Plan => "Plan only",
+            AgentMode::Auto => "Auto",
+        }
+    }
+
+    /// The Claude adapter's session mode id.
+    pub fn acp_id(self) -> &'static str {
+        match self {
+            AgentMode::Manual => "default",
+            AgentMode::AcceptEdits => "acceptEdits",
+            AgentMode::Plan => "plan",
+            AgentMode::Auto => "auto",
+        }
+    }
+}
+
+/// Model choices offered by the Claude adapter (`model` config option).
+pub const AGENT_MODELS: &[(&str, &str)] = &[
+    ("Agent default", "default"),
+    ("Sonnet", "sonnet"),
+    ("Opus", "opus"),
+    ("Fable", "fable"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolSetting {
+    ShowGrid,
+    SimulateActivity,
+    LevelOfDetail,
+}
+
+/// A single change to [`Settings`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingChange {
+    Toggle(BoolSetting),
+    Grouping(usize),
+    Flow(ClusterFlow),
+    ZoomSensitivity(f32),
+    MinZoom(f32),
+    MaxZoom(f32),
+    /// Seconds for layout animations to settle; 0 disables them.
+    AnimationDuration(f32),
+    AgentMode(AgentMode),
+    AgentModel(&'static str),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub grouping: usize,
+    pub flow: ClusterFlow,
+    pub show_grid: bool,
+    pub simulate_activity: bool,
+    /// Collapse cards to outlines when zoomed far out.
+    pub level_of_detail: bool,
+    pub zoom_sensitivity: f32,
+    pub min_zoom: f32,
+    pub max_zoom: f32,
+    pub animation_duration: f32,
+    /// Applied to every new agent session (never inherited from the agent's
+    /// own global default, which may be fully automatic).
+    pub agent_mode: AgentMode,
+    pub agent_model: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            grouping: 0,
+            flow: ClusterFlow::Rows,
+            show_grid: true,
+            simulate_activity: true,
+            level_of_detail: true,
+            zoom_sensitivity: 1.0,
+            min_zoom: 0.1,
+            max_zoom: 2.0,
+            animation_duration: 0.35,
+            agent_mode: AgentMode::Manual,
+            agent_model: "default".into(),
+        }
+    }
+}
+
+impl Global for Settings {}
+
+impl Settings {
+    pub fn grouping_levels(&self) -> &'static [GroupKey] {
+        GROUPING_PRESETS[self.grouping % GROUPING_PRESETS.len()].1
+    }
+
+    pub fn grouping_label(&self) -> &'static str {
+        GROUPING_PRESETS[self.grouping % GROUPING_PRESETS.len()].0
+    }
+
+    pub fn get_bool(&self, field: BoolSetting) -> bool {
+        match field {
+            BoolSetting::ShowGrid => self.show_grid,
+            BoolSetting::SimulateActivity => self.simulate_activity,
+            BoolSetting::LevelOfDetail => self.level_of_detail,
+        }
+    }
+
+    pub fn clamp_zoom(&self, zoom: f32) -> f32 {
+        zoom.clamp(self.min_zoom, self.max_zoom)
+    }
+
+    /// The one place settings are mutated.
+    pub fn apply(&mut self, change: &SettingChange) {
+        match *change {
+            SettingChange::Toggle(field) => {
+                let value = match field {
+                    BoolSetting::ShowGrid => &mut self.show_grid,
+                    BoolSetting::SimulateActivity => &mut self.simulate_activity,
+                    BoolSetting::LevelOfDetail => &mut self.level_of_detail,
+                };
+                *value = !*value;
+            }
+            SettingChange::Grouping(i) => self.grouping = i % GROUPING_PRESETS.len(),
+            SettingChange::Flow(flow) => self.flow = flow,
+            SettingChange::ZoomSensitivity(v) => self.zoom_sensitivity = v,
+            SettingChange::MinZoom(v) => {
+                self.min_zoom = v;
+                self.max_zoom = self.max_zoom.max(v);
+            }
+            SettingChange::MaxZoom(v) => {
+                self.max_zoom = v;
+                self.min_zoom = self.min_zoom.min(v);
+            }
+            SettingChange::AnimationDuration(v) => self.animation_duration = v,
+            SettingChange::AgentMode(m) => self.agent_mode = m,
+            SettingChange::AgentModel(m) => self.agent_model = m.into(),
+        }
+    }
+
+    /// Whether `change` (a choice option) matches the current value.
+    pub fn is_current(&self, change: &SettingChange) -> bool {
+        let eq = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        match *change {
+            SettingChange::Toggle(_) => false,
+            SettingChange::Grouping(i) => self.grouping == i,
+            SettingChange::Flow(flow) => self.flow == flow,
+            SettingChange::ZoomSensitivity(v) => eq(self.zoom_sensitivity, v),
+            SettingChange::MinZoom(v) => eq(self.min_zoom, v),
+            SettingChange::MaxZoom(v) => eq(self.max_zoom, v),
+            SettingChange::AnimationDuration(v) => eq(self.animation_duration, v),
+            SettingChange::AgentMode(m) => self.agent_mode == m,
+            SettingChange::AgentModel(m) => self.agent_model == m,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    General,
+    Canvas,
+    Agents,
+    Terminals,
+    Keybindings,
+}
+
+impl Section {
+    const ALL: [Section; 5] = [
+        Section::General,
+        Section::Canvas,
+        Section::Agents,
+        Section::Terminals,
+        Section::Keybindings,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Canvas => "Canvas",
+            Section::Agents => "Agents",
+            Section::Terminals => "Terminals",
+            Section::Keybindings => "Keybindings",
+        }
+    }
+}
+
+pub enum Control {
+    Toggle(BoolSetting),
+    /// Options as (label, change). Generated lazily so labels can be built.
+    Choice(fn() -> Vec<(SharedString, SettingChange)>),
+}
+
+pub struct SettingDef {
+    pub section: Section,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub control: Control,
+}
+
+fn percent_options(
+    values: &[f32],
+    change: fn(f32) -> SettingChange,
+) -> Vec<(SharedString, SettingChange)> {
+    values
+        .iter()
+        .map(|&v| (format!("{:.0}%", v * 100.0).into(), change(v)))
+        .collect()
+}
+
+/// Every user-facing setting, once.
+pub fn definitions() -> Vec<SettingDef> {
+    vec![
+        SettingDef {
+            section: Section::General,
+            title: "Grouping",
+            description: "How sessions cluster on the canvas.",
+            control: Control::Choice(|| {
+                GROUPING_PRESETS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, _))| ((*label).into(), SettingChange::Grouping(i)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::General,
+            title: "Cluster flow",
+            description: "Direction clusters and their contents are laid out.",
+            control: Control::Choice(|| {
+                ClusterFlow::ALL
+                    .into_iter()
+                    .map(|f| (f.label().into(), SettingChange::Flow(f)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::General,
+            title: "Simulate live activity",
+            description: "Stream mock reasoning and terminal output.",
+            control: Control::Toggle(BoolSetting::SimulateActivity),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Permissions",
+            description: "What new agent sessions may do without asking you.",
+            control: Control::Choice(|| {
+                AgentMode::ALL
+                    .into_iter()
+                    .map(|m| (m.label().into(), SettingChange::AgentMode(m)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Model",
+            description: "Model for new agent sessions.",
+            control: Control::Choice(|| {
+                AGENT_MODELS
+                    .iter()
+                    .map(|(label, id)| ((*label).into(), SettingChange::AgentModel(id)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Show grid",
+            description: "Dot grid behind the canvas.",
+            control: Control::Toggle(BoolSetting::ShowGrid),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Level of detail",
+            description: "Collapse cards to outlines when zoomed out.",
+            control: Control::Toggle(BoolSetting::LevelOfDetail),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Zoom sensitivity",
+            description: "How fast scrolling zooms.",
+            control: Control::Choice(|| {
+                [0.5f32, 1.0, 2.0]
+                    .into_iter()
+                    .map(|v| (format!("{v}×").into(), SettingChange::ZoomSensitivity(v)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Minimum zoom",
+            description: "Furthest you can zoom out.",
+            control: Control::Choice(|| {
+                percent_options(&[0.05, 0.1, 0.25, 0.5], SettingChange::MinZoom)
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Maximum zoom",
+            description: "Closest you can zoom in.",
+            control: Control::Choice(|| {
+                percent_options(&[1.0, 1.5, 2.0, 3.0, 4.0], SettingChange::MaxZoom)
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Animations",
+            description: "Speed of layout, creation and removal animations.",
+            control: Control::Choice(|| {
+                [
+                    ("Off", 0.0f32),
+                    ("Fast", 0.2),
+                    ("Normal", 0.35),
+                    ("Slow", 0.6),
+                ]
+                .into_iter()
+                .map(|(label, v)| (label.into(), SettingChange::AnimationDuration(v)))
+                .collect()
+            }),
+        },
+    ]
+}
+
+pub struct SettingsOverlay {
+    focus_handle: FocusHandle,
+    section: Section,
+}
+
+impl EventEmitter<DismissEvent> for SettingsOverlay {}
+
+impl Focusable for SettingsOverlay {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SettingsOverlay {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            section: Section::General,
+        }
+    }
+
+    fn dismiss(&mut self, _: &CloseSettings, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn render_section(
+        &self,
+        theme: &Theme,
+        settings: &Settings,
+        window: &Window,
+    ) -> gpui::AnyElement {
+        match self.section {
+            Section::Terminals => placeholder(
+                "Terminals",
+                "Shell, font and scrollback settings will live here.",
+                theme,
+            ),
+            Section::Keybindings => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(heading("Keybindings", "Current defaults.", theme))
+                .children(commands::keybound_commands().into_iter().filter_map(
+                    |(label, action)| {
+                        window.highest_precedence_binding_for_action(&*action)?;
+                        let keys = window.keystroke_text_for(&*action);
+                        Some(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_sm()
+                                .child(div().text_color(theme.text).child(label))
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .rounded_sm()
+                                        .bg(theme.surface_raised)
+                                        .text_color(theme.text_muted)
+                                        .child(keys),
+                                ),
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_sm()
+                        .child(div().text_color(theme.text).child("Zoom at cursor / pan"))
+                        .child(div().text_color(theme.text_muted).child("scroll / drag")),
+                )
+                .into_any_element(),
+            section => div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .children(
+                    definitions()
+                        .into_iter()
+                        .filter(|d| d.section == section)
+                        .enumerate()
+                        .map(|(i, def)| render_setting(i, &def, settings, theme)),
+                )
+                .into_any_element(),
+        }
+    }
+}
+
+fn dispatch(action: impl Action) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)
+}
+
+fn render_setting(
+    index: usize,
+    def: &SettingDef,
+    settings: &Settings,
+    theme: &Theme,
+) -> gpui::AnyElement {
+    match def.control {
+        Control::Toggle(field) => {
+            let value = settings.get_bool(field);
+            let track = if value {
+                theme.accent
+            } else {
+                theme.border_strong
+            };
+            div()
+                .id(("setting", index))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(dispatch(UpdateSetting(SettingChange::Toggle(field))))
+                .child(label_block(def.title, def.description, theme))
+                .child(
+                    div()
+                        .w(px(34.))
+                        .h(px(20.))
+                        .rounded_full()
+                        .bg(track)
+                        .p(px(2.))
+                        .flex()
+                        .when(value, |d| d.justify_end())
+                        .child(div().size(px(16.)).rounded_full().bg(theme.text)),
+                )
+                .into_any_element()
+        }
+        Control::Choice(options) => {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(label_block(def.title, def.description, theme))
+                .child(
+                    div().flex().flex_wrap().gap_2().children(
+                        options()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, (label, change))| {
+                                let active = settings.is_current(&change);
+                                chip(
+                                    SharedString::from(format!("setting-{index}-{j}")),
+                                    label,
+                                    active,
+                                    theme,
+                                    dispatch(UpdateSetting(change)),
+                                )
+                            }),
+                    ),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+impl Render for SettingsOverlay {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let settings = cx.global::<Settings>().clone();
+
+        let nav = div()
+            .w(px(180.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(theme.text_faint)
+                    .child("SETTINGS"),
+            )
+            .children(Section::ALL.into_iter().map(|section| {
+                let active = section == self.section;
+                div()
+                    .id(SharedString::from(section.label()))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(if active { theme.text } else { theme.text_muted })
+                    .when(active, |d| d.bg(theme.surface_raised))
+                    .hover(|d| d.bg(theme.surface_raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+                    .child(section.label())
+            }));
+
+        let panel = div()
+            .id("settings-panel")
+            .w(px(760.))
+            .h(px(520.))
+            .flex()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.background)
+            .shadow_lg()
+            // Clicks inside the panel shouldn't reach the backdrop.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(nav)
+            .child(
+                div()
+                    .id("settings-content")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div().flex().justify_end().p_2().child(
+                            div()
+                                .id("settings-close")
+                                .px_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_color(theme.text_muted)
+                                .hover(|d| d.bg(theme.surface_raised))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+                                .child("esc ✕"),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .px_6()
+                            .pb_6()
+                            .child(self.render_section(&theme, &settings, window)),
+                    ),
+            );
+
+        div()
+            .id("settings-overlay")
+            .key_context("SettingsOverlay")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::dismiss))
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.backdrop)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(DismissEvent)),
+            )
+            .child(panel)
+    }
+}
+
+fn heading(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_lg()
+                .text_color(theme.text)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text_muted)
+                .child(subtitle.to_string()),
+        )
+}
+
+fn label_block(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(subtitle.to_string()),
+        )
+}
+
+fn placeholder(title: &str, body: &str, theme: &Theme) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(heading(title, body, theme))
+        .child(
+            div()
+                .h(px(120.))
+                .rounded_md()
+                .border_1()
+                .border_dashed()
+                .border_color(theme.border_strong)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.text_faint)
+                .child("Coming soon"),
+        )
+        .into_any_element()
+}
+
+fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: &Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .text_sm()
+        .cursor_pointer()
+        .border_color(if active { theme.accent } else { theme.border })
+        .text_color(if active { theme.text } else { theme.text_muted })
+        .when(active, |d| d.bg(theme.surface_raised))
+        .hover(|d| d.border_color(theme.border_strong))
+        .on_click(on_click)
+        .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_limits_stay_ordered() {
+        let mut s = Settings::default();
+        s.apply(&SettingChange::MinZoom(0.5));
+        s.apply(&SettingChange::MaxZoom(0.25));
+        assert!(s.min_zoom <= s.max_zoom);
+        assert_eq!(s.clamp_zoom(10.0), s.max_zoom);
+    }
+
+    #[test]
+    fn every_choice_has_a_current_option() {
+        let s = Settings::default();
+        for def in definitions() {
+            if let Control::Choice(options) = def.control {
+                assert!(
+                    options().iter().any(|(_, c)| s.is_current(c)),
+                    "{} has no option matching the default",
+                    def.title
+                );
+            }
+        }
+    }
+}
