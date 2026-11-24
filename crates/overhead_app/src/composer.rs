@@ -30,10 +30,8 @@ pub enum ComposerMode {
     NewSession(Placement),
     /// Branch from just before a user message on a branch.
     BranchAt(Target, usize),
-    /// Edit a swarm's goal.
-    LoopGoal(crate::model::SwarmId),
-    /// Edit a swarm's loop prompt template.
-    LoopPrompt(crate::model::SwarmId),
+    /// Edit a swarm's goal / prompt / marker.
+    LoopText(crate::model::SwarmId, crate::loops::TextField),
 }
 
 pub enum ComposerEvent {
@@ -97,12 +95,9 @@ impl Composer {
     pub fn set_mode(&mut self, mode: ComposerMode, window: &mut Window, cx: &mut Context<Self>) {
         // Editing a loop starts from what's there now.
         let prefill = match &mode {
-            ComposerMode::LoopGoal(id) => self.board.read(cx).swarm(*id).map(|s| s.goal.clone()),
-            ComposerMode::LoopPrompt(id) => self
-                .board
-                .read(cx)
-                .swarm(*id)
-                .map(|s| s.plan.prompt.clone()),
+            ComposerMode::LoopText(id, field) => {
+                self.board.read(cx).swarm(*id).map(|s| field.value(s))
+            }
             _ => None,
         };
         if let Some(text) = prefill {
@@ -158,14 +153,9 @@ impl Composer {
             },
             ComposerMode::NewSession(placement) => Box::new(StartSession(placement, text)),
             ComposerMode::BranchAt(target, entry) => Box::new(BranchAt(target, entry, text)),
-            ComposerMode::LoopGoal(id) => Box::new(crate::commands::UpdateLoop(
-                id,
-                crate::loops::LoopChange::Goal(text),
-            )),
-            ComposerMode::LoopPrompt(id) => Box::new(crate::commands::UpdateLoop(
-                id,
-                crate::loops::LoopChange::Prompt(text),
-            )),
+            ComposerMode::LoopText(id, field) => {
+                Box::new(crate::commands::UpdateLoop(id, field.change(text)))
+            }
         };
         self.input.update(cx, |input, cx| input.clear(cx));
         // After starting or forking, the natural next step is replying.
@@ -203,20 +193,19 @@ impl Render for Composer {
                     true,
                 )
             }
-            (ComposerMode::LoopGoal(id), _) => (
-                format!(
-                    "Goal for {}",
-                    board.swarm(id).map_or("swarm", |s| s.name.as_str())
-                ),
-                true,
-            ),
-            (ComposerMode::LoopPrompt(id), _) => (
-                format!(
-                    "Loop prompt for {} · {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}",
-                    board.swarm(id).map_or("swarm", |s| s.name.as_str())
-                ),
-                true,
-            ),
+            (ComposerMode::LoopText(id, field), _) => {
+                let name = board.swarm(id).map_or("swarm", |s| s.name.as_str());
+                let aim = match field {
+                    crate::loops::TextField::Goal => format!("Goal for {name}"),
+                    crate::loops::TextField::Prompt => format!(
+                        "Loop prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}"
+                    ),
+                    crate::loops::TextField::Marker => {
+                        format!("{name}: the loop is done when a reply contains…")
+                    }
+                };
+                (aim, true)
+            }
             (ComposerMode::NewSession(p), _) => {
                 let label = placements(board)
                     .into_iter()
@@ -244,8 +233,13 @@ impl Render for Composer {
             ComposerMode::Fork if ready => "Describe the alternative to explore…",
             ComposerMode::NewSession(_) => "What should the new agent work on?",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
-            ComposerMode::LoopGoal(_) => "What should this swarm achieve?",
-            ComposerMode::LoopPrompt(_) => "The prompt each iteration sends…",
+            ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {
+                "What should this swarm achieve?"
+            }
+            ComposerMode::LoopText(_, crate::loops::TextField::Prompt) => {
+                "The prompt each iteration sends…"
+            }
+            ComposerMode::LoopText(_, crate::loops::TextField::Marker) => "<promise>DONE</promise>",
             _ => "",
         };
         self.input

@@ -27,8 +27,8 @@ use gpui::{
 
 use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
-    ComposeBranchAt, ComposeLoopGoal, ControlLoop, FocusTerminal, FormDecision, PickAnswer,
-    ResolvePermission, RespondToForm,
+    ComposeBranchAt, ComposeLoopText, ControlLoop, FocusTerminal, FormDecision, PickAnswer,
+    ResolvePermission, RespondToForm, TogglePlanning,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
@@ -50,7 +50,7 @@ const LOD_ZOOM: f32 = 0.45;
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
 /// paints a breathing ring over these without re-rendering the canvas.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PulseRing {
     pub rect: Rect,
     pub radius: f32,
@@ -61,6 +61,8 @@ pub struct PulseRing {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Cluster(Vec<ClusterKey>),
+    /// A step of a swarm's plan diagram (planning mode).
+    PlanStep(SwarmId, u8),
     Session(SessionId),
     /// Rect is relative to the session card's origin. Keyed by the node's
     /// stable id, so a branch that moves in the tree slides rather than
@@ -320,6 +322,21 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// The swarm in planning mode, if any.
+    pub fn planning(&self) -> Option<SwarmId> {
+        self.layout_config.planning
+    }
+
+    /// Enter planning mode for `id` (or leave it, if already planning it).
+    pub fn toggle_planning(&mut self, id: SwarmId, cx: &mut Context<Self>) {
+        self.layout_config.planning = if self.layout_config.planning == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
+        self.focus_swarm(id, cx);
+    }
+
     /// Bring a swarm's cluster into view.
     pub fn focus_swarm(&mut self, id: SwarmId, cx: &mut Context<Self>) {
         self.pending_swarm = Some(id);
@@ -546,6 +563,14 @@ impl CanvasView {
     }
 }
 
+/// Things the canvas tells its owner about.
+pub enum CanvasEvent {
+    /// Pulse rings changed position (the overlay must repaint).
+    RingsMoved,
+}
+
+impl gpui::EventEmitter<CanvasEvent> for CanvasView {}
+
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
@@ -661,10 +686,20 @@ impl Render for CanvasView {
 
         self.tracks.begin();
 
+        // Planning one swarm dims everything else.
+        let planning = self.layout_config.planning;
+        let dim = |a: Animated, in_focus: bool| Animated {
+            opacity: if in_focus { a.opacity } else { a.opacity * 0.3 },
+            ..a
+        };
         for frame in &self.scene.clusters {
             let a = self
                 .tracks
                 .place(&Key::Cluster(frame.path.clone()), frame.rect);
+            let a = dim(
+                a,
+                planning.is_none_or(|p| frame.path.first() == Some(&ClusterKey::Swarm(Some(p)))),
+            );
             if a.rect.intersects(&visible) {
                 cluster_layer.push(render_cluster(frame, a, &cam, &theme, &rails));
             }
@@ -675,6 +710,7 @@ impl Render for CanvasView {
                 continue;
             };
             let card = self.tracks.place(&Key::Session(frame.id), frame.rect);
+            let card = dim(card, planning.is_none_or(|p| session.swarm == Some(p)));
             card_rects.insert(frame.id, card);
             // Nodes must be placed every frame (even when culled) to stay tracked.
             let nodes: Vec<(Animated, &NodeFrame)> = frame
@@ -726,9 +762,75 @@ impl Render for CanvasView {
             );
         }
 
+        // Planning mode: the plan's steps and edges.
+        let mut plan_edges: Vec<(Point<Pixels>, Point<Pixels>, bool, Hsla)> = Vec::new();
+        for plan in self.scene.plans.clone() {
+            let place = |r: Rect| -> Rect { r };
+            let mut placed_steps = HashMap::new();
+            for step in &plan.steps {
+                let a = self
+                    .tracks
+                    .place(&Key::PlanStep(plan.swarm, step.id), place(step.rect));
+                placed_steps.insert(step.id, a.rect);
+                card_layer.push(render_plan_step(step, a, &cam, &theme));
+            }
+            for edge in &plan.edges {
+                let (Some(from), Some(to)) =
+                    (placed_steps.get(&edge.from), placed_steps.get(&edge.to))
+                else {
+                    continue;
+                };
+                let from_s = cam.to_screen(*from);
+                let to_s = cam.to_screen(*to);
+                if edge.back {
+                    let bottom = from_s.y + from_s.h;
+                    let cx_ = from_s.x + from_s.w / 2.0;
+                    plan_edges.push((
+                        point(px(cx_ + 40.0 * z), px(bottom)),
+                        point(px(cx_ - 40.0 * z), px(bottom)),
+                        true,
+                        theme.status(Status::Blocked),
+                    ));
+                    card_layer.push(render_edge_label(
+                        &edge.label,
+                        cx_,
+                        bottom + 74.0 * z,
+                        z,
+                        &theme,
+                        theme.status(Status::Blocked),
+                    ));
+                } else {
+                    let y = from_s.y + from_s.h / 2.0;
+                    let ty = to_s.y + to_s.h / 2.0;
+                    let color = if edge.label.is_empty() {
+                        theme.text_faint
+                    } else {
+                        theme.status(Status::Done)
+                    };
+                    plan_edges.push((
+                        point(px(from_s.x + from_s.w), px(y)),
+                        point(px(to_s.x), px(ty)),
+                        false,
+                        color,
+                    ));
+                    if !edge.label.is_empty() {
+                        card_layer.push(render_edge_label(
+                            &edge.label,
+                            (from_s.x + from_s.w + to_s.x) / 2.0,
+                            y - 16.0 * z,
+                            z,
+                            &theme,
+                            color,
+                        ));
+                    }
+                }
+            }
+        }
         // Ghosts: things that left the layout and are fading out.
         for (key, a) in self.tracks.end() {
             match key {
+                // Plan steps just disappear when planning ends.
+                Key::PlanStep(..) => {}
                 Key::Cluster(path) => {
                     if let Some(frame) = self.ghost_clusters.get(&path) {
                         cluster_layer.insert(0, render_cluster(frame, a, &cam, &theme, &rails));
@@ -792,7 +894,12 @@ impl Render for CanvasView {
             .retain(|(id, node), _| tracks.contains(&Key::Node(*id, *node)));
         self.hit_cards = hit_cards;
         self.hit_nodes = hit_nodes;
-        *self.rings.borrow_mut() = rings;
+        // The overlay that paints the rings lives in the workspace and only
+        // repaints when the workspace does: tell it when they moved.
+        if *self.rings.borrow() != rings {
+            *self.rings.borrow_mut() = rings;
+            cx.emit(CanvasEvent::RingsMoved);
+        }
 
         if !measured || self.tracks.is_animating() || !self.rig.is_settled() {
             window.request_animation_frame();
@@ -811,6 +918,24 @@ impl Render for CanvasView {
         )
         .absolute()
         .size_full();
+        let plan_edge_layer = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for (from, to, back, color) in plan_edges {
+                    paint_plan_edge(
+                        bounds.origin + from,
+                        bounds.origin + to,
+                        back,
+                        color,
+                        z,
+                        window,
+                    );
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+
         // Connectors run between nodes, over the card background, so they
         // paint above the card layer.
         let connector_layer = canvas(
@@ -840,6 +965,7 @@ impl Render for CanvasView {
             .children(cluster_layer)
             .children(card_layer)
             .child(connector_layer)
+            .child(plan_edge_layer)
     }
 }
 
@@ -928,6 +1054,21 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
         .gap(px(6. * z))
         .text_size(px(11. * z))
         .child(div().text_color(color).child(format!("↺ {}", rail.status)))
+        .child({
+            let action = TogglePlanning(rail.swarm);
+            div()
+                .id(SharedString::from(format!("plan-{}", rail.swarm)))
+                .flex_none()
+                .px(px(7. * z))
+                .rounded(px(4. * z))
+                .border(px(z.max(0.5)))
+                .border_color(muted)
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|d| d.bg(muted.opacity(0.15)))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child("✎ Plan")
+        })
         .map(|d| match &rail.state {
             None | Some(RunState::Finished(_)) => {
                 d.child(button("▶ Start", LoopControl::Start, accent))
@@ -1007,7 +1148,7 @@ fn render_cluster(
             let (hint, action): (&str, Box<dyn Action>) = if rail.goal_missing {
                 (
                     "No goal yet. Set one, then start the loop.",
-                    Box::new(ComposeLoopGoal(rail.swarm)),
+                    Box::new(ComposeLoopText(rail.swarm, crate::loops::TextField::Goal)),
                 )
             } else {
                 (
@@ -1741,6 +1882,160 @@ fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Wi
             x += step;
         }
         y += step;
+    }
+}
+
+fn render_plan_step(
+    step: &crate::layout::PlanStepFrame,
+    a: Animated,
+    cam: &Camera,
+    theme: &Theme,
+) -> AnyElement {
+    use crate::layout::{PLAN_STEP_HEADER, PLAN_STEP_PAD};
+    use crate::loops::StepKind;
+    let z = cam.zoom;
+    let config = LayoutConfig::default();
+    let (accent, label) = match step.kind {
+        StepKind::Start => (theme.text_muted, "START"),
+        StepKind::Agent => (theme.accent, "AGENT"),
+        StepKind::Done => (theme.status(Status::Done), "END"),
+    };
+    placed(a, cam)
+        .rounded(px(8. * z))
+        .border(px((if step.kind == StepKind::Agent {
+            1.5
+        } else {
+            1.
+        }) * z.max(0.5)))
+        .border_color(accent)
+        .bg(theme.surface)
+        .shadow_md()
+        .overflow_hidden()
+        .font_family(UI_FONT)
+        .child(
+            div()
+                .h(px(PLAN_STEP_HEADER * z))
+                .flex()
+                .items_center()
+                .gap(px(8. * z))
+                .px(px(PLAN_STEP_PAD * z))
+                .bg(theme.surface_raised)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().flex_none().size(px(7. * z)).rounded_full().bg(accent))
+                .child(
+                    div()
+                        .text_size(px(13. * z))
+                        .text_color(theme.text)
+                        .child(step.title.clone()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(9. * z))
+                        .text_color(theme.text_faint)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .p(px(PLAN_STEP_PAD * z))
+                .text_size(px(TextStyle::Body.size() * z))
+                .line_height(px(config.line_height * z))
+                .text_color(theme.text_muted)
+                .children(step.lines.iter().map(|line| {
+                    div()
+                        .h(px(config.line_height * z))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(line.clone())
+                })),
+        )
+        .into_any_element()
+}
+
+/// A small chip centered at (x, y) in screen coordinates.
+fn render_edge_label(text: &str, x: f32, y: f32, z: f32, theme: &Theme, color: Hsla) -> AnyElement {
+    // Centered by a wide, centered flex box around the chip.
+    let w = 600.0 * z;
+    div()
+        .absolute()
+        .left(px(x - w / 2.0))
+        .top(px(y - 10.0 * z))
+        .w(px(w))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .px(px(8. * z))
+                .py(px(2. * z))
+                .rounded(px(10. * z))
+                .border(px(z.max(0.5)))
+                .border_color(color.opacity(0.6))
+                .bg(theme.surface_raised)
+                .text_size(px(11. * z))
+                .text_color(color)
+                .whitespace_nowrap()
+                .font_family(UI_FONT)
+                .child(text.to_string()),
+        )
+        .into_any_element()
+}
+
+/// Forward edges run right then into the next step; back edges loop below
+/// their step. Both end in an arrowhead.
+fn paint_plan_edge(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    back: bool,
+    color: Hsla,
+    zoom: f32,
+    window: &mut Window,
+) {
+    let width = px((1.5 * zoom).max(1.0));
+    let mut builder = PathBuilder::stroke(width);
+    builder.move_to(from);
+    let (end_dir_x, end_dir_y) = if back {
+        let drop = px(70.0 * zoom);
+        builder.cubic_bezier_to(
+            to,
+            point(from.x + px(30.0 * zoom), from.y + drop),
+            point(to.x - px(30.0 * zoom), to.y + drop),
+        );
+        (0.35, -1.0)
+    } else {
+        let mid = (f32::from(to.x) - f32::from(from.x)) / 2.0;
+        builder.cubic_bezier_to(
+            to,
+            point(from.x + px(mid), from.y),
+            point(to.x - px(mid), to.y),
+        );
+        (1.0, 0.0)
+    };
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+    // Arrowhead pointing along the end direction.
+    let len = 8.0 * zoom;
+    let (dx, dy) = (end_dir_x as f32, end_dir_y as f32);
+    let norm = (dx * dx + dy * dy).sqrt();
+    let (ux, uy) = (dx / norm, dy / norm);
+    let tip = to;
+    let left = point(
+        tip.x - px(len * ux - len * 0.5 * uy),
+        tip.y - px(len * uy + len * 0.5 * ux),
+    );
+    let right = point(
+        tip.x - px(len * ux + len * 0.5 * uy),
+        tip.y - px(len * uy - len * 0.5 * ux),
+    );
+    let mut head = PathBuilder::fill();
+    head.move_to(tip);
+    head.line_to(left);
+    head.line_to(right);
+    head.close();
+    if let Ok(path) = head.build() {
+        window.paint_path(path, color);
     }
 }
 

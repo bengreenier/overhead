@@ -122,6 +122,7 @@ fn main() {
             KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
             // ⌘⎋ never reaches the app on macOS, so ⌘E leaves a terminal.
             KeyBinding::new("cmd-e", commands::BlurTerminal, Some("Terminal")),
+            KeyBinding::new("cmd-shift-l", commands::TogglePlanningSelected, None),
             KeyBinding::new("cmd-v", commands::TerminalPaste, Some("Terminal")),
             KeyBinding::new("cmd-=", ZoomIn, None),
             KeyBinding::new("cmd--", ZoomOut, None),

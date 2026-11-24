@@ -123,9 +123,27 @@ project.
   swarm without sessions (whatever the grouping), layout reserves
   `empty_cluster` room, and the canvas shows "Set goal…" / "▶ Start loop".
   "New swarm…" pans to it.
-- [ ] Phase 2: planning mode (flow diagram + inspector over `LoopChange`);
-  phase 3: fan-out with worktrees, judge/check/choose steps (check steps'
-  approval model still TODO).
+- [ ] Phase 3: fan-out with worktrees, judge/check/choose steps (check
+  steps' approval model still TODO), then free graph editing.
+
+## Planning mode (loops phase 2, 2026-11-23)
+
+- Toggle per swarm: "✎ Plan" on the run rail, ⌘⇧L (selected session's
+  swarm), or ⌘K. The swarm's cluster swaps its sessions for the plan
+  diagram (`LoopPlan::graph` → `layout_plan`: steps left to right, loop-back
+  arcs below with a guard chip); other swarms dim to 30%; the camera frames
+  the swarm.
+- Inspector (right-docked, 360px) renders `loops::fields()`, the single
+  table ⌘K's "Loop · <swarm>…" pages also use. Choices are chips dispatching
+  `UpdateLoop`; text fields (goal, prompt, done marker) open the composer
+  (`ComposeLoopText`). New per-loop overrides: model and permissions.
+- Edits bump `plan.rev`; a running iteration keeps its rev, and the inspector
+  says "Edits apply from the next iteration" (`loops::edits_pending`).
+- Found while verifying: plan steps were placed after `Tracks::end()`, so
+  they never settled and planning mode spun the CPU at 100%. Fixed, and
+  `Tracks::place` now debug-asserts it's called before `end()`. Also: the
+  pulse-ring overlay repainted only with the workspace, leaving stale rings
+  after camera moves; the canvas now emits `CanvasEvent::RingsMoved`.
 
 ## Proposed: swarm loops + planning mode (2026-11-23, decided; phase 1 done)
 
