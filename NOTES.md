@@ -58,8 +58,16 @@ project.
       ignored (unknown session ids).
 - [ ] Show tool call **output/diffs** (`tool_call_update.content`), plans,
       and render agent text as **markdown** (currently plain text).
-- [ ] Settings → Agents: show resolved agent path/status; let the user pick
-      the agent command. Cost on the card header is truncated on narrow cards.
+- Settings → Agents (2026-11-24): an "Agent" row shows the resolved binary,
+  where it came from (`acp::AgentSource`: $OVERHEAD_AGENT > Settings > PATH
+  > bundled), its live status, and errors; "Choose…" (native file picker)
+  and "Use default" set `Settings.agent_command`. Changing it restarts the
+  backend in place (`Workspace::switch_agent`) and re-attaches saved
+  branches; refused (and reverted) while agents are running. A Settings
+  path that doesn't exist is an error, not a silent fallback. Card headers
+  keep the cost in its own fixed slot; title/detail truncate instead.
+  Verified live: broken path → error shown → "Use default" switched to the
+  bundled adapter without restart → a saved branch resumed ("resumed").
 - [ ] Question forms: number/boolean fields have no direct input besides
       typed text / Yes-No rows; multiple text fields all take composer text in
       order. Fine for AskUserQuestion, thin for rich MCP forms.

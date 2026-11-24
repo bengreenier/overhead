@@ -27,6 +27,8 @@ with Claude Code as the first agent.
   (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow diagram with an
   inspector for every parameter; click a step to edit it, add steps after it
   or rewire where it goes on pass/fail (a custom loop).
+- **Pick your agent** in Settings → Agents (or `$OVERHEAD_AGENT`); it
+  shows which binary runs, from where, and its status.
 - **Real terminals.** ⌘T opens your login shell in the session's worktree,
   right on the canvas (full VT emulation via `alacritty_terminal`: colors,
   vim/htop, scrollback, Nerd Font prompt glyphs). Click or ⌘L to type, ⌘E to

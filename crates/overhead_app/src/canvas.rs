@@ -1338,17 +1338,16 @@ fn render_card(
     term_view: Option<&TermView>,
 ) -> AnyElement {
     let z = cam.zoom;
-    let (badge, detail) = match &session.body {
+    let (badge, detail, cost) = match &session.body {
         SessionBody::Agent(agent) => {
             let live = agent.root.count_live();
             let mut detail = agent.model.clone();
             if live > 1 {
                 detail.push_str(&format!(" · {live} live branches"));
             }
-            if let Some(cost) = agent.root.total_cost() {
-                detail.push_str(&format!(" · ${cost:.2}"));
-            }
-            ("AGENT", detail)
+            // Kept separate so a narrow card truncates the detail, not this.
+            let cost = agent.root.total_cost().map(|c| format!("${c:.2}"));
+            ("AGENT", detail, cost)
         }
         SessionBody::Terminal(term) => {
             let mut detail = match term_view.and_then(|v| v.title.clone()) {
@@ -1360,7 +1359,7 @@ fn render_card(
                 Some(None) => detail.push_str(" · ended"),
                 None => {}
             }
-            ("TERM", detail)
+            ("TERM", detail, None)
         }
     };
 
@@ -1399,12 +1398,15 @@ fn render_card(
         .child(status_dot(session.status, 8. * z, theme))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(13. * z))
                 .text_color(theme.text)
                 .child(session.title.clone()),
         )
         .child(
             div()
+                .flex_none()
                 .px(px(5. * z))
                 .rounded(px(3. * z))
                 .bg(theme.background)
@@ -1415,11 +1417,21 @@ fn render_card(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .text_size(px(11. * z))
                 .text_color(theme.text_faint)
                 .truncate()
                 .child(detail),
-        );
+        )
+        .when_some(cost, |d, cost| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11. * z))
+                    .text_color(theme.text_muted)
+                    .child(cost),
+            )
+        });
 
     let card = card.flex().flex_col().child(header);
     match &session.body {
