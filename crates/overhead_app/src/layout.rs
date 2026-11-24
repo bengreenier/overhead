@@ -99,6 +99,9 @@ pub struct LayoutConfig {
     /// Size of a cluster with nothing in it yet (an empty swarm): room for
     /// its header, rail and a line of guidance.
     pub empty_cluster: (f32, f32),
+    /// The swarm being planned: its cluster shows the loop's plan instead of
+    /// its sessions.
+    pub planning: Option<crate::model::SwarmId>,
 
     pub card_header: f32,
     pub card_padding: f32,
@@ -129,6 +132,7 @@ impl Default for LayoutConfig {
             cluster_header: 46.0,
             rail_row: 24.0,
             empty_cluster: (460.0, 40.0),
+            planning: None,
             card_header: 44.0,
             card_padding: 12.0,
             node_width: 300.0,
@@ -291,7 +295,79 @@ pub struct Scene {
     /// Outer clusters first, so painting in order nests correctly.
     pub clusters: Vec<ClusterFrame>,
     pub sessions: Vec<SessionFrame>,
+    /// Loop plans of swarms in planning mode.
+    pub plans: Vec<PlanFrame>,
     pub bounds: Rect,
+}
+
+/// A loop plan laid out as a left-to-right flow of steps.
+#[derive(Clone, Debug)]
+pub struct PlanFrame {
+    pub swarm: crate::model::SwarmId,
+    pub rect: Rect,
+    pub steps: Vec<PlanStepFrame>,
+    pub edges: Vec<crate::loops::PlanEdge>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanStepFrame {
+    pub id: u8,
+    pub kind: crate::loops::StepKind,
+    pub rect: Rect,
+    pub title: SharedString,
+    pub lines: Arc<[SharedString]>,
+}
+
+/// Plan diagram metrics.
+pub const PLAN_STEP_HEADER: f32 = 30.0;
+pub const PLAN_STEP_PAD: f32 = 10.0;
+const PLAN_GAP: f32 = 72.0;
+/// Room under the row for loop-back arcs and their guard chips.
+pub const PLAN_BACK: f32 = 84.0;
+
+fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFrame> {
+    let s = cx.board.swarm(swarm)?;
+    let graph = s.plan.graph(&s.goal);
+    let line = cx.config.line_height;
+    let mut steps: Vec<PlanStepFrame> = graph
+        .steps
+        .iter()
+        .map(|step| {
+            let w = match step.kind {
+                crate::loops::StepKind::Agent => 300.0,
+                _ => 220.0,
+            };
+            let text_w = w - 2.0 * PLAN_STEP_PAD - 2.0 * BORDER_ALLOWANCE;
+            let lines: Vec<SharedString> = step
+                .detail
+                .iter()
+                .flat_map(|d| cx.measure.wrap(d, TextStyle::Body, text_w).to_vec())
+                .collect();
+            let h = PLAN_STEP_HEADER + lines.len() as f32 * line + 2.0 * PLAN_STEP_PAD;
+            PlanStepFrame {
+                id: step.id,
+                kind: step.kind,
+                rect: Rect::new(0.0, 0.0, w, h),
+                title: step.title.clone().into(),
+                lines: lines.into(),
+            }
+        })
+        .collect();
+    // One row in graph order (templates list steps along their main path);
+    // steps share a vertical center.
+    let row_h = steps.iter().map(|s| s.rect.h).fold(0.0, f32::max);
+    let mut x = 0.0;
+    for step in &mut steps {
+        step.rect = Rect::new(x, (row_h - step.rect.h) / 2.0, step.rect.w, step.rect.h);
+        x += step.rect.w + PLAN_GAP;
+    }
+    let w = (x - PLAN_GAP).max(0.0);
+    Some(PlanFrame {
+        swarm,
+        rect: Rect::new(0.0, 0.0, w, row_h + PLAN_BACK),
+        steps,
+        edges: graph.edges,
+    })
 }
 
 impl Scene {
@@ -305,12 +381,19 @@ impl Scene {
                 n.rect = n.rect.translate(dx, dy);
             }
         }
+        for p in &mut self.plans {
+            p.rect = p.rect.translate(dx, dy);
+            for step in &mut p.steps {
+                step.rect = step.rect.translate(dx, dy);
+            }
+        }
         self.bounds = self.bounds.translate(dx, dy);
     }
 
     fn append(&mut self, mut other: Scene) {
         self.clusters.append(&mut other.clusters);
         self.sessions.append(&mut other.sessions);
+        self.plans.append(&mut other.plans);
     }
 }
 
@@ -379,7 +462,24 @@ fn layout_cluster(
             }
         };
 
-    for child in &cluster.children {
+    // A swarm being planned shows its plan instead of its sessions.
+    let planned = match cluster.key {
+        Some(ClusterKey::Swarm(Some(id))) if framed && config.planning == Some(id) => {
+            layout_plan(cx, id)
+        }
+        _ => None,
+    };
+    let planning_this = planned.is_some();
+    if let Some(plan) = planned {
+        let (w, h) = (plan.rect.w, plan.rect.h);
+        let item = Scene {
+            bounds: plan.rect,
+            plans: vec![plan],
+            ..Default::default()
+        };
+        place(item, w, h, &mut scene, &mut cursor, &mut cross);
+    }
+    for child in cluster.children.iter().filter(|_| !planning_this) {
         if let Some(key) = child.key {
             path.push(key);
         }
@@ -390,7 +490,7 @@ fn layout_cluster(
         let (w, h) = (sub.bounds.w, sub.bounds.h);
         place(sub, w, h, &mut scene, &mut cursor, &mut cross);
     }
-    for &id in &cluster.sessions {
+    for &id in cluster.sessions.iter().filter(|_| !planning_this) {
         let Some(frame) = layout_session(cx, id) else {
             continue;
         };
@@ -407,7 +507,7 @@ fn layout_cluster(
         Axis::Horizontal => (main, cross),
         Axis::Vertical => (cross, main),
     };
-    if framed && cluster.children.is_empty() && cluster.sessions.is_empty() {
+    if framed && !planning_this && cluster.children.is_empty() && cluster.sessions.is_empty() {
         content_w = content_w.max(config.empty_cluster.0);
         content_h = content_h.max(config.empty_cluster.1);
     }
@@ -850,6 +950,46 @@ mod tests {
         {
             assert!(!other.rect.intersects(&frame.rect));
         }
+    }
+
+    #[test]
+    fn planning_a_swarm_swaps_its_sessions_for_the_plan() {
+        let board = mock::board();
+        let swarm = board.swarms[1].id;
+        let config = LayoutConfig {
+            planning: Some(swarm),
+            ..Default::default()
+        };
+        let levels = [GroupKey::Swarm, GroupKey::Worktree];
+        let scene = layout(
+            &board,
+            &build_clusters(&board, &levels),
+            &config,
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        assert_eq!(scene.plans.len(), 1);
+        let plan = &scene.plans[0];
+        assert_eq!(plan.steps.len(), 3);
+        // Steps run left to right without overlapping, inside the swarm's frame.
+        for pair in plan.steps.windows(2) {
+            assert!(pair[0].rect.x + pair[0].rect.w < pair[1].rect.x);
+        }
+        let frame = scene
+            .clusters
+            .iter()
+            .find(|c| c.key == ClusterKey::Swarm(Some(swarm)))
+            .unwrap();
+        assert!(frame.rect.contains_point(plan.rect.x, plan.rect.y));
+        assert!(
+            frame
+                .rect
+                .contains_point(plan.rect.x + plan.rect.w, plan.rect.y + plan.rect.h)
+        );
+        // The swarm's sessions are hidden; the others are still there.
+        for s in &scene.sessions {
+            assert_ne!(board.session(s.id).unwrap().swarm, Some(swarm));
+        }
+        assert!(!scene.sessions.is_empty());
     }
 
     #[test]

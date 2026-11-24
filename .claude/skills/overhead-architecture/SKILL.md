@@ -34,7 +34,9 @@ backend.rs     AgentBackend trait, AgentCommand, MockBackend
 terminal.rs    real shells: PTY + alacritty_terminal; pure screen/key mapping;
                `Terminals` entity (live shells by SessionId, not via backend)
 forms.rs       agent questions (ACP elicitation) <-> QuestionForm
-loops.rs       swarm loops: LoopPlan/LoopRun on Swarm; pure engine
+loops.rs       swarm loops: LoopPlan/LoopRun on Swarm; `fields()` (the one
+               table for ⌘K + planning inspector); `graph()` for planning
+               mode; pure engine
                (`control`, `tick`) that edits the Board and returns
                AgentCommands; never talks to a backend itself
 acp.rs         AcpBackend (ACP v1, and `mod v2` behind the acp-v2 feature)

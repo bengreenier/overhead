@@ -134,12 +134,17 @@ pub struct Animated {
 /// A set of animated items keyed by `K`.
 pub struct Tracks<K> {
     items: HashMap<K, Track>,
+    /// Between `begin` and `end`. Placing after `end` would mark the item as
+    /// leaving and then revive it every frame, so it never settles (the
+    /// canvas then renders forever).
+    open: bool,
 }
 
 impl<K> Default for Tracks<K> {
     fn default() -> Self {
         Self {
             items: HashMap::new(),
+            open: true,
         }
     }
 }
@@ -147,6 +152,7 @@ impl<K> Default for Tracks<K> {
 impl<K: Hash + Eq + Clone> Tracks<K> {
     /// Call before `place`-ing this frame's items.
     pub fn begin(&mut self) {
+        self.open = true;
         for t in self.items.values_mut() {
             t.seen = false;
         }
@@ -156,6 +162,10 @@ impl<K: Hash + Eq + Clone> Tracks<K> {
     /// currently is. New keys grow in from a slightly smaller rect at 0
     /// opacity.
     pub fn place(&mut self, key: &K, target: Rect) -> Animated {
+        debug_assert!(
+            self.open,
+            "Tracks::place after end(): place every item before end()"
+        );
         let track = self.items.entry(key.clone()).or_insert_with(|| Track {
             rect: AnimatedRect::new(shrink(target, 0.94)),
             opacity: Spring::new(0.0),
@@ -173,6 +183,7 @@ impl<K: Hash + Eq + Clone> Tracks<K> {
     /// Call after placing. Items not placed this frame start fading out;
     /// returns the keys that are fading out (still drawable as ghosts).
     pub fn end(&mut self) -> Vec<(K, Animated)> {
+        self.open = false;
         let mut exiting = Vec::new();
         for (key, t) in &mut self.items {
             if !t.seen {
@@ -270,5 +281,26 @@ mod tests {
             tracks.step(1.0 / 60.0, omega_for(0.2));
         }
         assert!(!tracks.contains(&1));
+    }
+
+    #[test]
+    #[should_panic(expected = "place after end")]
+    fn placing_after_end_is_caught() {
+        let mut tracks: Tracks<u8> = Tracks::default();
+        tracks.begin();
+        tracks.end();
+        tracks.place(&1, Rect::new(0.0, 0.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn placed_items_settle() {
+        let mut tracks: Tracks<u8> = Tracks::default();
+        for _ in 0..600 {
+            tracks.step(1.0 / 60.0, Some(20.0));
+            tracks.begin();
+            tracks.place(&1, Rect::new(10.0, 10.0, 50.0, 50.0));
+            tracks.end();
+        }
+        assert!(!tracks.is_animating());
     }
 }

@@ -106,6 +106,11 @@ Read `overhead-architecture` first for the why. This is the how.
 
 ## gpui (0.2.2) gotchas we've hit
 
+- `Tracks`: place every item between `begin()` and `end()`; placing after
+  `end()` revives a "leaving" item every frame and the canvas never stops
+  rendering (debug-asserted now). Check idle CPU after canvas changes.
+- Overlays outside the cached canvas (pulse rings) only repaint with their
+  parent; have the canvas emit an event when what they draw moves.
 - **Keybindings resolve before `on_key_down`.** An element only sees keys no
   binding matched, so a terminal gets every plain key as long as non-⌘
   bindings stay scoped to their own key context. ⌘⎋ never reaches the app on

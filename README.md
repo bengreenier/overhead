@@ -20,7 +20,9 @@ with Claude Code as the first agent.
 - **Swarm loops.** Every swarm has a goal and a loop that works toward it:
   Ralph-style iterations (fresh session, same conversation or fork) until the
   agent says it's done, bounded by iteration, budget, time and stall guards.
-  ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop".
+  ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop". **Planning mode**
+  (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow diagram with an
+  inspector for every parameter.
 - **Real terminals.** ⌘T opens your login shell in the session's worktree,
   right on the canvas (full VT emulation via `alacritty_terminal`: colors,
   vim/htop, scrollback, Nerd Font prompt glyphs). Click or ⌘L to type, ⌘E to
@@ -66,6 +68,7 @@ model (Settings → Agents), regardless of your global Claude Code settings.
 | ⌘. | interrupt the selected branch |
 | ⌘T | new terminal (focused); ⌘L / click to type into the selected one |
 | ⌘E / ⌘V | in a terminal: back to the canvas / paste |
+| ⌘⇧L | plan the selected swarm's loop (toggle) |
 | ⌘, | settings |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
 | ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |

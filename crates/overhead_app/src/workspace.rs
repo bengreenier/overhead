@@ -17,17 +17,17 @@ use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
 use crate::canvas::CanvasView;
 use crate::commands::{
     self, ActualSize, AllowSelected, AnswerWithText, BlurTerminal, BranchAt, ChooseSelectedBranch,
-    CommandContext, ComposeBranchAt, ComposeFork, ComposeLoopGoal, ComposeLoopPrompt,
-    ComposeNewSession, ComposeNewSessionIn, ComposeReply, ControlLoop, DeleteSelectedSession,
-    ExploreAlternatives, FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision,
-    InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm, NewTerminalSession,
-    NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal, ResolvePermission, RespondToForm,
+    CommandContext, ComposeBranchAt, ComposeFork, ComposeLoopText, ComposeNewSession,
+    ComposeNewSessionIn, ComposeReply, ControlLoop, DeleteSelectedSession, ExploreAlternatives,
+    FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision, InterruptSelected,
+    MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm, NewTerminalSession, NextNeedsInput,
+    PickAnswer, RejectSelected, ResizeTerminal, ResolvePermission, RespondToForm,
     RestartSelectedTerminal, SendMessage, StartSession, TerminalPaste, ToggleCommandPalette,
-    ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
+    TogglePlanning, TogglePlanningSelected, ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
-    Board, BoardEvent, FormResponse, NodeId, Placement, SessionBody, SessionId, Target,
+    Board, BoardEvent, FormResponse, NodeId, Placement, SessionBody, SessionId, SwarmId, Target,
 };
 use crate::palette::{CommandPalette, PaletteEvent};
 use crate::settings::{Settings, SettingsOverlay};
@@ -134,6 +134,12 @@ impl Workspace {
                 }
                 cx.notify()
             }),
+            cx.subscribe(
+                &canvas,
+                |_, _, event: &crate::canvas::CanvasEvent, cx| match event {
+                    crate::canvas::CanvasEvent::RingsMoved => cx.notify(),
+                },
+            ),
             cx.on_focus_out(&terminal_focus, window, |this, _, _, cx| {
                 this.active_terminal = None;
                 this.with_canvas(cx, |c, cx| c.set_focused_terminal(None, cx));
@@ -348,6 +354,175 @@ impl Workspace {
                 cx.notify();
             }
         });
+    }
+
+    fn toggle_planning_selected(
+        &mut self,
+        _: &TogglePlanningSelected,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let canvas = self.canvas.read(cx);
+        let board = self.board.read(cx);
+        let swarm = canvas.planning().or_else(|| {
+            canvas
+                .selected_session()
+                .and_then(|id| board.session(id))
+                .and_then(|s| s.swarm)
+        });
+        match swarm {
+            Some(id) => self.with_canvas(cx, |c, cx| c.toggle_planning(id, cx)),
+            None => self.flash("Select a session in a swarm to plan its loop", cx),
+        }
+    }
+
+    /// The planning inspector: every loop field, from `loops::fields()`.
+    fn render_inspector(&self, swarm: SwarmId, cx: &App) -> Option<impl IntoElement> {
+        use crate::loops::FieldControl;
+        let theme = cx.global::<Theme>().clone();
+        let board = self.board.read(cx);
+        let s = board.swarm(swarm)?;
+        let pending = crate::loops::edits_pending(s);
+        let chip = |id: String, label: String, on: bool, action: Box<dyn Action>| {
+            div()
+                .id(SharedString::from(id))
+                .px_2()
+                .py(px(2.))
+                .rounded_md()
+                .border_1()
+                .border_color(if on { theme.accent } else { theme.border })
+                .bg(if on {
+                    theme.accent.opacity(0.15)
+                } else {
+                    theme.surface
+                })
+                .text_color(if on { theme.text } else { theme.text_muted })
+                .cursor_pointer()
+                .hover(|d| d.border_color(theme.accent))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child(label)
+        };
+        let fields = crate::loops::fields()
+            .into_iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let body = match field.control {
+                    FieldControl::Choice(options) => div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(options(s).into_iter().enumerate().map(
+                            |(j, (label, change, on))| {
+                                chip(
+                                    format!("field-{i}-{j}"),
+                                    label,
+                                    on,
+                                    Box::new(UpdateLoop(swarm, change)),
+                                )
+                            },
+                        ))
+                        .into_any_element(),
+                    FieldControl::Text(text) => {
+                        let value = text.value(s);
+                        let preview: String = value.lines().take(4).collect::<Vec<_>>().join("\n");
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .text_color(if value.trim().is_empty() {
+                                        theme.text_faint
+                                    } else {
+                                        theme.text
+                                    })
+                                    .font_family(crate::text::MONO_FONT)
+                                    .text_xs()
+                                    .max_h(px(96.))
+                                    .overflow_hidden()
+                                    .child(if value.trim().is_empty() {
+                                        "Not set".to_string()
+                                    } else {
+                                        preview
+                                    }),
+                            )
+                            .child(div().flex().child(chip(
+                                format!("edit-{i}"),
+                                "Edit…".into(),
+                                false,
+                                Box::new(ComposeLoopText(swarm, text)),
+                            )))
+                            .into_any_element()
+                    }
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(theme.text).child(field.title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_faint)
+                            .child(field.description),
+                    )
+                    .child(body)
+            });
+        Some(
+            div()
+                .id("inspector")
+                .w(px(360.))
+                .flex_none()
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_4()
+                .bg(theme.surface)
+                .border_l_1()
+                .border_color(theme.border)
+                .overflow_y_scroll()
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(theme.text)
+                                .text_base()
+                                .child(format!("Plan · {}", s.name)),
+                        )
+                        .child(chip(
+                            "plan-done".into(),
+                            "Done".into(),
+                            true,
+                            Box::new(TogglePlanning(swarm)),
+                        )),
+                )
+                .child(div().text_color(theme.text_muted).child(format!(
+                    "{} template · rev {} · {}",
+                    s.plan.template.label(),
+                    s.plan.rev,
+                    commands::loop_status(board, s)
+                )))
+                .when(pending, |d| {
+                    d.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.status(crate::model::Status::Waiting).opacity(0.12))
+                            .text_color(theme.status(crate::model::Status::Waiting))
+                            .child("Edits apply from the next iteration."),
+                    )
+                })
+                .children(fields),
+        )
     }
 
     /// Show `message` in the status bar for a few seconds.
@@ -972,7 +1147,11 @@ impl Workspace {
             id
         });
         self.with_canvas(cx, |c, cx| c.focus_swarm(swarm, cx));
-        self.compose(ComposerMode::LoopGoal(swarm), window, cx);
+        self.compose(
+            ComposerMode::LoopText(swarm, crate::loops::TextField::Goal),
+            window,
+            cx,
+        );
     }
 
     // --- rendering ---------------------------------------------------------
@@ -1165,12 +1344,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::terminal_paste))
             .on_action(cx.listener(Self::control_loop))
             .on_action(cx.listener(Self::update_loop))
-            .on_action(cx.listener(|this, a: &ComposeLoopGoal, window, cx| {
-                this.compose(ComposerMode::LoopGoal(a.0), window, cx)
+            .on_action(cx.listener(|this, a: &ComposeLoopText, window, cx| {
+                this.compose(ComposerMode::LoopText(a.0, a.1), window, cx)
             }))
-            .on_action(cx.listener(|this, a: &ComposeLoopPrompt, window, cx| {
-                this.compose(ComposerMode::LoopPrompt(a.0), window, cx)
+            .on_action(cx.listener(|this, a: &TogglePlanning, _, cx| {
+                let id = a.0;
+                this.with_canvas(cx, |c, cx| c.toggle_planning(id, cx));
             }))
+            .on_action(cx.listener(Self::toggle_planning_selected))
             .on_action(cx.listener(Self::resize_terminal))
             .on_action(
                 cx.listener(|this, _: &RestartSelectedTerminal, window, cx| {
@@ -1236,17 +1417,30 @@ impl Render for Workspace {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .relative()
-                    // Keystrokes reach the active terminal from here; ⌘
-                    // shortcuts still resolve as bindings first.
-                    .key_context("Terminal")
-                    .track_focus(&self.terminal_focus)
-                    .on_key_down(cx.listener(Self::terminal_key))
+                    .flex()
                     .child(
-                        gpui::AnyView::from(self.canvas.clone())
-                            .cached(gpui::StyleRefinement::default().size_full()),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .relative()
+                            // Keystrokes reach the active terminal from here; ⌘
+                            // shortcuts still resolve as bindings first.
+                            .key_context("Terminal")
+                            .track_focus(&self.terminal_focus)
+                            .on_key_down(cx.listener(Self::terminal_key))
+                            .child(
+                                gpui::AnyView::from(self.canvas.clone())
+                                    .cached(gpui::StyleRefinement::default().size_full()),
+                            )
+                            .child(self.render_pulse_rings(cx)),
                     )
-                    .child(self.render_pulse_rings(cx)),
+                    .children(
+                        self.canvas
+                            .read(cx)
+                            .planning()
+                            .and_then(|id| self.render_inspector(id, cx)),
+                    ),
             )
             .child(self.composer.clone())
             .children(overlay)
