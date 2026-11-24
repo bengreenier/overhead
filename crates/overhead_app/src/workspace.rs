@@ -197,7 +197,7 @@ impl Workspace {
                     }
                     let updates = this.backend.poll();
                     if !updates.is_empty() {
-                        this.board.update(cx, |board, cx| {
+                        let binds = this.board.update(cx, |board, cx| {
                             let mut changed = false;
                             for update in updates {
                                 changed |= board.apply(update);
@@ -205,7 +205,13 @@ impl Workspace {
                             if changed {
                                 cx.notify();
                             }
+                            board.take_subagent_binds()
                         });
+                        // New subagent branches: route their traffic there.
+                        for (target, child) in binds {
+                            this.backend
+                                .submit(AgentCommand::BindSubagent { target, child });
+                        }
                     }
                     this.run_loops(cx);
                 });
@@ -1036,6 +1042,19 @@ impl Workspace {
         }
     }
 
+    /// A subagent's branch takes no replies or forks: its agent runs it (the
+    /// adapter refuses `session/fork` on it). Says so and returns true.
+    fn refuse_subagent(&mut self, target: &Target, cx: &mut Context<Self>) -> bool {
+        if !self.board.read(cx).is_subagent(target) {
+            return false;
+        }
+        self.flash(
+            "Subagents are run by their agent: reply on the parent branch. You can stop one with ⌘.",
+            cx,
+        );
+        true
+    }
+
     fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.flash = Some((message.into(), std::time::Instant::now()));
         cx.notify();
@@ -1319,6 +1338,9 @@ impl Workspace {
 
     fn send_message(&mut self, action: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
         let SendMessage(target, text) = action;
+        if self.refuse_subagent(target, cx) {
+            return;
+        }
         let Some(reply_on) = self.board.update(cx, |board, cx| {
             let t = board.send(target, text);
             cx.notify();
@@ -1352,6 +1374,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let ForkWithPrompt(target, text) = action;
+        if self.refuse_subagent(target, cx) {
+            return;
+        }
         let Some(fork) = self.board.update(cx, |board, cx| {
             let t = board.fork_with_prompt(target, text);
             cx.notify();
@@ -1397,6 +1422,11 @@ impl Workspace {
         let Some(id) = self.canvas.read(cx).selected_session() else {
             return;
         };
+        if let Some(active) = self.board.read(cx).active_target(id)
+            && self.refuse_subagent(&active, cx)
+        {
+            return;
+        }
         let Some((parent, forks)) = self.board.update(cx, |board, cx| {
             let forks = board.fork_alternatives(id, 2);
             cx.notify();
@@ -1423,6 +1453,9 @@ impl Workspace {
     /// branch keeps its id through the split, so nothing else needs to know.
     fn branch_at(&mut self, action: &BranchAt, _: &mut Window, cx: &mut Context<Self>) {
         let BranchAt(target, entry, text) = action;
+        if self.refuse_subagent(target, cx) {
+            return;
+        }
         let Some(split) = self.board.update(cx, |board, cx| {
             let split = board.fork_at(target, *entry, text);
             cx.notify();

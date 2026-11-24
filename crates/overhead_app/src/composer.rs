@@ -155,10 +155,13 @@ impl Composer {
                 Some(target) if self.has_question(&target, cx) => {
                     Box::new(AnswerWithText(target, text))
                 }
+                // Subagents only take instructions from their agent.
+                Some(target) if self.board.read(cx).is_subagent(&target) => return,
                 Some(target) => Box::new(SendMessage(target, text)),
                 None => return,
             },
             ComposerMode::Fork => match self.target(cx) {
+                Some(target) if self.board.read(cx).is_subagent(&target) => return,
                 Some(target) => Box::new(ForkWithPrompt(target, text)),
                 None => return,
             },
@@ -253,8 +256,14 @@ impl Render for Composer {
             ),
         };
         let answering = self.target(cx).is_some_and(|t| self.has_question(&t, cx));
+        let subagent = self
+            .target(cx)
+            .is_some_and(|t| self.board.read(cx).is_subagent(&t));
         let placeholder = match self.mode {
             ComposerMode::Reply if ready && answering => "Answer the question…",
+            ComposerMode::Reply | ComposerMode::Fork if ready && subagent => {
+                "A subagent is run by its agent: reply on the parent branch. Stop it with ⌘."
+            }
             ComposerMode::Reply if ready => "Reply…",
             ComposerMode::Fork if ready => "Describe the alternative to explore…",
             ComposerMode::NewSession(_) => "What should the new agent work on?",
