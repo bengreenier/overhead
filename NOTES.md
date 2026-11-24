@@ -92,8 +92,21 @@ project.
   and count as finished); Markdown plans show their first 20 lines;
   `plan_removed` drops the entry (`AgentUpdate::RemoveEntry`). Unit-tested;
   the adapter (v0.110.0) offered no todo tool over v1 or v2 live.
-- [ ] Render agent text as **markdown** (needs styled runs within a line;
-  layout is one style per entry today).
+- Markdown (2026-11-24): agent messages that look like Markdown
+  (`markdown::looks_like_markdown`) are parsed with pulldown-cmark
+  (CommonMark + tables, strikethrough, task lists) into blocks of styled
+  runs, then laid out like every entry: each block wrapped up front with
+  the app's `TextMeasure`, runs mapped onto the wrapped lines
+  (`EntryFrame.rich`), one line height, a blank line between blocks. Drawn
+  by `canvas::render_rich_line`: headings bold, lists with markers and
+  hanging indents, `code` and code blocks in mono on a surface fill,
+  quotes with a bar, rules, links underlined in the accent color, tables
+  flattened to `a │ b` rows. Lines with bold or code wrap at 90% width,
+  since styled runs are wider than the plain text measured. Plain prose,
+  user messages and thoughts keep the plain path.
+- [ ] Markdown follow-ups: links aren't clickable yet; the wrapper may
+  split an inline code span at `(`; headings are bold at body size (one
+  line height throughout).
 - Settings → Agents (2026-11-24): an "Agent" row shows the resolved binary,
   where it came from (`acp::AgentSource`: $OVERHEAD_AGENT > Settings > PATH
   > bundled), its live status, and errors; "Choose…" (native file picker)
@@ -114,6 +127,13 @@ project.
   otherwise the focus moves to the next one. Fixed: number fields couldn't
   be answered by typing at all. The demo's "ask me…" question has a
   required TTL field to show this.
+- [ ] gpui-kit upgrade (planned 2026-11-24, not started): plan doc
+  https://claude.ai/artifact/W5qRTY31LCAVFNQ2KPVJwS. Key fact: gpui-kit 0.11
+  pins `gpui-pre` 0.3.14 (not crates.io gpui 0.2.2), so phase 1 is a spike
+  and phase 2 a GPUI port with no kit UI; then theme, then widget swaps
+  (input → IME, palette → Command, settings, inspector, toasts), then
+  markdown/Kbd/Tooltip/Menu. Canvas, layout, terminal and domain stay ours.
+  Open decisions are listed in the doc.
 - [ ] Terminals, next: mouse selection + ⌘C copy, mouse reporting to apps,
       IME/dead keys (keys go through `on_key_down`, not the IME input handler),
       cursor blink, drag-to-resize, a terminal font setting, keeping scrollback

@@ -13,6 +13,7 @@ mod grouping;
 mod input;
 mod layout;
 mod loops;
+mod markdown;
 mod mock;
 mod model;
 mod palette;

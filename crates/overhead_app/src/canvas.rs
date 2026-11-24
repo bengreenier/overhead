@@ -1717,6 +1717,12 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             } else {
                 base
             };
+            if let Some(rich) = &entry.rich {
+                return base.children(
+                    rich.iter()
+                        .map(|line| render_rich_line(line, line_h, z, theme)),
+                );
+            }
             base.children(
                 entry
                     .lines
@@ -2034,6 +2040,80 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .children(permission)
         .children(question)
         .into_any_element()
+}
+
+/// One line of an agent's Markdown reply: indent and marker, then its
+/// styled runs (bold, italic, `code`, links), drawn without re-wrapping.
+fn render_rich_line(
+    line: &crate::markdown::RichLine,
+    line_h: f32,
+    z: f32,
+    theme: &Theme,
+) -> gpui::Div {
+    use crate::markdown::{BlockKind, INDENT_PX};
+    let step = INDENT_PX * z;
+    let row = div()
+        .h(px(line_h))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .overflow_hidden();
+    if line.kind == BlockKind::Rule {
+        return row.child(div().flex_1().h(px(z.max(0.5))).bg(theme.border));
+    }
+    // An item's marker sits in its last indent step; continuation lines
+    // line up with the text.
+    let indent = f32::from(line.indent);
+    let row = match &line.marker {
+        Some(marker) => row.pl(px((indent - 1.0).max(0.0) * step)).child(
+            div()
+                .flex_none()
+                .w(px(step))
+                .text_color(theme.text_muted)
+                .child(marker.clone()),
+        ),
+        None => row.pl(px(indent * step)),
+    };
+    let row = match line.kind {
+        BlockKind::Code => row
+            .bg(theme.surface)
+            .font_family(TextStyle::Mono.family())
+            .text_size(px(TextStyle::Mono.size() * z)),
+        BlockKind::Quote => row
+            .border_l(px((2. * z).max(1.)))
+            .border_color(theme.border)
+            .italic()
+            .text_color(theme.text_muted),
+        BlockKind::Heading => row.text_color(theme.text),
+        _ => row,
+    };
+    row.children(line.runs.iter().map(|(text, style)| {
+        let run = div().flex_none().child(text.clone());
+        let run = if style.bold {
+            run.font_weight(gpui::FontWeight::BOLD)
+        } else {
+            run
+        };
+        let run = if style.italic { run.italic() } else { run };
+        let run = if style.strike {
+            run.line_through()
+        } else {
+            run
+        };
+        let run = if style.code && line.kind != BlockKind::Code {
+            run.font_family(TextStyle::Mono.family())
+                .text_size(px(TextStyle::Mono.size() * z))
+                .px(px(2. * z))
+                .rounded(px(3. * z))
+                .bg(theme.surface)
+        } else {
+            run
+        };
+        match &style.link {
+            Some(_) => run.text_color(theme.accent).underline(),
+            None => run,
+        }
+    }))
 }
 
 fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Window) {

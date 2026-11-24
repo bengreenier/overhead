@@ -276,6 +276,9 @@ pub struct EntryFrame {
     /// Per line: a tool detail's tone (output, +/−), or `None` for the
     /// entry's own text. Same length as `lines`.
     pub tones: Arc<[Option<crate::tool_detail::Tone>]>,
+    /// An agent message in Markdown: styled lines (same count as `lines`,
+    /// which hold their plain text), drawn instead of `lines`.
+    pub rich: Option<crate::markdown::RichLines>,
 }
 
 impl EntryKind {
@@ -611,6 +614,22 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             if node.status.is_live() && i == last {
                 text.push(LIVE_CURSOR);
             }
+            // Agent replies in Markdown: wrapped block by block, styled runs.
+            if entry.kind == EntryKind::Message && crate::markdown::looks_like_markdown(&text) {
+                let blocks = crate::markdown::parse(&text);
+                let rich: crate::markdown::RichLines =
+                    crate::markdown::layout(&blocks, &mut *cx.measure, width).into();
+                let lines: Vec<SharedString> = rich.iter().map(|l| l.text().into()).collect();
+                return EntryFrame {
+                    index: i,
+                    branchable: false,
+                    kind: entry.kind,
+                    style,
+                    tones: vec![None; lines.len()].into(),
+                    lines: lines.into(),
+                    rich: Some(rich),
+                };
+            }
             let head = cx.measure.wrap(&text, style, width);
             let mut lines: Vec<SharedString> = head.to_vec();
             let mut tones = vec![None; lines.len()];
@@ -644,6 +663,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                 style,
                 lines: lines.into(),
                 tones: tones.into(),
+                rich: None,
             }
         })
         .collect()

@@ -58,7 +58,10 @@ pub fn seed() -> (Board, MockBackend) {
                     "newText": "let token = self.refresh.shared().await?;\nself.send(req, token).await"
                 }]),
             ),
-            e(Message, "Single-flight refresh via a shared future. Handles sleep/wake for free."),
+            e(
+                Message,
+                "## Single-flight refresh\n\nOne **shared future** per token:\n\n- concurrent 401s wait on the same `refresh()`\n- handles *sleep/wake* for free\n\n```rust\nlet token = self.refresh.shared().await?;\n```\n\nSee [RFC 6749](https://datatracker.ietf.org/doc/html/rfc6749).",
+            ),
         ],
         Status::Done,
     );
