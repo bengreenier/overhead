@@ -96,7 +96,36 @@ project.
   120×36 in the repo dir, click-to-focus, ⌘E, palette focus-out. Idle CPU
   ~1.5% with a shell open.
 
-## Proposed: swarm loops + planning mode (2026-11-23, awaiting decisions)
+## Swarm loops, phase 1 (2026-11-23)
+
+- `loops.rs`: `LoopPlan` (template + params: prompt with `{{goal}}
+  {{iteration}} {{max_iterations}} {{previous}} {{marker}}`, carry, marker,
+  guards) on every `Swarm`, plus an optional `LoopRun` (state, iteration,
+  active target, history). Both persist in the board TOML; a restored running
+  run is paused and its half-done iteration retried on Resume.
+- Engine is pure: `loops::control(board, swarm, Start|Pause|Resume|Stop)` and
+  `loops::tick(board)` change the board through its methods and return
+  `AgentCommand`s. The workspace ticks after every backend poll.
+- Ralph template only. Carry: fresh session per iteration (default; previous
+  reply carried in `{{previous}}`), same conversation, or fork previous.
+  Pass = last agent message contains the marker (`<promise>DONE</promise>`).
+  Guards: max iterations, budget (checked between iterations), time limit
+  (interrupts mid-iteration), stall (N identical replies).
+- Consumed iterations are marked Done so they don't fill the ⌘J queue; loop
+  sessions are titled "↺ n · …" and keep that prefix when the agent renames
+  them.
+- UI: ⌘K "New swarm…" (then set its goal), "Loop · <swarm>…" pages (start /
+  pause / resume / stop, goal, prompt, carry, guards); a run rail row under
+  each swarm's cluster header with status and controls.
+- Verified: demo loop completes on iteration 3 (mock agent scripted for loop
+  prompts); live with Sonnet: count.txt 1→2→3, done on iteration 4, $0.29.
+- [ ] Empty swarms (no sessions yet) aren't drawn on the canvas, so a new
+  swarm is only visible in ⌘K until its first iteration starts.
+- [ ] Phase 2: planning mode (flow diagram + inspector over `LoopChange`);
+  phase 3: fan-out with worktrees, judge/check/choose steps (check steps'
+  approval model still TODO).
+
+## Proposed: swarm loops + planning mode (2026-11-23, decided; phase 1 done)
 
 Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
 - A swarm optionally owns a `LoopPlan` (steps: Agent / Check / Judge / Human /

@@ -27,12 +27,15 @@ use gpui::{
 
 use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
-    ComposeBranchAt, FocusTerminal, FormDecision, PickAnswer, ResolvePermission, RespondToForm,
+    ComposeBranchAt, ControlLoop, FocusTerminal, FormDecision, PickAnswer, ResolvePermission,
+    RespondToForm,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
     ClusterFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout,
 };
+use crate::loops::{LoopControl, RunState};
+use crate::model::SwarmId;
 use crate::model::{
     Board, BoardEvent, EntryKind, NodeId, Session, SessionBody, SessionId, Status, Target,
 };
@@ -584,6 +587,21 @@ impl Render for CanvasView {
         let window_size = window.viewport_size();
         let visible = cam.visible(f32::from(window_size.width), f32::from(window_size.height));
         let board = self.board.read(cx);
+        // Each swarm's loop, for the run rail in its cluster header.
+        let rails: HashMap<SwarmId, Rail> = board
+            .swarms
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    Rail {
+                        swarm: s.id,
+                        status: crate::commands::loop_status(board, s).into(),
+                        state: s.run.as_ref().map(|r| r.state.clone()),
+                    },
+                )
+            })
+            .collect();
         let terms = {
             let terminals = self.terminals.read(cx);
             let palette = terminals.palette();
@@ -627,7 +645,7 @@ impl Render for CanvasView {
                 .tracks
                 .place(&Key::Cluster(frame.path.clone()), frame.rect);
             if a.rect.intersects(&visible) {
-                cluster_layer.push(render_cluster(frame, a, &cam, &theme));
+                cluster_layer.push(render_cluster(frame, a, &cam, &theme, &rails));
             }
         }
 
@@ -692,7 +710,7 @@ impl Render for CanvasView {
             match key {
                 Key::Cluster(path) => {
                     if let Some(frame) = self.ghost_clusters.get(&path) {
-                        cluster_layer.insert(0, render_cluster(frame, a, &cam, &theme));
+                        cluster_layer.insert(0, render_cluster(frame, a, &cam, &theme, &rails));
                     }
                 }
                 Key::Session(id) => {
@@ -853,8 +871,66 @@ fn placed(a: Animated, cam: &Camera) -> gpui::Div {
         .when(a.opacity < 0.999, |d| d.opacity(a.opacity))
 }
 
-fn render_cluster(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> AnyElement {
+/// A swarm's loop as shown in its cluster header.
+struct Rail {
+    swarm: SwarmId,
+    status: SharedString,
+    state: Option<RunState>,
+}
+
+fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
+    let button = |label: &'static str, control: LoopControl, color: Hsla| {
+        let action = ControlLoop(rail.swarm, control);
+        div()
+            .id(SharedString::from(format!("loop-{}-{label}", rail.swarm)))
+            .flex_none()
+            .px(px(7. * z))
+            .rounded(px(4. * z))
+            .border(px(z.max(0.5)))
+            .border_color(color)
+            .text_color(color)
+            .cursor_pointer()
+            .hover(|d| d.bg(color.opacity(0.15)))
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .child(label)
+    };
+    let accent = theme.accent;
+    let muted = theme.text_muted;
+    let danger = theme.status(Status::Failed);
+    let running = rail.state == Some(RunState::Running);
+    let color = if running { accent } else { muted };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6. * z))
+        .text_size(px(11. * z))
+        .child(div().text_color(color).child(format!("↺ {}", rail.status)))
+        .map(|d| match &rail.state {
+            None | Some(RunState::Finished(_)) => {
+                d.child(button("▶ Start", LoopControl::Start, accent))
+            }
+            Some(RunState::Running) => d
+                .child(button("⏸", LoopControl::Pause, muted))
+                .child(button("■", LoopControl::Stop, danger)),
+            Some(RunState::Paused) => d
+                .child(button("▶ Resume", LoopControl::Resume, accent))
+                .child(button("■", LoopControl::Stop, danger)),
+        })
+}
+
+fn render_cluster(
+    frame: &ClusterFrame,
+    a: Animated,
+    cam: &Camera,
+    theme: &Theme,
+    rails: &HashMap<SwarmId, Rail>,
+) -> AnyElement {
     let z = cam.zoom;
+    let rail = match frame.key {
+        ClusterKey::Swarm(Some(id)) => rails.get(&id),
+        _ => None,
+    };
     let kind = frame.key.group().label().to_uppercase();
 
     placed(a, cam)
@@ -894,6 +970,8 @@ fn render_cluster(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme
                 .when_some(frame.subtitle.clone(), |d, sub| {
                     d.child(
                         div()
+                            .min_w_0()
+                            .flex_shrink()
                             .text_size(px(11. * z))
                             .text_color(theme.text_muted)
                             .truncate()
@@ -901,6 +979,17 @@ fn render_cluster(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme
                     )
                 }),
         )
+        // Swarms get a row for their loop (layout reserves `rail_row`).
+        .when_some(rail, |d, rail| {
+            d.child(
+                div()
+                    .flex()
+                    .px(px(16. * z))
+                    .pt(px(4. * z))
+                    .overflow_hidden()
+                    .child(render_rail(rail, z, theme)),
+            )
+        })
         .into_any_element()
 }
 

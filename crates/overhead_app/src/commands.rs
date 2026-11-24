@@ -37,6 +37,8 @@ actions!(
         DeleteSelectedSession,
         ExploreAlternatives,
         MoveSelectedToNewSwarm,
+        /// Create a swarm and set its goal (its loop then runs toward it).
+        NewSwarm,
         /// Focus the composer to reply to the selected branch.
         ComposeReply,
         /// Focus the composer to fork the selected branch with a prompt.
@@ -64,6 +66,26 @@ pub struct ComposeBranchAt(pub Target, pub usize);
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
 pub struct BranchAt(pub Target, pub usize, pub String);
+
+/// Edit swarm `.0`'s loop (goal, prompt, carry, guards).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct UpdateLoop(pub SwarmId, pub crate::loops::LoopChange);
+
+/// Start / pause / resume / stop swarm `.0`'s loop.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ControlLoop(pub SwarmId, pub crate::loops::LoopControl);
+
+/// Edit swarm `.0`'s goal in the composer.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeLoopGoal(pub SwarmId);
+
+/// Edit swarm `.0`'s loop prompt in the composer.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeLoopPrompt(pub SwarmId);
 
 /// Select terminal `.0` and send keystrokes to it.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -510,6 +532,14 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         );
     }
 
+    items.push(PaletteItem::run("Loop", "New swarm…", NewSwarm));
+    for swarm in &cx.board.swarms {
+        items.push(
+            PaletteItem::page("Loop", format!("Loop · {}…", swarm.name), loop_items(swarm))
+                .detail(loop_status(cx.board, swarm)),
+        );
+    }
+
     for def in settings::definitions() {
         let item = match def.control {
             Control::Toggle(field) => {
@@ -573,6 +603,148 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         ci = found + 1;
     }
     Some(score)
+}
+
+/// One line describing a swarm's loop, e.g. "Ralph · iteration 2/5 · running".
+pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
+    use crate::loops::RunState;
+    let plan = &swarm.plan;
+    let head = plan.template.label();
+    match &swarm.run {
+        None => format!("{head} · not started"),
+        Some(run) => {
+            let state = match &run.state {
+                RunState::Running => "running".to_string(),
+                RunState::Paused => "paused".to_string(),
+                RunState::Finished(reason) => reason.label(),
+            };
+            let spent = crate::loops::spent(board, run);
+            let budget = plan
+                .guards
+                .budget_usd
+                .map_or(String::new(), |b| format!(" / ${b:.2}"));
+            format!(
+                "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}",
+                run.iteration, plan.guards.max_iterations
+            )
+        }
+    }
+}
+
+fn loop_items(swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
+    use crate::loops::{Carry, LoopChange, LoopControl, RunState};
+    let id = swarm.id;
+    let plan = &swarm.plan;
+    let state = swarm.run.as_ref().map(|r| r.state.clone());
+    let mut items = Vec::new();
+    match state {
+        None | Some(RunState::Finished(_)) => items.push(PaletteItem::run(
+            "Loop",
+            "Start loop",
+            ControlLoop(id, LoopControl::Start),
+        )),
+        Some(RunState::Running) => {
+            items.push(PaletteItem::run(
+                "Loop",
+                "Pause loop",
+                ControlLoop(id, LoopControl::Pause),
+            ));
+            items.push(PaletteItem::run(
+                "Loop",
+                "Stop loop",
+                ControlLoop(id, LoopControl::Stop),
+            ));
+        }
+        Some(RunState::Paused) => {
+            items.push(PaletteItem::run(
+                "Loop",
+                "Resume loop",
+                ControlLoop(id, LoopControl::Resume),
+            ));
+            items.push(PaletteItem::run(
+                "Loop",
+                "Stop loop",
+                ControlLoop(id, LoopControl::Stop),
+            ));
+        }
+    }
+    items.push(
+        PaletteItem::run("Loop", "Set goal…", ComposeLoopGoal(id)).detail(swarm.goal.clone()),
+    );
+    items.push(PaletteItem::run(
+        "Loop",
+        "Edit prompt…",
+        ComposeLoopPrompt(id),
+    ));
+    let carry = Carry::ALL
+        .iter()
+        .map(|c| {
+            PaletteItem::run("Loop", c.label(), UpdateLoop(id, LoopChange::Carry(*c)))
+                .checked(plan.carry == *c)
+        })
+        .collect();
+    items.push(PaletteItem::page("Loop", "Each iteration…", carry).detail(plan.carry.label()));
+    let g = &plan.guards;
+    let iterations: Vec<PaletteItem> = [3, 5, 10, 20, 50]
+        .map(|n| {
+            PaletteItem::run(
+                "Loop",
+                n.to_string(),
+                UpdateLoop(id, LoopChange::MaxIterations(n)),
+            )
+            .checked(g.max_iterations == n)
+        })
+        .into_iter()
+        .collect();
+    items.push(
+        PaletteItem::page("Loop", "Max iterations…", iterations)
+            .detail(g.max_iterations.to_string()),
+    );
+    let budgets: Vec<PaletteItem> = [
+        Some(1.0),
+        Some(2.0),
+        Some(5.0),
+        Some(10.0),
+        Some(25.0),
+        None,
+    ]
+    .map(|b| {
+        let label = b.map_or("No budget".to_string(), |b| format!("${b:.2}"));
+        PaletteItem::run("Loop", label, UpdateLoop(id, LoopChange::Budget(b)))
+            .checked(g.budget_usd == b)
+    })
+    .into_iter()
+    .collect();
+    items.push(
+        PaletteItem::page("Loop", "Budget…", budgets)
+            .detail(g.budget_usd.map_or("none".into(), |b| format!("${b:.2}"))),
+    );
+    let limits: Vec<PaletteItem> = [Some(15), Some(30), Some(60), Some(120), None]
+        .map(|m| {
+            let label = m.map_or("No time limit".to_string(), |m| format!("{m} minutes"));
+            PaletteItem::run("Loop", label, UpdateLoop(id, LoopChange::TimeLimit(m)))
+                .checked(g.max_minutes == m)
+        })
+        .into_iter()
+        .collect();
+    items.push(
+        PaletteItem::page("Loop", "Time limit…", limits)
+            .detail(g.max_minutes.map_or("none".into(), |m| format!("{m} min"))),
+    );
+    let stalls: Vec<PaletteItem> = [0, 2, 3, 5]
+        .map(|n| {
+            let label = if n == 0 {
+                "Never stop for repeats".to_string()
+            } else {
+                format!("{n} identical replies in a row")
+            };
+            PaletteItem::run("Loop", label, UpdateLoop(id, LoopChange::StallAfter(n)))
+                .checked(g.stall_after == n)
+        })
+        .into_iter()
+        .collect();
+    items.push(PaletteItem::page("Loop", "Stop when stalled…", stalls));
+    items
 }
 
 #[cfg(test)]

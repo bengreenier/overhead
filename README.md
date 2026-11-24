@@ -17,6 +17,10 @@ with Claude Code as the first agent.
 - **Command palette.** Everything is a command: ⌘K reaches every action and
   setting; menus, keybindings, buttons and the composer all dispatch the same
   actions.
+- **Swarm loops.** Every swarm has a goal and a loop that works toward it:
+  Ralph-style iterations (fresh session, same conversation or fork) until the
+  agent says it's done, bounded by iteration, budget, time and stall guards.
+  ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop".
 - **Real terminals.** ⌘T opens your login shell in the session's worktree,
   right on the canvas (full VT emulation via `alacritty_terminal`: colors,
   vim/htop, scrollback, Nerd Font prompt glyphs). Click or ⌘L to type, ⌘E to
@@ -96,6 +100,7 @@ crates/
       composer.rs      docked composer; palette.rs ⌘K; input.rs text input
       backend.rs       AgentBackend trait, AgentCommand, MockBackend
       terminal.rs      terminal sessions: PTY + alacritty_terminal emulation
+      loops.rs         swarm loops: plan/run model + pure loop engine
       forms.rs         agent questions (ACP elicitation) <-> QuestionForm
       acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo

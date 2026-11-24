@@ -80,11 +80,15 @@ pub fn board() -> Board {
             id: SwarmId(1),
             name: "auth-rewrite".into(),
             goal: "Replace session cookies with short-lived tokens".into(),
+            plan: Default::default(),
+            run: None,
         },
         Swarm {
             id: SwarmId(2),
             name: "perf-sweep".into(),
             goal: "Cut cold start below 300ms".into(),
+            plan: Default::default(),
+            run: None,
         },
     ];
     let worktrees = vec![

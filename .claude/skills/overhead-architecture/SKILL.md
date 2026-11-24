@@ -34,6 +34,9 @@ backend.rs     AgentBackend trait, AgentCommand, MockBackend
 terminal.rs    real shells: PTY + alacritty_terminal; pure screen/key mapping;
                `Terminals` entity (live shells by SessionId, not via backend)
 forms.rs       agent questions (ACP elicitation) <-> QuestionForm
+loops.rs       swarm loops: LoopPlan/LoopRun on Swarm; pure engine
+               (`control`, `tick`) that edits the Board and returns
+               AgentCommands; never talks to a backend itself
 acp.rs         AcpBackend (ACP v1, and `mod v2` behind the acp-v2 feature)
 persist.rs     TOML load/save of settings and per-repo boards
 repo.rs        git worktree discovery, path display
@@ -50,6 +53,7 @@ user input ──► gpui Action ──► Workspace handler ──► Board met
 backend thread/process ──► AgentUpdate ──► (poll every 90ms) ──► Board::apply
 Board notify ──► CanvasView marks layout dirty ──► layout() ──► springs ──► paint
 Board notify ──► Workspace marks board dirty ──► persist (≤1/s, atomic write)
+backend poll ──► Board::apply ──► loops::tick ──► AgentCommands ──► backend
 PTY thread ──► Terminals (Wakeup/Title/Exit) ──► notify ──► canvas repaints
                (no relayout); Exit ──► Board::terminal_exited
 keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes ──► PTY

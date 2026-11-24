@@ -94,6 +94,8 @@ pub struct LayoutConfig {
     pub gap: f32,
     pub cluster_padding: f32,
     pub cluster_header: f32,
+    /// Extra header row on swarm clusters for the loop's run rail.
+    pub rail_row: f32,
 
     pub card_header: f32,
     pub card_padding: f32,
@@ -122,6 +124,7 @@ impl Default for LayoutConfig {
             gap: 32.0,
             cluster_padding: 20.0,
             cluster_header: 46.0,
+            rail_row: 24.0,
             card_header: 44.0,
             card_padding: 12.0,
             node_width: 300.0,
@@ -337,7 +340,11 @@ fn layout_cluster(
     let config = cx.config;
     let framed = cluster.key.is_some();
     let (inset_x, inset_y) = if framed {
-        (config.cluster_padding, config.cluster_header)
+        let rail = match cluster.key {
+            Some(ClusterKey::Swarm(Some(_))) => config.rail_row,
+            _ => 0.0,
+        };
+        (config.cluster_padding, config.cluster_header + rail)
     } else {
         (0.0, 0.0)
     };
