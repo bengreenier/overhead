@@ -54,4 +54,4 @@ description: Working agreements for developing overhead — keeping NOTES.md cur
 
 Commit only when asked. If committing, branch off `main` first and end the
 message with the attribution line from the session instructions.
-`Cargo.lock` is currently gitignored (template default) — see NOTES.md.
+`Cargo.lock` is committed; keep it updated with dependency changes.

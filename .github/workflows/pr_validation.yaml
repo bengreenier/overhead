@@ -1,7 +1,7 @@
 name: PR Validation
 
 permissions:
-  checks: write
+  contents: read
 
 on:
   pull_request:
@@ -9,26 +9,48 @@ on:
       - main
   workflow_dispatch:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   pr_validation:
     name: PR Validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Enable sccache-cache
-        if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
-        uses: mozilla-actions/sccache-action@v0.0.3
-      - name: Enable sccache for rust
-        if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
+
+      # gpui's Linux backends (Wayland, X11/xcb, xkbcommon, fontconfig/freetype,
+      # Vulkan via blade) link against these system libraries.
+      - name: Install gpui system dependencies
         run: |
-          echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libvulkan-dev libasound2-dev libzstd-dev
+
+      # Uses rust-toolchain.toml (stable, with clippy and rustfmt).
       - uses: dtolnay/rust-toolchain@stable
-      - uses: auguwu/clippy-action@1.2.1
         with:
-          token: ${{secrets.GITHUB_TOKEN}}
-      - run: cargo test --all-features
-      - name: Check sscache stats
-        if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
-        shell: bash
-        run: ${SCCACHE_PATH} --show-stats
+          components: clippy, rustfmt
+
+      # gpui is a large dependency tree; cache it between runs.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (all features, incl. acp-v2)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test --workspace
+
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
