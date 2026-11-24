@@ -57,3 +57,9 @@ open a PR without being asked; never commit unverified work. Use Conventional Co
 `fix: …`, `ci: …`, `docs: …`) for messages and PR titles. Branch off `main` first and end the
 message with the attribution line from the session instructions.
 `Cargo.lock` is committed; keep it updated with dependency changes.
+
+Merging PRs (when asked): wait for CI, merge only on green, then confirm
+`gh pr view <n> --json state` says `MERGED` **before** deleting the branch.
+Deleting the head branch of an unmerged PR closes it. If CI fails, read
+`gh run view <id> --log-failed`, reproduce locally (Linux CI has no global
+git identity, no Metal, etc.), fix, push, and wait again.
