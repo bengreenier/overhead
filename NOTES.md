@@ -60,8 +60,6 @@ project.
 - [ ] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
   main don't run release-plz; re-enable `push: main` once a crate is meant
   for crates.io.
-- [ ] Linux CI: gpui needs system packages (xkbcommon, wayland, x11 dev libs)
-  for `cargo test` on ubuntu; PR validation will fail until added.
 - [ ] `Cargo.lock` is gitignored (template default) but this repo now ships an
   app; probably commit it.
 
