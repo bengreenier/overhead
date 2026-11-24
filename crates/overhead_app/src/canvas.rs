@@ -1070,6 +1070,40 @@ fn push_session(
         }
         out.push(render_node(session.id, frame, *a, paint));
     }
+    if paint.lod {
+        out.push(lod_title(session, card, paint));
+    }
+}
+
+/// Zoomed out: a big, zoom-independent title over the card's branches, so
+/// the overview stays legible.
+fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
+    let theme = paint.theme;
+    let r = paint.cam.to_screen(card.rect);
+    div()
+        .absolute()
+        .left(px(r.x + 6.))
+        .top(px(r.y + 6.))
+        .max_w(px((r.w - 12.).max(0.)))
+        .opacity(card.opacity)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py(px(2.))
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_raised)
+        .shadow_sm()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font_family(UI_FONT)
+        .text_size(px(13.))
+        .text_color(theme.text)
+        .child(status_dot(session.status, 8., theme))
+        .child(session.title.clone())
+        .into_any_element()
 }
 
 /// Absolutely position a div at an animated world rect.
@@ -1346,23 +1380,8 @@ fn render_card(
         .font_family(UI_FONT);
 
     if lod {
-        // Big, zoom-independent title so the overview stays legible.
-        return card
-            .flex()
-            .items_start()
-            .p(px(10. * z))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(13.))
-                    .text_color(theme.text)
-                    .whitespace_nowrap()
-                    .child(status_dot(session.status, 8., theme))
-                    .child(session.title.clone()),
-            )
-            .into_any_element();
+        // Its title is a label painted above the branches (`lod_title`).
+        return card.into_any_element();
     }
 
     let header = div()

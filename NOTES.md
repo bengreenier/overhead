@@ -25,14 +25,14 @@ project.
 
 ## Follow-ups
 
-- [ ] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
-  We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
-  ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The
-  goal is a workspace crate that speaks ACP (agent side, via the
-  `agent-client-protocol` crate) and drives the native `claude` CLI with
-  `claude -p --input-format stream-json --output-format stream-json`, so the
-  stack has no JavaScript at all. The app only talks ACP, so this swap doesn't
-  touch the app.
+- [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
+      We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
+      ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The
+      goal is a workspace crate that speaks ACP (agent side, via the
+      `agent-client-protocol` crate) and drives the native `claude` CLI with
+      `claude -p --input-format stream-json --output-format stream-json`, so the
+      stack has no JavaScript at all. The app only talks ACP, so this swap doesn't
+      touch the app.
   - Easy parts: session new/prompt/cancel, streaming text/thinking/tool calls,
     permission prompts (`--permission-prompts host`), whole-session fork
     (`--resume <id> --fork-session`).
@@ -40,33 +40,39 @@ project.
     session JSONL transcript, an undocumented format); the SDK↔CLI stream-json
     control protocol is semi-internal and may change between CLI versions.
 - [ ] Persistence keeps full transcripts in the board TOML; very long sessions
-  will make it large (and it's rewritten up to once a second). Consider
-  splitting entries out per session or trimming, or replaying via
-  `session/load` instead of storing text.
-- [ ] ACP v2 is opt-in (`--features acp-v2`) while it's Preview in both the
-  Rust crate and the adapter. Make it the default once it stabilizes.
-- [ ] The hover "⑂ branch" button on user messages hasn't been exercised with
-  a real mouse yet (tested via ⌘K → "Branch from earlier message…").
+      will make it large (and it's rewritten up to once a second). Consider
+      splitting entries out per session or trimming, or replaying via
+      `session/load` instead of storing text.
+- [ ] [P2] ACP v2 is opt-in (`--features acp-v2`) while it's Preview in both the
+      Rust crate and the adapter. Make it the default once it stabilizes.
+- The hover "⑂ branch" button (2026-11-24): verified with real mouse events
+  in `--demo`. It appears only on user messages with an agent cursor
+  (sent this session; the demo's seeded messages have none), and clicking it
+  opens the composer as "branch before …"; sending forks a sibling. Driving
+  tip: plain scroll zooms around the cursor (⌘/⇧-scroll pans), so fit (⌘0)
+  then scroll-zoom on the target.
+- Zoomed-out (LOD) session titles were painted under the branch boxes;
+  they're now a labelled pill drawn above them (`canvas::lod_title`).
 - [ ] Opt into **subagents** (`subagents` client capability) and render
-  Claude's child sessions as read-only live forks. Today their updates are
-  ignored (unknown session ids).
+      Claude's child sessions as read-only live forks. Today their updates are
+      ignored (unknown session ids).
 - [ ] Show tool call **output/diffs** (`tool_call_update.content`), plans,
-  and render agent text as **markdown** (currently plain text).
+      and render agent text as **markdown** (currently plain text).
 - [ ] Settings → Agents: show resolved agent path/status; let the user pick
-  the agent command. Cost on the card header is truncated on narrow cards.
+      the agent command. Cost on the card header is truncated on narrow cards.
 - [ ] Question forms: number/boolean fields have no direct input besides
-  typed text / Yes-No rows; multiple text fields all take composer text in
-  order. Fine for AskUserQuestion, thin for rich MCP forms.
+      typed text / Yes-No rows; multiple text fields all take composer text in
+      order. Fine for AskUserQuestion, thin for rich MCP forms.
 - [ ] Terminals, next: mouse selection + ⌘C copy, mouse reporting to apps,
-  IME/dead keys (keys go through `on_key_down`, not the IME input handler),
-  cursor blink, drag-to-resize, a terminal font setting, keeping scrollback
-  across restarts (today a restored terminal starts a fresh shell). Real
-  terminals untested on Linux beyond CI's PTY test.
-- [ ] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
-  deliberately; v0.110.1 shipped without binaries.
-- [ ] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
-  main don't run release-plz; re-enable `push: main` once a crate is meant
-  for crates.io.
+      IME/dead keys (keys go through `on_key_down`, not the IME input handler),
+      cursor blink, drag-to-resize, a terminal font setting, keeping scrollback
+      across restarts (today a restored terminal starts a fresh shell). Real
+      terminals untested on Linux beyond CI's PTY test.
+- [ ] [P2] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
+      deliberately; v0.110.1 shipped without binaries.
+- [ ] [P2] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
+      main don't run release-plz; re-enable `push: main` once a crate is meant
+      for crates.io.
 
 ## Terminal sessions (2026-11-23)
 
@@ -99,7 +105,7 @@ project.
 ## Swarm loops, phase 1 (2026-11-23)
 
 - `loops.rs`: `LoopPlan` (template + params: prompt with `{{goal}}
-  {{iteration}} {{max_iterations}} {{previous}} {{marker}}`, carry, marker,
+{{iteration}} {{max_iterations}} {{previous}} {{marker}}`, carry, marker,
   guards) on every `Swarm`, plus an optional `LoopRun` (state, iteration,
   active target, history). Both persist in the board TOML; a restored running
   run is paused and its half-done iteration retried on Resume.
@@ -167,7 +173,7 @@ project.
   refused with "“Check” has no command.").
 - Structured verdicts (2026-11-24): judges get the app's `overhead` MCP
   server over ACP with one tool, `submit_verdict {verdict, winner?,
-  feedback}` (`app_tools.rs`). A call becomes `AgentUpdate::Verdict`, stored
+feedback}` (`app_tools.rs`). A call becomes `AgentUpdate::Verdict`, stored
   on `LoopRun.verdict` and preferred over parsing the reply; text lines stay
   as the fallback (mock backend, v2 transport, agents without
   `mcp_capabilities.acp`). The adapter bridges to stateless MCP 2026-07-28
@@ -187,7 +193,7 @@ project.
   winner kept, both dirs removed) and in the demo (auto on / manual off).
 - Merge winner (2026-11-24): `loops::merge_plan` merges a finished run's
   latest winner branch into the checkout the run started from (`git merge
-  --no-ff`, message names the branch, goal and swarm). `repo::merge_branch`
+--no-ff`, message names the branch, goal and swarm). `repo::merge_branch`
   refuses a target with uncommitted (tracked) changes and aborts on conflict.
   ⌘K "Merge winner" any time after a winner exists; automatic on completed
   runs if Settings → Agents → "Merge the winner" is on (default **off**).
@@ -251,11 +257,12 @@ project.
 ## Proposed: swarm loops + planning mode (2026-11-23, decided; phase 1 done)
 
 Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
+
 - A swarm optionally owns a `LoopPlan` (steps: Agent / Check / Judge / Human /
   Choose, edges Always/Pass/Fail, guards: iterations, $, minutes, stall) and
   `LoopRun`s pinned to a plan revision, checkpointed every transition.
 - The **app** drives the loop with a pure `advance(plan, run, board, event) ->
-  effects` state machine over existing primitives (Send / Fork / new session /
+effects` state machine over existing primitives (Send / Fork / new session /
   fork_alternatives / choose_branch / needs-input). Not agent-side Stop hooks:
   clients can't register hooks over ACP.
 - Visual: per-swarm planning mode (cluster becomes a computed flow diagram +
@@ -268,8 +275,8 @@ Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
   drives it; worktrees are the agent's business (Claude Code puts them in
   `.claude/worktrees/`; if we ever create them ourselves, use that path);
   templates + parameters before free graph editing.
-- [ ] TODO: check steps (shell commands from the app): approval/sandbox model
-  undecided. Finish the plan after terminal support.
+- Check steps: done (approval per exact command text, configurable timeout;
+  see the loop sections above).
 
 ## Elicitation (AskUserQuestion) and notices (2026-11-23)
 
@@ -278,7 +285,7 @@ Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
   the adapter adds AskUserQuestion to `disallowedTools`. We declare form + url
   in v1 and v2. MCP servers' elicitations come through the same request.
 - Adapter form shape: `question_<n>` = string with `oneOf [{const,title,
-  description}]` (array with `items.anyOf` for multiSelect) plus
+description}]` (array with `items.anyOf` for multiSelect) plus
   `question_<n>_custom` ("Other", free text). Response `accept` +
   `{key: value}`, `decline` = skip, `cancel` = fail the tool call.
 - `forms.rs` maps request/response **via JSON**, so the v1 and v2 schema types
@@ -314,7 +321,7 @@ Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
   `Board::alloc_node` (or `Board::assign_ids` for built trees / older saved
   files — the migration is automatic on load). `Target` is
   `{ session, node: NodeId }`; tree paths are only used for traversal.
-- Splitting a branch keeps the original id on the *continuation* (it keeps
+- Splitting a branch keeps the original id on the _continuation_ (it keeps
   the agent session, selection and animation track, so it slides into place);
   the prefix and the new branch get fresh ids. The backend needed no change
   for splits, so `AgentCommand::Remap` was removed.
@@ -355,7 +362,7 @@ Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
 
 - serde + toml (no serialization lib existed before). `src/persist.rs`.
 - Files in the platform data dir (macOS: `~/Library/Application
-  Support/overhead/`; override `$OVERHEAD_DATA_DIR`), never in the repo:
+Support/overhead/`; override `$OVERHEAD_DATA_DIR`), never in the repo:
   `settings.toml` (saved on every change) and
   `boards/<repo-name>-<fnv64 of path>.toml` (FNV, not `DefaultHasher`, so the
   name is stable across Rust versions).
@@ -388,7 +395,7 @@ Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
   Sonnet selection.
 - The user's `rtk` hook rewrites shell commands, so permission titles show
   `rtk …` — that's the hook, not us.
-- `usage_update.cost` is a running total per agent *process*: it grows each
+- `usage_update.cost` is a running total per agent _process_: it grows each
   turn and restarts at zero when a session is resumed. Board accumulates the
   increases (and treats a drop as a restart) into a per-branch total.
 - Layout reserves `BORDER_ALLOWANCE` per side and node borders scale with
