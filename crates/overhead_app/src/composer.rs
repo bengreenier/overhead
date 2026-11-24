@@ -203,6 +203,9 @@ impl Render for Composer {
                     crate::loops::TextField::Marker => {
                         format!("{name}: the loop is done when a reply contains…")
                     }
+                    crate::loops::TextField::JudgePrompt => format!(
+                        "Judge prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
+                    ),
                 };
                 (aim, true)
             }
@@ -240,6 +243,9 @@ impl Render for Composer {
                 "The prompt each iteration sends…"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Marker) => "<promise>DONE</promise>",
+            ComposerMode::LoopText(_, crate::loops::TextField::JudgePrompt) => {
+                "What the judge is asked each round…"
+            }
             _ => "",
         };
         self.input

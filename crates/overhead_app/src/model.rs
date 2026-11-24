@@ -400,10 +400,11 @@ impl ReasoningNode {
 
 /// The `"↺ 3 · "` prefix loop iterations put on their session titles.
 fn loop_prefix(title: &str) -> Option<&str> {
+    // "↺ 3 · ", "↺ 2.1 · ", "↺ 4.judge · ": a short, space-free tag.
     let rest = title.strip_prefix("↺ ")?;
-    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-    (digits > 0 && rest[digits..].starts_with(" · "))
-        .then(|| &title[.."↺ ".len() + digits + " · ".len()])
+    let tag = rest.find(" · ")?;
+    (tag > 0 && tag <= 12 && !rest[..tag].contains(' '))
+        .then(|| &title[.."↺ ".len() + tag + " · ".len()])
 }
 
 /// An agent asking the human to fill in a form: Claude's AskUserQuestion
@@ -853,6 +854,16 @@ impl Board {
 
     pub fn swarm(&self, id: SwarmId) -> Option<&Swarm> {
         self.swarms.iter().find(|s| s.id == id)
+    }
+
+    /// Track a worktree created by the app (e.g. a Best-of-N candidate's).
+    pub fn add_worktree(&mut self, path: String, branch: String) -> WorktreeId {
+        if let Some(existing) = self.worktrees.iter().find(|w| w.path == path) {
+            return existing.id;
+        }
+        let id = WorktreeId(self.worktrees.iter().map(|w| w.id.0).max().unwrap_or(0) + 1);
+        self.worktrees.push(Worktree { id, branch, path });
+        id
     }
 
     pub fn worktree(&self, id: WorktreeId) -> Option<&Worktree> {

@@ -7,6 +7,31 @@ use crate::model::{Worktree, WorktreeId};
 
 /// The worktrees of the git repository containing `dir`. A directory that
 /// isn't in a git repository is treated as a single worktree.
+/// Create a worktree for an app-run agent, where Claude Code puts its own:
+/// `<repo>/.claude/worktrees/<name>`, on a new branch `overhead/<name>`
+/// from `base` (or HEAD). Returns (path, branch).
+pub fn add_worktree(
+    repo: &Path,
+    name: &str,
+    base: Option<&str>,
+) -> Result<(String, String), String> {
+    let path = repo.join(".claude").join("worktrees").join(name);
+    let branch = format!("overhead/{name}");
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&path);
+    if let Some(base) = base {
+        cmd.arg(base);
+    }
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok((path.to_string_lossy().into_owned(), branch))
+}
+
 pub fn worktrees(dir: &Path) -> Vec<Worktree> {
     let output = Command::new("git")
         .arg("-C")
@@ -100,5 +125,46 @@ mod tests {
     fn this_repo_has_a_worktree() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(!worktrees(here).is_empty());
+    }
+
+    #[test]
+    fn add_worktree_creates_a_branch_under_claude_worktrees() {
+        let dir = std::env::temp_dir().join(format!("overhead-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{args:?}"
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        let (path, branch) = add_worktree(&dir, "s-1-1", None).unwrap();
+        assert!(path.ends_with(".claude/worktrees/s-1-1"));
+        assert_eq!(branch, "overhead/s-1-1");
+        assert!(std::path::Path::new(&path).join(".git").exists());
+        // Branch from another worktree's branch.
+        let (_, b2) = add_worktree(&dir, "s-2-1", Some(&branch)).unwrap();
+        assert_eq!(b2, "overhead/s-2-1");
+        assert!(add_worktree(&dir, "s-1-1", None).is_err(), "existing path");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

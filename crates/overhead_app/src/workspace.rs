@@ -281,6 +281,21 @@ impl Workspace {
             .map_or(0, |d| d.as_secs())
     }
 
+    /// Creates worktrees for Best-of-N candidates: real ones in the repo, or
+    /// stand-ins in the demo (which has no repo).
+    fn worktree_maker(
+        &self,
+    ) -> impl Fn(&str, Option<&str>) -> Result<(String, String), String> + use<> {
+        let repo = self.persistence.as_ref().map(|p| p.repo.clone());
+        move |name: &str, base: Option<&str>| match &repo {
+            Some(repo) => crate::repo::add_worktree(repo, name, base),
+            None => Ok((
+                format!("~/src/overhead/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            )),
+        }
+    }
+
     /// Advance running loops (finished iterations, guards, next iteration).
     fn run_loops(&mut self, cx: &mut Context<Self>) {
         let any = self.board.read(cx).swarms.iter().any(|s| {
@@ -293,11 +308,13 @@ impl Workspace {
         }
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
         let env = crate::loops::LoopEnv {
             defaults: &defaults,
             model_label: &label,
             now: Self::now_unix(),
             cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
         };
         let commands = self.board.update(cx, |board, cx| {
             let before: Vec<_> = board.swarms.iter().map(|s| s.run.clone()).collect();
@@ -316,11 +333,13 @@ impl Workspace {
     fn control_loop(&mut self, a: &ControlLoop, _: &mut Window, cx: &mut Context<Self>) {
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
         let env = crate::loops::LoopEnv {
             defaults: &defaults,
             model_label: &label,
             now: Self::now_unix(),
             cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
         };
         let result = self.board.update(cx, |board, cx| {
             let result = crate::loops::control(board, a.0, a.1, &env);
@@ -338,7 +357,7 @@ impl Workspace {
                     .read(cx)
                     .swarm(a.0)
                     .and_then(|s| s.run.as_ref())
-                    .and_then(|r| r.active.as_ref())
+                    .and_then(|r| r.active.first())
                     .map(|a| a.target.clone());
                 if let Some(target) = active {
                     self.with_canvas(cx, |c, cx| c.focus(target, cx));
@@ -404,6 +423,7 @@ impl Workspace {
         };
         let fields = crate::loops::fields()
             .into_iter()
+            .filter(|f| (f.applies)(s.plan.template))
             .enumerate()
             .map(|(i, field)| {
                 let body = match field.control {
@@ -511,6 +531,11 @@ impl Workspace {
                     s.plan.rev,
                     commands::loop_status(board, s)
                 )))
+                .child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child(s.plan.template.description()),
+                )
                 .when(pending, |d| {
                     d.child(
                         div()

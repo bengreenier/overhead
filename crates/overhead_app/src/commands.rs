@@ -626,6 +626,10 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
         None => format!("{head} · not started"),
         Some(run) => {
             let state = match &run.state {
+                RunState::Running if run.judge().is_some() => "judging".to_string(),
+                RunState::Running if run.active.len() > 1 => {
+                    format!("{} candidates working", run.active.len())
+                }
                 RunState::Running => "running".to_string(),
                 RunState::Paused => "paused".to_string(),
                 RunState::Finished(reason) => reason.label(),
@@ -635,8 +639,13 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 .guards
                 .budget_usd
                 .map_or(String::new(), |b| format!(" / ${b:.2}"));
+            let winner = run
+                .history
+                .last()
+                .and_then(|r| r.winner_branch.as_ref())
+                .map_or(String::new(), |b| format!(" · winner {b}"));
             format!(
-                "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}",
+                "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}{winner}",
                 run.iteration, plan.guards.max_iterations
             )
         }
@@ -664,7 +673,10 @@ fn loop_items(swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
     }
     items.push(PaletteItem::run("Loop", "Plan loop", TogglePlanning(id)));
     // Every parameter, from the same table the planning inspector uses.
-    for field in crate::loops::fields() {
+    for field in crate::loops::fields()
+        .into_iter()
+        .filter(|f| (f.applies)(swarm.plan.template))
+    {
         match field.control {
             FieldControl::Text(text) => items.push(
                 PaletteItem::run(
