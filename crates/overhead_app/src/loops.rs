@@ -24,6 +24,13 @@ This is iteration {{iteration}} of at most {{max_iterations}} in a loop working 
 Work done in earlier iterations is in the repository.{{previous}}\n\n\
 Make concrete progress now. When the goal is fully achieved and verified, end your reply with {{marker}}.";
 
+/// Default worker prompt for judged templates: the judge decides when the
+/// goal is met, so there's no done marker to ask for.
+pub const DEFAULT_WORKER_PROMPT: &str = "{{goal}}\n\n\
+This is iteration {{iteration}} of at most {{max_iterations}} in a loop working toward that goal. \
+Work done in earlier iterations is in the repository.{{previous}}\n\n\
+Make concrete progress now, verify it, and summarize what you did; a reviewer will check the work.";
+
 pub const DEFAULT_MARKER: &str = "<promise>DONE</promise>";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,15 +38,57 @@ pub enum LoopTemplate {
     /// One agent, repeated until it says it's done.
     #[default]
     Ralph,
+    /// N agents in parallel, each in its own worktree; a judge picks the
+    /// best and decides whether the goal is met. The next round builds on
+    /// the winner's branch.
+    BestOfN,
+    /// An implementer and a reviewer: the reviewer's feedback drives the
+    /// implementer's next pass until it approves.
+    ImplementReview,
 }
 
 impl LoopTemplate {
+    pub const ALL: [LoopTemplate; 3] = [
+        LoopTemplate::Ralph,
+        LoopTemplate::BestOfN,
+        LoopTemplate::ImplementReview,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             LoopTemplate::Ralph => "Ralph",
+            LoopTemplate::BestOfN => "Best-of-N",
+            LoopTemplate::ImplementReview => "Implement ↔ Review",
         }
     }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            LoopTemplate::Ralph => "One agent, repeated until its reply says it's done.",
+            LoopTemplate::BestOfN => {
+                "Parallel attempts in separate worktrees; a judge picks a winner."
+            }
+            LoopTemplate::ImplementReview => {
+                "An implementer and a reviewer, until the reviewer approves."
+            }
+        }
+    }
+
+    /// Whether a judge agent decides each iteration (vs the done marker).
+    pub fn judged(self) -> bool {
+        !matches!(self, LoopTemplate::Ralph)
+    }
 }
+
+/// Default prompt for the judge / reviewer.
+pub const DEFAULT_JUDGE_PROMPT: &str = "You are reviewing round {{iteration}} of work toward this goal:\n\
+{{goal}}\n\n\
+{{candidates}}\n\n\
+Inspect the work itself (files on disk, `git diff`, run the tests as needed), not just the messages. \
+Then end your reply with these lines:\n\
+VERDICT: PASS if the goal is fully achieved, otherwise VERDICT: FAIL\n\
+{{winner}}\
+FEEDBACK: concrete guidance for the next attempt.";
 
 /// What each iteration starts from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +152,10 @@ pub struct LoopPlan {
     pub model: Option<String>,
     /// Permission mode for this loop's agents (`None`: the app setting).
     pub mode: Option<crate::settings::AgentMode>,
+    /// Best-of-N: parallel attempts per round.
+    pub workers: u8,
+    /// What the judge / reviewer is asked (judged templates).
+    pub judge_prompt: String,
 }
 
 impl Default for LoopPlan {
@@ -116,6 +169,8 @@ impl Default for LoopPlan {
             guards: Guards::default(),
             model: None,
             mode: None,
+            workers: 3,
+            judge_prompt: DEFAULT_JUDGE_PROMPT.into(),
         }
     }
 }
@@ -129,6 +184,9 @@ pub enum LoopChange {
     Marker(String),
     Model(Option<String>),
     Mode(Option<crate::settings::AgentMode>),
+    Template(LoopTemplate),
+    Workers(u8),
+    JudgePrompt(String),
     Carry(Carry),
     MaxIterations(u32),
     Budget(Option<f64>),
@@ -150,6 +208,21 @@ impl LoopPlan {
                 };
             }
             LoopChange::Model(m) => self.model = m.clone(),
+            LoopChange::Template(t) => {
+                self.template = *t;
+                // Swap the default prompt for the template's; keep edited ones.
+                if t.judged() && self.prompt == DEFAULT_PROMPT {
+                    self.prompt = DEFAULT_WORKER_PROMPT.into();
+                } else if !t.judged() && self.prompt == DEFAULT_WORKER_PROMPT {
+                    self.prompt = DEFAULT_PROMPT.into();
+                }
+                // Review loops read best as one ongoing conversation.
+                if *t == LoopTemplate::ImplementReview && self.carry == Carry::Fresh {
+                    self.carry = Carry::SameBranch;
+                }
+            }
+            LoopChange::Workers(n) => self.workers = (*n).clamp(2, 8),
+            LoopChange::JudgePrompt(p) => self.judge_prompt = p.clone(),
             LoopChange::Mode(m) => self.mode = *m,
             LoopChange::Carry(c) => self.carry = *c,
             LoopChange::MaxIterations(n) => self.guards.max_iterations = (*n).max(1),
@@ -217,7 +290,18 @@ pub enum RunState {
     Finished(FinishReason),
 }
 
-/// The iteration in flight.
+/// What a session does within an iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    /// Does the work; candidate `n` (1-based) in Best-of-N.
+    #[default]
+    Worker,
+    Candidate(u8),
+    /// Reviews the workers and decides.
+    Judge,
+}
+
+/// A session working on the iteration in flight.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Active {
     pub target: Target,
@@ -225,17 +309,32 @@ pub struct Active {
     /// Plan revision this iteration started with (edits apply from the next).
     #[serde(default)]
     pub rev: u32,
+    #[serde(default)]
+    pub role: Role,
+    /// Best-of-N: the candidate's worktree branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// One finished iteration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IterationRecord {
     pub iteration: u32,
+    /// The worker whose work carries forward (the winner in Best-of-N).
     pub target: Target,
     pub rev: u32,
     pub passed: bool,
-    /// The agent's last message (trimmed), for stall detection and context.
+    /// The deciding reply (the worker's, or the judge's feedback), for stall
+    /// detection and the next iteration's `{{previous}}`.
     pub summary: String,
+    /// Every session this iteration used (workers and judge).
+    #[serde(default)]
+    pub targets: Vec<Target>,
+    /// Best-of-N: the winning candidate and its branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,8 +344,38 @@ pub struct LoopRun {
     pub iteration: u32,
     pub placement: Placement,
     pub started_at: u64,
-    pub active: Option<Active>,
+    /// Sessions working on the current iteration (workers, then the judge).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub active: Vec<Active>,
     pub history: Vec<IterationRecord>,
+    /// Its candidate worktrees were cleaned up.
+    #[serde(default)]
+    pub cleaned: bool,
+    /// The winning branch it merged, once merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<String>,
+}
+
+/// Runs saved before parallel workers stored one `active` table.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Active>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(Active),
+        Many(Vec<Active>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(a)) => vec![a],
+        Some(OneOrMany::Many(v)) => v,
+    })
+}
+
+impl LoopRun {
+    /// The judge, once it's running.
+    pub fn judge(&self) -> Option<&Active> {
+        self.active.iter().find(|a| a.role == Role::Judge)
+    }
 }
 
 impl LoopRun {
@@ -272,7 +401,14 @@ pub struct LoopEnv<'a> {
     /// Seconds since the Unix epoch.
     pub now: u64,
     pub cwd_for: &'a dyn Fn(&Board, SessionId) -> PathBuf,
+    /// Create a git worktree named `name` on a new branch from `base` (or the
+    /// current HEAD); returns its (path, branch).
+    pub make_worktree: &'a MakeWorktree<'a>,
 }
+
+/// Creates a worktree `name` on a new branch from a base (or HEAD); returns
+/// its (path, branch).
+pub type MakeWorktree<'a> = dyn Fn(&str, Option<&str>) -> Result<(String, String), String> + 'a;
 
 fn excerpt(text: &str, max: usize) -> String {
     let text = text.trim();
@@ -289,6 +425,11 @@ pub fn spent(board: &Board, run: &LoopRun) -> f64 {
         .history
         .iter()
         .map(|r| r.target.session)
+        .chain(
+            run.history
+                .iter()
+                .flat_map(|r| r.targets.iter().map(|t| t.session)),
+        )
         .chain(run.active.iter().map(|a| a.target.session))
         .collect();
     sessions.sort_by_key(|s| s.0);
@@ -334,7 +475,7 @@ pub fn control(
             if s.goal.trim().is_empty() {
                 return Err("set the swarm's goal first".into());
             }
-            if s.run.as_ref().is_some_and(|r| r.active.is_some()) {
+            if s.run.as_ref().is_some_and(|r| !r.active.is_empty()) {
                 return Err("the loop is still running an iteration".into());
             }
             let placement = placement_for(board, swarm);
@@ -343,8 +484,10 @@ pub fn control(
                 iteration: 0,
                 placement,
                 started_at: env.now,
-                active: None,
+                active: Vec::new(),
                 history: Vec::new(),
+                cleaned: false,
+                merged: None,
             });
             begin_iteration(board, swarm, env, &mut out);
         }
@@ -363,7 +506,7 @@ pub fn control(
                 return Ok(out);
             }
             run.state = RunState::Running;
-            if run.active.is_none() {
+            if run.active.is_empty() {
                 begin_iteration(board, swarm, env, &mut out);
             }
         }
@@ -374,7 +517,7 @@ pub fn control(
             if matches!(run.state, RunState::Finished(_)) {
                 return Ok(out);
             }
-            if let Some(active) = run.active.take() {
+            for active in std::mem::take(&mut run.active) {
                 out.push(AgentCommand::Interrupt {
                     target: active.target,
                 });
@@ -410,7 +553,7 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Vec<Ag
     let Some(s) = board.swarm(swarm) else {
         return;
     };
-    let (Some(run), plan) = (s.run.clone(), s.plan.clone()) else {
+    let (Some(run), plan, goal) = (s.run.clone(), s.plan.clone(), s.goal.clone()) else {
         return;
     };
 
@@ -418,7 +561,7 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Vec<Ag
     if let Some(minutes) = plan.guards.max_minutes
         && env.now.saturating_sub(run.started_at) >= u64::from(minutes) * 60
     {
-        if let Some(active) = &run.active {
+        for active in &run.active {
             out.push(AgentCommand::Interrupt {
                 target: active.target.clone(),
             });
@@ -427,55 +570,101 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Vec<Ag
         return;
     }
 
-    let Some(active) = run.active.clone() else {
+    if run.active.is_empty() {
         if run.is_running() {
             begin_iteration(board, swarm, env, out);
         }
         return;
-    };
-    let Some(node) = board.node(&active.target) else {
-        finish(
-            board,
-            swarm,
-            FinishReason::Error("the iteration's branch was deleted".into()),
-        );
-        return;
-    };
-    // Still working, or waiting on a human (approval / question).
-    if matches!(node.status, Status::Running | Status::Blocked) {
-        return;
     }
-    let summary = node
-        .entries
-        .iter()
-        .rev()
-        .find(|e| e.kind == EntryKind::Message)
-        .map(|e| e.text.trim().to_string())
-        .unwrap_or_default();
-    let passed = node.status != Status::Failed && summary.contains(plan.marker.as_str());
-    let record = IterationRecord {
-        iteration: active.iteration,
-        target: active.target.clone(),
-        rev: plan.rev,
-        passed,
-        summary,
-    };
-    // The loop consumed this reply: the branch isn't waiting on a human.
-    if board
-        .node(&active.target)
-        .is_some_and(|n| n.status == Status::Waiting)
-    {
-        board.apply(AgentUpdate::SetStatus {
-            target: active.target.clone(),
-            status: Status::Done,
-        });
+    // Wait until every session of the iteration has finished its turn (or is
+    // gone). Working or waiting on a human (approval / question) both count
+    // as unfinished.
+    for active in &run.active {
+        let Some(node) = board.node(&active.target) else {
+            finish(
+                board,
+                swarm,
+                FinishReason::Error("a branch of the running iteration was deleted".into()),
+            );
+            return;
+        };
+        if matches!(node.status, Status::Running | Status::Blocked) {
+            return;
+        }
     }
+    // The loop consumes these replies: they aren't waiting on a human.
+    for active in &run.active {
+        mark_done(board, &active.target);
+    }
+
+    let iteration = run.active[0].iteration;
+    let record = match (plan.template.judged(), run.judge().cloned()) {
+        // Ralph: the worker's own reply decides.
+        (false, _) => {
+            let worker = &run.active[0];
+            let summary = last_reply(board, &worker.target);
+            IterationRecord {
+                iteration,
+                target: worker.target.clone(),
+                rev: worker.rev,
+                passed: board
+                    .node(&worker.target)
+                    .is_some_and(|n| n.status != Status::Failed)
+                    && summary.contains(plan.marker.as_str()),
+                summary,
+                targets: vec![worker.target.clone()],
+                winner: None,
+                winner_branch: None,
+            }
+        }
+        // Workers finished: hand their work to the judge.
+        (true, None) => {
+            start_judge(board, swarm, &plan, &goal, &run, env, out);
+            return;
+        }
+        // The judge decided.
+        (true, Some(judge)) => {
+            let verdict = parse_verdict(&last_reply(board, &judge.target));
+            let workers: Vec<&Active> = run
+                .active
+                .iter()
+                .filter(|a| a.role != Role::Judge)
+                .collect();
+            let chosen = verdict
+                .winner
+                .and_then(|n| workers.iter().find(|a| a.role == Role::Candidate(n)))
+                .or(workers.first())
+                .copied();
+            let Some(chosen) = chosen else {
+                finish(
+                    board,
+                    swarm,
+                    FinishReason::Error("no worker to judge".into()),
+                );
+                return;
+            };
+            IterationRecord {
+                iteration,
+                target: chosen.target.clone(),
+                rev: judge.rev,
+                passed: verdict.pass,
+                summary: verdict.feedback,
+                targets: run.active.iter().map(|a| a.target.clone()).collect(),
+                winner: match chosen.role {
+                    Role::Candidate(n) => Some(n),
+                    _ => None,
+                },
+                winner_branch: chosen.branch.clone(),
+            }
+        }
+    };
+
+    let passed = record.passed;
     let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) else {
         return;
     };
-    run.active = None;
+    run.active.clear();
     run.history.push(record);
-
     if passed {
         finish(board, swarm, FinishReason::Completed);
         return;
@@ -487,6 +676,215 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Vec<Ag
     if run.is_running() {
         begin_iteration(board, swarm, env, out);
     }
+}
+
+fn last_reply(board: &Board, target: &Target) -> String {
+    board
+        .node(target)
+        .and_then(|n| {
+            n.entries
+                .iter()
+                .rev()
+                .find(|e| e.kind == EntryKind::Message)
+        })
+        .map(|e| e.text.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn mark_done(board: &mut Board, target: &Target) {
+    if board
+        .node(target)
+        .is_some_and(|n| n.status == Status::Waiting)
+    {
+        board.apply(AgentUpdate::SetStatus {
+            target: target.clone(),
+            status: Status::Done,
+        });
+    }
+}
+
+/// What a judge decided, from its reply's `VERDICT:` / `WINNER:` /
+/// `FEEDBACK:` lines. No verdict line counts as a fail.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    pub pass: bool,
+    pub winner: Option<u8>,
+    pub feedback: String,
+}
+
+pub fn parse_verdict(reply: &str) -> Verdict {
+    let mut pass = false;
+    let mut winner = None;
+    let mut feedback = Vec::new();
+    let mut in_feedback = false;
+    for line in reply.lines() {
+        let trimmed = line.trim().trim_start_matches(['*', '#', '-', ' ']);
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("VERDICT:") {
+            pass = rest.trim().trim_matches('*').starts_with("PASS");
+            in_feedback = false;
+        } else if let Some(rest) = upper.strip_prefix("WINNER:") {
+            winner = rest
+                .trim()
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|d| d.parse().ok());
+            in_feedback = false;
+        } else if upper.starts_with("FEEDBACK:") {
+            feedback.push(trimmed["FEEDBACK:".len()..].trim().to_string());
+            in_feedback = true;
+        } else if in_feedback {
+            feedback.push(line.trim().to_string());
+        }
+    }
+    let feedback = feedback.join("\n").trim().to_string();
+    Verdict {
+        pass,
+        winner,
+        feedback: if feedback.is_empty() {
+            reply.trim().to_string()
+        } else {
+            feedback
+        },
+    }
+}
+
+/// Start the judge / reviewer for the iteration whose workers just finished.
+fn start_judge(
+    board: &mut Board,
+    swarm: SwarmId,
+    plan: &LoopPlan,
+    goal: &str,
+    run: &LoopRun,
+    env: &LoopEnv,
+    out: &mut Vec<AgentCommand>,
+) {
+    let (defaults, model_label) = overrides(plan, env);
+    let iteration = run.active[0].iteration;
+    let workers: Vec<&Active> = run
+        .active
+        .iter()
+        .filter(|a| a.role != Role::Judge)
+        .collect();
+    let candidates = match plan.template {
+        LoopTemplate::BestOfN => workers
+            .iter()
+            .map(|w| {
+                let n = match w.role {
+                    Role::Candidate(n) => n,
+                    _ => 0,
+                };
+                let path = board
+                    .session(w.target.session)
+                    .and_then(|s| s.worktree)
+                    .and_then(|id| board.worktree(id))
+                    .map(|wt| wt.path.clone())
+                    .unwrap_or_default();
+                format!(
+                    "Candidate {n}: branch `{}` at `{path}`.\nIts final message:\n> {}",
+                    w.branch.clone().unwrap_or_default(),
+                    excerpt(&last_reply(board, &w.target), 1200).replace('\n', "\n> ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => format!(
+            "The implementer's work is in the current directory. Its final message:\n> {}",
+            workers
+                .first()
+                .map(|w| excerpt(&last_reply(board, &w.target), 1200).replace('\n', "\n> "))
+                .unwrap_or_default()
+        ),
+    };
+    let winner = if plan.template == LoopTemplate::BestOfN {
+        "WINNER: the number of the best candidate\n"
+    } else {
+        ""
+    };
+    let prompt = plan
+        .judge_prompt
+        .replace("{{goal}}", goal.trim())
+        .replace("{{iteration}}", &iteration.to_string())
+        .replace("{{candidates}}", &candidates)
+        .replace("{{winner}}", winner);
+    // Best-of-N judges from the main worktree (every candidate's path is in
+    // the prompt); a reviewer works where the implementer did.
+    let placement = match plan.template {
+        LoopTemplate::BestOfN => valid_placement(board, swarm, run.placement),
+        _ => Placement {
+            swarm: Some(swarm),
+            worktree: workers
+                .first()
+                .and_then(|w| board.session(w.target.session))
+                .and_then(|s| s.worktree),
+        },
+    };
+    let target = board.create_agent_session(placement, &prompt, &model_label);
+    let title = if plan.template == LoopTemplate::BestOfN {
+        "judge"
+    } else {
+        "review"
+    };
+    board.retitle(
+        target.session,
+        format!("↺ {iteration}.{title} · {}", excerpt(goal, 32)),
+    );
+    out.push(AgentCommand::Start {
+        target: target.clone(),
+        prompt,
+        cwd: (env.cwd_for)(board, target.session),
+        defaults,
+    });
+    if let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) {
+        run.active.push(Active {
+            target,
+            iteration,
+            rev: plan.rev,
+            role: Role::Judge,
+            branch: None,
+        });
+    }
+}
+
+/// The run's placement, unless its worktree is gone (ids are re-matched on
+/// load), then the swarm's default.
+fn valid_placement(board: &Board, swarm: SwarmId, placement: Placement) -> Placement {
+    match placement.worktree {
+        Some(w) if board.worktree(w).is_none() => placement_for(board, swarm),
+        _ => placement,
+    }
+}
+
+/// Agent defaults and card label with this loop's model / permission
+/// overrides applied.
+fn overrides(plan: &LoopPlan, env: &LoopEnv) -> (AgentDefaults, String) {
+    let mut defaults = env.defaults.clone();
+    if let Some(model) = &plan.model {
+        defaults.model = model.clone();
+    }
+    if let Some(mode) = plan.mode {
+        defaults.mode = mode.acp_id().into();
+    }
+    let label = match &plan.model {
+        Some(m) if m != "default" => format!("claude · {m}"),
+        Some(_) => "claude".to_string(),
+        None => env.model_label.to_string(),
+    };
+    (defaults, label)
+}
+
+/// A name usable in paths and branch names.
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(40).collect()
 }
 
 /// The last `n` iterations (n ≥ 2) all ended with the same non-empty reply.
@@ -501,7 +899,7 @@ fn stalled(history: &[IterationRecord], n: u32) -> bool {
 
 fn finish(board: &mut Board, swarm: SwarmId, reason: FinishReason) {
     if let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) {
-        run.active = None;
+        run.active.clear();
         run.state = RunState::Finished(reason);
     }
 }
@@ -511,7 +909,12 @@ fn begin_iteration(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut V
     let Some(s) = board.swarm(swarm) else {
         return;
     };
-    let (Some(run), plan, goal) = (s.run.clone(), s.plan.clone(), s.goal.clone()) else {
+    let (Some(run), plan, goal, name) = (
+        s.run.clone(),
+        s.plan.clone(),
+        s.goal.clone(),
+        s.name.clone(),
+    ) else {
         return;
     };
     if run.iteration >= plan.guards.max_iterations {
@@ -525,73 +928,55 @@ fn begin_iteration(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut V
         return;
     }
     let iteration = run.iteration + 1;
-    // This loop's own model / permission choices win over the app settings.
-    let mut defaults = env.defaults.clone();
-    if let Some(model) = &plan.model {
-        defaults.model = model.clone();
-    }
-    if let Some(mode) = plan.mode {
-        defaults.mode = mode.acp_id().into();
-    }
-    let model_label = match &plan.model {
-        Some(m) if m != "default" => format!("claude · {m}"),
-        Some(_) => "claude".to_string(),
-        None => env.model_label.to_string(),
-    };
+    let (defaults, model_label) = overrides(&plan, env);
     let env = &LoopEnv {
         defaults: &defaults,
         model_label: &model_label,
         now: env.now,
         cwd_for: env.cwd_for,
+        make_worktree: env.make_worktree,
     };
     let last = run.history.last();
     let prompt = plan.render(&goal, iteration, last.map(|r| r.summary.as_str()));
-    let previous = last
-        .map(|r| r.target.clone())
-        .filter(|t| board.node(t).is_some());
 
-    let target = match (plan.carry, previous) {
-        (Carry::SameBranch, Some(prev)) => {
-            let Some(target) = board.send(&prev, &prompt) else {
-                finish(
-                    board,
-                    swarm,
-                    FinishReason::Error("couldn't continue the branch".into()),
-                );
-                return;
+    let started: Vec<Active> = if plan.template == LoopTemplate::BestOfN {
+        // N candidates, each in a fresh worktree branched from the last
+        // winner (or the current HEAD for the first round).
+        let base = last.and_then(|r| r.winner_branch.clone());
+        let mut started = Vec::new();
+        for n in 1..=plan.workers.max(2) {
+            let wt_name = format!("{}-{iteration}-{n}", slug(&name));
+            let (path, branch) = match (env.make_worktree)(&wt_name, base.as_deref()) {
+                Ok(made) => made,
+                Err(e) => {
+                    for a in &started {
+                        let a: &Active = a;
+                        out.push(AgentCommand::Interrupt {
+                            target: a.target.clone(),
+                        });
+                    }
+                    finish(
+                        board,
+                        swarm,
+                        FinishReason::Error(format!("couldn't create a worktree: {e}")),
+                    );
+                    return;
+                }
             };
-            if target == prev {
-                out.push(AgentCommand::Send {
-                    target: target.clone(),
-                    text: prompt,
-                });
-            } else {
-                out.push(fork_command(board, &prev, &target, prompt, env));
-            }
-            target
-        }
-        (Carry::ForkPrevious, Some(prev)) => {
-            let Some(target) = board.fork_with_prompt(&prev, &prompt) else {
-                finish(
-                    board,
-                    swarm,
-                    FinishReason::Error("couldn't fork the branch".into()),
-                );
-                return;
+            let worktree = board.add_worktree(path, branch.clone());
+            let placement = Placement {
+                swarm: Some(swarm),
+                worktree: Some(worktree),
             };
-            out.push(fork_command(board, &prev, &target, prompt, env));
-            target
-        }
-        _ => {
-            // Worktree ids are re-matched on load; fall back if it's gone.
-            let placement = match run.placement.worktree {
-                Some(w) if board.worktree(w).is_none() => placement_for(board, swarm),
-                _ => run.placement,
-            };
+            let prompt = format!(
+                "{prompt}\n\nYou are candidate {n} of {} working in parallel, each in its own worktree; \
+                 a judge will compare the results. Work only in the current directory and commit your changes.",
+                plan.workers.max(2)
+            );
             let target = board.create_agent_session(placement, &prompt, env.model_label);
             board.retitle(
                 target.session,
-                format!("↺ {iteration} · {}", excerpt(&goal, 40)),
+                format!("↺ {iteration}.{n} · {}", excerpt(&goal, 36)),
             );
             out.push(AgentCommand::Start {
                 target: target.clone(),
@@ -599,16 +984,79 @@ fn begin_iteration(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut V
                 cwd: (env.cwd_for)(board, target.session),
                 defaults: env.defaults.clone(),
             });
-            target
+            started.push(Active {
+                target,
+                iteration,
+                rev: plan.rev,
+                role: Role::Candidate(n),
+                branch: Some(branch),
+            });
         }
-    };
-    if let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) {
-        run.iteration = iteration;
-        run.active = Some(Active {
+        started
+    } else {
+        // One worker (Ralph's agent, or the implementer), per the carry mode.
+        let previous = last
+            .map(|r| r.target.clone())
+            .filter(|t| board.node(t).is_some());
+        let target = match (plan.carry, previous) {
+            (Carry::SameBranch, Some(prev)) => {
+                let Some(target) = board.send(&prev, &prompt) else {
+                    finish(
+                        board,
+                        swarm,
+                        FinishReason::Error("couldn't continue the branch".into()),
+                    );
+                    return;
+                };
+                if target == prev {
+                    out.push(AgentCommand::Send {
+                        target: target.clone(),
+                        text: prompt,
+                    });
+                } else {
+                    out.push(fork_command(board, &prev, &target, prompt, env));
+                }
+                target
+            }
+            (Carry::ForkPrevious, Some(prev)) => {
+                let Some(target) = board.fork_with_prompt(&prev, &prompt) else {
+                    finish(
+                        board,
+                        swarm,
+                        FinishReason::Error("couldn't fork the branch".into()),
+                    );
+                    return;
+                };
+                out.push(fork_command(board, &prev, &target, prompt, env));
+                target
+            }
+            _ => {
+                let placement = valid_placement(board, swarm, run.placement);
+                let target = board.create_agent_session(placement, &prompt, env.model_label);
+                board.retitle(
+                    target.session,
+                    format!("↺ {iteration} · {}", excerpt(&goal, 40)),
+                );
+                out.push(AgentCommand::Start {
+                    target: target.clone(),
+                    prompt,
+                    cwd: (env.cwd_for)(board, target.session),
+                    defaults: env.defaults.clone(),
+                });
+                target
+            }
+        };
+        vec![Active {
             target,
             iteration,
             rev: plan.rev,
-        });
+            role: Role::Worker,
+            branch: None,
+        }]
+    };
+    if let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) {
+        run.iteration = iteration;
+        run.active = started;
     }
 }
 
@@ -638,6 +1086,12 @@ pub struct LoopField {
     pub title: &'static str,
     pub description: &'static str,
     pub control: FieldControl,
+    /// Whether the field means anything for a template (hidden otherwise).
+    pub applies: fn(LoopTemplate) -> bool,
+}
+
+fn always(_: LoopTemplate) -> bool {
+    true
 }
 
 pub enum FieldControl {
@@ -652,6 +1106,7 @@ pub enum TextField {
     Goal,
     Prompt,
     Marker,
+    JudgePrompt,
 }
 
 impl TextField {
@@ -660,6 +1115,7 @@ impl TextField {
             TextField::Goal => swarm.goal.clone(),
             TextField::Prompt => swarm.plan.prompt.clone(),
             TextField::Marker => swarm.plan.marker.clone(),
+            TextField::JudgePrompt => swarm.plan.judge_prompt.clone(),
         }
     }
 
@@ -668,6 +1124,7 @@ impl TextField {
             TextField::Goal => LoopChange::Goal(text),
             TextField::Prompt => LoopChange::Prompt(text),
             TextField::Marker => LoopChange::Marker(text),
+            TextField::JudgePrompt => LoopChange::JudgePrompt(text),
         }
     }
 }
@@ -676,14 +1133,44 @@ pub fn fields() -> Vec<LoopField> {
     use crate::settings::{AGENT_MODELS, AgentMode};
     vec![
         LoopField {
+            title: "Template",
+            description: "The loop's shape.",
+            control: FieldControl::Choice(|s| {
+                LoopTemplate::ALL
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.label().to_string(),
+                            LoopChange::Template(*t),
+                            s.plan.template == *t,
+                        )
+                    })
+                    .collect()
+            }),
+            applies: always,
+        },
+        LoopField {
+            title: "Parallel candidates",
+            description: "Best-of-N: attempts per round, each in its own worktree.",
+            control: FieldControl::Choice(|s| {
+                [2u8, 3, 4, 5]
+                    .map(|n| (n.to_string(), LoopChange::Workers(n), s.plan.workers == n))
+                    .into_iter()
+                    .collect()
+            }),
+            applies: |t| t == LoopTemplate::BestOfN,
+        },
+        LoopField {
             title: "Goal",
             description: "What the swarm works toward; {{goal}} in the prompt.",
             control: FieldControl::Text(TextField::Goal),
+            applies: always,
         },
         LoopField {
             title: "Prompt",
             description: "Sent each iteration.",
             control: FieldControl::Text(TextField::Prompt),
+            applies: always,
         },
         LoopField {
             title: "Each iteration",
@@ -700,6 +1187,7 @@ pub fn fields() -> Vec<LoopField> {
                     })
                     .collect()
             }),
+            applies: |t| t != LoopTemplate::BestOfN,
         },
         LoopField {
             title: "Model",
@@ -725,6 +1213,7 @@ pub fn fields() -> Vec<LoopField> {
                 )
                 .collect()
             }),
+            applies: always,
         },
         LoopField {
             title: "Permissions",
@@ -744,11 +1233,19 @@ pub fn fields() -> Vec<LoopField> {
                 }))
                 .collect()
             }),
+            applies: always,
         },
         LoopField {
             title: "Done when the reply contains",
-            description: "{{marker}} in the prompt.",
+            description: "Ralph: {{marker}} in the prompt.",
             control: FieldControl::Text(TextField::Marker),
+            applies: |t| t == LoopTemplate::Ralph,
+        },
+        LoopField {
+            title: "Judge prompt",
+            description: "Judged templates: {{goal}} {{iteration}} {{candidates}} {{winner}}.",
+            control: FieldControl::Text(TextField::JudgePrompt),
+            applies: LoopTemplate::judged,
         },
         LoopField {
             title: "Max iterations",
@@ -765,6 +1262,7 @@ pub fn fields() -> Vec<LoopField> {
                     .into_iter()
                     .collect()
             }),
+            applies: always,
         },
         LoopField {
             title: "Budget",
@@ -785,6 +1283,7 @@ pub fn fields() -> Vec<LoopField> {
                 .into_iter()
                 .collect()
             }),
+            applies: always,
         },
         LoopField {
             title: "Time limit",
@@ -802,6 +1301,7 @@ pub fn fields() -> Vec<LoopField> {
                     .into_iter()
                     .collect()
             }),
+            applies: always,
         },
         LoopField {
             title: "Stop when stalled",
@@ -823,6 +1323,7 @@ pub fn fields() -> Vec<LoopField> {
                     .into_iter()
                     .collect()
             }),
+            applies: always,
         },
     ]
 }
@@ -835,6 +1336,7 @@ pub fn fields() -> Vec<LoopField> {
 pub enum StepKind {
     Start,
     Agent,
+    Judge,
     Done,
 }
 
@@ -880,73 +1382,221 @@ impl Guards {
 
 impl LoopPlan {
     pub fn graph(&self, goal: &str) -> PlanGraph {
+        let model = self.model.as_deref().unwrap_or("app model");
+        let mode = self.mode.map_or("app permissions", |m| m.label());
+        // The first line of the rendered prompt that isn't the goal.
+        let rendered = self.render(goal, 1, None);
+        let prompt: String = rendered
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && *l != goal.trim())
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect();
+        let start = PlanStep {
+            id: 0,
+            kind: StepKind::Start,
+            title: "Goal".into(),
+            detail: vec![if goal.trim().is_empty() {
+                "Not set yet".into()
+            } else {
+                goal.trim().into()
+            }],
+        };
+        let edge = |from: u8, to: u8, label: &str, back: bool| PlanEdge {
+            from,
+            to,
+            label: label.into(),
+            back,
+        };
+        let guards = self.guards.summary();
         match self.template {
-            LoopTemplate::Ralph => {
-                let model = self.model.as_deref().unwrap_or("app model");
-                let mode = self.mode.map_or("app permissions", |m| m.label());
-                // The first line of the rendered prompt that isn't the goal.
-                let rendered = self.render(goal, 1, None);
-                let prompt: String = rendered
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty() && *l != goal.trim())
-                    .unwrap_or("")
-                    .chars()
-                    .take(100)
-                    .collect();
-                PlanGraph {
-                    steps: vec![
-                        PlanStep {
-                            id: 0,
-                            kind: StepKind::Start,
-                            title: "Goal".into(),
-                            detail: vec![if goal.trim().is_empty() {
-                                "Not set yet".into()
-                            } else {
-                                goal.trim().into()
-                            }],
-                        },
-                        PlanStep {
-                            id: 1,
-                            kind: StepKind::Agent,
-                            title: "Agent iteration".into(),
-                            detail: vec![
-                                self.carry.label().into(),
-                                format!("{model} · {mode}"),
-                                format!("“{prompt}”"),
-                            ],
-                        },
-                        PlanStep {
-                            id: 2,
-                            kind: StepKind::Done,
-                            title: "Done".into(),
-                            detail: vec![format!("Reply contains {}", self.marker)],
-                        },
-                    ],
-                    edges: vec![
-                        PlanEdge {
-                            from: 0,
-                            to: 1,
-                            label: String::new(),
-                            back: false,
-                        },
-                        PlanEdge {
-                            from: 1,
-                            to: 2,
-                            label: "pass".into(),
-                            back: false,
-                        },
-                        PlanEdge {
-                            from: 1,
-                            to: 1,
-                            label: format!("not done ↺ {}", self.guards.summary()),
-                            back: true,
-                        },
-                    ],
-                }
-            }
+            LoopTemplate::Ralph => PlanGraph {
+                steps: vec![
+                    start,
+                    PlanStep {
+                        id: 1,
+                        kind: StepKind::Agent,
+                        title: "Agent iteration".into(),
+                        detail: vec![
+                            self.carry.label().into(),
+                            format!("{model} · {mode}"),
+                            format!("“{prompt}”"),
+                        ],
+                    },
+                    PlanStep {
+                        id: 2,
+                        kind: StepKind::Done,
+                        title: "Done".into(),
+                        detail: vec![format!("Reply contains {}", self.marker)],
+                    },
+                ],
+                edges: vec![
+                    edge(0, 1, "", false),
+                    edge(1, 2, "pass", false),
+                    edge(1, 1, &format!("not done ↺ {guards}"), true),
+                ],
+            },
+            LoopTemplate::BestOfN => PlanGraph {
+                steps: vec![
+                    start,
+                    PlanStep {
+                        id: 1,
+                        kind: StepKind::Agent,
+                        title: format!("{} candidates", self.workers),
+                        detail: vec![
+                            "In parallel, each in its own worktree".into(),
+                            "Round 2+ branch from the winner".into(),
+                            format!("{model} · {mode}"),
+                        ],
+                    },
+                    PlanStep {
+                        id: 2,
+                        kind: StepKind::Judge,
+                        title: "Judge".into(),
+                        detail: vec![
+                            "Compares the candidates' work".into(),
+                            "Picks a winner".into(),
+                        ],
+                    },
+                    PlanStep {
+                        id: 3,
+                        kind: StepKind::Done,
+                        title: "Done".into(),
+                        detail: vec!["Winner's branch has the result".into()],
+                    },
+                ],
+                edges: vec![
+                    edge(0, 1, "", false),
+                    edge(1, 2, "", false),
+                    edge(2, 3, "pass", false),
+                    edge(2, 1, &format!("fail: feedback ↺ {guards}"), true),
+                ],
+            },
+            LoopTemplate::ImplementReview => PlanGraph {
+                steps: vec![
+                    start,
+                    PlanStep {
+                        id: 1,
+                        kind: StepKind::Agent,
+                        title: "Implement".into(),
+                        detail: vec![
+                            self.carry.label().into(),
+                            format!("{model} · {mode}"),
+                            format!("“{prompt}”"),
+                        ],
+                    },
+                    PlanStep {
+                        id: 2,
+                        kind: StepKind::Judge,
+                        title: "Review".into(),
+                        detail: vec![
+                            "Reads the diff, runs the tests".into(),
+                            "Approves or requests changes".into(),
+                        ],
+                    },
+                    PlanStep {
+                        id: 3,
+                        kind: StepKind::Done,
+                        title: "Done".into(),
+                        detail: vec!["Reviewer approved".into()],
+                    },
+                ],
+                edges: vec![
+                    edge(0, 1, "", false),
+                    edge(1, 2, "", false),
+                    edge(2, 3, "approved", false),
+                    edge(2, 1, &format!("changes requested ↺ {guards}"), true),
+                ],
+            },
         }
     }
+}
+
+/// What cleaning up a finished run removes: its candidate worktrees, and
+/// the branches of every candidate except the final winner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cleanup {
+    /// (path, branch, delete the branch too)
+    pub worktrees: Vec<(String, String, bool)>,
+    /// The branch that keeps the result, if there was a winner.
+    pub keep: Option<String>,
+}
+
+/// The cleanup for a finished run with app-made candidate worktrees (`None`
+/// if there's nothing to clean or the run is still going). Only worktrees the
+/// app created (`.claude/worktrees/`, `overhead/` branches) are touched; with
+/// no winner every branch is kept.
+pub fn cleanup_plan(board: &Board, swarm: SwarmId) -> Option<Cleanup> {
+    let run = board.swarm(swarm)?.run.as_ref()?;
+    if !matches!(run.state, RunState::Finished(_)) || run.cleaned {
+        return None;
+    }
+    let keep = run
+        .history
+        .iter()
+        .rev()
+        .find_map(|r| r.winner_branch.clone());
+    let mut seen = std::collections::HashSet::new();
+    let worktrees: Vec<(String, String, bool)> = run
+        .history
+        .iter()
+        .flat_map(|r| r.targets.iter().chain(std::iter::once(&r.target)))
+        .filter_map(|t| board.session(t.session)?.worktree)
+        .filter(|id| seen.insert(*id))
+        .filter_map(|id| board.worktree(id))
+        .filter(|w| w.path.contains("/.claude/worktrees/") && w.branch.starts_with("overhead/"))
+        .map(|w| {
+            let delete_branch = keep.is_some() && keep.as_deref() != Some(w.branch.as_str());
+            (w.path.clone(), w.branch.clone(), delete_branch)
+        })
+        .collect();
+    (!worktrees.is_empty()).then_some(Cleanup { worktrees, keep })
+}
+
+/// Merging a Best-of-N winner back where the run started.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Merge {
+    pub branch: String,
+    /// The worktree (checkout) to merge into, and its branch.
+    pub into_path: String,
+    pub into_branch: String,
+    pub message: String,
+}
+
+/// The merge for a finished run's latest winner, if any (and not merged
+/// yet). `completed_only` restricts it to runs whose judge passed.
+pub fn merge_plan(board: &Board, swarm: SwarmId, completed_only: bool) -> Option<Merge> {
+    let s = board.swarm(swarm)?;
+    let run = s.run.as_ref()?;
+    let RunState::Finished(reason) = &run.state else {
+        return None;
+    };
+    if run.merged.is_some() || (completed_only && *reason != FinishReason::Completed) {
+        return None;
+    }
+    let branch = run
+        .history
+        .iter()
+        .rev()
+        .find_map(|r| r.winner_branch.clone())?;
+    let into = valid_placement(board, swarm, run.placement)
+        .worktree
+        .and_then(|id| board.worktree(id))?;
+    if into.branch == branch {
+        return None;
+    }
+    Some(Merge {
+        message: format!(
+            "Merge {branch}: {} (overhead loop \"{}\")",
+            excerpt(&s.goal, 60),
+            s.name
+        ),
+        branch,
+        into_path: into.path.clone(),
+        into_branch: into.branch.clone(),
+    })
 }
 
 /// The plan was edited after the running iteration started: the edits apply
@@ -955,7 +1605,7 @@ pub fn edits_pending(swarm: &crate::model::Swarm) -> bool {
     swarm
         .run
         .as_ref()
-        .and_then(|r| r.active.as_ref())
+        .and_then(|r| r.active.first())
         .is_some_and(|a| a.rev < swarm.plan.rev)
 }
 
@@ -965,7 +1615,8 @@ pub fn settle_after_load(run: &mut LoopRun) {
     if run.state == RunState::Running {
         run.state = RunState::Paused;
     }
-    if run.active.take().is_some() {
+    if !run.active.is_empty() {
+        run.active.clear();
         run.iteration = run.iteration.saturating_sub(1);
     }
 }
@@ -984,6 +1635,10 @@ mod tests {
             },
             |_: &Board, _: SessionId| PathBuf::from("/tmp"),
         )
+    }
+
+    fn fake_worktree(name: &str, _base: Option<&str>) -> Result<(String, String), String> {
+        Ok((format!("/tmp/wt/{name}"), format!("overhead/{name}")))
     }
 
     fn board_with_swarm() -> (Board, SwarmId) {
@@ -1015,7 +1670,7 @@ mod tests {
             .run
             .as_ref()?
             .active
-            .as_ref()
+            .first()
             .map(|a| a.target.clone())
     }
 
@@ -1039,6 +1694,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
 
         let cmds = control(&mut board, swarm, LoopControl::Start, &e).unwrap();
@@ -1099,6 +1755,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         for i in 0..2 {
@@ -1150,6 +1807,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         let t = active(&board, swarm).unwrap();
@@ -1176,6 +1834,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
 
         let (mut board, swarm) = board_with_swarm();
@@ -1215,6 +1874,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         control(&mut board, swarm, LoopControl::Pause, &e).unwrap();
@@ -1244,6 +1904,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         assert!(!edits_pending(board.swarm(swarm).unwrap()));
@@ -1275,6 +1936,445 @@ mod tests {
     }
 
     #[test]
+    fn judged_templates_use_a_prompt_without_the_done_marker() {
+        let mut plan = LoopPlan::default();
+        plan.apply(&LoopChange::Template(LoopTemplate::BestOfN));
+        assert!(!plan.render("g", 1, None).contains(DEFAULT_MARKER));
+        plan.apply(&LoopChange::Template(LoopTemplate::Ralph));
+        assert!(plan.render("g", 1, None).contains(DEFAULT_MARKER));
+        // An edited prompt survives template changes.
+        plan.apply(&LoopChange::Prompt("custom {{goal}}".into()));
+        plan.apply(&LoopChange::Template(LoopTemplate::ImplementReview));
+        assert_eq!(plan.prompt, "custom {{goal}}");
+    }
+
+    #[test]
+    fn cleanup_removes_candidates_and_keeps_the_winners_branch() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        board.update_loop(swarm, &LoopChange::Workers(2));
+        let (defaults, cwd) = env(0);
+        let make = |name: &str, _: Option<&str>| {
+            Ok((
+                format!("/r/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            ))
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(cleanup_plan(&board, swarm), None, "still running");
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in &run.active {
+            reply(&mut board, &a.target, "done");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &judge, "VERDICT: PASS\nWINNER: 2");
+        tick(&mut board, &e);
+        let plan = cleanup_plan(&board, swarm).unwrap();
+        assert_eq!(plan.keep.as_deref(), Some("overhead/loop-1-2"));
+        assert_eq!(
+            plan.worktrees,
+            vec![
+                (
+                    "/r/.claude/worktrees/loop-1-1".into(),
+                    "overhead/loop-1-1".into(),
+                    true
+                ),
+                (
+                    "/r/.claude/worktrees/loop-1-2".into(),
+                    "overhead/loop-1-2".into(),
+                    false
+                ),
+            ]
+        );
+        // The judge's (main) worktree isn't the app's: never touched.
+        board
+            .swarm_mut(swarm)
+            .unwrap()
+            .run
+            .as_mut()
+            .unwrap()
+            .cleaned = true;
+        assert_eq!(cleanup_plan(&board, swarm), None, "once");
+    }
+
+    #[test]
+    fn merge_targets_the_checkout_the_run_started_from() {
+        let (mut board, swarm) = board_with_swarm();
+        let main = board.add_worktree("/r".into(), "main".into());
+        let _ = main;
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        board.update_loop(swarm, &LoopChange::Workers(2));
+        let (defaults, cwd) = env(0);
+        let make = |name: &str, _: Option<&str>| {
+            Ok((
+                format!("/r/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            ))
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(merge_plan(&board, swarm, false), None, "running");
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in &run.active {
+            reply(&mut board, &a.target, "done");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &judge, "VERDICT: PASS\nWINNER: 2");
+        tick(&mut board, &e);
+        let merge = merge_plan(&board, swarm, true).unwrap();
+        assert_eq!(merge.branch, "overhead/loop-1-2");
+        assert_eq!(
+            (merge.into_path.as_str(), merge.into_branch.as_str()),
+            ("/r", "main")
+        );
+        assert!(merge.message.contains("Make the tests pass"));
+        board.swarm_mut(swarm).unwrap().run.as_mut().unwrap().merged = Some(merge.branch);
+        assert_eq!(merge_plan(&board, swarm, false), None, "once");
+    }
+
+    #[test]
+    fn stopped_runs_without_a_winner_keep_every_branch() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        let (defaults, cwd) = env(0);
+        let make = |name: &str, _: Option<&str>| {
+            Ok((
+                format!("/r/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            ))
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in &run.active {
+            reply(&mut board, &a.target, "same");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &judge, "no verdict at all");
+        tick(&mut board, &e);
+        control(&mut board, swarm, LoopControl::Stop, &e).unwrap();
+        // Round 1 had a judged record (winner = first candidate by default).
+        let plan = cleanup_plan(&board, swarm).unwrap();
+        assert!(plan.keep.is_some());
+        // A run stopped before any judgment keeps everything.
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        control(&mut board, swarm, LoopControl::Stop, &e).unwrap();
+        assert_eq!(
+            cleanup_plan(&board, swarm),
+            None,
+            "no finished iterations recorded"
+        );
+    }
+
+    #[test]
+    fn verdicts_parse_from_the_judges_reply() {
+        let v = parse_verdict(
+            "Looked at all three.\n\n**VERDICT: FAIL**\nWINNER: candidate 2\nFEEDBACK: Keep 2's cache,\nbut add eviction.",
+        );
+        assert!(!v.pass);
+        assert_eq!(v.winner, Some(2));
+        assert_eq!(v.feedback, "Keep 2's cache,\nbut add eviction.");
+        let v = parse_verdict("verdict: pass\nFeedback: ship it");
+        assert!(v.pass);
+        assert_eq!(v.winner, None);
+        // No verdict: a fail, and the whole reply is the feedback.
+        let v = parse_verdict("I ran out of time.");
+        assert!(!v.pass);
+        assert_eq!(v.feedback, "I ran out of time.");
+    }
+
+    #[test]
+    fn best_of_n_fans_out_judges_and_builds_on_the_winner() {
+        use std::cell::RefCell;
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        board.update_loop(swarm, &LoopChange::Workers(3));
+        let (defaults, cwd) = env(0);
+        let made: RefCell<Vec<(String, Option<String>)>> = RefCell::default();
+        let make = |name: &str, base: Option<&str>| {
+            made.borrow_mut()
+                .push((name.to_string(), base.map(str::to_string)));
+            fake_worktree(name, base)
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+
+        let cmds = control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert!(cmds.iter().all(
+            |c| matches!(c, AgentCommand::Start { prompt, .. } if prompt.contains("candidate"))
+        ));
+        assert_eq!(
+            made.borrow()
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["loop-1-1", "loop-1-2", "loop-1-3"]
+        );
+        assert!(made.borrow().iter().all(|(_, base)| base.is_none()));
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        // Each candidate works in its own worktree.
+        let worktrees: Vec<_> = run
+            .active
+            .iter()
+            .map(|a| board.session(a.target.session).unwrap().worktree)
+            .collect();
+        assert_eq!(worktrees.len(), 3);
+        assert!(worktrees.windows(2).all(|w| w[0] != w[1]));
+
+        // Nothing happens until every candidate is done.
+        let targets: Vec<Target> = run.active.iter().map(|a| a.target.clone()).collect();
+        reply(&mut board, &targets[0], "one");
+        reply(&mut board, &targets[1], "two");
+        assert!(tick(&mut board, &e).is_empty());
+        reply(&mut board, &targets[2], "three");
+        let cmds = tick(&mut board, &e);
+        let judge_prompt = match &cmds[..] {
+            [AgentCommand::Start { prompt, .. }] => prompt.clone(),
+            other => panic!("expected the judge, got {other:?}"),
+        };
+        assert!(judge_prompt.contains("Candidate 2: branch `overhead/loop-1-2`"));
+        assert!(judge_prompt.contains("> two"));
+        assert!(judge_prompt.contains("WINNER:"));
+        assert_eq!(commands_status(&board, swarm), "judging");
+
+        // Judge: not yet, candidate 2 is best.
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(
+            &mut board,
+            &judge,
+            "VERDICT: FAIL\nWINNER: 2\nFEEDBACK: add eviction",
+        );
+        let cmds = tick(&mut board, &e);
+        assert_eq!(cmds.len(), 3, "round 2 fans out again");
+        assert!(cmds.iter().all(
+            |c| matches!(c, AgentCommand::Start { prompt, .. } if prompt.contains("add eviction"))
+        ));
+        assert!(
+            made.borrow()[3..]
+                .iter()
+                .all(|(_, base)| base.as_deref() == Some("overhead/loop-1-2"))
+        );
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        assert_eq!(run.history[0].winner, Some(2));
+        assert_eq!(run.history[0].targets.len(), 4, "3 candidates + judge");
+
+        for a in run.active.clone() {
+            reply(&mut board, &a.target, "done");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(
+            &mut board,
+            &judge,
+            "VERDICT: PASS\nWINNER: 3\nFEEDBACK: good",
+        );
+        tick(&mut board, &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+        let last = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .history
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!(last.winner_branch.as_deref(), Some("overhead/loop-2-3"));
+    }
+
+    fn commands_status(board: &Board, swarm: SwarmId) -> String {
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        if run.judge().is_some() {
+            "judging".into()
+        } else {
+            "working".into()
+        }
+    }
+
+    #[test]
+    fn implement_review_loops_on_reviewer_feedback() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::ImplementReview));
+        assert_eq!(board.swarm(swarm).unwrap().plan.carry, Carry::SameBranch);
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let implementer = active(&board, swarm).unwrap();
+        reply(&mut board, &implementer, "Implemented the parser.");
+        let cmds = tick(&mut board, &e);
+        let review = match &cmds[..] {
+            [AgentCommand::Start { target, prompt, .. }] => {
+                assert!(prompt.contains("Implemented the parser."));
+                assert!(
+                    !prompt.contains("WINNER"),
+                    "one implementer, no winner to pick"
+                );
+                target.clone()
+            }
+            other => panic!("expected the reviewer, got {other:?}"),
+        };
+        // The reviewer works where the implementer did.
+        assert_eq!(
+            board.session(review.session).unwrap().worktree,
+            board.session(implementer.session).unwrap().worktree
+        );
+        reply(
+            &mut board,
+            &review,
+            "VERDICT: FAIL\nFEEDBACK: handle empty input",
+        );
+        let cmds = tick(&mut board, &e);
+        // Same conversation: the feedback goes back to the implementer.
+        assert!(
+            matches!(&cmds[..], [AgentCommand::Send { target, text }] if *target == implementer && text.contains("handle empty input"))
+        );
+        reply(&mut board, &implementer, "Handled it.");
+        tick(&mut board, &e);
+        let review = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &review, "VERDICT: PASS\nFEEDBACK: lgtm");
+        tick(&mut board, &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+    }
+
+    #[test]
+    fn worktree_failures_stop_the_run_with_the_reason() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        let (defaults, cwd) = env(0);
+        let fail = |_: &str, _: Option<&str>| Err("not a git repository".to_string());
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fail,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Error(
+                "couldn't create a worktree: not a git repository".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn runs_saved_with_a_single_active_table_still_load() {
+        let toml = r#"
+            state = "Running"
+            iteration = 1
+            started_at = 0
+            history = []
+            [placement]
+            [active]
+            iteration = 1
+            [active.target]
+            session = 3
+            node = 4
+        "#;
+        let run: LoopRun = toml::from_str(toml).unwrap();
+        assert_eq!(run.active.len(), 1);
+        assert_eq!(run.active[0].role, Role::Worker);
+    }
+
+    #[test]
     fn nothing_spent_is_positive_zero() {
         let (board, _) = board_with_swarm();
         let run = LoopRun {
@@ -1282,8 +2382,10 @@ mod tests {
             iteration: 0,
             placement: Placement::default(),
             started_at: 0,
-            active: None,
+            active: Vec::new(),
             history: Vec::new(),
+            cleaned: false,
+            merged: None,
         };
         assert_eq!(format!("{:.2}", spent(&board, &run)), "0.00");
     }
@@ -1299,6 +2401,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         assert!(control(&mut board, swarm, LoopControl::Start, &e).is_err());
     }
@@ -1312,12 +2415,56 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         let mut run = board.swarm(swarm).unwrap().run.clone().unwrap();
         settle_after_load(&mut run);
         assert_eq!(run.state, RunState::Paused);
-        assert_eq!((run.iteration, run.active), (0, None));
+        assert_eq!((run.iteration, run.active.len()), (0, 0));
+    }
+
+    /// The demo agents run judged templates on their own: the judge
+    /// approves in round 2.
+    #[test]
+    fn mock_backend_completes_judged_loops() {
+        for template in [LoopTemplate::BestOfN, LoopTemplate::ImplementReview] {
+            let (mut board, swarm) = board_with_swarm();
+            board.update_loop(swarm, &LoopChange::Template(template));
+            let (defaults, cwd) = env(0);
+            let e = LoopEnv {
+                defaults: &defaults,
+                model_label: "claude",
+                now: 0,
+                cwd_for: &cwd,
+                make_worktree: &fake_worktree,
+            };
+            let mut backend = MockBackend::default();
+            for c in control(&mut board, swarm, LoopControl::Start, &e).unwrap() {
+                backend.submit(c);
+            }
+            for _ in 0..5000 {
+                for u in backend.poll() {
+                    board.apply(u);
+                }
+                for c in tick(&mut board, &e) {
+                    backend.submit(c);
+                }
+                if matches!(state(&board, swarm), RunState::Finished(_)) {
+                    break;
+                }
+            }
+            assert_eq!(
+                state(&board, swarm),
+                RunState::Finished(FinishReason::Completed),
+                "{template:?}"
+            );
+            let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+            assert_eq!(run.history.len(), 2, "{template:?}");
+            if template == LoopTemplate::BestOfN {
+                assert_eq!(run.history[1].winner, Some(2));
+            }
+        }
     }
 
     /// The demo agent loops on its own: done on iteration 3.
@@ -1330,6 +2477,7 @@ mod tests {
             model_label: "claude",
             now: 0,
             cwd_for: &cwd,
+            make_worktree: &fake_worktree,
         };
         let mut backend = MockBackend::default();
         for c in control(&mut board, swarm, LoopControl::Start, &e).unwrap() {

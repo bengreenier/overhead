@@ -17,13 +17,14 @@ use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
 use crate::canvas::CanvasView;
 use crate::commands::{
     self, ActualSize, AllowSelected, AnswerWithText, BlurTerminal, BranchAt, ChooseSelectedBranch,
-    CommandContext, ComposeBranchAt, ComposeFork, ComposeLoopText, ComposeNewSession,
-    ComposeNewSessionIn, ComposeReply, ControlLoop, DeleteSelectedSession, ExploreAlternatives,
-    FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision, InterruptSelected,
-    MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm, NewTerminalSession, NextNeedsInput,
-    PickAnswer, RejectSelected, ResizeTerminal, ResolvePermission, RespondToForm,
-    RestartSelectedTerminal, SendMessage, StartSession, TerminalPaste, ToggleCommandPalette,
-    TogglePlanning, TogglePlanningSelected, ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
+    CleanUpWorktrees, CommandContext, ComposeBranchAt, ComposeFork, ComposeLoopText,
+    ComposeNewSession, ComposeNewSessionIn, ComposeReply, ControlLoop, DeleteSelectedSession,
+    ExploreAlternatives, FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision,
+    InterruptSelected, MergeWinner, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm,
+    NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal,
+    ResolvePermission, RespondToForm, RestartSelectedTerminal, SendMessage, StartSession,
+    TerminalPaste, ToggleCommandPalette, TogglePlanning, TogglePlanningSelected, ToggleSettings,
+    UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
@@ -281,6 +282,21 @@ impl Workspace {
             .map_or(0, |d| d.as_secs())
     }
 
+    /// Creates worktrees for Best-of-N candidates: real ones in the repo, or
+    /// stand-ins in the demo (which has no repo).
+    fn worktree_maker(
+        &self,
+    ) -> impl Fn(&str, Option<&str>) -> Result<(String, String), String> + use<> {
+        let repo = self.persistence.as_ref().map(|p| p.repo.clone());
+        move |name: &str, base: Option<&str>| match &repo {
+            Some(repo) => crate::repo::add_worktree(repo, name, base),
+            None => Ok((
+                format!("~/src/overhead/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            )),
+        }
+    }
+
     /// Advance running loops (finished iterations, guards, next iteration).
     fn run_loops(&mut self, cx: &mut Context<Self>) {
         let any = self.board.read(cx).swarms.iter().any(|s| {
@@ -293,12 +309,15 @@ impl Workspace {
         }
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
         let env = crate::loops::LoopEnv {
             defaults: &defaults,
             model_label: &label,
             now: Self::now_unix(),
             cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
         };
+        let before = Self::unfinished_swarms(self.board.read(cx));
         let commands = self.board.update(cx, |board, cx| {
             let before: Vec<_> = board.swarms.iter().map(|s| s.run.clone()).collect();
             let commands = crate::loops::tick(board, &env);
@@ -311,17 +330,129 @@ impl Workspace {
         for command in commands {
             self.backend.submit(command);
         }
+        self.after_runs_finish(before, cx);
+    }
+
+    /// Swarms whose run hasn't finished.
+    fn unfinished_swarms(board: &Board) -> Vec<SwarmId> {
+        board
+            .swarms
+            .iter()
+            .filter(|s| {
+                s.run
+                    .as_ref()
+                    .is_some_and(|r| !matches!(r.state, crate::loops::RunState::Finished(_)))
+            })
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Runs that just finished get their worktrees cleaned up, if the setting
+    /// says so.
+    fn after_runs_finish(&mut self, before: Vec<SwarmId>, cx: &mut Context<Self>) {
+        let settings = cx.global::<Settings>();
+        let (merge, cleanup) = (settings.merge_winner, settings.cleanup_worktrees);
+        let still = Self::unfinished_swarms(self.board.read(cx));
+        for swarm in before.into_iter().filter(|s| !still.contains(s)) {
+            // Merge first: cleanup keeps the winner's branch either way.
+            if merge && crate::loops::merge_plan(self.board.read(cx), swarm, true).is_some() {
+                self.merge_winner(swarm, true, cx);
+            }
+            if cleanup && crate::loops::cleanup_plan(self.board.read(cx), swarm).is_some() {
+                self.clean_up_worktrees(swarm, cx);
+            }
+        }
+    }
+
+    /// Merge a finished run's winning branch into the checkout it started
+    /// from. Never touches a dirty checkout; conflicts are aborted.
+    fn merge_winner(&mut self, swarm: SwarmId, completed_only: bool, cx: &mut Context<Self>) {
+        let Some(merge) = crate::loops::merge_plan(self.board.read(cx), swarm, completed_only)
+        else {
+            self.flash("No winner to merge", cx);
+            return;
+        };
+        // The demo has no repo: record the merge without touching git.
+        let result = match &self.persistence {
+            Some(_) => crate::repo::merge_branch(
+                std::path::Path::new(&merge.into_path),
+                &merge.branch,
+                &merge.message,
+            ),
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                self.board.update(cx, |board, cx| {
+                    if board.mark_loop_merged(swarm, merge.branch.clone()) {
+                        cx.notify();
+                    }
+                });
+                self.flash(
+                    format!("Merged {} into {}", merge.branch, merge.into_branch),
+                    cx,
+                );
+            }
+            Err(e) => self.flash(format!("Didn't merge {}: {e}", merge.branch), cx),
+        }
+    }
+
+    /// Remove a finished run's candidate worktrees (never forced) and the
+    /// losing candidates' branches.
+    fn clean_up_worktrees(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        let Some(plan) = crate::loops::cleanup_plan(self.board.read(cx), swarm) else {
+            self.flash("No loop worktrees to clean up", cx);
+            return;
+        };
+        let repo = self.persistence.as_ref().map(|p| p.repo.clone());
+        let mut removed = 0;
+        let mut kept_dirty = Vec::new();
+        for (path, branch, delete_branch) in &plan.worktrees {
+            // The demo has no repo: nothing on disk to remove.
+            let Some(repo) = &repo else {
+                removed += 1;
+                continue;
+            };
+            match crate::repo::remove_worktree(repo, path) {
+                Ok(()) => {
+                    removed += 1;
+                    if *delete_branch && let Err(e) = crate::repo::delete_branch(repo, branch) {
+                        eprintln!("overhead: couldn't delete {branch}: {e}");
+                    }
+                }
+                Err(_) => kept_dirty.push(branch.clone()),
+            }
+        }
+        self.board.update(cx, |board, cx| {
+            if board.mark_loop_cleaned(swarm) {
+                cx.notify();
+            }
+        });
+        let mut message = format!("Cleaned up {removed} loop worktrees");
+        if let Some(keep) = &plan.keep {
+            message.push_str(&format!(" · result on {keep}"));
+        }
+        if !kept_dirty.is_empty() {
+            message.push_str(&format!(
+                " · kept {} with uncommitted changes",
+                kept_dirty.len()
+            ));
+        }
+        self.flash(message, cx);
     }
 
     fn control_loop(&mut self, a: &ControlLoop, _: &mut Window, cx: &mut Context<Self>) {
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
         let env = crate::loops::LoopEnv {
             defaults: &defaults,
             model_label: &label,
             now: Self::now_unix(),
             cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
         };
+        let before = Self::unfinished_swarms(self.board.read(cx));
         let result = self.board.update(cx, |board, cx| {
             let result = crate::loops::control(board, a.0, a.1, &env);
             cx.notify();
@@ -338,7 +469,7 @@ impl Workspace {
                     .read(cx)
                     .swarm(a.0)
                     .and_then(|s| s.run.as_ref())
-                    .and_then(|r| r.active.as_ref())
+                    .and_then(|r| r.active.first())
                     .map(|a| a.target.clone());
                 if let Some(target) = active {
                     self.with_canvas(cx, |c, cx| c.focus(target, cx));
@@ -346,6 +477,7 @@ impl Workspace {
             }
             Err(message) => self.flash(message, cx),
         }
+        self.after_runs_finish(before, cx);
     }
 
     fn update_loop(&mut self, a: &UpdateLoop, _: &mut Window, cx: &mut Context<Self>) {
@@ -404,6 +536,7 @@ impl Workspace {
         };
         let fields = crate::loops::fields()
             .into_iter()
+            .filter(|f| (f.applies)(s.plan.template))
             .enumerate()
             .map(|(i, field)| {
                 let body = match field.control {
@@ -511,6 +644,11 @@ impl Workspace {
                     s.plan.rev,
                     commands::loop_status(board, s)
                 )))
+                .child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child(s.plan.template.description()),
+                )
                 .when(pending, |d| {
                     d.child(
                         div()
@@ -1352,6 +1490,12 @@ impl Render for Workspace {
                 this.with_canvas(cx, |c, cx| c.toggle_planning(id, cx));
             }))
             .on_action(cx.listener(Self::toggle_planning_selected))
+            .on_action(
+                cx.listener(|this, a: &CleanUpWorktrees, _, cx| this.clean_up_worktrees(a.0, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &MergeWinner, _, cx| this.merge_winner(a.0, false, cx)),
+            )
             .on_action(cx.listener(Self::resize_terminal))
             .on_action(
                 cx.listener(|this, _: &RestartSelectedTerminal, window, cx| {

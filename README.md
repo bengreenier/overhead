@@ -17,9 +17,11 @@ with Claude Code as the first agent.
 - **Command palette.** Everything is a command: ⌘K reaches every action and
   setting; menus, keybindings, buttons and the composer all dispatch the same
   actions.
-- **Swarm loops.** Every swarm has a goal and a loop that works toward it:
-  Ralph-style iterations (fresh session, same conversation or fork) until the
-  agent says it's done, bounded by iteration, budget, time and stall guards.
+- **Swarm loops.** Every swarm has a goal and a loop that works toward it,
+  from three templates: Ralph (one agent repeated until it says it's done),
+  Best-of-N (parallel candidates in their own git worktrees, a judge picks a
+  winner) and Implement ↔ Review (until the reviewer approves). Bounded by
+  iteration, budget, time and stall guards.
   ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop". **Planning mode**
   (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow diagram with an
   inspector for every parameter.

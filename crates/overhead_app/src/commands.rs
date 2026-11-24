@@ -85,6 +85,17 @@ pub struct ControlLoop(pub SwarmId, pub crate::loops::LoopControl);
 #[action(namespace = overhead, no_json)]
 pub struct ComposeLoopText(pub SwarmId, pub crate::loops::TextField);
 
+/// Remove swarm `.0`'s finished run's candidate worktrees (keeps the
+/// winner's branch).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CleanUpWorktrees(pub SwarmId);
+
+/// Merge swarm `.0`'s Best-of-N winner into the branch the run started from.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct MergeWinner(pub SwarmId);
+
 /// Enter (or leave) planning mode for swarm `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -213,8 +224,10 @@ impl PaletteItem {
         }
     }
 
+    /// A one-line hint on the right. Multi-line text (prompts) is folded to
+    /// its first lines and shortened, so it never spills over other rows.
     fn detail(mut self, detail: impl Into<SharedString>) -> Self {
-        self.detail = Some(detail.into());
+        self.detail = Some(one_line(&detail.into(), 60).into());
         self
     }
 
@@ -547,8 +560,12 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     ));
     for swarm in &cx.board.swarms {
         items.push(
-            PaletteItem::page("Loop", format!("Loop · {}…", swarm.name), loop_items(swarm))
-                .detail(loop_status(cx.board, swarm)),
+            PaletteItem::page(
+                "Loop",
+                format!("Loop · {}…", swarm.name),
+                loop_items(cx.board, swarm),
+            )
+            .detail(loop_status(cx.board, swarm)),
         );
     }
 
@@ -617,6 +634,17 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     Some(score)
 }
 
+/// `text` on one line: whitespace runs (newlines included) become single
+/// spaces, cut to `max` characters with an ellipsis.
+fn one_line(text: &str, max: usize) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= max {
+        return joined;
+    }
+    let cut: String = joined.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
 /// One line describing a swarm's loop, e.g. "Ralph · iteration 2/5 · running".
 pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
     use crate::loops::RunState;
@@ -626,6 +654,10 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
         None => format!("{head} · not started"),
         Some(run) => {
             let state = match &run.state {
+                RunState::Running if run.judge().is_some() => "judging".to_string(),
+                RunState::Running if run.active.len() > 1 => {
+                    format!("{} candidates working", run.active.len())
+                }
                 RunState::Running => "running".to_string(),
                 RunState::Paused => "paused".to_string(),
                 RunState::Finished(reason) => reason.label(),
@@ -635,15 +667,23 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 .guards
                 .budget_usd
                 .map_or(String::new(), |b| format!(" / ${b:.2}"));
+            let winner = match (
+                &run.merged,
+                run.history.last().and_then(|r| r.winner_branch.as_ref()),
+            ) {
+                (Some(b), _) => format!(" · merged {b}"),
+                (None, Some(b)) => format!(" · winner {b}"),
+                _ => String::new(),
+            };
             format!(
-                "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}",
+                "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}{winner}",
                 run.iteration, plan.guards.max_iterations
             )
         }
     }
 }
 
-fn loop_items(swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
+fn loop_items(board: &Board, swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
     use crate::loops::{FieldControl, LoopControl, RunState};
     let id = swarm.id;
     let state = swarm.run.as_ref().map(|r| r.state.clone());
@@ -663,8 +703,26 @@ fn loop_items(swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
         }
     }
     items.push(PaletteItem::run("Loop", "Plan loop", TogglePlanning(id)));
+    if let Some(merge) = crate::loops::merge_plan(board, id, false) {
+        items.push(
+            PaletteItem::run("Loop", "Merge winner", MergeWinner(id))
+                .detail(format!("{} → {}", merge.branch, merge.into_branch)),
+        );
+    }
+    if let Some(plan) = crate::loops::cleanup_plan(board, id) {
+        items.push(
+            PaletteItem::run("Loop", "Clean up worktrees", CleanUpWorktrees(id)).detail(format!(
+                "{} worktrees{}",
+                plan.worktrees.len(),
+                plan.keep.map_or(String::new(), |k| format!(" · keeps {k}"))
+            )),
+        );
+    }
     // Every parameter, from the same table the planning inspector uses.
-    for field in crate::loops::fields() {
+    for field in crate::loops::fields()
+        .into_iter()
+        .filter(|f| (f.applies)(swarm.plan.template))
+    {
         match field.control {
             FieldControl::Text(text) => items.push(
                 PaletteItem::run(
@@ -721,5 +779,12 @@ mod tests {
         });
         let settings_items = items.iter().filter(|i| i.category == "Settings").count();
         assert_eq!(settings_items, settings::definitions().len());
+    }
+
+    #[test]
+    fn palette_details_are_one_short_line() {
+        assert_eq!(one_line("a\n\n  b\tc", 60), "a b c");
+        let long = one_line(&"word ".repeat(40), 20);
+        assert!(long.chars().count() <= 20 && long.ends_with('…'));
     }
 }

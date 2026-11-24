@@ -123,8 +123,61 @@ project.
   swarm without sessions (whatever the grouping), layout reserves
   `empty_cluster` room, and the canvas shows "Set goal…" / "▶ Start loop".
   "New swarm…" pans to it.
-- [ ] Phase 3: fan-out with worktrees, judge/check/choose steps (check
-  steps' approval model still TODO), then free graph editing.
+- [ ] Check steps (shell commands as loop steps): approval model still TODO.
+- [ ] Free graph editing (add/remove/rewire steps); an app-hosted MCP tool
+  for structured verdicts instead of parsing `VERDICT:` lines.
+- Worktree cleanup (2026-11-24): `loops::cleanup_plan` lists a finished
+  run's app-made candidate worktrees (`.claude/worktrees/`, `overhead/`
+  branches only) and deletes every candidate branch except the final
+  winner's (with no winner, all branches stay). `git worktree remove` is never
+  forced, so worktrees with uncommitted changes are kept and reported.
+  Automatic when a run finishes if Settings → Agents → "Clean up loop
+  worktrees" is on (default on); otherwise ⌘K "Loop · <swarm>… → Clean up
+  worktrees". Verified live on the scratch repo (loser branch deleted,
+  winner kept, both dirs removed) and in the demo (auto on / manual off).
+- Merge winner (2026-11-24): `loops::merge_plan` merges a finished run's
+  latest winner branch into the checkout the run started from (`git merge
+  --no-ff`, message names the branch, goal and swarm). `repo::merge_branch`
+  refuses a target with uncommitted (tracked) changes and aborts on conflict.
+  ⌘K "Merge winner" any time after a winner exists; automatic on completed
+  runs if Settings → Agents → "Merge the winner" is on (default **off**).
+  Auto order: merge, then cleanup (which keeps the winner's branch). Verified
+  live (scratch repo `main` got the merge commit + greeting.txt) and in the
+  demo (auto, status "merged …").
+- Palette rows: titles never truncate; details shrink and stay one line;
+  shortcut chips stay right-aligned.
+- Fixed: `--demo` saved settings into the real data dir (toggling anything
+  in the demo changed your settings). The demo now reads settings but never
+  writes them.
+
+## Loop templates (loops phase 3, 2026-11-24)
+
+- Templates: **Ralph**, **Best-of-N** (N candidates in parallel, each in its
+  own worktree; a judge picks a winner and decides; later rounds branch from
+  the winner), **Implement ↔ Review** (implementer + reviewer until approved;
+  defaults to same-conversation carry).
+- Engine: `LoopRun.active` is now a list (workers, then a `Role::Judge`); an
+  iteration ends when all of them finished. Old saves with a single `active`
+  table still load (`one_or_many`). Records keep every session (`targets`) so
+  budgets count judges and candidates, plus `winner` / `winner_branch`.
+- Judges end with `VERDICT: PASS|FAIL`, `WINNER: n` (Best-of-N) and
+  `FEEDBACK:`; `parse_verdict` is lenient about markdown, and no verdict line
+  counts as a fail with the whole reply as feedback. Feedback becomes the next
+  iteration's `{{previous}}`. Judge prompt is editable
+  (`{{goal}} {{iteration}} {{candidates}} {{winner}}`).
+- Worktrees: the app creates them where Claude Code puts its own,
+  `<repo>/.claude/worktrees/<swarm>-<iteration>-<n>` on branch
+  `overhead/<…>` (`repo::add_worktree`, injected into the engine as
+  `LoopEnv::make_worktree`; the demo fakes paths). A failure stops the run
+  with the git error.
+- Fields declare which templates they apply to (`LoopField::applies`), so the
+  inspector and ⌘K only show relevant ones; judged templates swap in a worker
+  prompt without the done marker (edited prompts are kept).
+- Verified: unit tests for both templates, verdict parsing, worktree
+  creation against a real git repo, legacy load; demo runs of Best-of-N
+  (2 rounds, winner from round 2) and Implement ↔ Review; live with Sonnet:
+  Best-of-N ×2 in the scratch repo, both candidates committed on their own
+  branches, judge picked candidate 1, done in round 1, ~$0.21.
 
 ## Planning mode (loops phase 2, 2026-11-23)
 

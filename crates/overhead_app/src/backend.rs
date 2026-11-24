@@ -148,6 +148,41 @@ impl MockBackend {
     }
 }
 
+/// A scripted judge / reviewer for `loops` judge prompts: asks for changes in
+/// round 1, approves (picking candidate 2) from round 2.
+fn demo_judge(prompt: &str) -> Option<Vec<Entry>> {
+    use EntryKind::*;
+    if !prompt.contains("VERDICT: PASS") {
+        return None;
+    }
+    let round: u32 = prompt
+        .split("round ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let picks = prompt.contains("WINNER:");
+    let winner = if picks { "WINNER: 2\n" } else { "" };
+    let verdict = if round >= 2 {
+        format!(
+            "Candidate work holds up: tests pass and cold start is 288ms.\n\nVERDICT: PASS\n{winner}FEEDBACK: Ship it."
+        )
+    } else {
+        format!(
+            "Good direction, not there yet: 512ms.\n\nVERDICT: FAIL\n{winner}FEEDBACK: Defer font loading too; it's the next biggest cost."
+        )
+    };
+    Some(vec![
+        Entry::new(
+            Thought,
+            format!("Round {round}: comparing the work against the goal."),
+        ),
+        Entry::new(Tool, "git diff --stat && cargo test -q"),
+        Entry::new(Message, verdict),
+    ])
+}
+
 /// A scripted loop iteration for prompts rendered by `loops::LoopPlan`
 /// ("iteration N of at most M … end your reply with MARKER"): steady
 /// progress, done on iteration 3.
@@ -239,7 +274,9 @@ impl AgentBackend for MockBackend {
                 target,
                 prompt: Some(prompt),
                 ..
-            } => demo_iteration(prompt).map(|entries| (target.clone(), entries)),
+            } => demo_judge(prompt)
+                .or_else(|| demo_iteration(prompt))
+                .map(|entries| (target.clone(), entries)),
             _ => None,
         };
         if let Some((target, entries)) = loop_prompt {

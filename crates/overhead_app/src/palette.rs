@@ -242,9 +242,10 @@ impl Render for CommandPalette {
                         .child(item.category),
                 )
                 .child(
+                    // The title always shows in full; the detail gives way.
                     div()
-                        .flex_1()
-                        .truncate()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_color(if selected {
                             theme.text
                         } else {
@@ -252,15 +253,19 @@ impl Render for CommandPalette {
                         })
                         .child(item.title.clone()),
                 )
-                .when_some(item.detail.clone(), |d, detail| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_faint)
-                            .truncate()
-                            .child(detail),
-                    )
-                })
+                // Fills the row (keeping shortcuts at the right edge), holding
+                // the detail when there is one.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl_4()
+                        .text_right()
+                        .text_xs()
+                        .text_color(theme.text_faint)
+                        .truncate()
+                        .children(item.detail.clone()),
+                )
                 .when_some(shortcut, |d, keys| {
                     d.child(
                         div()

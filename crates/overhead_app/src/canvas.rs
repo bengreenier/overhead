@@ -221,6 +221,9 @@ pub struct CanvasView {
     pending_focus: Option<Target>,
     /// Frame this swarm's cluster on the next frame (e.g. a new, empty one).
     pending_swarm: Option<SwarmId>,
+    /// Viewport size last frame; planning re-frames when it changes (the
+    /// inspector docks beside the canvas and narrows it).
+    last_viewport: (f32, f32),
     drag_last: Option<Point<Pixels>>,
     /// Fit the whole board on the next frame; `snap` skips the animation.
     pending_fit: Option<bool>,
@@ -281,6 +284,7 @@ impl CanvasView {
             selected: None,
             pending_focus: None,
             pending_swarm: None,
+            last_viewport: (0.0, 0.0),
             drag_last: None,
             pending_fit: Some(true),
             last_frame: None,
@@ -591,6 +595,12 @@ impl Render for CanvasView {
 
         let (vw, vh) = self.viewport_size();
         let measured = vw > 0.0 && vh > 0.0;
+        if (vw, vh) != self.last_viewport {
+            self.last_viewport = (vw, vh);
+            if let Some(id) = self.layout_config.planning {
+                self.pending_swarm = Some(id);
+            }
+        }
         if measured {
             if let Some(snap) = self.pending_fit.take() {
                 let (x, y, z) = self.frame_rect(self.scene.bounds, &settings, 1.0);
@@ -783,18 +793,28 @@ impl Render for CanvasView {
                 let from_s = cam.to_screen(*from);
                 let to_s = cam.to_screen(*to);
                 if edge.back {
-                    let bottom = from_s.y + from_s.h;
-                    let cx_ = from_s.x + from_s.w / 2.0;
+                    // Under the row: a loop on one step, or an arc from the
+                    // later step back to the earlier one.
+                    let (from_p, to_p) = if edge.from == edge.to {
+                        let cx_ = from_s.x + from_s.w / 2.0;
+                        let bottom = from_s.y + from_s.h;
+                        ((cx_ + 40.0 * z, bottom), (cx_ - 40.0 * z, bottom))
+                    } else {
+                        (
+                            (from_s.x + from_s.w / 2.0, from_s.y + from_s.h),
+                            (to_s.x + to_s.w / 2.0, to_s.y + to_s.h),
+                        )
+                    };
                     plan_edges.push((
-                        point(px(cx_ + 40.0 * z), px(bottom)),
-                        point(px(cx_ - 40.0 * z), px(bottom)),
+                        point(px(from_p.0), px(from_p.1)),
+                        point(px(to_p.0), px(to_p.1)),
                         true,
                         theme.status(Status::Blocked),
                     ));
                     card_layer.push(render_edge_label(
                         &edge.label,
-                        cx_,
-                        bottom + 74.0 * z,
+                        (from_p.0 + to_p.0) / 2.0,
+                        from_p.1.max(to_p.1) + 74.0 * z,
                         z,
                         &theme,
                         theme.status(Status::Blocked),
@@ -1898,6 +1918,7 @@ fn render_plan_step(
     let (accent, label) = match step.kind {
         StepKind::Start => (theme.text_muted, "START"),
         StepKind::Agent => (theme.accent, "AGENT"),
+        StepKind::Judge => (theme.status(Status::Waiting), "JUDGE"),
         StepKind::Done => (theme.status(Status::Done), "END"),
     };
     placed(a, cam)
