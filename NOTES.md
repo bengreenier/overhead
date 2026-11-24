@@ -60,8 +60,6 @@ project.
 - [ ] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
   main don't run release-plz; re-enable `push: main` once a crate is meant
   for crates.io.
-- [ ] `Cargo.lock` is gitignored (template default) but this repo now ships an
-  app; probably commit it.
 
 ## Stable node ids (2026-11-24)
 
@@ -176,6 +174,23 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   `sonnet` for probes.
 - Set `CLAUDE_CODE_EXECUTABLE` to use the installed `claude` instead of the
   copy bundled with the adapter.
+
+## Linux CI and the xattr patch (2026-11-24)
+
+- PR validation installs gpui's Linux system libraries (Wayland, xcb,
+  xkbcommon, fontconfig/freetype, Vulkan headers) and runs fmt, clippy
+  `-D warnings` and tests for default and `--all-features`.
+- `Cargo.lock` is now committed (this repo ships an app); CI builds exactly
+  what we build.
+- `patches/xattr-0.2.3` + `[patch.crates-io]`: gpui → gpui_http_client →
+  zed-async-tar pins xattr 0.2.x, which uses `libc::ENOATTR`, removed on
+  Linux in current libc (≥0.2.190 is forced by mio/nix in the same tree).
+  The patch maps it to `ENODATA` on Linux/Android. Delete the patch when
+  gpui updates.
+- Check Linux-only compile issues locally without a Linux box:
+  `rustup target add x86_64-unknown-linux-gnu` then
+  `cargo check -p <crate> --target x86_64-unknown-linux-gnu` (works for
+  crates without system-library build scripts).
 
 ## Decisions
 
