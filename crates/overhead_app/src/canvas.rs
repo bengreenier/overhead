@@ -652,6 +652,11 @@ impl Render for CanvasView {
                     Rail {
                         swarm: s.id,
                         goal_missing: s.goal.trim().is_empty(),
+                        approval: s
+                            .run
+                            .as_ref()
+                            .and_then(|r| r.awaiting_approval.clone())
+                            .map(Into::into),
                         status: crate::commands::loop_status(board, s).into(),
                         state: s.run.as_ref().map(|r| r.state.clone()),
                     },
@@ -784,6 +789,7 @@ impl Render for CanvasView {
                 placed_steps.insert(step.id, a.rect);
                 card_layer.push(render_plan_step(step, a, &cam, &theme));
             }
+            let mut back_row = 0.0f32;
             for edge in &plan.edges {
                 let (Some(from), Some(to)) =
                     (placed_steps.get(&edge.from), placed_steps.get(&edge.to))
@@ -814,11 +820,12 @@ impl Render for CanvasView {
                     card_layer.push(render_edge_label(
                         &edge.label,
                         (from_p.0 + to_p.0) / 2.0,
-                        from_p.1.max(to_p.1) + 74.0 * z,
+                        from_p.1.max(to_p.1) + (74.0 + crate::layout::PLAN_BACK_ROW * back_row) * z,
                         z,
                         &theme,
                         theme.status(Status::Blocked),
                     ));
+                    back_row += 1.0;
                 } else {
                     let y = from_s.y + from_s.h / 2.0;
                     let ty = to_s.y + to_s.h / 2.0;
@@ -1042,6 +1049,8 @@ fn placed(a: Animated, cam: &Camera) -> gpui::Div {
 struct Rail {
     swarm: SwarmId,
     goal_missing: bool,
+    /// A check command waiting for approval.
+    approval: Option<SharedString>,
     status: SharedString,
     state: Option<RunState>,
 }
@@ -1088,6 +1097,18 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
                 .hover(|d| d.bg(muted.opacity(0.15)))
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                 .child("✎ Plan")
+        })
+        .when_some(rail.approval.clone(), |d, command| {
+            d.child(
+                div()
+                    .text_color(theme.status(Status::Blocked))
+                    .child(format!("$ {command}")),
+            )
+            .child(button(
+                "Approve check",
+                LoopControl::Approve,
+                theme.status(Status::Blocked),
+            ))
         })
         .map(|d| match &rail.state {
             None | Some(RunState::Finished(_)) => {
@@ -1919,6 +1940,7 @@ fn render_plan_step(
         StepKind::Start => (theme.text_muted, "START"),
         StepKind::Agent => (theme.accent, "AGENT"),
         StepKind::Judge => (theme.status(Status::Waiting), "JUDGE"),
+        StepKind::Check => (theme.status(Status::Done), "CHECK"),
         StepKind::Done => (theme.status(Status::Done), "END"),
     };
     placed(a, cam)

@@ -64,6 +64,8 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     /// A short message in the status bar (e.g. why a loop couldn't start).
     flash: Option<(SharedString, std::time::Instant)>,
+    /// Check approvals already announced (once each).
+    announced_approvals: std::collections::HashSet<(SwarmId, String)>,
     /// Held while keystrokes go to a terminal (`active_terminal`).
     terminal_focus: FocusHandle,
     active_terminal: Option<SessionId>,
@@ -234,6 +236,7 @@ impl Workspace {
         let mut this = Self {
             focus_handle,
             flash: None,
+            announced_approvals: Default::default(),
             terminal_focus,
             active_terminal: None,
             terminals,
@@ -327,9 +330,119 @@ impl Workspace {
             }
             commands
         });
-        for command in commands {
-            self.backend.submit(command);
+        self.apply_loop_effects(commands, cx);
+        self.after_runs_finish(before, cx);
+        self.announce_approvals(cx);
+    }
+
+    /// Tell the human when a loop starts waiting for a check approval.
+    fn announce_approvals(&mut self, cx: &mut Context<Self>) {
+        let waiting: Vec<(SwarmId, String, String)> = self
+            .board
+            .read(cx)
+            .swarms
+            .iter()
+            .filter_map(|s| {
+                let command = s.run.as_ref()?.awaiting_approval.clone()?;
+                Some((s.id, s.name.clone(), command))
+            })
+            .collect();
+        for (swarm, name, command) in waiting {
+            if self.announced_approvals.insert((swarm, command.clone())) {
+                self.flash(
+                    format!("{name} wants to run `{command}`: approve it on the swarm or in ⌘K"),
+                    cx,
+                );
+            }
         }
+    }
+
+    /// Carry out what the loop engine asked for: agent commands go to the
+    /// backend; check commands run off the main thread and report back.
+    fn apply_loop_effects(
+        &mut self,
+        effects: Vec<crate::loops::LoopEffect>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::loops::LoopEffect;
+        for effect in effects {
+            match effect {
+                LoopEffect::Agent(command) => self.backend.submit(command),
+                LoopEffect::RunCheck {
+                    swarm,
+                    iteration,
+                    step,
+                    key,
+                    cwd,
+                    command,
+                } => {
+                    let demo = self.persistence.is_none();
+                    let job = cx.background_executor().spawn(async move {
+                        if demo {
+                            // The demo has no repo: pretend, quickly.
+                            std::thread::sleep(Duration::from_millis(800));
+                            let ok = !command.contains("fail");
+                            return (
+                                ok,
+                                format!(
+                                    "(demo) $ {command}\n{}",
+                                    if ok { "ok" } else { "1 failed" }
+                                ),
+                            );
+                        }
+                        crate::repo::run_check(&cwd, &command)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let (ok, output) = job.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.on_check_done(swarm, iteration, step, key, ok, output, cx)
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_check_done(
+        &mut self,
+        swarm: SwarmId,
+        iteration: u32,
+        step: crate::loops::StepId,
+        key: usize,
+        ok: bool,
+        output: String,
+        cx: &mut Context<Self>,
+    ) {
+        let defaults = Self::agent_defaults(cx);
+        let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
+        let env = crate::loops::LoopEnv {
+            defaults: &defaults,
+            model_label: &label,
+            now: Self::now_unix(),
+            cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
+        };
+        let before = Self::unfinished_swarms(self.board.read(cx));
+        let effects = self.board.update(cx, |board, cx| {
+            let effects = crate::loops::check_done(
+                board,
+                crate::loops::CheckReport {
+                    swarm,
+                    iteration,
+                    step,
+                    key,
+                    ok,
+                    output,
+                },
+                &env,
+            );
+            cx.notify();
+            effects
+        });
+        self.apply_loop_effects(effects, cx);
         self.after_runs_finish(before, cx);
     }
 
@@ -460,9 +573,7 @@ impl Workspace {
         });
         match result {
             Ok(commands) => {
-                for command in commands {
-                    self.backend.submit(command);
-                }
+                self.apply_loop_effects(commands, cx);
                 // Show the iteration that just started.
                 let active = self
                     .board

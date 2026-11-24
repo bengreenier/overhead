@@ -20,8 +20,9 @@ with Claude Code as the first agent.
 - **Swarm loops.** Every swarm has a goal and a loop that works toward it,
   from three templates: Ralph (one agent repeated until it says it's done),
   Best-of-N (parallel candidates in their own git worktrees, a judge picks a
-  winner) and Implement ↔ Review (until the reviewer approves). Bounded by
-  iteration, budget, time and stall guards.
+  winner) and Implement ↔ Review (until the reviewer approves), plus an
+  optional check command (e.g. `cargo test`, run only once you approve it).
+  Bounded by iteration, budget, time and stall guards.
   ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop". **Planning mode**
   (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow diagram with an
   inspector for every parameter.
