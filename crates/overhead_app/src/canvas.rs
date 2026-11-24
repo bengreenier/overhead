@@ -27,8 +27,8 @@ use gpui::{
 
 use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
-    ComposeBranchAt, ComposeLoopText, ControlLoop, FocusTerminal, FormDecision, PickAnswer,
-    ResolvePermission, RespondToForm, SelectPlanStep, TogglePlanning,
+    ComposeBranchAt, ComposeLoopText, ControlLoop, FocusFormField, FocusTerminal, FormDecision,
+    PickAnswer, ResolvePermission, RespondToForm, SelectPlanStep, StepFormNumber, TogglePlanning,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
@@ -1857,30 +1857,73 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                             }))
                             .into_any_element()
                     }
-                    FieldRow::Text { label, value } => div()
-                        .h(px(row_h))
-                        .flex()
-                        .items_center()
-                        .gap(px(6. * z))
-                        .px(px(4. * z))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(
+                    FieldRow::Text {
+                        label,
+                        value,
+                        focused,
+                        number,
+                    } => {
+                        let id = format!("q-{session}-{}-{}-{i}", frame.id, field.key);
+                        let focus = FocusFormField(target.clone(), field.key.clone());
+                        let stepper = |sign: i8, glyph: &'static str| {
+                            let action = StepFormNumber(target.clone(), field.key.clone(), sign);
                             div()
+                                .id(SharedString::from(format!("{id}-step{sign}")))
                                 .flex_none()
-                                .text_color(theme.text_muted)
-                                .child(format!("{label}:")),
-                        )
-                        .child(match value {
-                            Some(v) => div().min_w_0().truncate().child(v.clone()),
-                            None => div()
-                                .min_w_0()
-                                .truncate()
-                                .italic()
-                                .text_color(theme.text_muted)
-                                .child("type in the composer (⌘L)"),
-                        })
-                        .into_any_element(),
+                                .px(px(5. * z))
+                                .rounded(px(3. * z))
+                                .border(px(z.max(0.5)))
+                                .border_color(theme.border)
+                                .text_color(accent)
+                                .cursor_pointer()
+                                .hover(|d| d.bg(accent.opacity(0.15)))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.dispatch_action(action.boxed_clone(), cx)
+                                })
+                                .child(glyph)
+                        };
+                        div()
+                            .id(SharedString::from(id.clone()))
+                            .h(px(row_h))
+                            .flex()
+                            .items_center()
+                            .gap(px(6. * z))
+                            .px(px(4. * z))
+                            .rounded(px(4. * z))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .cursor_text()
+                            .when(*focused, |d| d.bg(accent.opacity(0.12)))
+                            .hover(|d| d.bg(accent.opacity(0.08)))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(focus.boxed_clone(), cx)
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme.text_muted)
+                                    .child(format!("{label}:")),
+                            )
+                            .child(match value {
+                                Some(v) => div().flex_1().min_w_0().truncate().child(v.clone()),
+                                None => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .italic()
+                                    .text_color(theme.text_muted)
+                                    .child(if *focused {
+                                        "type in the composer (⌘L)"
+                                    } else {
+                                        "click to answer"
+                                    }),
+                            })
+                            .when(*number, |d| {
+                                d.child(stepper(-1, "−")).child(stepper(1, "+"))
+                            })
+                            .into_any_element()
+                    }
                 });
                 div()
                     .mt(px(config.entry_gap * z))

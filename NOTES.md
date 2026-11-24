@@ -68,9 +68,16 @@ project.
   keep the cost in its own fixed slot; title/detail truncate instead.
   Verified live: broken path → error shown → "Use default" switched to the
   bundled adapter without restart → a saved branch resumed ("resumed").
-- [ ] Question forms: number/boolean fields have no direct input besides
-      typed text / Yes-No rows; multiple text fields all take composer text in
-      order. Fine for AskUserQuestion, thin for rich MCP forms.
+- Question forms (2026-11-24): text and number fields are clickable rows
+  (`FocusFormField`) that point the composer at that field ("Answer “TTL
+  (minutes)”…"); unfocused, typing fills the first unanswered text/number
+  field. Numbers are validated (whole numbers for integer fields) and get
+  −/+ steppers (`StepFormNumber`); rejected text stays in the composer with
+  the reason flashed. Typed answers submit only once every required field
+  is answered (a choice counts as answered by its `_custom` text);
+  otherwise the focus moves to the next one. Fixed: number fields couldn't
+  be answered by typing at all. The demo's "ask me…" question has a
+  required TTL field to show this.
 - [ ] Terminals, next: mouse selection + ⌘C copy, mouse reporting to apps,
       IME/dead keys (keys go through `on_key_down`, not the IME input handler),
       cursor blink, drag-to-resize, a terminal font setting, keeping scrollback

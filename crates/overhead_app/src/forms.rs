@@ -44,6 +44,7 @@ pub fn parse_schema(message: &str, schema: &Value) -> QuestionForm {
         fields,
         answers: BTreeMap::new(),
         url: None,
+        focus: None,
     }
 }
 
@@ -54,6 +55,7 @@ pub fn url_form(message: &str, url: &str) -> QuestionForm {
         fields: Vec::new(),
         answers: BTreeMap::new(),
         url: Some(url.to_string()),
+        focus: None,
     }
 }
 
@@ -241,7 +243,7 @@ mod tests {
         form.pick("question_0", "Redis");
         form.pick("question_1", "eu");
         form.pick("question_1", "us");
-        form.type_text("with persistence");
+        form.type_text("with persistence").unwrap();
 
         let json = response_json(&form, &FormResponse::Accept(form.answers.clone()));
         assert_eq!(json["content"]["question_0"], json!("Redis"));

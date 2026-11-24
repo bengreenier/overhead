@@ -419,6 +419,18 @@ pub struct QuestionForm {
     pub answers: std::collections::BTreeMap<String, FormAnswer>,
     /// URL-mode elicitation: the human should open this link instead.
     pub url: Option<String>,
+    /// The text/number field composer text goes into (clicked on the card);
+    /// `None`: the first one still unanswered.
+    pub focus: Option<String>,
+}
+
+/// What typing an answer did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Typed {
+    /// Every required field has an answer: ready to submit.
+    Ready,
+    /// More to answer; the composer now types into this field.
+    Next { label: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -525,28 +537,117 @@ impl QuestionForm {
         }
     }
 
-    /// Put free text into the form: the first text field without an answer
-    /// (e.g. AskUserQuestion's "Other" box), else the first text field.
-    pub fn type_text(&mut self, text: &str) -> bool {
+    /// Fields answered by typing: text and numbers.
+    fn typeable(&self) -> impl Iterator<Item = &FormField> {
+        self.fields
+            .iter()
+            .filter(|f| matches!(f.kind, FieldKind::Text | FieldKind::Number { .. }))
+    }
+
+    /// The field composer text goes into: the focused one, else the first
+    /// typeable field without an answer (e.g. AskUserQuestion's "Other"),
+    /// else the first typeable field.
+    pub fn typing_field(&self) -> Option<&FormField> {
+        self.focus
+            .as_ref()
+            .and_then(|k| self.typeable().find(|f| &f.key == k))
+            .or_else(|| self.typeable().find(|f| !self.answers.contains_key(&f.key)))
+            .or_else(|| self.typeable().next())
+    }
+
+    /// A field's display name.
+    pub fn label_of(field: &FormField) -> String {
+        field
+            .title
+            .clone()
+            .or_else(|| field.prompt.clone())
+            .unwrap_or_else(|| field.key.clone())
+    }
+
+    /// Whether every required field is answered. A choice question counts
+    /// as answered by its "Other" text (`<key>_custom`).
+    pub fn ready(&self) -> bool {
+        self.fields.iter().filter(|f| f.required).all(|f| {
+            self.answers.contains_key(&f.key)
+                || self.answers.contains_key(&format!("{}_custom", f.key))
+        })
+    }
+
+    /// Put typed text into the form ([`Self::typing_field`]). Numbers are
+    /// checked (whole numbers for integer fields). Then moves the focus to
+    /// the next unanswered field, if any.
+    pub fn type_text(&mut self, text: &str) -> Result<Typed, String> {
         let text = text.trim();
         if text.is_empty() {
-            return false;
+            return Err("Type an answer first.".into());
         }
-        let texts: Vec<&FormField> = self
-            .fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Text)
-            .collect();
-        let Some(field) = texts
-            .iter()
-            .find(|f| !self.answers.contains_key(&f.key))
-            .or(texts.first())
-        else {
-            return false;
+        let field = self
+            .typing_field()
+            .ok_or("This question has no text field; pick an option.")?;
+        let answer = match field.kind {
+            FieldKind::Number { integer } => {
+                let n: f64 = text
+                    .parse()
+                    .map_err(|_| format!("“{}” needs a number.", Self::label_of(field)))?;
+                if integer && n.fract() != 0.0 {
+                    return Err(format!("“{}” needs a whole number.", Self::label_of(field)));
+                }
+                FormAnswer::Number(n)
+            }
+            _ => FormAnswer::Text(text.to_string()),
         };
         let key = field.key.clone();
-        self.answers.insert(key, FormAnswer::Text(text.to_string()));
-        true
+        self.answers.insert(key, answer);
+        Ok(self.advance())
+    }
+
+    /// After an answer: focus the next unanswered typeable field.
+    fn advance(&mut self) -> Typed {
+        if self.ready() {
+            self.focus = None;
+            return Typed::Ready;
+        }
+        let next = self
+            .fields
+            .iter()
+            .filter(|f| f.required)
+            .find(|f| {
+                !self.answers.contains_key(&f.key)
+                    && !self.answers.contains_key(&format!("{}_custom", f.key))
+            })
+            .map(|f| {
+                (
+                    f.key.clone(),
+                    Self::label_of(f),
+                    matches!(f.kind, FieldKind::Text | FieldKind::Number { .. }),
+                )
+            });
+        match next {
+            Some((key, label, typeable)) => {
+                self.focus = typeable.then_some(key);
+                Typed::Next { label }
+            }
+            None => {
+                self.focus = None;
+                Typed::Ready
+            }
+        }
+    }
+
+    /// −/+ on a number field (integers step by 1, others by 1 too, from 0).
+    pub fn step_number(&mut self, key: &str, delta: f64) {
+        let Some(field) = self.fields.iter().find(|f| f.key == key) else {
+            return;
+        };
+        if !matches!(field.kind, FieldKind::Number { .. }) {
+            return;
+        }
+        let current = match self.answers.get(key) {
+            Some(FormAnswer::Number(n)) => *n,
+            _ => 0.0,
+        };
+        self.answers
+            .insert(key.to_string(), FormAnswer::Number(current + delta));
     }
 }
 
@@ -1255,10 +1356,29 @@ impl Board {
 
     /// Free text typed for the branch's pending form (see
     /// [`QuestionForm::type_text`]).
-    pub fn type_answer(&mut self, target: &Target, text: &str) -> bool {
+    pub fn type_answer(&mut self, target: &Target, text: &str) -> Result<Typed, String> {
         self.node_mut(target)
             .and_then(|n| n.question.as_mut())
-            .is_some_and(|form| form.type_text(text))
+            .ok_or_else(|| "No question is waiting here.".to_string())?
+            .type_text(text)
+    }
+
+    /// Point composer text at one field of the branch's pending form.
+    pub fn focus_form_field(&mut self, target: &Target, key: &str) -> bool {
+        let Some(form) = self.node_mut(target).and_then(|n| n.question.as_mut()) else {
+            return false;
+        };
+        form.focus = Some(key.to_string());
+        true
+    }
+
+    /// −/+ on a number field of the branch's pending form.
+    pub fn step_form_number(&mut self, target: &Target, key: &str, delta: f64) -> bool {
+        let Some(form) = self.node_mut(target).and_then(|n| n.question.as_mut()) else {
+            return false;
+        };
+        form.step_number(key, delta);
+        true
     }
 
     /// The answers collected on the branch's pending form.
@@ -1812,6 +1932,82 @@ mod tests {
         assert!(node.permission.is_none());
     }
 
+    fn rich_form() -> QuestionForm {
+        let field = |key: &str, title: &str, kind: FieldKind, required: bool| FormField {
+            key: key.into(),
+            title: Some(title.into()),
+            prompt: None,
+            kind,
+            required,
+        };
+        QuestionForm {
+            message: "Configure".into(),
+            fields: vec![
+                field("name", "Name", FieldKind::Text, true),
+                field("port", "Port", FieldKind::Number { integer: true }, true),
+                field(
+                    "ratio",
+                    "Ratio",
+                    FieldKind::Number { integer: false },
+                    false,
+                ),
+                field("tls", "TLS", FieldKind::Boolean, false),
+            ],
+            answers: Default::default(),
+            url: None,
+            focus: None,
+        }
+    }
+
+    #[test]
+    fn typed_answers_fill_fields_in_order_and_check_numbers() {
+        let mut form = rich_form();
+        // First unanswered typeable field: the name.
+        assert_eq!(
+            form.type_text("api"),
+            Ok(Typed::Next {
+                label: "Port".into()
+            })
+        );
+        assert_eq!(form.focus.as_deref(), Some("port"));
+        // Integers must be whole; numbers must parse. Nothing is recorded.
+        assert!(form.type_text("80.5").unwrap_err().contains("whole number"));
+        assert!(
+            form.type_text("eighty")
+                .unwrap_err()
+                .contains("needs a number")
+        );
+        assert!(!form.answers.contains_key("port"));
+        assert_eq!(form.type_text(" 8080 "), Ok(Typed::Ready));
+        assert_eq!(form.answers["port"], FormAnswer::Number(8080.0));
+        assert_eq!(form.focus, None);
+    }
+
+    #[test]
+    fn focus_and_steppers_answer_a_chosen_field() {
+        let mut form = rich_form();
+        form.focus = Some("ratio".into());
+        assert_eq!(form.typing_field().unwrap().key, "ratio");
+        // Optional field answered; the required ones still need answers.
+        assert_eq!(
+            form.type_text("0.25"),
+            Ok(Typed::Next {
+                label: "Name".into()
+            })
+        );
+        assert_eq!(form.answers["ratio"], FormAnswer::Number(0.25));
+        form.step_number("port", 1.0);
+        form.step_number("port", 1.0);
+        form.step_number("port", -1.0);
+        assert_eq!(form.answers["port"], FormAnswer::Number(1.0));
+        // Steppers only touch numbers.
+        form.step_number("name", 1.0);
+        assert!(!form.answers.contains_key("name"));
+        assert!(!form.ready());
+        form.focus = None;
+        assert_eq!(form.type_text("api"), Ok(Typed::Ready));
+    }
+
     #[test]
     fn cost_accumulates_across_agent_restarts() {
         let mut board = Board::default();
@@ -1957,6 +2153,7 @@ mod tests {
             ],
             answers: Default::default(),
             url: None,
+            focus: None,
         }
     }
 
@@ -1973,7 +2170,7 @@ mod tests {
 
         // A lone single-choice question is answered by picking.
         assert!(board.pick_answer(&t, "question_0", "Redis"));
-        assert!(board.type_answer(&t, "  with persistence "));
+        assert!(board.type_answer(&t, "  with persistence ").is_ok());
         let answers = board.form_answers(&t).unwrap();
         assert_eq!(
             answers["question_0"],
