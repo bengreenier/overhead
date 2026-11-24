@@ -63,3 +63,10 @@ Merging PRs (when asked): wait for CI, merge only on green, then confirm
 Deleting the head branch of an unmerged PR closes it. If CI fails, read
 `gh run view <id> --log-failed`, reproduce locally (Linux CI has no global
 git identity, no Metal, etc.), fix, push, and wait again.
+
+Stacked PRs (B based on A's branch): CI (`pr_validation`) only runs for PRs
+targeting `main`. Squash-merge A, then `git rebase --onto origin/main
+<A-branch> <B-branch>`, force-push B (`--force-with-lease`), and `gh pr edit
+B --base main`. Retargeting fires no CI event, so close and reopen B to start
+it. Delete A's branch only once A is `MERGED` **and** no open PR targets it
+(deleting a PR's base branch closes that PR).

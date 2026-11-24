@@ -141,8 +141,16 @@ project.
   on a background thread (`repo::run_check`, output tail 4 KB); stale
   reports are ignored. Verified live: Ralph + `grep -qx hi hello.txt` in the
   scratch repo, approved from ⌘K, passed, completed.
-- [ ] Check commands have no timeout yet (a hung command holds the loop until
-  Stop).
+- Check timeout (2026-11-24): `Guards.check_timeout_minutes` (default 10,
+  "No limit" allowed; old plans get the default), a "Check timeout" field in
+  ⌘K and the inspector, carried on `LoopEffect::RunCheck`. `repo::run_check`
+  runs `sh -c` in its own process group and, past the limit, TERMs then
+  KILLs the whole group (so `cargo test`'s children die too); the check
+  fails with its output plus "⏱ Stopped: still running after N min." Output
+  readers aren't waited on past 2 s, so a backgrounded child can't hang it.
+  Verified live: a check-only custom loop running `sleep 120` with a 1 min
+  limit was stopped at 1 min, no processes left, run failed with that
+  feedback.
 - Graph editing (2026-11-24): in planning mode, click a step card to select
   it (Goal/Done aren't selectable). The inspector shows a step editor from
   `loops::step_fields()` (title, prompt or command, approval, agents, each
