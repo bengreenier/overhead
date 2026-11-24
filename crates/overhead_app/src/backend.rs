@@ -65,6 +65,9 @@ pub enum AgentCommand {
         target: Target,
         response: FormResponse,
     },
+    /// A subagent's branch was created: route agent session `child`'s
+    /// traffic (buffered until now) to `target`.
+    BindSubagent { target: Target, child: String },
     /// After a restart: `target` was bound to the agent's `agent_session`.
     /// Backends resume it lazily, the first time the branch is used.
     Attach {
@@ -398,7 +401,9 @@ impl AgentBackend for MockBackend {
                 });
             }
             AgentCommand::Cancel { target } => self.scripts.retain(|s| s.target != target),
-            AgentCommand::Resolve { .. } | AgentCommand::Attach { .. } => {}
+            AgentCommand::Resolve { .. }
+            | AgentCommand::Attach { .. }
+            | AgentCommand::BindSubagent { .. } => {}
             AgentCommand::Answer { target, response } => {
                 self.queued.push(AgentUpdate::QuestionResolved {
                     target: target.clone(),

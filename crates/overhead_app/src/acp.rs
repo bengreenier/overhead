@@ -29,7 +29,7 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigValueId,
     SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
+    SetSessionModeRequest, StopReason, SubagentCapabilities, TextContent, ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use futures::StreamExt;
@@ -200,11 +200,63 @@ struct Shared {
     active: Mutex<std::collections::HashSet<Target>>,
     #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
     replaying: Mutex<std::collections::HashSet<Target>>,
+    /// Subagents announced but not yet given a branch: their traffic waits
+    /// here until the board creates one (`AgentCommand::BindSubagent`).
+    pending_children: Mutex<HashMap<String, PendingChild>>,
+    /// Agent session ids that are subagents (bound to their branch).
+    children: Mutex<std::collections::HashSet<String>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
     /// Our MCP-over-ACP server ids → the branch each was offered to.
     app_servers: Mutex<HashMap<String, Target>>,
     next_server: AtomicU64,
+}
+
+/// A subagent's traffic from before its branch exists.
+#[derive(Default)]
+struct PendingChild {
+    notifications: Vec<SessionNotification>,
+    permissions: Vec<(RequestPermissionRequest, Answer)>,
+    status: Option<Status>,
+}
+
+/// A subagent's `state` (ACP JSON) as a branch status. `requires_action`
+/// is left to the permission request that comes with it.
+fn subagent_status(state: &serde_json::Value) -> Option<Status> {
+    match state["state"].as_str()? {
+        "running" => Some(Status::Running),
+        "idle" => Some(match state["stopReason"].as_str() {
+            Some("refusal") => Status::Failed,
+            _ => Status::Done,
+        }),
+        _ => None,
+    }
+}
+
+/// A session message's text, without Claude's bookkeeping tags
+/// (`<tools-used-before-summary>…</tools-used-before-summary>`).
+fn session_message_text(content: &serde_json::Value) -> String {
+    let text = content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    let mut out = text.as_str();
+    let mut kept = String::new();
+    while let Some(start) = out.find("<tools-used-before-summary>") {
+        kept.push_str(&out[..start]);
+        match out[start..].find("</tools-used-before-summary>") {
+            Some(end) => out = &out[start + end + "</tools-used-before-summary>".len()..],
+            None => {
+                out = "";
+                break;
+            }
+        }
+    }
+    kept.push_str(out);
+    kept.trim().to_string()
 }
 
 /// A saved branch whose agent session hasn't been resumed yet.
@@ -443,7 +495,27 @@ impl Shared {
     }
 
     fn on_notification(&self, n: SessionNotification) {
-        // Unknown sessions (e.g. subagents we haven't opted into) are ignored.
+        if std::env::var_os("OVERHEAD_DEBUG_ACP").is_some() {
+            eprintln!(
+                "[acp] {}",
+                serde_json::to_string(&n)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(600)
+                    .collect::<String>()
+            );
+        }
+        // A subagent whose branch doesn't exist yet: hold its traffic.
+        if let Some(pending) = self
+            .pending_children
+            .lock()
+            .unwrap()
+            .get_mut(&*n.session_id.0)
+        {
+            pending.notifications.push(n);
+            return;
+        }
+        // Unknown sessions are ignored.
         let Some(target) = self.target_of(&n.session_id) else {
             return;
         };
@@ -499,6 +571,62 @@ impl Shared {
                 // v1 has one plan per session.
                 self.send(plan_update(target, "plan".into(), steps));
             }
+            SessionUpdate::SubagentUpdate(update) => {
+                let json = serde_json::to_value(&update).unwrap_or_default();
+                let status = subagent_status(&json["state"]);
+                if let Some(child) = self.target_of(&update.session_id) {
+                    if let Some(status) = status {
+                        self.send(AgentUpdate::SetStatus {
+                            target: child,
+                            status,
+                        });
+                    }
+                    return;
+                }
+                let child = update.session_id.to_string();
+                let announce = {
+                    let mut pending = self.pending_children.lock().unwrap();
+                    let announce = !pending.contains_key(&child);
+                    let entry = pending.entry(child.clone()).or_default();
+                    if status.is_some() {
+                        entry.status = status;
+                    }
+                    announce
+                };
+                if announce {
+                    self.send(AgentUpdate::SubagentStarted {
+                        parent: target,
+                        child,
+                        title: json["title"].as_str().unwrap_or("subagent").to_string(),
+                        description: json["description"].as_str().map(String::from),
+                    });
+                }
+            }
+            SessionUpdate::SessionMessage(message) => {
+                let json = serde_json::to_value(&message).unwrap_or_default();
+                let here = Some(&*n.session_id.0);
+                if json["recipientSessionId"].as_str() != here
+                    || json["senderSessionId"].as_str() == here
+                {
+                    return;
+                }
+                let text = session_message_text(&json["content"]);
+                let id = json["messageId"].as_str().unwrap_or("message").to_string();
+                // On a subagent: its task, from the agent that runs it. On
+                // the parent: what the subagent reported back.
+                let on_subagent = self.children.lock().unwrap().contains(&*n.session_id.0);
+                let (kind, text) = if on_subagent {
+                    (EntryKind::User, text)
+                } else {
+                    (EntryKind::Notice, format!("↩ Subagent replied: {text}"))
+                };
+                self.send(AgentUpdate::Replace {
+                    target,
+                    kind,
+                    id,
+                    text,
+                });
+            }
             SessionUpdate::UsageUpdate(usage) => self.send(AgentUpdate::Usage {
                 target,
                 usage: Usage {
@@ -526,6 +654,16 @@ impl Shared {
     }
 
     fn on_permission(&self, request: RequestPermissionRequest, answer: Answer) {
+        // A subagent asking before its branch exists: ask once it does.
+        if let Some(pending) = self
+            .pending_children
+            .lock()
+            .unwrap()
+            .get_mut(&*request.session_id.0)
+        {
+            pending.permissions.push((request, answer));
+            return;
+        }
         let Some(target) = self.target_of(&request.session_id) else {
             answer(None);
             return;
@@ -722,6 +860,8 @@ impl AcpBackend {
             mcp_over_acp: AtomicBool::new(false),
             app_servers: Mutex::default(),
             next_server: AtomicU64::new(0),
+            pending_children: Mutex::default(),
+            children: Mutex::default(),
         });
 
         let thread_status = status.clone();
@@ -876,7 +1016,9 @@ fn run(
                                 .session(
                                     ClientSessionCapabilities::new()
                                         .notices(NoticeCapabilities::new()),
-                                ),
+                                )
+                                // Claude's subagents, shown as child branches.
+                                .subagents(SubagentCapabilities::new()),
                         ),
                     )
                     .block_task()
@@ -1006,6 +1148,28 @@ fn dispatch(
         }
         AgentCommand::Answer { target, response } => {
             shared.answer_form(&target, response);
+            Ok(())
+        }
+        AgentCommand::BindSubagent { target, child } => {
+            // Bind, then replay what the subagent sent before its branch
+            // existed (handlers run on this one connection thread, in order).
+            let pending = shared.pending_children.lock().unwrap().remove(&child);
+            shared.children.lock().unwrap().insert(child.clone());
+            shared.bind(&target, AcpSessionId::new(child));
+            if let Some(pending) = pending {
+                if let Some(status) = pending.status {
+                    shared.send(AgentUpdate::SetStatus {
+                        target: target.clone(),
+                        status,
+                    });
+                }
+                for n in pending.notifications {
+                    shared.on_notification(n);
+                }
+                for (request, answer) in pending.permissions {
+                    shared.on_permission(request, answer);
+                }
+            }
             Ok(())
         }
         AgentCommand::Attach {
@@ -1783,7 +1947,8 @@ mod v2 {
             // Bookkeeping is the same as v1.
             other @ (AgentCommand::Resolve { .. }
             | AgentCommand::Answer { .. }
-            | AgentCommand::Attach { .. }) => local(&shared, other),
+            | AgentCommand::Attach { .. }
+            | AgentCommand::BindSubagent { .. }) => local(&shared, other),
         }
     }
 
@@ -1807,6 +1972,8 @@ mod v2 {
                     },
                 );
             }
+            // v2 doesn't opt into subagents yet.
+            AgentCommand::BindSubagent { .. } => {}
             _ => {}
         }
         Ok(())
@@ -1842,6 +2009,36 @@ mod tests {
 #[cfg(test)]
 mod tool_tests {
     use super::*;
+
+    #[test]
+    fn subagent_states_and_replies() {
+        use serde_json::json;
+        assert_eq!(
+            subagent_status(&json!({"state": "running"})),
+            Some(Status::Running)
+        );
+        assert_eq!(
+            subagent_status(&json!({"state": "idle", "stopReason": "end_turn"})),
+            Some(Status::Done)
+        );
+        assert_eq!(
+            subagent_status(&json!({"state": "idle", "stopReason": "refusal"})),
+            Some(Status::Failed)
+        );
+        // Waiting on a permission: the request itself blocks the branch.
+        assert_eq!(subagent_status(&json!({"state": "requires_action"})), None);
+        assert_eq!(subagent_status(&json!(null)), None);
+
+        let content = json!([
+            {"type": "text", "text": "<tools-used-before-summary>Bash, Read</tools-used-before-summary>\n"},
+            {"type": "text", "text": "3\n\nThree lines."}
+        ]);
+        assert_eq!(session_message_text(&content), "3\n\nThree lines.");
+        assert_eq!(
+            session_message_text(&json!([{"type": "text", "text": " plain "}])),
+            "plain"
+        );
+    }
 
     #[test]
     fn plans_are_one_checklist_entry_until_done() {

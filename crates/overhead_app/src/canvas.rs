@@ -1627,6 +1627,17 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             .whitespace_nowrap()
             .overflow_hidden()
             .child(status_dot(status, 6. * z, theme))
+            // A subagent's branch: say so, and what kind.
+            .children(frame.subagent.clone().map(|kind| {
+                div()
+                    .flex_none()
+                    .px(px(4. * z))
+                    .rounded(px(3. * z))
+                    .bg(theme.background)
+                    .text_size(px(9. * z))
+                    .text_color(theme.text_muted)
+                    .child(format!("SUBAGENT · {kind}"))
+            }))
             .child(
                 div()
                     .flex_1()

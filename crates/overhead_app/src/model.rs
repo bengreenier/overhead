@@ -137,6 +137,8 @@ impl SessionKind {
     }
 }
 
+// Few, long-lived sessions: boxing the agent body isn't worth the churn.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SessionBody {
     Agent(AgentBody),
@@ -184,6 +186,11 @@ pub struct ReasoningNode {
     /// Forks from this branch fork the session at the cursor.
     #[serde(default)]
     pub agent_cursor: Option<String>,
+    /// A subagent the parent branch's agent launched (its kind, e.g.
+    /// "general-purpose"). It takes instructions only from that agent: no
+    /// replies, but it can be stopped or forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
 }
 
 impl ReasoningNode {
@@ -200,6 +207,7 @@ impl ReasoningNode {
             usage: None,
             agent_session: None,
             agent_cursor: None,
+            subagent: None,
         }
     }
 
@@ -789,6 +797,14 @@ pub enum AgentUpdate {
         target: Target,
         id: String,
     },
+    /// The agent on `parent` launched a subagent (agent session `child`).
+    SubagentStarted {
+        parent: Target,
+        child: String,
+        title: String,
+        /// Its kind, e.g. "general-purpose".
+        description: Option<String>,
+    },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
         target: Target,
@@ -829,6 +845,10 @@ pub struct Board {
     /// Next node id to hand out; derived from the tree, not stored.
     #[serde(skip)]
     next_node: u64,
+    /// Subagent branches just created: (branch, agent session id). The
+    /// workspace tells the backend so the child's traffic lands there.
+    #[serde(skip)]
+    subagent_binds: Vec<(Target, String)>,
 }
 
 impl Board {
@@ -838,6 +858,7 @@ impl Board {
             worktrees,
             sessions,
             next_node: 0,
+            subagent_binds: Vec::new(),
         };
         board.assign_ids();
         board
@@ -866,6 +887,31 @@ impl Board {
             }
         }
         self.next_node = next;
+    }
+
+    /// Subagent branches created since the last call, to bind in the
+    /// backend: (branch, agent session id).
+    pub fn take_subagent_binds(&mut self) -> Vec<(Target, String)> {
+        std::mem::take(&mut self.subagent_binds)
+    }
+
+    /// The branch in `session` bound to agent session `id`.
+    fn target_of_agent_session(&self, session: SessionId, id: &str) -> Option<Target> {
+        fn find(node: &ReasoningNode, id: &str) -> Option<NodeId> {
+            if node.agent_session.as_deref() == Some(id) {
+                return Some(node.id);
+            }
+            node.forks.iter().find_map(|f| find(f, id))
+        }
+        match &self.session(session)?.body {
+            SessionBody::Agent(agent) => find(&agent.root, id).map(|node| Target { session, node }),
+            SessionBody::Terminal(_) => None,
+        }
+    }
+
+    /// Whether `target` is a subagent's branch (no replies to it).
+    pub fn is_subagent(&self, target: &Target) -> bool {
+        self.node(target).is_some_and(|n| n.subagent.is_some())
     }
 
     /// A fresh node id.
@@ -1335,6 +1381,7 @@ impl Board {
             usage: node.usage.take(),
             agent_session: node.agent_session.clone(),
             agent_cursor: node.agent_cursor.clone(),
+            subagent: node.subagent.clone(),
         };
         let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
             .with_entries([Entry::new(EntryKind::User, prompt)]);
@@ -1603,6 +1650,37 @@ impl Board {
                 node.entries
                     .retain(|e| !(e.kind == EntryKind::Tool && e.id.as_deref() == Some(&id)));
                 node.entries.len() != before
+            }
+            AgentUpdate::SubagentStarted {
+                parent,
+                child,
+                title,
+                description,
+            } => {
+                // Already known (e.g. announced again): just re-bind it.
+                if let Some(existing) = self.target_of_agent_session(parent.session, &child) {
+                    self.subagent_binds.push((existing, child));
+                    return false;
+                }
+                if self.node(&parent).is_none() {
+                    return false;
+                }
+                let id = self.alloc_node();
+                let Some(node) = self.node_mut(&parent) else {
+                    return false;
+                };
+                let mut sub = ReasoningNode::new(title, Status::Running);
+                sub.id = id;
+                sub.subagent = Some(description.unwrap_or_else(|| "subagent".into()));
+                sub.agent_session = Some(child.clone());
+                node.forks.push(sub);
+                let target = Target {
+                    session: parent.session,
+                    node: id,
+                };
+                self.subagent_binds.push((target, child));
+                self.refresh_status(parent.session);
+                true
             }
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
@@ -2125,6 +2203,44 @@ mod tests {
             target: t,
             id: "plan-a".into(),
         }));
+    }
+
+    #[test]
+    fn subagents_get_a_branch_under_their_parent() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        assert!(board.apply(AgentUpdate::SubagentStarted {
+            parent: t.clone(),
+            child: "child-1".into(),
+            title: "Count lines".into(),
+            description: Some("general-purpose".into()),
+        }));
+        let binds = board.take_subagent_binds();
+        assert_eq!(binds.len(), 1);
+        let (sub, child) = &binds[0];
+        assert_eq!(child, "child-1");
+        let node = board.node(sub).unwrap();
+        assert_eq!(node.label, "Count lines");
+        assert_eq!(node.subagent.as_deref(), Some("general-purpose"));
+        assert_eq!(node.agent_session.as_deref(), Some("child-1"));
+        assert_eq!(node.status, Status::Running);
+        assert!(board.is_subagent(sub));
+        assert!(!board.is_subagent(&t));
+        // The parent keeps working (it's waiting on its Task tool).
+        assert_eq!(board.node(&t).unwrap().forks.len(), 1);
+
+        // Announced again (e.g. after a restart): re-bound, not duplicated.
+        assert!(!board.apply(AgentUpdate::SubagentStarted {
+            parent: t.clone(),
+            child: "child-1".into(),
+            title: "Count lines".into(),
+            description: None,
+        }));
+        assert_eq!(
+            board.take_subagent_binds(),
+            vec![(sub.clone(), "child-1".into())]
+        );
+        assert_eq!(board.node(&t).unwrap().forks.len(), 1);
     }
 
     #[test]

@@ -59,9 +59,24 @@ project.
   then scroll-zoom on the target.
 - Zoomed-out (LOD) session titles were painted under the branch boxes;
   they're now a labelled pill drawn above them (`canvas::lod_title`).
-- [ ] Opt into **subagents** (`subagents` client capability) and render
-      Claude's child sessions as read-only live forks. Today their updates are
-      ignored (unknown session ids).
+- Subagents (2026-11-24): we advertise the `subagents` client capability.
+  A `subagent_update` for a new child id sends `AgentUpdate::SubagentStarted`;
+  the board adds a fork under the parent branch (`ReasoningNode.subagent` =
+  its kind, `agent_session` = child id) and queues a bind; the workspace
+  sends `AgentCommand::BindSubagent`, and acp binds the child and replays
+  what it buffered meanwhile (`PendingChild`: notifications, permission
+  requests, state). Child state maps to status (running / idle→done,
+  refusal→failed). `session_message`s show as the subagent's task (on the
+  child) and "↩ Subagent replied" notes (on the parent; Claude's
+  `<tools-used-before-summary>` tag stripped). Not replyable and not
+  forkable: the adapter refuses `session/fork` on a child ("its parent
+  session runs it"), so the composer, Fork, Branch-at and ⌘D explain that
+  instead; ⌘. stops one (`session/cancel`, granted per child). Fixed along
+  the way: a subagent's permission requests were auto-rejected (unknown
+  session id). Verified live: branch + task + tool output, its permission
+  prompt approved on its branch, fork refused (now blocked up front), Stop
+  → `idle/cancelled`. v2 doesn't opt in yet. `OVERHEAD_DEBUG_ACP=1` logs
+  every raw v1 session update.
 - Tool output, diffs and plans (2026-11-24): `tool_detail::ToolDetail` is
   built from a tool call's ACP `content` JSON (same in v1 and v2): output
   text (code fence stripped, last 10 lines) or a line diff of

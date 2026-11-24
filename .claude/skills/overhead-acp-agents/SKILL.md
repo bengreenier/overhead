@@ -116,6 +116,16 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
   branches we offered it to.
 - `OVERHEAD_DEBUG_MCP=1` logs every inner MCP request and our reply to stderr.
 
+## Subagents
+
+- Claude's subagents are child sessions the parent agent runs. We get a
+  `subagent_update` (on the parent) announcing each, then the child's own
+  updates and permission requests under its session id. Until the board has
+  made its branch, acp buffers that traffic (`PendingChild`) and replays it
+  on `BindSubagent`. The client may only `session/cancel` a child (granted
+  per child); prompting or forking one is refused by the adapter.
+- `OVERHEAD_DEBUG_ACP=1` prints every raw v1 session update (stderr).
+
 ## Adding agent capabilities
 
 1. Probe first: extend `examples/acp_probe.rs`, run it in a temp dir with
