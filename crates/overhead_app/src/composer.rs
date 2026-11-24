@@ -203,6 +203,9 @@ impl Render for Composer {
                     crate::loops::TextField::Marker => {
                         format!("{name}: the loop is done when a reply contains…")
                     }
+                    crate::loops::TextField::Check => {
+                        format!("{name}: check command (exit 0 passes; empty for none)")
+                    }
                     crate::loops::TextField::JudgePrompt => format!(
                         "Judge prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
                     ),
@@ -243,6 +246,7 @@ impl Render for Composer {
                 "The prompt each iteration sends…"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Marker) => "<promise>DONE</promise>",
+            ComposerMode::LoopText(_, crate::loops::TextField::Check) => "cargo test",
             ComposerMode::LoopText(_, crate::loops::TextField::JudgePrompt) => {
                 "What the judge is asked each round…"
             }

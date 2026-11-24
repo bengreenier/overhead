@@ -67,6 +67,28 @@ pub fn merge_branch(worktree: &Path, branch: &str, message: &str) -> Result<(), 
     }
 }
 
+/// Run a loop's check command (`sh -c`) in `cwd`. Returns whether it exited
+/// 0, and the tail of its combined output.
+pub fn run_check(cwd: &Path, command: &str) -> (bool, String) {
+    match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .output()
+    {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            let tail: String = {
+                let chars: Vec<char> = text.chars().collect();
+                chars[chars.len().saturating_sub(4000)..].iter().collect()
+            };
+            (out.status.success(), tail)
+        }
+        Err(e) => (false, format!("couldn't run `{command}`: {e}")),
+    }
+}
+
 /// Delete a branch, merged or not.
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
     git(repo, &["branch", "-D", branch])
@@ -311,5 +333,18 @@ mod tests {
                 .all(|l| !l.starts_with("UU"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_report_exit_status_and_output() {
+        let dir = std::env::temp_dir();
+        let (ok, out) = run_check(&dir, "echo hello; echo oops >&2; exit 3");
+        assert!(!ok);
+        assert!(out.contains("hello") && out.contains("oops"));
+        let (ok, _) = run_check(&dir, "true");
+        assert!(ok);
+        // Long output keeps its tail.
+        let (_, out) = run_check(&dir, "seq 1 5000");
+        assert!(out.ends_with("5000\n") && out.chars().count() <= 4000);
     }
 }

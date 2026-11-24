@@ -123,7 +123,26 @@ project.
   swarm without sessions (whatever the grouping), layout reserves
   `empty_cluster` room, and the canvas shows "Set goal…" / "▶ Start loop".
   "New swarm…" pans to it.
-- [ ] Check steps (shell commands as loop steps): approval model still TODO.
+- Loops are step graphs (2026-11-24): `LoopPlan.steps` (Agent with N
+  workers / Judge / Check, each with `on_pass` / `on_fail` → a step or
+  Finish), generated from the template + fields (`preset_steps`) until graph
+  editing lands. The engine interprets the graph: an edge to an earlier (or
+  the same) step ends the iteration and starts the next. It returns
+  `LoopEffect`s (agent commands, and `RunCheck` for checks) instead of
+  agent commands only.
+- Check steps: a shell command (`sh -c`, in each candidate's worktree, else
+  where the loop works); exit 0 passes; with several candidates it passes if
+  any does and failing candidates aren't judged; failing output becomes the
+  next `{{previous}}`. **Approval model (decided by me, per the plan): a
+  command runs only after its exact text is approved once** (plan
+  `approved` list); editing it needs a new approval. The run waits with
+  `awaiting_approval` (rail "Approve check", ⌘K "Approve check and
+  continue", status-bar notice), or pre-approve in the inspector. Checks run
+  on a background thread (`repo::run_check`, output tail 4 KB); stale
+  reports are ignored. Verified live: Ralph + `grep -qx hi hello.txt` in the
+  scratch repo, approved from ⌘K, passed, completed.
+- [ ] Check commands have no timeout yet (a hung command holds the loop until
+  Stop).
 - [ ] Free graph editing (add/remove/rewire steps); an app-hosted MCP tool
   for structured verdicts instead of parsing `VERDICT:` lines.
 - Worktree cleanup (2026-11-24): `loops::cleanup_plan` lists a finished

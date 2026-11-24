@@ -324,6 +324,8 @@ pub const PLAN_STEP_PAD: f32 = 10.0;
 const PLAN_GAP: f32 = 72.0;
 /// Room under the row for loop-back arcs and their guard chips.
 pub const PLAN_BACK: f32 = 84.0;
+/// Extra room per additional loop-back edge (their labels stack).
+pub const PLAN_BACK_ROW: f32 = 28.0;
 
 fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFrame> {
     let s = cx.board.swarm(swarm)?;
@@ -364,9 +366,23 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
     let w = (x - PLAN_GAP).max(0.0);
     Some(PlanFrame {
         swarm,
-        rect: Rect::new(0.0, 0.0, w, row_h + PLAN_BACK),
+        // Each loop-back edge gets its own label row under the steps.
+        rect: Rect::new(
+            0.0,
+            0.0,
+            w,
+            row_h
+                + PLAN_BACK
+                + PLAN_BACK_ROW
+                    * graph
+                        .edges
+                        .iter()
+                        .filter(|e| e.back)
+                        .count()
+                        .saturating_sub(1) as f32,
+        ),
         steps,
-        edges: graph.edges,
+        edges: graph.edges.clone(),
     })
 }
 

@@ -34,7 +34,10 @@ backend.rs     AgentBackend trait, AgentCommand, MockBackend
 terminal.rs    real shells: PTY + alacritty_terminal; pure screen/key mapping;
                `Terminals` entity (live shells by SessionId, not via backend)
 forms.rs       agent questions (ACP elicitation) <-> QuestionForm
-loops.rs       swarm loops: LoopPlan/LoopRun on Swarm; `fields()` (the one
+loops.rs       swarm loops as step graphs (Agent/Judge/Check, pass/fail
+               edges); engine returns `LoopEffect`s (agent commands,
+               `RunCheck`; results come back via `check_done`);
+               LoopPlan/LoopRun on Swarm; `fields()` (the one
                table for ⌘K + planning inspector); `graph()` for planning
                mode; pure engine
                (`control`, `tick`) that edits the Board and returns

@@ -774,9 +774,7 @@ impl Board {
     /// approval, since the agent processes didn't survive.
     pub fn settle_after_load(&mut self) {
         for swarm in &mut self.swarms {
-            if let Some(run) = &mut swarm.run {
-                crate::loops::settle_after_load(run);
-            }
+            crate::loops::settle_after_load(&mut swarm.plan, swarm.run.as_mut());
         }
         for session in &mut self.sessions {
             match &mut session.body {

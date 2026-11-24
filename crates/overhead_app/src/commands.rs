@@ -654,6 +654,10 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
         None => format!("{head} · not started"),
         Some(run) => {
             let state = match &run.state {
+                RunState::Running if run.awaiting_approval.is_some() => {
+                    "waiting for check approval".to_string()
+                }
+                RunState::Running if !run.checks.is_empty() => "checking".to_string(),
                 RunState::Running if run.judge().is_some() => "judging".to_string(),
                 RunState::Running if run.active.len() > 1 => {
                     format!("{} candidates working", run.active.len())
@@ -701,6 +705,16 @@ fn loop_items(board: &Board, swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
             control("Resume loop", LoopControl::Resume);
             control("Stop loop", LoopControl::Stop);
         }
+    }
+    if let Some(command) = swarm.run.as_ref().and_then(|r| r.awaiting_approval.clone()) {
+        items.push(
+            PaletteItem::run(
+                "Loop",
+                "Approve check and continue",
+                ControlLoop(id, LoopControl::Approve),
+            )
+            .detail(command),
+        );
     }
     items.push(PaletteItem::run("Loop", "Plan loop", TogglePlanning(id)));
     if let Some(merge) = crate::loops::merge_plan(board, id, false) {
