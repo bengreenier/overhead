@@ -45,6 +45,8 @@ pub enum LoopTemplate {
     /// An implementer and a reviewer: the reviewer's feedback drives the
     /// implementer's next pass until it approves.
     ImplementReview,
+    /// Steps edited by hand in planning mode (no longer generated).
+    Custom,
 }
 
 impl LoopTemplate {
@@ -59,6 +61,7 @@ impl LoopTemplate {
             LoopTemplate::Ralph => "Ralph",
             LoopTemplate::BestOfN => "Best-of-N",
             LoopTemplate::ImplementReview => "Implement ↔ Review",
+            LoopTemplate::Custom => "Custom",
         }
     }
 
@@ -71,12 +74,13 @@ impl LoopTemplate {
             LoopTemplate::ImplementReview => {
                 "An implementer and a reviewer, until the reviewer approves."
             }
+            LoopTemplate::Custom => "Your own steps: select one in the diagram to edit it.",
         }
     }
 
     /// Whether a judge agent decides each iteration (vs the done marker).
     pub fn judged(self) -> bool {
-        !matches!(self, LoopTemplate::Ralph)
+        matches!(self, LoopTemplate::BestOfN | LoopTemplate::ImplementReview)
     }
 }
 
@@ -192,6 +196,34 @@ pub struct Step {
     pub on_fail: Next,
 }
 
+impl Step {
+    fn apply(&mut self, change: &StepChange) {
+        match (change, &mut self.work) {
+            (StepChange::Title(t), _) => {
+                let t = t.trim();
+                if !t.is_empty() {
+                    self.title = t.to_string();
+                }
+            }
+            (
+                StepChange::Prompt(p),
+                StepWork::Agent { prompt, .. } | StepWork::Judge { prompt },
+            ) => *prompt = p.clone(),
+            (StepChange::Workers(n), StepWork::Agent { workers, .. }) => {
+                *workers = (*n).clamp(1, 8)
+            }
+            (StepChange::Carry(c), StepWork::Agent { carry, .. }) => *carry = *c,
+            (StepChange::Decides(d), StepWork::Agent { decides, .. }) => *decides = *d,
+            (StepChange::Command(c), StepWork::Check { command }) => {
+                *command = c.trim().to_string()
+            }
+            (StepChange::OnPass(next), _) => self.on_pass = *next,
+            (StepChange::OnFail(next), _) => self.on_fail = *next,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StepWork {
     /// Agents work on the goal: one (per `carry`) or `workers` in parallel,
@@ -209,6 +241,39 @@ pub enum StepWork {
     /// each one's worktree and passes if any does (failing candidates aren't
     /// judged).
     Check { command: String },
+}
+
+/// An edit to one step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StepChange {
+    Title(String),
+    Prompt(String),
+    Workers(u8),
+    Carry(Carry),
+    Decides(bool),
+    Command(String),
+    OnPass(Next),
+    OnFail(Next),
+}
+
+/// A kind of step to add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewStep {
+    Agent,
+    Judge,
+    Check,
+}
+
+impl NewStep {
+    pub const ALL: [NewStep; 3] = [NewStep::Agent, NewStep::Judge, NewStep::Check];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NewStep::Agent => "Agent",
+            NewStep::Judge => "Judge",
+            NewStep::Check => "Check",
+        }
+    }
 }
 
 /// What an agent step produced, for checks and the judge.
@@ -271,6 +336,15 @@ pub enum LoopChange {
     Check(String),
     /// Approve a check command ahead of time.
     Approve(String),
+    /// Edit one step (makes the plan Custom).
+    Step(StepId, StepChange),
+    /// Insert a new step after another (makes the plan Custom).
+    AddStep {
+        after: StepId,
+        kind: NewStep,
+    },
+    /// Remove a step; edges into it follow its pass edge instead.
+    RemoveStep(StepId),
     Carry(Carry),
     MaxIterations(u32),
     Budget(Option<f64>),
@@ -319,14 +393,177 @@ impl LoopPlan {
             LoopChange::Budget(b) => self.guards.budget_usd = *b,
             LoopChange::TimeLimit(m) => self.guards.max_minutes = *m,
             LoopChange::StallAfter(n) => self.guards.stall_after = *n,
+            LoopChange::Step(id, change) => {
+                self.template = LoopTemplate::Custom;
+                if let Some(step) = self.steps.iter_mut().find(|s| s.id == *id) {
+                    step.apply(change);
+                }
+            }
+            LoopChange::AddStep { after, kind } => {
+                self.template = LoopTemplate::Custom;
+                self.add_step(*after, *kind);
+            }
+            LoopChange::RemoveStep(id) => {
+                self.template = LoopTemplate::Custom;
+                self.remove_step(*id);
+            }
         }
         self.rev += 1;
         self.normalize();
     }
 
-    /// Regenerate the steps from the template and its fields.
+    /// Regenerate the steps from the template and its fields (custom plans
+    /// keep theirs).
     pub fn normalize(&mut self) {
-        self.steps = self.preset_steps();
+        if self.template != LoopTemplate::Custom || self.steps.is_empty() {
+            if self.template == LoopTemplate::Custom {
+                self.template = LoopTemplate::Ralph;
+            }
+            self.steps = self.preset_steps();
+        }
+    }
+
+    fn add_step(&mut self, after: StepId, kind: NewStep) {
+        let Some(i) = self.steps.iter().position(|s| s.id == after) else {
+            return;
+        };
+        let id = StepId(
+            self.steps
+                .iter()
+                .map(|s| s.id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        // Fail edges go back to the nearest agent step at or before it.
+        let back = self.steps[..=i]
+            .iter()
+            .rev()
+            .find(|s| matches!(s.work, StepWork::Agent { .. }))
+            .map_or(Next::Step(id), |s| Next::Step(s.id));
+        let previous_pass = self.steps[i].on_pass;
+        let (title, work, on_fail) = match kind {
+            NewStep::Agent => (
+                "Agent".to_string(),
+                StepWork::Agent {
+                    prompt: DEFAULT_WORKER_PROMPT.into(),
+                    workers: 1,
+                    carry: Carry::Fresh,
+                    decides: false,
+                },
+                Next::Step(id),
+            ),
+            NewStep::Judge => (
+                "Judge".to_string(),
+                StepWork::Judge {
+                    prompt: DEFAULT_JUDGE_PROMPT.into(),
+                },
+                back,
+            ),
+            NewStep::Check => (
+                "Check".to_string(),
+                StepWork::Check {
+                    command: String::new(),
+                },
+                back,
+            ),
+        };
+        self.steps[i].on_pass = Next::Step(id);
+        self.steps.insert(
+            i + 1,
+            Step {
+                id,
+                title,
+                work,
+                on_pass: previous_pass,
+                on_fail,
+            },
+        );
+    }
+
+    fn remove_step(&mut self, id: StepId) {
+        let Some(i) = self.steps.iter().position(|s| s.id == id) else {
+            return;
+        };
+        if self.steps.len() == 1 {
+            return; // A loop needs a step.
+        }
+        let removed = self.steps.remove(i);
+        let redirect = |next: &mut Next| {
+            if *next == Next::Step(id) {
+                *next = removed.on_pass;
+            }
+        };
+        for step in &mut self.steps {
+            redirect(&mut step.on_pass);
+            redirect(&mut step.on_fail);
+            // A step can't loop to itself through a removed step's pass edge
+            // into itself; fall back to finishing.
+            if step.on_pass == Next::Step(id) {
+                step.on_pass = Next::Finish;
+            }
+            if step.on_fail == Next::Step(id) {
+                step.on_fail = Next::Finish;
+            }
+        }
+    }
+
+    /// What's wrong with the plan (empty: it can run).
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.steps.is_empty() {
+            out.push("The loop has no steps.".into());
+            return out;
+        }
+        let exists = |next: Next| match next {
+            Next::Finish => true,
+            Next::Step(id) => self.step(id).is_some(),
+        };
+        for (i, step) in self.steps.iter().enumerate() {
+            if !exists(step.on_pass) || !exists(step.on_fail) {
+                out.push(format!("“{}” leads to a missing step.", step.title));
+            }
+            match &step.work {
+                StepWork::Agent { prompt, .. } if prompt.trim().is_empty() => {
+                    out.push(format!("“{}” has no prompt.", step.title));
+                }
+                StepWork::Judge { .. }
+                    if !self.steps[..i]
+                        .iter()
+                        .any(|s| matches!(s.work, StepWork::Agent { .. })) =>
+                {
+                    out.push(format!(
+                        "“{}” has no agent step before it to judge.",
+                        step.title
+                    ));
+                }
+                StepWork::Check { command } if command.trim().is_empty() => {
+                    out.push(format!("“{}” has no command.", step.title));
+                }
+                _ => {}
+            }
+        }
+        // Following pass edges from the first step must reach Finish.
+        let mut seen = std::collections::HashSet::new();
+        let mut at = Some(self.steps[0].id);
+        let mut finishes = false;
+        while let Some(id) = at {
+            if !seen.insert(id) {
+                break;
+            }
+            match self.step(id).map(|s| s.on_pass) {
+                Some(Next::Finish) => {
+                    finishes = true;
+                    break;
+                }
+                Some(Next::Step(next)) => at = Some(next),
+                None => break,
+            }
+        }
+        if !finishes {
+            out.push("Passing every step never reaches Done.".into());
+        }
+        out
     }
 
     fn normalized(mut self) -> Self {
@@ -350,7 +587,7 @@ impl LoopPlan {
         let mut steps = vec![Step {
             id: AGENT,
             title: match self.template {
-                LoopTemplate::Ralph => "Agent iteration".into(),
+                LoopTemplate::Ralph | LoopTemplate::Custom => "Agent iteration".into(),
                 LoopTemplate::BestOfN => format!("{} candidates", self.workers),
                 LoopTemplate::ImplementReview => "Implement".into(),
             },
@@ -763,6 +1000,9 @@ pub fn control(
                 .is_some_and(|r| !r.active.is_empty() && !matches!(r.state, RunState::Finished(_)))
             {
                 return Err("the loop is still running an iteration".into());
+            }
+            if let Some(problem) = s.plan.problems().into_iter().next() {
+                return Err(problem);
             }
             let Some(first) = s.plan.steps.first().map(|st| st.id) else {
                 return Err("the loop has no steps".into());
@@ -1734,6 +1974,9 @@ pub enum TextField {
     Marker,
     JudgePrompt,
     Check,
+    StepTitle(StepId),
+    StepPrompt(StepId),
+    StepCommand(StepId),
 }
 
 impl TextField {
@@ -1744,6 +1987,19 @@ impl TextField {
             TextField::Marker => swarm.plan.marker.clone(),
             TextField::JudgePrompt => swarm.plan.judge_prompt.clone(),
             TextField::Check => swarm.plan.check.clone(),
+            TextField::StepTitle(id) => swarm
+                .plan
+                .step(id)
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
+            TextField::StepPrompt(id) => match swarm.plan.step(id).map(|s| &s.work) {
+                Some(StepWork::Agent { prompt, .. } | StepWork::Judge { prompt }) => prompt.clone(),
+                _ => String::new(),
+            },
+            TextField::StepCommand(id) => match swarm.plan.step(id).map(|s| &s.work) {
+                Some(StepWork::Check { command }) => command.clone(),
+                _ => String::new(),
+            },
         }
     }
 
@@ -1754,6 +2010,9 @@ impl TextField {
             TextField::Marker => LoopChange::Marker(text),
             TextField::JudgePrompt => LoopChange::JudgePrompt(text),
             TextField::Check => LoopChange::Check(text),
+            TextField::StepTitle(id) => LoopChange::Step(id, StepChange::Title(text)),
+            TextField::StepPrompt(id) => LoopChange::Step(id, StepChange::Prompt(text)),
+            TextField::StepCommand(id) => LoopChange::Step(id, StepChange::Command(text)),
         }
     }
 }
@@ -1765,16 +2024,27 @@ pub fn fields() -> Vec<LoopField> {
             title: "Template",
             description: "The loop's shape.",
             control: FieldControl::Choice(|s| {
-                LoopTemplate::ALL
+                let custom = s.plan.template == LoopTemplate::Custom;
+                let mut options: Vec<(String, LoopChange, bool)> = LoopTemplate::ALL
                     .iter()
                     .map(|t| {
-                        (
-                            t.label().to_string(),
-                            LoopChange::Template(*t),
-                            s.plan.template == *t,
-                        )
+                        // Picking a template regenerates the steps.
+                        let label = if custom {
+                            format!("{} (replaces your steps)", t.label())
+                        } else {
+                            t.label().to_string()
+                        };
+                        (label, LoopChange::Template(*t), s.plan.template == *t)
                     })
-                    .collect()
+                    .collect();
+                if custom {
+                    options.push((
+                        "Custom".into(),
+                        LoopChange::Template(LoopTemplate::Custom),
+                        true,
+                    ));
+                }
+                options
             }),
             applies: always,
         },
@@ -1799,7 +2069,7 @@ pub fn fields() -> Vec<LoopField> {
             title: "Prompt",
             description: "Sent each iteration.",
             control: FieldControl::Text(TextField::Prompt),
-            applies: always,
+            applies: |t| t != LoopTemplate::Custom,
         },
         LoopField {
             title: "Each iteration",
@@ -1816,7 +2086,7 @@ pub fn fields() -> Vec<LoopField> {
                     })
                     .collect()
             }),
-            applies: |t| t != LoopTemplate::BestOfN,
+            applies: |t| t != LoopTemplate::BestOfN && t != LoopTemplate::Custom,
         },
         LoopField {
             title: "Model",
@@ -1868,13 +2138,13 @@ pub fn fields() -> Vec<LoopField> {
             title: "Done when the reply contains",
             description: "Ralph: {{marker}} in the prompt.",
             control: FieldControl::Text(TextField::Marker),
-            applies: |t| t == LoopTemplate::Ralph,
+            applies: |t| matches!(t, LoopTemplate::Ralph | LoopTemplate::Custom),
         },
         LoopField {
             title: "Check command",
             description: "A shell command after the agents work (e.g. `cargo test`); exit 0 passes. Empty: no check.",
             control: FieldControl::Text(TextField::Check),
-            applies: always,
+            applies: |t| t != LoopTemplate::Custom,
         },
         LoopField {
             title: "Check approval",
@@ -1895,7 +2165,7 @@ pub fn fields() -> Vec<LoopField> {
                     approved,
                 )]
             }),
-            applies: always,
+            applies: |t| t != LoopTemplate::Custom,
         },
         LoopField {
             title: "Judge prompt",
@@ -1980,6 +2250,156 @@ pub fn fields() -> Vec<LoopField> {
                     .collect()
             }),
             applies: always,
+        },
+    ]
+}
+
+/// A field of one step, for the planning inspector.
+pub struct StepField {
+    pub title: &'static str,
+    pub applies: fn(&StepWork) -> bool,
+    pub control: StepControl,
+}
+
+/// A step's choices: (label, change, selected).
+pub type StepChoices = fn(&LoopPlan, &Step) -> Vec<(String, LoopChange, bool)>;
+
+pub enum StepControl {
+    Text(fn(StepId) -> TextField),
+    /// (label, change, selected) for the given plan and step.
+    Choice(StepChoices),
+}
+
+/// Where a step's edge can point: every step, or Done.
+fn edge_options(
+    plan: &LoopPlan,
+    step: &Step,
+    current: Next,
+    change: fn(Next) -> StepChange,
+) -> Vec<(String, LoopChange, bool)> {
+    plan.steps
+        .iter()
+        .map(|s| (s.title.clone(), Next::Step(s.id)))
+        .chain(std::iter::once(("Done".to_string(), Next::Finish)))
+        .map(|(label, next)| {
+            (
+                label,
+                LoopChange::Step(step.id, change(next)),
+                current == next,
+            )
+        })
+        .collect()
+}
+
+/// Every editable part of a step, defined once.
+pub fn step_fields() -> Vec<StepField> {
+    let agent = |w: &StepWork| matches!(w, StepWork::Agent { .. });
+    vec![
+        StepField {
+            title: "Title",
+            applies: |_| true,
+            control: StepControl::Text(TextField::StepTitle),
+        },
+        StepField {
+            title: "Prompt",
+            applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
+            control: StepControl::Text(TextField::StepPrompt),
+        },
+        StepField {
+            title: "Command",
+            applies: |w| matches!(w, StepWork::Check { .. }),
+            control: StepControl::Text(TextField::StepCommand),
+        },
+        StepField {
+            title: "Approval",
+            applies: |w| matches!(w, StepWork::Check { command } if !command.trim().is_empty()),
+            control: StepControl::Choice(|plan, step| match &step.work {
+                StepWork::Check { command } => {
+                    let approved = plan.approved.contains(command);
+                    vec![(
+                        if approved {
+                            "Approved".into()
+                        } else {
+                            "Approve this command".into()
+                        },
+                        LoopChange::Approve(command.clone()),
+                        approved,
+                    )]
+                }
+                _ => Vec::new(),
+            }),
+        },
+        StepField {
+            title: "Agents",
+            applies: agent,
+            control: StepControl::Choice(|_, step| match step.work {
+                StepWork::Agent { workers, .. } => [1u8, 2, 3, 4, 5]
+                    .map(|n| {
+                        let label = if n == 1 {
+                            "1".into()
+                        } else {
+                            format!("{n} in parallel")
+                        };
+                        (
+                            label,
+                            LoopChange::Step(step.id, StepChange::Workers(n)),
+                            workers == n,
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            }),
+        },
+        StepField {
+            title: "Each iteration",
+            applies: |w| matches!(w, StepWork::Agent { workers: 1, .. }),
+            control: StepControl::Choice(|_, step| match step.work {
+                StepWork::Agent { carry, .. } => Carry::ALL
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.label().to_string(),
+                            LoopChange::Step(step.id, StepChange::Carry(*c)),
+                            carry == *c,
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }),
+        },
+        StepField {
+            title: "Passes when",
+            applies: agent,
+            control: StepControl::Choice(|plan, step| match step.work {
+                StepWork::Agent { decides, .. } => vec![
+                    (
+                        "Always".into(),
+                        LoopChange::Step(step.id, StepChange::Decides(false)),
+                        !decides,
+                    ),
+                    (
+                        format!("Reply contains {}", plan.marker),
+                        LoopChange::Step(step.id, StepChange::Decides(true)),
+                        decides,
+                    ),
+                ],
+                _ => Vec::new(),
+            }),
+        },
+        StepField {
+            title: "On pass, go to",
+            applies: |_| true,
+            control: StepControl::Choice(|plan, step| {
+                edge_options(plan, step, step.on_pass, StepChange::OnPass)
+            }),
+        },
+        StepField {
+            title: "On fail, go to",
+            applies: |w| !matches!(w, StepWork::Agent { decides: false, .. }),
+            control: StepControl::Choice(|plan, step| {
+                edge_options(plan, step, step.on_fail, StepChange::OnFail)
+            }),
         },
     ]
 }
@@ -3326,6 +3746,127 @@ mod tests {
             StepWork::Agent { workers: 2, .. }
         ));
         assert!(matches!(plan.steps[1].work, StepWork::Judge { .. }));
+    }
+
+    #[test]
+    fn editing_steps_makes_a_custom_plan_that_stays() {
+        let mut plan = LoopPlan::default();
+        let agent = plan.steps[0].id;
+        plan.apply(&LoopChange::AddStep {
+            after: agent,
+            kind: NewStep::Check,
+        });
+        assert_eq!(plan.template, LoopTemplate::Custom);
+        assert_eq!(plan.steps.len(), 2);
+        let check = plan.steps[1].id;
+        // Inserted on the pass path; fails go back to the agent.
+        assert_eq!(plan.steps[0].on_pass, Next::Step(check));
+        assert_eq!(plan.steps[1].on_pass, Next::Finish);
+        assert_eq!(plan.steps[1].on_fail, Next::Step(agent));
+        assert_eq!(plan.problems(), vec!["“Check” has no command.".to_string()]);
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Command("make test".into()),
+        ));
+        assert!(plan.problems().is_empty());
+        // Plan-level edits no longer regenerate a custom plan's steps.
+        plan.apply(&LoopChange::MaxIterations(9));
+        assert_eq!(plan.steps.len(), 2);
+
+        // Removing the check reconnects the agent to where the check led.
+        plan.apply(&LoopChange::RemoveStep(check));
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].on_pass, Next::Finish);
+        // The last step can't be removed.
+        plan.apply(&LoopChange::RemoveStep(agent));
+        assert_eq!(plan.steps.len(), 1);
+        // Picking a template regenerates.
+        plan.apply(&LoopChange::Template(LoopTemplate::BestOfN));
+        assert_eq!(plan.steps.len(), 2);
+    }
+
+    #[test]
+    fn problems_block_starting() {
+        let mut plan = LoopPlan::default();
+        let agent = plan.steps[0].id;
+        // A judge first has nothing to judge; a loop that never finishes.
+        plan.apply(&LoopChange::AddStep {
+            after: agent,
+            kind: NewStep::Judge,
+        });
+        let judge = plan.steps[1].id;
+        plan.apply(&LoopChange::Step(
+            judge,
+            StepChange::OnPass(Next::Step(agent)),
+        ));
+        let problems = plan.problems();
+        assert!(
+            problems.iter().any(|p| p.contains("never reaches Done")),
+            "{problems:?}"
+        );
+
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let err = control(&mut board, swarm, LoopControl::Start, &e).unwrap_err();
+        assert!(err.contains("never reaches Done"));
+    }
+
+    #[test]
+    fn custom_graphs_run_steps_in_order() {
+        // Implement, then a docs agent, in one iteration.
+        let mut plan = LoopPlan::default();
+        let first = plan.steps[0].id;
+        plan.apply(&LoopChange::Step(first, StepChange::Decides(false)));
+        plan.apply(&LoopChange::Step(first, StepChange::OnPass(Next::Finish)));
+        plan.apply(&LoopChange::AddStep {
+            after: first,
+            kind: NewStep::Agent,
+        });
+        let docs = plan.steps[1].id;
+        plan.apply(&LoopChange::Step(docs, StepChange::Title("Docs".into())));
+        plan.apply(&LoopChange::Step(
+            docs,
+            StepChange::Prompt("Document {{goal}}".into()),
+        ));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "implemented");
+        let cmds = agent_cmds(tick(&mut board, &e));
+        assert!(
+            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt == "Document Make the tests pass")
+        );
+        assert_eq!(
+            board.swarm(swarm).unwrap().run.as_ref().unwrap().iteration,
+            1,
+            "same iteration"
+        );
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "documented");
+        tick(&mut board, &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
     }
 
     #[test]

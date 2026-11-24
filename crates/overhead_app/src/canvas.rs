@@ -28,7 +28,7 @@ use gpui::{
 use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
     ComposeBranchAt, ComposeLoopText, ControlLoop, FocusTerminal, FormDecision, PickAnswer,
-    ResolvePermission, RespondToForm, TogglePlanning,
+    ResolvePermission, RespondToForm, SelectPlanStep, TogglePlanning,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
@@ -221,6 +221,10 @@ pub struct CanvasView {
     pending_focus: Option<Target>,
     /// Frame this swarm's cluster on the next frame (e.g. a new, empty one).
     pending_swarm: Option<SwarmId>,
+    /// Step selected in planning mode.
+    plan_step: Option<crate::loops::StepId>,
+    /// Size of the planned swarm's diagram last layout.
+    last_plan_size: Option<(f32, f32)>,
     /// Viewport size last frame; planning re-frames when it changes (the
     /// inspector docks beside the canvas and narrows it).
     last_viewport: (f32, f32),
@@ -285,6 +289,8 @@ impl CanvasView {
             pending_focus: None,
             pending_swarm: None,
             last_viewport: (0.0, 0.0),
+            plan_step: None,
+            last_plan_size: None,
             drag_last: None,
             pending_fit: Some(true),
             last_frame: None,
@@ -331,6 +337,18 @@ impl CanvasView {
         self.layout_config.planning
     }
 
+    /// The plan step selected in planning mode.
+    pub fn plan_step(&self) -> Option<crate::loops::StepId> {
+        self.plan_step
+    }
+
+    pub fn select_plan_step(&mut self, step: Option<crate::loops::StepId>, cx: &mut Context<Self>) {
+        if self.plan_step != step {
+            self.plan_step = step;
+            cx.notify();
+        }
+    }
+
     /// Enter planning mode for `id` (or leave it, if already planning it).
     pub fn toggle_planning(&mut self, id: SwarmId, cx: &mut Context<Self>) {
         self.layout_config.planning = if self.layout_config.planning == Some(id) {
@@ -338,6 +356,7 @@ impl CanvasView {
         } else {
             Some(id)
         };
+        self.plan_step = None;
         self.focus_swarm(id, cx);
     }
 
@@ -591,6 +610,23 @@ impl Render for CanvasView {
 
         if std::mem::take(&mut self.layout_dirty) {
             self.relayout(&settings, cx);
+            // Editing a plan resizes its diagram: keep all of it in view.
+            if let Some(id) = self.layout_config.planning {
+                let size = self
+                    .scene
+                    .plans
+                    .iter()
+                    .find(|p| p.swarm == id)
+                    .map(|p| (p.rect.w, p.rect.h));
+                if size != self.last_plan_size {
+                    if self.last_plan_size.is_some() {
+                        self.pending_swarm = Some(id);
+                    }
+                    self.last_plan_size = size;
+                }
+            } else {
+                self.last_plan_size = None;
+            }
         }
 
         let (vw, vh) = self.viewport_size();
@@ -787,7 +823,10 @@ impl Render for CanvasView {
                     .tracks
                     .place(&Key::PlanStep(plan.swarm, step.id), place(step.rect));
                 placed_steps.insert(step.id, a.rect);
-                card_layer.push(render_plan_step(step, a, &cam, &theme));
+                let selected = self.plan_step.map(|s| s.0) == Some(step.id);
+                card_layer.push(render_plan_step(
+                    plan.swarm, step, a, &cam, &theme, selected,
+                ));
             }
             let mut back_row = 0.0f32;
             for edge in &plan.edges {
@@ -1927,10 +1966,12 @@ fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Wi
 }
 
 fn render_plan_step(
+    swarm: SwarmId,
     step: &crate::layout::PlanStepFrame,
     a: Animated,
     cam: &Camera,
     theme: &Theme,
+    selected: bool,
 ) -> AnyElement {
     use crate::layout::{PLAN_STEP_HEADER, PLAN_STEP_PAD};
     use crate::loops::StepKind;
@@ -1943,14 +1984,22 @@ fn render_plan_step(
         StepKind::Check => (theme.status(Status::Done), "CHECK"),
         StepKind::Done => (theme.status(Status::Done), "END"),
     };
+    // Goal and Done aren't steps you can edit.
+    let editable = !matches!(step.kind, StepKind::Start | StepKind::Done);
+    let action = SelectPlanStep(swarm, editable.then_some(crate::loops::StepId(step.id)));
     placed(a, cam)
+        .id(SharedString::from(format!("plan-step-{swarm}-{}", step.id)))
+        .when(editable, |d| d.cursor_pointer())
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         .rounded(px(8. * z))
-        .border(px((if step.kind == StepKind::Agent {
+        .border(px((if selected {
+            2.5
+        } else if step.kind == StepKind::Agent {
             1.5
         } else {
             1.
         }) * z.max(0.5)))
-        .border_color(accent)
+        .border_color(if selected { theme.accent } else { accent })
         .bg(theme.surface)
         .shadow_md()
         .overflow_hidden()

@@ -38,7 +38,9 @@ loops.rs       swarm loops as step graphs (Agent/Judge/Check, pass/fail
                edges); engine returns `LoopEffect`s (agent commands,
                `RunCheck`; results come back via `check_done`);
                LoopPlan/LoopRun on Swarm; `fields()` (the one
-               table for ⌘K + planning inspector); `graph()` for planning
+               table for ⌘K + planning inspector; `step_fields()` for the
+               selected step's editor; a step edit makes the plan
+               `Custom`, which never regenerates); `graph()` for planning
                mode; pure engine
                (`control`, `tick`) that edits the Board and returns
                AgentCommands; never talks to a backend itself
