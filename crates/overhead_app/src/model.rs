@@ -838,6 +838,17 @@ impl Board {
         true
     }
 
+    /// Record that a swarm's finished run had its worktrees cleaned up.
+    pub fn mark_loop_cleaned(&mut self, id: SwarmId) -> bool {
+        match self.swarm_mut(id).and_then(|s| s.run.as_mut()) {
+            Some(run) if !run.cleaned => {
+                run.cleaned = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn swarm_mut(&mut self, id: SwarmId) -> Option<&mut Swarm> {
         self.swarms.iter_mut().find(|s| s.id == id)
     }

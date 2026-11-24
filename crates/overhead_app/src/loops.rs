@@ -348,6 +348,9 @@ pub struct LoopRun {
     #[serde(default, deserialize_with = "one_or_many")]
     pub active: Vec<Active>,
     pub history: Vec<IterationRecord>,
+    /// Its candidate worktrees were cleaned up.
+    #[serde(default)]
+    pub cleaned: bool,
 }
 
 /// Runs saved before parallel workers stored one `active` table.
@@ -480,6 +483,7 @@ pub fn control(
                 started_at: env.now,
                 active: Vec::new(),
                 history: Vec::new(),
+                cleaned: false,
             });
             begin_iteration(board, swarm, env, &mut out);
         }
@@ -1506,6 +1510,47 @@ impl LoopPlan {
     }
 }
 
+/// What cleaning up a finished run removes: its candidate worktrees, and
+/// the branches of every candidate except the final winner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cleanup {
+    /// (path, branch, delete the branch too)
+    pub worktrees: Vec<(String, String, bool)>,
+    /// The branch that keeps the result, if there was a winner.
+    pub keep: Option<String>,
+}
+
+/// The cleanup for a finished run with app-made candidate worktrees (`None`
+/// if there's nothing to clean or the run is still going). Only worktrees the
+/// app created (`.claude/worktrees/`, `overhead/` branches) are touched; with
+/// no winner every branch is kept.
+pub fn cleanup_plan(board: &Board, swarm: SwarmId) -> Option<Cleanup> {
+    let run = board.swarm(swarm)?.run.as_ref()?;
+    if !matches!(run.state, RunState::Finished(_)) || run.cleaned {
+        return None;
+    }
+    let keep = run
+        .history
+        .iter()
+        .rev()
+        .find_map(|r| r.winner_branch.clone());
+    let mut seen = std::collections::HashSet::new();
+    let worktrees: Vec<(String, String, bool)> = run
+        .history
+        .iter()
+        .flat_map(|r| r.targets.iter().chain(std::iter::once(&r.target)))
+        .filter_map(|t| board.session(t.session)?.worktree)
+        .filter(|id| seen.insert(*id))
+        .filter_map(|id| board.worktree(id))
+        .filter(|w| w.path.contains("/.claude/worktrees/") && w.branch.starts_with("overhead/"))
+        .map(|w| {
+            let delete_branch = keep.is_some() && keep.as_deref() != Some(w.branch.as_str());
+            (w.path.clone(), w.branch.clone(), delete_branch)
+        })
+        .collect();
+    (!worktrees.is_empty()).then_some(Cleanup { worktrees, keep })
+}
+
 /// The plan was edited after the running iteration started: the edits apply
 /// from the next iteration.
 pub fn edits_pending(swarm: &crate::model::Swarm) -> bool {
@@ -1856,6 +1901,124 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_removes_candidates_and_keeps_the_winners_branch() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        board.update_loop(swarm, &LoopChange::Workers(2));
+        let (defaults, cwd) = env(0);
+        let make = |name: &str, _: Option<&str>| {
+            Ok((
+                format!("/r/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            ))
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(cleanup_plan(&board, swarm), None, "still running");
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in &run.active {
+            reply(&mut board, &a.target, "done");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &judge, "VERDICT: PASS\nWINNER: 2");
+        tick(&mut board, &e);
+        let plan = cleanup_plan(&board, swarm).unwrap();
+        assert_eq!(plan.keep.as_deref(), Some("overhead/loop-1-2"));
+        assert_eq!(
+            plan.worktrees,
+            vec![
+                (
+                    "/r/.claude/worktrees/loop-1-1".into(),
+                    "overhead/loop-1-1".into(),
+                    true
+                ),
+                (
+                    "/r/.claude/worktrees/loop-1-2".into(),
+                    "overhead/loop-1-2".into(),
+                    false
+                ),
+            ]
+        );
+        // The judge's (main) worktree isn't the app's: never touched.
+        board
+            .swarm_mut(swarm)
+            .unwrap()
+            .run
+            .as_mut()
+            .unwrap()
+            .cleaned = true;
+        assert_eq!(cleanup_plan(&board, swarm), None, "once");
+    }
+
+    #[test]
+    fn stopped_runs_without_a_winner_keep_every_branch() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        let (defaults, cwd) = env(0);
+        let make = |name: &str, _: Option<&str>| {
+            Ok((
+                format!("/r/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            ))
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in &run.active {
+            reply(&mut board, &a.target, "same");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &judge, "no verdict at all");
+        tick(&mut board, &e);
+        control(&mut board, swarm, LoopControl::Stop, &e).unwrap();
+        // Round 1 had a judged record (winner = first candidate by default).
+        let plan = cleanup_plan(&board, swarm).unwrap();
+        assert!(plan.keep.is_some());
+        // A run stopped before any judgment keeps everything.
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        control(&mut board, swarm, LoopControl::Stop, &e).unwrap();
+        assert_eq!(
+            cleanup_plan(&board, swarm),
+            None,
+            "no finished iterations recorded"
+        );
+    }
+
+    #[test]
     fn verdicts_parse_from_the_judges_reply() {
         let v = parse_verdict(
             "Looked at all three.\n\n**VERDICT: FAIL**\nWINNER: candidate 2\nFEEDBACK: Keep 2's cache,\nbut add eviction.",
@@ -2122,6 +2285,7 @@ mod tests {
             started_at: 0,
             active: Vec::new(),
             history: Vec::new(),
+            cleaned: false,
         };
         assert_eq!(format!("{:.2}", spent(&board, &run)), "0.00");
     }

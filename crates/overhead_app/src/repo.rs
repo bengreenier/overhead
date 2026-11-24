@@ -32,6 +32,31 @@ pub fn add_worktree(
     Ok((path.to_string_lossy().into_owned(), branch))
 }
 
+/// Remove a worktree. Never forced: one with uncommitted changes is refused
+/// (and kept).
+pub fn remove_worktree(repo: &Path, path: &str) -> Result<(), String> {
+    git(repo, &["worktree", "remove", path])
+}
+
+/// Delete a branch, merged or not.
+pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
+    git(repo, &["branch", "-D", branch])
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 pub fn worktrees(dir: &Path) -> Vec<Worktree> {
     let output = Command::new("git")
         .arg("-C")
@@ -165,6 +190,15 @@ mod tests {
         let (_, b2) = add_worktree(&dir, "s-2-1", Some(&branch)).unwrap();
         assert_eq!(b2, "overhead/s-2-1");
         assert!(add_worktree(&dir, "s-1-1", None).is_err(), "existing path");
+        // A dirty worktree is kept; a clean one goes, and so can its branch.
+        std::fs::write(std::path::Path::new(&path).join("wip.txt"), "x").unwrap();
+        assert!(remove_worktree(&dir, &path).is_err());
+        assert!(std::path::Path::new(&path).exists());
+        std::fs::remove_file(std::path::Path::new(&path).join("wip.txt")).unwrap();
+        remove_worktree(&dir, &path).unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+        delete_branch(&dir, &branch).unwrap();
+        assert!(delete_branch(&dir, &branch).is_err(), "already gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

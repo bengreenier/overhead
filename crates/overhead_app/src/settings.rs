@@ -115,6 +115,7 @@ pub enum BoolSetting {
     ShowGrid,
     SimulateActivity,
     LevelOfDetail,
+    CleanupWorktrees,
 }
 
 /// A single change to [`Settings`].
@@ -149,6 +150,9 @@ pub struct Settings {
     /// own global default, which may be fully automatic).
     pub agent_mode: AgentMode,
     pub agent_model: String,
+    /// Remove a Best-of-N run's candidate worktrees (and losing branches)
+    /// when it finishes. Off: clean up from ⌘K when you're ready.
+    pub cleanup_worktrees: bool,
 }
 
 impl Default for Settings {
@@ -165,6 +169,7 @@ impl Default for Settings {
             animation_duration: 0.35,
             agent_mode: AgentMode::Manual,
             agent_model: "default".into(),
+            cleanup_worktrees: true,
         }
     }
 }
@@ -185,6 +190,7 @@ impl Settings {
             BoolSetting::ShowGrid => self.show_grid,
             BoolSetting::SimulateActivity => self.simulate_activity,
             BoolSetting::LevelOfDetail => self.level_of_detail,
+            BoolSetting::CleanupWorktrees => self.cleanup_worktrees,
         }
     }
 
@@ -200,6 +206,7 @@ impl Settings {
                     BoolSetting::ShowGrid => &mut self.show_grid,
                     BoolSetting::SimulateActivity => &mut self.simulate_activity,
                     BoolSetting::LevelOfDetail => &mut self.level_of_detail,
+                    BoolSetting::CleanupWorktrees => &mut self.cleanup_worktrees,
                 };
                 *value = !*value;
             }
@@ -320,6 +327,12 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Simulate live activity",
             description: "Stream mock reasoning and terminal output.",
             control: Control::Toggle(BoolSetting::SimulateActivity),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Clean up loop worktrees",
+            description: "When a Best-of-N run finishes, remove its candidate worktrees and losing branches. The winner's branch stays; worktrees with uncommitted changes are never removed.",
+            control: Control::Toggle(BoolSetting::CleanupWorktrees),
         },
         SettingDef {
             section: Section::Agents,
@@ -513,10 +526,17 @@ fn render_setting(
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
+                .gap_4()
                 .on_click(dispatch(UpdateSetting(SettingChange::Toggle(field))))
-                .child(label_block(def.title, def.description, theme))
+                // Long descriptions wrap; the switch keeps its size.
+                .child(div().flex_1().min_w_0().child(label_block(
+                    def.title,
+                    def.description,
+                    theme,
+                )))
                 .child(
                     div()
+                        .flex_none()
                         .w(px(34.))
                         .h(px(20.))
                         .rounded_full()
@@ -616,6 +636,8 @@ impl Render for SettingsOverlay {
                 div()
                     .id("settings-content")
                     .flex_1()
+                    // Bounded width, so long descriptions wrap.
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .child(
@@ -635,6 +657,7 @@ impl Render for SettingsOverlay {
                         div()
                             .id("settings-scroll")
                             .flex_1()
+                            .min_w_0()
                             .overflow_y_scroll()
                             .px_6()
                             .pb_6()

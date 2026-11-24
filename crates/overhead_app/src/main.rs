@@ -103,7 +103,10 @@ fn main() {
 
         // App-level handlers: settings changes from anywhere (overlay, palette,
         // menus) land here, and are saved immediately (they're tiny).
-        let settings_dir = data_dir.clone();
+        // The demo reads your settings but never writes them.
+        let settings_dir = data_dir
+            .clone()
+            .filter(|_| matches!(launch, Launch::Repo(_)));
         cx.on_action(move |action: &UpdateSetting, cx| {
             cx.update_global::<Settings, _>(|settings, _| settings.apply(&action.0));
             if let Some(dir) = &settings_dir

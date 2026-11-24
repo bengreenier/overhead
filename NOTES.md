@@ -126,8 +126,19 @@ project.
 - [ ] Check steps (shell commands as loop steps): approval model still TODO.
 - [ ] Free graph editing (add/remove/rewire steps); an app-hosted MCP tool
   for structured verdicts instead of parsing `VERDICT:` lines.
-- [ ] Best-of-N leaves candidate worktrees and branches in place (the
-  winner's branch is the result); add cleanup / "merge winner" commands.
+- Worktree cleanup (2026-11-24): `loops::cleanup_plan` lists a finished
+  run's app-made candidate worktrees (`.claude/worktrees/`, `overhead/`
+  branches only) and deletes every candidate branch except the final
+  winner's (with no winner, all branches stay). `git worktree remove` is never
+  forced, so worktrees with uncommitted changes are kept and reported.
+  Automatic when a run finishes if Settings → Agents → "Clean up loop
+  worktrees" is on (default on); otherwise ⌘K "Loop · <swarm>… → Clean up
+  worktrees". Verified live on the scratch repo (loser branch deleted,
+  winner kept, both dirs removed) and in the demo (auto on / manual off).
+- [ ] "Merge winner" command for Best-of-N results.
+- Fixed: `--demo` saved settings into the real data dir (toggling anything
+  in the demo changed your settings). The demo now reads settings but never
+  writes them.
 
 ## Loop templates (loops phase 3, 2026-11-24)
 
