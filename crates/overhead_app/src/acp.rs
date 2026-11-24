@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -23,11 +24,12 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest,
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId, ElicitationAction,
     ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
-    ForkSessionRequest, InitializeRequest, NewSessionRequest, NoticeCapabilities,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
-    SessionConfigValueId, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
+    ForkSessionRequest, InitializeRequest, McpError, McpServer, McpServerAcp, MessageMcpRequest,
+    MessageMcpResponse, NewSessionRequest, NoticeCapabilities, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigValueId,
+    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use futures::StreamExt;
@@ -132,6 +134,11 @@ struct Shared {
     active: Mutex<std::collections::HashSet<Target>>,
     #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
     replaying: Mutex<std::collections::HashSet<Target>>,
+    /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
+    mcp_over_acp: AtomicBool,
+    /// Our MCP-over-ACP server ids → the branch each was offered to.
+    app_servers: Mutex<HashMap<String, Target>>,
+    next_server: AtomicU64,
 }
 
 /// A saved branch whose agent session hasn't been resumed yet.
@@ -144,6 +151,72 @@ struct Dormant {
 impl Shared {
     fn send(&self, update: AgentUpdate) {
         let _ = self.updates.send(update);
+    }
+
+    /// The app's MCP servers to declare for a new or forked session: the
+    /// verdict tool for loop judges, if the agent can take it.
+    fn app_servers_for(&self, target: &Target, defaults: &AgentDefaults) -> Vec<McpServer> {
+        if !defaults.verdict_tool || !self.mcp_over_acp.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        // Ids are never reused on a connection.
+        let id = format!(
+            "overhead-{}",
+            self.next_server.fetch_add(1, Ordering::Relaxed)
+        );
+        self.app_servers
+            .lock()
+            .unwrap()
+            .insert(id.clone(), target.clone());
+        vec![McpServer::Acp(McpServerAcp::new(
+            crate::app_tools::SERVER_NAME,
+            id,
+        ))]
+    }
+
+    /// Whether a permission request is for the app's own MCP tool, on a
+    /// branch we offered it to.
+    fn is_app_tool(&self, target: &Target, request: &RequestPermissionRequest) -> bool {
+        let offered = self
+            .app_servers
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| t == target);
+        if !offered {
+            return false;
+        }
+        let tool = crate::app_tools::VERDICT_TOOL;
+        let full = format!("mcp__{}__{tool}", crate::app_tools::SERVER_NAME);
+        let shown = format!("{}: {tool}", crate::app_tools::SERVER_NAME);
+        request.tool_call.fields.title.as_deref() == Some(shown.as_str())
+            || serde_json::to_string(&request.tool_call).is_ok_and(|json| json.contains(&full))
+    }
+
+    /// One inner MCP request from the agent to an app server.
+    fn on_mcp_message(&self, request: MessageMcpRequest) -> MessageMcpResponse {
+        let target = self
+            .app_servers
+            .lock()
+            .unwrap()
+            .get(&*request.server_id.0)
+            .cloned();
+        let Some(target) = target else {
+            return MessageMcpResponse::error(McpError::new(-32001, "Unknown server"));
+        };
+        let (reply, verdict) = crate::app_tools::handle(&request.method, request.params.as_ref());
+        if std::env::var_os("OVERHEAD_DEBUG_MCP").is_some() {
+            eprintln!("[mcp] {} {:?} -> {reply:?}", request.method, request.params);
+        }
+        if let Some(verdict) = verdict {
+            self.send(AgentUpdate::Verdict { target, verdict });
+        }
+        match reply {
+            crate::app_tools::Reply::Result(value) => MessageMcpResponse::success(value),
+            crate::app_tools::Reply::Error(code, message) => {
+                MessageMcpResponse::error(McpError::new(code, message))
+            }
+        }
     }
 
     fn error(&self, target: &Target, message: impl std::fmt::Display) {
@@ -357,6 +430,23 @@ impl Shared {
             answer(None);
             return;
         };
+        // The app's own tool (a judge's verdict) never needs a human.
+        if self.is_app_tool(&target, &request) {
+            let allow = request
+                .options
+                .iter()
+                .find(|o| o.kind == PermissionOptionKind::AllowOnce)
+                .or_else(|| {
+                    request
+                        .options
+                        .iter()
+                        .find(|o| o.kind == PermissionOptionKind::AllowAlways)
+                });
+            if let Some(allow) = allow {
+                answer(Some(allow.option_id.to_string()));
+                return;
+            }
+        }
         let title = request
             .tool_call
             .fields
@@ -434,6 +524,9 @@ impl AcpBackend {
             dormant: Mutex::default(),
             active: Mutex::default(),
             replaying: Mutex::default(),
+            mcp_over_acp: AtomicBool::new(false),
+            app_servers: Mutex::default(),
+            next_server: AtomicU64::new(0),
         });
 
         let thread_status = status.clone();
@@ -521,6 +614,7 @@ fn run(
     let notify = shared.clone();
     let ask = shared.clone();
     let ask_form = shared.clone();
+    let mcp = shared.clone();
     let program = config.command.display().to_string();
 
     let result = futures::executor::block_on(
@@ -564,6 +658,13 @@ fn run(
                 },
                 agent_client_protocol::on_receive_request!(),
             )
+            .on_receive_request(
+                async move |request: MessageMcpRequest, responder, _cx| {
+                    let _ = responder.respond(mcp.on_mcp_message(request));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
                 let init = cx
                     .send_request(
@@ -585,6 +686,10 @@ fn run(
                     )
                     .block_task()
                     .await?;
+                shared.mcp_over_acp.store(
+                    init.agent_capabilities.mcp_capabilities.acp,
+                    Ordering::Relaxed,
+                );
                 let name = init
                     .agent_info
                     .map(|i| format!("{} {}", i.title.unwrap_or(i.name), i.version))
@@ -635,7 +740,10 @@ fn dispatch(
             defaults,
         } => cx.spawn(async move {
             match cx2
-                .send_request(NewSessionRequest::new(cwd))
+                .send_request(
+                    NewSessionRequest::new(cwd)
+                        .mcp_servers(shared.app_servers_for(&target, &defaults)),
+                )
                 .block_task()
                 .await
             {
@@ -674,7 +782,8 @@ fn dispatch(
                 );
                 return Ok(());
             };
-            let mut request = ForkSessionRequest::new(parent_id, cwd);
+            let mut request = ForkSessionRequest::new(parent_id, cwd)
+                .mcp_servers(shared.app_servers_for(&target, &defaults));
             if let Some(cursor) = cursor {
                 request = request.cursor_id(CursorId::new(cursor));
             }

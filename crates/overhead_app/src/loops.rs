@@ -89,7 +89,7 @@ pub const DEFAULT_JUDGE_PROMPT: &str = "You are reviewing round {{iteration}} of
 {{goal}}\n\n\
 {{candidates}}\n\n\
 Inspect the work itself (files on disk, `git diff`, run the tests as needed), not just the messages. \
-Then end your reply with these lines:\n\
+Then submit your verdict with the `submit_verdict` tool if you have it. If you don't, end your reply with these lines:\n\
 VERDICT: PASS if the goal is fully achieved, otherwise VERDICT: FAIL\n\
 {{winner}}\
 FEEDBACK: concrete guidance for the next attempt.";
@@ -820,6 +820,10 @@ pub struct LoopRun {
     /// Sessions this iteration used so far.
     #[serde(default)]
     pub iteration_targets: Vec<Target>,
+    /// The judge's structured verdict (its `submit_verdict` call), if it
+    /// made one this iteration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
     /// The judge's pick this iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winner: Option<u8>,
@@ -860,6 +864,7 @@ impl Default for LoopRun {
             awaiting_approval: None,
             pending_iteration: false,
             iteration_targets: Vec::new(),
+            verdict: None,
             winner: None,
         }
     }
@@ -1192,7 +1197,11 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
             let Some(judge) = run.active.iter().find(|a| a.role == Role::Judge) else {
                 return;
             };
-            let verdict = parse_verdict(&last_reply(board, &judge.target));
+            // The tool call if the judge made one; its reply's lines if not.
+            let verdict = run
+                .verdict
+                .clone()
+                .unwrap_or_else(|| parse_verdict(&last_reply(board, &judge.target)));
             let chosen = verdict
                 .winner
                 .and_then(|n| run.candidates.iter().find(|c| c.n == n))
@@ -1207,6 +1216,7 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
                     }
                     run.winner = (chosen.n > 0).then_some(chosen.n);
                 }
+                run.verdict = None;
                 run.active.clear();
             }
             follow(
@@ -1779,11 +1789,16 @@ fn start_judge(
             target: target.clone(),
             prompt,
             cwd: (env.cwd_for)(board, target.session),
-            defaults: env.defaults.clone(),
+            // Judges get the app's `submit_verdict` tool.
+            defaults: AgentDefaults {
+                verdict_tool: true,
+                ..env.defaults.clone()
+            },
         }
         .into(),
     );
     if let Some(run) = run_mut(board, swarm) {
+        run.verdict = None;
         run.iteration_targets.push(target.clone());
         run.active = vec![Active {
             target,
@@ -1820,9 +1835,10 @@ fn mark_done(board: &mut Board, target: &Target) {
     }
 }
 
-/// What a judge decided, from its reply's `VERDICT:` / `WINNER:` /
-/// `FEEDBACK:` lines. No verdict line counts as a fail.
-#[derive(Clone, Debug, PartialEq)]
+/// What a judge decided: from its `submit_verdict` tool call
+/// (`app_tools`), or else its reply's `VERDICT:` / `WINNER:` / `FEEDBACK:`
+/// lines. No verdict at all counts as a fail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
     pub pass: bool,
     pub winner: Option<u8>,
@@ -2752,6 +2768,7 @@ mod tests {
             AgentDefaults {
                 mode: "default".into(),
                 model: "default".into(),
+                verdict_tool: false,
             },
             |_: &Board, _: SessionId| PathBuf::from("/tmp"),
         )
@@ -3391,6 +3408,70 @@ mod tests {
         } else {
             "working".into()
         }
+    }
+
+    #[test]
+    fn a_judges_tool_verdict_wins_over_its_text() {
+        let (mut board, swarm) = board_with_swarm();
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::ImplementReview));
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        let implementer = active(&board, swarm).unwrap();
+        reply(&mut board, &implementer, "Implemented.");
+        let cmds = agent_cmds(tick(&mut board, &e));
+        // Only the judge is offered the tool.
+        let review = match &cmds[..] {
+            [
+                AgentCommand::Start {
+                    target, defaults, ..
+                },
+            ] => {
+                assert!(defaults.verdict_tool);
+                target.clone()
+            }
+            other => panic!("expected the reviewer, got {other:?}"),
+        };
+        // A verdict from someone else's branch is ignored.
+        assert!(!board.apply(AgentUpdate::Verdict {
+            target: implementer.clone(),
+            verdict: Verdict {
+                pass: false,
+                winner: None,
+                feedback: "x".into()
+            },
+        }));
+        assert!(board.apply(AgentUpdate::Verdict {
+            target: review.clone(),
+            verdict: Verdict {
+                pass: true,
+                winner: None,
+                feedback: "lgtm".into()
+            },
+        }));
+        // The reply says nothing parseable (it'd be a fail); the tool passed.
+        reply(&mut board, &review, "Submitted my verdict.");
+        agent_cmds(tick(&mut board, &e));
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+        assert!(
+            board
+                .swarm(swarm)
+                .unwrap()
+                .run
+                .as_ref()
+                .unwrap()
+                .verdict
+                .is_none()
+        );
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct AgentDefaults {
     pub mode: String,
     /// Value for the agent's `model` config option (`default` = agent's choice).
     pub model: String,
+    /// Offer the app's `submit_verdict` MCP tool (loop judges), when the
+    /// agent supports MCP over ACP.
+    pub verdict_tool: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -478,6 +481,7 @@ mod tests {
         AgentDefaults {
             mode: "default".into(),
             model: "default".into(),
+            verdict_tool: false,
         }
     }
 

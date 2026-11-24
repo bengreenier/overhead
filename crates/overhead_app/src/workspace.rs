@@ -1182,6 +1182,7 @@ impl Workspace {
         AgentDefaults {
             mode: settings.agent_mode.acp_id().into(),
             model: settings.agent_model.clone(),
+            verdict_tool: false,
         }
     }
 
