@@ -271,6 +271,9 @@ pub struct EntryFrame {
     pub kind: EntryKind,
     pub style: TextStyle,
     pub lines: Arc<[SharedString]>,
+    /// Per line: a tool detail's tone (output, +/−), or `None` for the
+    /// entry's own text. Same length as `lines`.
+    pub tones: Arc<[Option<crate::tool_detail::Tone>]>,
 }
 
 impl EntryKind {
@@ -606,12 +609,39 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             if node.status.is_live() && i == last {
                 text.push(LIVE_CURSOR);
             }
+            let head = cx.measure.wrap(&text, style, width);
+            let mut lines: Vec<SharedString> = head.to_vec();
+            let mut tones = vec![None; lines.len()];
+            // A tool call's output or diff, under its title, in small mono.
+            if let Some(detail) = entry
+                .detail
+                .as_ref()
+                .filter(|_| entry.kind == EntryKind::Tool)
+            {
+                use crate::tool_detail::Tone;
+                let more = (detail.more > 0).then(|| crate::tool_detail::DetailLine {
+                    tone: Tone::Faint,
+                    text: format!("… {} more lines", detail.more),
+                });
+                for line in detail.lines.iter().chain(more.as_ref()) {
+                    let text = if line.text.is_empty() {
+                        " "
+                    } else {
+                        &line.text
+                    };
+                    for piece in cx.measure.wrap(text, TextStyle::Mono, width).iter() {
+                        lines.push(piece.clone());
+                        tones.push(Some(line.tone));
+                    }
+                }
+            }
             EntryFrame {
                 index: i,
                 branchable: entry.kind == EntryKind::User && entry.cursor.is_some(),
                 kind: entry.kind,
                 style,
-                lines: cx.measure.wrap(&text, style, width),
+                lines: lines.into(),
+                tones: tones.into(),
             }
         })
         .collect()

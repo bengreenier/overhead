@@ -9,6 +9,13 @@ fn e(kind: EntryKind, text: &str) -> Entry {
     Entry::new(kind, text)
 }
 
+/// A tool call with what it produced (ACP `content` JSON).
+fn tool(text: &str, content: serde_json::Value) -> Entry {
+    let mut entry = Entry::new(Tool, text);
+    entry.detail = crate::tool_detail::ToolDetail::from_content(&content);
+    entry
+}
+
 fn at(board: &Board, session: u64, path: &[usize]) -> Target {
     board
         .target_at(SessionId(session), path)
@@ -42,7 +49,15 @@ pub fn seed() -> (Board, MockBackend) {
                 Thought,
                 "Concurrent requests stampede the refresh endpoint unless they share one in-flight future.",
             ),
-            e(Tool, "edit src/auth/client.rs (+38 −4)"),
+            tool(
+                "edit src/auth/client.rs (+38 −4)",
+                serde_json::json!([{
+                    "type": "diff",
+                    "path": "src/auth/client.rs",
+                    "oldText": "let token = self.token().await?;\nself.send(req, token).await",
+                    "newText": "let token = self.refresh.shared().await?;\nself.send(req, token).await"
+                }]),
+            ),
             e(Message, "Single-flight refresh via a shared future. Handles sleep/wake for free."),
         ],
         Status::Done,
@@ -155,7 +170,13 @@ pub fn board() -> Board {
             root: ReasoningNode::new("trunk", Status::Done)
                 .with_entries([
                     e(User, "Write the migration for existing sessions."),
-                    e(Tool, "run sqlx migrate info"),
+                    tool(
+                        "run sqlx migrate info",
+                        serde_json::json!([{
+                            "type": "content",
+                            "content": { "type": "text", "text": "```\n0041/applied  sessions\n0042/pending  backfill\n```" }
+                        }]),
+                    ),
                 ])
                 .with_forks([
                     ReasoningNode::new("Online backfill", Status::Done)
