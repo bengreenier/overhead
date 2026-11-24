@@ -1483,11 +1483,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let AnswerWithText(target, text) = action;
-        let typed = self
-            .board
-            .update(cx, |board, _| board.type_answer(target, text));
-        if typed {
-            self.respond_to_form(target, FormDecision::Submit, cx);
+        let typed = self.board.update(cx, |board, cx| {
+            let typed = board.type_answer(target, text);
+            cx.notify();
+            typed
+        });
+        match typed {
+            Ok(crate::model::Typed::Ready) => {
+                self.respond_to_form(target, FormDecision::Submit, cx)
+            }
+            Ok(crate::model::Typed::Next { label }) => {
+                self.flash(format!("Got it. Next: {label}"), cx)
+            }
+            Err(e) => self.flash(e, cx),
         }
     }
 
@@ -1912,6 +1920,29 @@ impl Render for Workspace {
                 });
             }))
             .on_action(cx.listener(Self::pick_answer))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::FocusFormField, window, cx| {
+                    let crate::commands::FocusFormField(target, key) = a;
+                    this.board.update(cx, |board, cx| {
+                        if board.focus_form_field(target, key) {
+                            cx.notify();
+                        }
+                    });
+                    let target = target.clone();
+                    this.with_canvas(cx, |c, cx| c.select_target(target, cx));
+                    this.compose(ComposerMode::Reply, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::StepFormNumber, _, cx| {
+                    let crate::commands::StepFormNumber(target, key, delta) = a;
+                    this.board.update(cx, |board, cx| {
+                        if board.step_form_number(target, key, f64::from(*delta)) {
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
             .on_action(cx.listener(Self::answer_with_text))
             .on_action(
                 cx.listener(|this, a: &RespondToForm, _, cx| this.respond_to_form(&a.0, a.1, cx)),

@@ -116,6 +116,16 @@ pub struct FocusTerminal(pub SessionId);
 #[action(namespace = overhead, no_json)]
 pub struct ResizeTerminal(pub SessionId, pub u16, pub u16);
 
+/// Type into field `.1` of `.0`'s pending form (focus it in the composer).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FocusFormField(pub Target, pub String);
+
+/// −/+ (`.2`) on number field `.1` of `.0`'s pending form.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct StepFormNumber(pub Target, pub String, pub i8);
+
 /// Pick (or toggle) option `.2` of field `.1` on `.0`'s pending form.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

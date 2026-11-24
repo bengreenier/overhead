@@ -138,6 +138,17 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        // An answer the form will reject (e.g. "15.5" for a whole number)
+        // stays in the composer to fix; the workspace says why.
+        let rejected = match self.target(cx) {
+            Some(t) if matches!(self.mode, ComposerMode::Reply) => self
+                .board
+                .read(cx)
+                .node(&t)
+                .and_then(|n| n.question.clone())
+                .is_some_and(|mut form| form.type_text(&text).is_err()),
+            _ => false,
+        };
         let action: Box<dyn Action> = match self.mode.clone() {
             ComposerMode::Reply => match self.target(cx) {
                 // A branch waiting on a question takes typed text as its answer.
@@ -157,7 +168,9 @@ impl Composer {
                 Box::new(crate::commands::UpdateLoop(id, field.change(text)))
             }
         };
-        self.input.update(cx, |input, cx| input.clear(cx));
+        if !rejected {
+            self.input.update(cx, |input, cx| input.clear(cx));
+        }
         // After starting or forking, the natural next step is replying.
         self.mode = ComposerMode::Reply;
         window.dispatch_action(action, cx);
@@ -263,6 +276,18 @@ impl Render for Composer {
                 "What the judge is asked each round…"
             }
             _ => "",
+        };
+        // Answering a form: name the field the text goes into.
+        let placeholder: gpui::SharedString = match self.target(cx) {
+            Some(t) if answering && placeholder == "Answer the question…" => self
+                .board
+                .read(cx)
+                .node(&t)
+                .and_then(|n| n.question.as_ref())
+                .and_then(|q| q.typing_field())
+                .map(|f| format!("Answer “{}”…", crate::model::QuestionForm::label_of(f)).into())
+                .unwrap_or(placeholder.into()),
+            _ => placeholder.into(),
         };
         self.input
             .update(cx, |input, cx| input.set_placeholder(placeholder, cx));

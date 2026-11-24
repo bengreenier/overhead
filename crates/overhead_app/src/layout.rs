@@ -227,10 +227,14 @@ pub enum FieldRow {
         picked: bool,
         multi: bool,
     },
-    /// Answered by typing in the composer.
+    /// Answered by typing in the composer (click to type into it).
     Text {
         label: SharedString,
         value: Option<SharedString>,
+        /// Composer text goes here next.
+        focused: bool,
+        /// A number: gets −/+ steppers.
+        number: bool,
     },
 }
 
@@ -668,11 +672,14 @@ fn measure_question(cx: &mut LayoutCx, node: &ReasoningNode) -> Option<QuestionF
                         _ => None,
                     };
                     let label = field.title.clone().unwrap_or_else(|| "Answer".into());
+                    let focused = form.typing_field().is_some_and(|f| f.key == field.key);
                     (
                         String::new(),
                         vec![FieldRow::Text {
                             label: label.into(),
                             value,
+                            focused,
+                            number: matches!(field.kind, FieldKind::Number { .. }),
                         }],
                     )
                 }
@@ -920,6 +927,7 @@ mod tests {
                 ],
                 answers: Default::default(),
                 url: None,
+                focus: None,
             },
         });
         let (after, frame) = height(&lay(&board));

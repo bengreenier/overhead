@@ -247,9 +247,18 @@ fn demo_question() -> QuestionForm {
                 kind: FieldKind::Text,
                 required: false,
             },
+            // A typed number too, so the demo shows every input.
+            FormField {
+                key: "ttl_minutes".into(),
+                title: Some("TTL (minutes)".into()),
+                prompt: None,
+                kind: FieldKind::Number { integer: true },
+                required: true,
+            },
         ],
         answers: Default::default(),
         url: None,
+        focus: None,
     }
 }
 
