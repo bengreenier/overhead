@@ -143,8 +143,22 @@ project.
   scratch repo, approved from ⌘K, passed, completed.
 - [ ] Check commands have no timeout yet (a hung command holds the loop until
   Stop).
-- [ ] Free graph editing (add/remove/rewire steps); an app-hosted MCP tool
-  for structured verdicts instead of parsing `VERDICT:` lines.
+- Graph editing (2026-11-24): in planning mode, click a step card to select
+  it (Goal/Done aren't selectable). The inspector shows a step editor from
+  `loops::step_fields()` (title, prompt or command, approval, agents, each
+  iteration, passes when, on pass / on fail → any step or Done) plus "Add
+  after: Agent / Judge / Check" and "Delete step". Any step edit turns the
+  plan into `LoopTemplate::Custom`, which `normalize()` never regenerates;
+  picking a preset again replaces the steps. `add_step` inserts on the pass
+  path and sends fails back to the nearest earlier agent; `remove_step`
+  points edges into the removed step at its on-pass. `problems()` (no
+  command, empty prompt, judge with no agent before it, missing targets,
+  pass path that never reaches Done) is listed in the inspector, and Start
+  refuses with the first problem. The camera re-frames when an edit resizes
+  the diagram. Verified live in `--demo` (perf-sweep: add a Check, start is
+  refused with "“Check” has no command.").
+- [ ] Structured verdicts: an app-hosted MCP tool (MCP-over-ACP) instead of
+  parsing `VERDICT:` lines. Next PR.
 - Worktree cleanup (2026-11-24): `loops::cleanup_plan` lists a finished
   run's app-made candidate worktrees (`.claude/worktrees/`, `overhead/`
   branches only) and deletes every candidate branch except the final

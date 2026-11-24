@@ -22,9 +22,9 @@ use crate::commands::{
     ExploreAlternatives, FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision,
     InterruptSelected, MergeWinner, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm,
     NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal,
-    ResolvePermission, RespondToForm, RestartSelectedTerminal, SendMessage, StartSession,
-    TerminalPaste, ToggleCommandPalette, TogglePlanning, TogglePlanningSelected, ToggleSettings,
-    UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
+    ResolvePermission, RespondToForm, RestartSelectedTerminal, SelectPlanStep, SendMessage,
+    StartSession, TerminalPaste, ToggleCommandPalette, TogglePlanning, TogglePlanningSelected,
+    ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
@@ -597,6 +597,21 @@ impl Workspace {
                 cx.notify();
             }
         });
+        // Follow structural edits in planning mode: select what was added,
+        // clear what was removed.
+        let select = match &a.1 {
+            crate::loops::LoopChange::AddStep { .. } => Some(
+                self.board
+                    .read(cx)
+                    .swarm(a.0)
+                    .and_then(|s| s.plan.steps.iter().map(|st| st.id).max_by_key(|id| id.0)),
+            ),
+            crate::loops::LoopChange::RemoveStep(_) => Some(None),
+            _ => None,
+        };
+        if let Some(step) = select {
+            self.with_canvas(cx, |c, cx| c.select_plan_step(step, cx));
+        }
     }
 
     fn toggle_planning_selected(
@@ -626,6 +641,12 @@ impl Workspace {
         let board = self.board.read(cx);
         let s = board.swarm(swarm)?;
         let pending = crate::loops::edits_pending(s);
+        let problems = s.plan.problems();
+        let selected = self
+            .canvas
+            .read(cx)
+            .plan_step()
+            .and_then(|id| s.plan.step(id).cloned());
         let chip = |id: String, label: String, on: bool, action: Box<dyn Action>| {
             div()
                 .id(SharedString::from(id))
@@ -770,8 +791,168 @@ impl Workspace {
                             .child("Edits apply from the next iteration."),
                     )
                 })
+                .when(!problems.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.status(crate::model::Status::Failed).opacity(0.12))
+                            .text_color(theme.status(crate::model::Status::Failed))
+                            .children(problems.iter().map(|p| div().child(p.clone()))),
+                    )
+                })
+                .child(match selected {
+                    Some(step) => self.render_step_editor(swarm, s, &step, &chip_style(&theme), cx).into_any_element(),
+                    None => div()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.text_muted)
+                        .child("Select a step in the diagram to edit it, add steps after it, or change where it leads.")
+                        .into_any_element(),
+                })
                 .children(fields),
         )
+    }
+
+    /// The selected step's fields (`loops::step_fields`), plus add / delete.
+    fn render_step_editor(
+        &self,
+        swarm: SwarmId,
+        s: &crate::model::Swarm,
+        step: &crate::loops::Step,
+        style: &ChipStyle,
+        _cx: &App,
+    ) -> impl IntoElement {
+        use crate::loops::{LoopChange, NewStep, StepControl};
+        let fields = crate::loops::step_fields()
+            .into_iter()
+            .filter(|f| (f.applies)(&step.work))
+            .enumerate()
+            .map(|(i, field)| {
+                let body = match field.control {
+                    StepControl::Text(make) => {
+                        let text = make(step.id);
+                        let value = text.value(s);
+                        let preview: String = value.lines().take(4).collect::<Vec<_>>().join("\n");
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(style.background)
+                                    .text_color(if value.trim().is_empty() {
+                                        style.faint
+                                    } else {
+                                        style.text
+                                    })
+                                    .font_family(crate::text::MONO_FONT)
+                                    .text_xs()
+                                    .max_h(px(96.))
+                                    .overflow_hidden()
+                                    .child(if value.trim().is_empty() {
+                                        "Not set".to_string()
+                                    } else {
+                                        preview
+                                    }),
+                            )
+                            .child(div().flex().child(style.chip(
+                                format!("step-edit-{i}"),
+                                "Edit…".into(),
+                                false,
+                                Box::new(ComposeLoopText(swarm, text)),
+                            )))
+                            .into_any_element()
+                    }
+                    StepControl::Choice(options) => div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(options(&s.plan, step).into_iter().enumerate().map(
+                            |(j, (label, change, on))| {
+                                style.chip(
+                                    format!("step-field-{i}-{j}"),
+                                    label,
+                                    on,
+                                    Box::new(UpdateLoop(swarm, change)),
+                                )
+                            },
+                        ))
+                        .into_any_element(),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(style.text).child(field.title))
+                    .child(body)
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(style.accent)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_base()
+                            .text_color(style.text)
+                            .child(format!("Step · {}", step.title)),
+                    )
+                    .child(style.chip(
+                        "step-close".into(),
+                        "✕".into(),
+                        false,
+                        Box::new(SelectPlanStep(swarm, None)),
+                    )),
+            )
+            .children(fields)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(div().text_color(style.faint).child("Add after:"))
+                    .children(NewStep::ALL.iter().map(|kind| {
+                        style.chip(
+                            format!("step-add-{}", kind.label()),
+                            kind.label().into(),
+                            false,
+                            Box::new(UpdateLoop(
+                                swarm,
+                                LoopChange::AddStep {
+                                    after: step.id,
+                                    kind: *kind,
+                                },
+                            )),
+                        )
+                    }))
+                    .child(div().flex_1())
+                    .when(s.plan.steps.len() > 1, |d| {
+                        d.child(style.chip(
+                            "step-delete".into(),
+                            "Delete step".into(),
+                            false,
+                            Box::new(UpdateLoop(swarm, LoopChange::RemoveStep(step.id))),
+                        ))
+                    }),
+            )
     }
 
     /// Show `message` in the status bar for a few seconds.
@@ -1601,6 +1782,10 @@ impl Render for Workspace {
                 this.with_canvas(cx, |c, cx| c.toggle_planning(id, cx));
             }))
             .on_action(cx.listener(Self::toggle_planning_selected))
+            .on_action(cx.listener(|this, a: &SelectPlanStep, _, cx| {
+                let step = a.1;
+                this.with_canvas(cx, |c, cx| c.select_plan_step(step, cx));
+            }))
             .on_action(
                 cx.listener(|this, a: &CleanUpWorktrees, _, cx| this.clean_up_worktrees(a.0, cx)),
             )
@@ -1710,4 +1895,57 @@ fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::path::PathBu
         .and_then(|w| board.worktree(w))
         .map(|w| w.path.as_str());
     crate::acp::cwd_for(path)
+}
+
+/// Colors for inspector chips, so helpers outside `render_inspector` can
+/// draw the same chips.
+struct ChipStyle {
+    accent: gpui::Hsla,
+    border: gpui::Hsla,
+    surface: gpui::Hsla,
+    text: gpui::Hsla,
+    muted: gpui::Hsla,
+    faint: gpui::Hsla,
+    background: gpui::Hsla,
+}
+
+fn chip_style(theme: &Theme) -> ChipStyle {
+    ChipStyle {
+        accent: theme.accent,
+        border: theme.border,
+        surface: theme.surface,
+        text: theme.text,
+        muted: theme.text_muted,
+        faint: theme.text_faint,
+        background: theme.background,
+    }
+}
+
+impl ChipStyle {
+    fn chip(
+        &self,
+        id: String,
+        label: String,
+        on: bool,
+        action: Box<dyn Action>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let accent = self.accent;
+        div()
+            .id(SharedString::from(id))
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(if on { accent } else { self.border })
+            .bg(if on {
+                accent.opacity(0.15)
+            } else {
+                self.surface
+            })
+            .text_color(if on { self.text } else { self.muted })
+            .cursor_pointer()
+            .hover(move |d| d.border_color(accent))
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .child(label)
+    }
 }

@@ -203,6 +203,13 @@ impl Render for Composer {
                     crate::loops::TextField::Marker => {
                         format!("{name}: the loop is done when a reply contains…")
                     }
+                    crate::loops::TextField::StepTitle(_) => format!("{name}: step title"),
+                    crate::loops::TextField::StepPrompt(_) => format!(
+                        "{name}: step prompt · {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}"
+                    ),
+                    crate::loops::TextField::StepCommand(_) => {
+                        format!("{name}: check command (exit 0 passes)")
+                    }
                     crate::loops::TextField::Check => {
                         format!("{name}: check command (exit 0 passes; empty for none)")
                     }
@@ -246,7 +253,12 @@ impl Render for Composer {
                 "The prompt each iteration sends…"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Marker) => "<promise>DONE</promise>",
-            ComposerMode::LoopText(_, crate::loops::TextField::Check) => "cargo test",
+            ComposerMode::LoopText(_, crate::loops::TextField::Check)
+            | ComposerMode::LoopText(_, crate::loops::TextField::StepCommand(_)) => "cargo test",
+            ComposerMode::LoopText(_, crate::loops::TextField::StepTitle(_)) => "Step title",
+            ComposerMode::LoopText(_, crate::loops::TextField::StepPrompt(_)) => {
+                "What this step asks…"
+            }
             ComposerMode::LoopText(_, crate::loops::TextField::JudgePrompt) => {
                 "What the judge is asked each round…"
             }

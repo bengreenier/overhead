@@ -96,6 +96,11 @@ pub struct CleanUpWorktrees(pub SwarmId);
 #[action(namespace = overhead, no_json)]
 pub struct MergeWinner(pub SwarmId);
 
+/// Select step `.1` of swarm `.0`'s plan in planning mode (`None` clears).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SelectPlanStep(pub SwarmId, pub Option<crate::loops::StepId>);
+
 /// Enter (or leave) planning mode for swarm `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
