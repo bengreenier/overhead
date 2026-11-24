@@ -26,9 +26,13 @@ use gpui::{
 };
 
 use crate::anim::{Animated, Spring, Tracks, omega_for};
-use crate::commands::{ComposeBranchAt, ResolvePermission};
+use crate::commands::{
+    ComposeBranchAt, FormDecision, PickAnswer, ResolvePermission, RespondToForm,
+};
 use crate::grouping::{ClusterKey, build_clusters};
-use crate::layout::{ClusterFrame, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout};
+use crate::layout::{
+    ClusterFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout,
+};
 use crate::model::{
     Board, BoardEvent, EntryKind, NodeId, Session, SessionBody, SessionId, Status, Target,
     TerminalBody,
@@ -1036,6 +1040,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     "folded"
                 } else if status == Status::Waiting {
                     "needs input"
+                } else if status == Status::Blocked
+                    && frame.question.is_some()
+                    && frame.permission.is_none()
+                {
+                    "needs answer"
                 } else {
                     status.label()
                 },
@@ -1178,10 +1187,177 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 )
         });
 
+    let question = frame
+        .question
+        .as_ref()
+        .filter(|_| !frame.collapsed)
+        .map(|q| {
+            let target = Target {
+                session,
+                node: frame.id,
+            };
+            let accent = theme.accent;
+            let row_h = config.form_row * z;
+            let text_lines = |lines: &[SharedString]| {
+                lines
+                    .iter()
+                    .map(|line| {
+                        div()
+                            .h(px(line_h))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(line.clone())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let fields = q.fields.iter().map(|field| {
+                let rows = field.rows.iter().enumerate().map(|(i, row)| match row {
+                    FieldRow::Option {
+                        value,
+                        label,
+                        detail,
+                        picked,
+                        multi,
+                    } => {
+                        let action = PickAnswer(target.clone(), field.key.clone(), value.clone());
+                        let mark = match (multi, picked) {
+                            (true, true) => "☑",
+                            (true, false) => "☐",
+                            (false, true) => "●",
+                            (false, false) => "○",
+                        };
+                        div()
+                            .id(SharedString::from(format!(
+                                "q-{session}-{}-{}-{i}",
+                                frame.id, field.key
+                            )))
+                            .h(px(row_h))
+                            .flex()
+                            .items_center()
+                            .gap(px(6. * z))
+                            .px(px(4. * z))
+                            .rounded(px(4. * z))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .when(*picked, |d| d.bg(accent.opacity(0.15)))
+                            .hover(|d| d.bg(accent.opacity(0.1)))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(action.boxed_clone(), cx)
+                            })
+                            .child(div().flex_none().text_color(accent).child(mark))
+                            .child(div().flex_none().child(label.clone()))
+                            .children(detail.clone().map(|d| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.text_muted)
+                                    .child(d)
+                            }))
+                            .into_any_element()
+                    }
+                    FieldRow::Text { label, value } => div()
+                        .h(px(row_h))
+                        .flex()
+                        .items_center()
+                        .gap(px(6. * z))
+                        .px(px(4. * z))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .child(format!("{label}:")),
+                        )
+                        .child(match value {
+                            Some(v) => div().min_w_0().truncate().child(v.clone()),
+                            None => div()
+                                .min_w_0()
+                                .truncate()
+                                .italic()
+                                .text_color(theme.text_muted)
+                                .child("type in the composer (⌘L)"),
+                        })
+                        .into_any_element(),
+                });
+                div()
+                    .mt(px(config.entry_gap * z))
+                    .children(text_lines(&field.heading))
+                    .children(rows)
+            });
+            let button = |id: &str, label: &str, color: gpui::Hsla, action: RespondToForm| {
+                div()
+                    .id(SharedString::from(format!("q-{session}-{}-{id}", frame.id)))
+                    .flex_none()
+                    .px(px(8. * z))
+                    .py(px(2. * z))
+                    .rounded(px(4. * z))
+                    .border(px(z.max(0.5)))
+                    .border_color(color)
+                    .text_size(px(11. * z))
+                    .text_color(color)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(color.opacity(0.15)))
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                    .child(label.to_string())
+            };
+            let submit = if q.url.is_some() {
+                "Open link"
+            } else {
+                "Submit"
+            };
+            div()
+                .mx(px(config.node_padding * z))
+                .mb(px(config.node_padding * z))
+                .p(px(config.entry_padding * z))
+                .rounded(px(5. * z))
+                .border(px(z.max(0.5)))
+                .border_color(accent)
+                .bg(accent.opacity(0.08))
+                .text_size(px(TextStyle::Body.size() * z))
+                .line_height(px(line_h))
+                .text_color(theme.text)
+                .children(text_lines(&q.message))
+                .children(
+                    q.url
+                        .clone()
+                        .map(|url| div().h(px(line_h)).truncate().text_color(accent).child(url)),
+                )
+                .children(fields)
+                .child(
+                    div()
+                        .h(px(config.permission_buttons * z))
+                        .flex()
+                        .items_end()
+                        .gap(px(6. * z))
+                        .child(button(
+                            "submit",
+                            submit,
+                            theme.status(Status::Done),
+                            RespondToForm(target.clone(), FormDecision::Submit),
+                        ))
+                        .child(button(
+                            "skip",
+                            "Skip",
+                            theme.text_muted,
+                            RespondToForm(target.clone(), FormDecision::Skip),
+                        ))
+                        .child(button(
+                            "cancel",
+                            "Cancel",
+                            theme.status(Status::Failed),
+                            RespondToForm(target.clone(), FormDecision::Cancel),
+                        )),
+                )
+        });
+
     panel
         .child(header)
         .when(!frame.collapsed, |d| d.child(entries))
         .children(permission)
+        .children(question)
         .into_any_element()
 }
 

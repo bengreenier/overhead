@@ -20,20 +20,24 @@ use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, CursorId,
-    ForkSessionRequest, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigValueId,
-    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, CursorId, ElicitationAction,
+    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
+    ForkSessionRequest, InitializeRequest, NewSessionRequest, NoticeCapabilities,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
+    SessionConfigValueId, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use futures::StreamExt;
 use futures::channel::mpsc as fmpsc;
 
 use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
+use crate::forms;
 use crate::model::{
-    AgentUpdate, EntryKind, PermissionChoice, PermissionRequest, Status, Target, ToolStatus, Usage,
+    AgentUpdate, EntryKind, FormResponse, PermissionChoice, PermissionRequest, QuestionForm,
+    Status, Target, ToolStatus, Usage,
 };
 
 /// How to launch the agent process.
@@ -89,6 +93,24 @@ fn dev_adapter() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Callback that answers one pending form with response JSON (the shape of
+/// `CreateElicitationResponse`, shared by v1 and v2).
+type FormReply = Box<dyn FnOnce(serde_json::Value) + Send>;
+
+/// Render an ACP notice (v1 or v2, as JSON) as one entry's text.
+fn notice_text(notice: &serde_json::Value) -> String {
+    let glyph = match notice["severity"].as_str() {
+        Some("warning") => "⚠",
+        Some("error") => "⛔",
+        _ => "ℹ",
+    };
+    let title = notice["title"].as_str().unwrap_or("");
+    match notice["description"].as_str().filter(|d| !d.is_empty()) {
+        Some(description) => format!("{glyph} {title}\n{description}"),
+        None => format!("{glyph} {title}"),
+    }
+}
+
 /// Callback that answers one pending permission request.
 type Answer = Box<dyn FnOnce(Option<String>) + Send>;
 
@@ -100,6 +122,8 @@ struct Shared {
     /// Our branch → ACP session id.
     sessions: Mutex<HashMap<Target, AcpSessionId>>,
     permissions: Mutex<HashMap<Target, Answer>>,
+    /// Pending forms (elicitations) and how to answer each.
+    forms: Mutex<HashMap<Target, (QuestionForm, FormReply)>>,
     /// Sessions from a previous run, resumed on first use.
     dormant: Mutex<HashMap<Target, Dormant>>,
     /// v2: branches whose current turn has been seen running (so an `idle`
@@ -220,6 +244,50 @@ impl Shared {
         }
     }
 
+    /// Withdraw anything the agent is waiting on for this branch (turn ended,
+    /// interrupted, closed).
+    fn withdraw(&self, target: &Target) {
+        self.resolve(target, None);
+        self.answer_form(target, FormResponse::Cancel);
+    }
+
+    /// An elicitation request (v1 or v2, as JSON): AskUserQuestion or an MCP
+    /// form/URL. Held until the human answers.
+    fn on_form(&self, request: serde_json::Value, reply: FormReply) {
+        let target = request["sessionId"]
+            .as_str()
+            .and_then(|s| self.target_of(&AcpSessionId::new(s)));
+        let Some(target) = target else {
+            // Request-scoped or unknown session: nowhere to show it.
+            reply(serde_json::json!({ "action": "cancel" }));
+            return;
+        };
+        let message = request["message"].as_str().unwrap_or_default();
+        let form = match request["mode"].as_str() {
+            Some("url") => forms::url_form(message, request["url"].as_str().unwrap_or_default()),
+            _ => forms::parse_schema(message, &request["requestedSchema"]),
+        };
+        let previous = self
+            .forms
+            .lock()
+            .unwrap()
+            .insert(target.clone(), (form.clone(), reply));
+        if let Some((_, previous)) = previous {
+            previous(serde_json::json!({ "action": "cancel" }));
+        }
+        self.send(AgentUpdate::QuestionAsked { target, form });
+    }
+
+    fn answer_form(&self, target: &Target, response: FormResponse) {
+        let pending = self.forms.lock().unwrap().remove(target);
+        if let Some((form, reply)) = pending {
+            reply(forms::response_json(&form, &response));
+            self.send(AgentUpdate::QuestionResolved {
+                target: target.clone(),
+            });
+        }
+    }
+
     fn on_notification(&self, n: SessionNotification) {
         // Unknown sessions (e.g. subagents we haven't opted into) are ignored.
         let Some(target) = self.target_of(&n.session_id) else {
@@ -267,6 +335,14 @@ impl Shared {
                     reported_cost: None,
                 },
             }),
+            SessionUpdate::Notice(notice) => {
+                if let Ok(json) = serde_json::to_value(&notice) {
+                    self.send(AgentUpdate::Notice {
+                        target,
+                        text: notice_text(&json),
+                    });
+                }
+            }
             SessionUpdate::SessionInfoUpdate(info) => {
                 if let MaybeUndefined::Value(title) = info.title {
                     self.send(AgentUpdate::Title { target, title });
@@ -354,6 +430,7 @@ impl AcpBackend {
             targets: Mutex::default(),
             sessions: Mutex::default(),
             permissions: Mutex::default(),
+            forms: Mutex::default(),
             dormant: Mutex::default(),
             active: Mutex::default(),
             replaying: Mutex::default(),
@@ -443,6 +520,7 @@ fn run(
     let commands_for_run = commands.clone();
     let notify = shared.clone();
     let ask = shared.clone();
+    let ask_form = shared.clone();
     let program = config.command.display().to_string();
 
     let result = futures::executor::block_on(
@@ -472,11 +550,38 @@ fn run(
                 },
                 agent_client_protocol::on_receive_request!(),
             )
+            .on_receive_request(
+                async move |request: CreateElicitationRequest, responder, _cx| {
+                    let reply: FormReply = Box::new(move |json| {
+                        let response = serde_json::from_value::<CreateElicitationResponse>(json)
+                            .unwrap_or_else(|_| {
+                                CreateElicitationResponse::new(ElicitationAction::Cancel)
+                            });
+                        let _ = responder.respond(response);
+                    });
+                    ask_form.on_form(serde_json::to_value(&request).unwrap_or_default(), reply);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
                 let init = cx
                     .send_request(
-                        InitializeRequest::new(ProtocolVersion::V1)
-                            .client_capabilities(ClientCapabilities::new()),
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new()
+                                // AskUserQuestion and MCP forms/links. Without
+                                // this the adapter disables AskUserQuestion.
+                                .elicitation(
+                                    ElicitationCapabilities::new()
+                                        .form(ElicitationFormCapabilities::new())
+                                        .url(ElicitationUrlCapabilities::new()),
+                                )
+                                // Hook output and warnings.
+                                .session(
+                                    ClientSessionCapabilities::new()
+                                        .notices(NoticeCapabilities::new()),
+                                ),
+                        ),
                     )
                     .block_task()
                     .await?;
@@ -585,7 +690,7 @@ fn dispatch(
             Ok(())
         }),
         AgentCommand::Interrupt { target } | AgentCommand::Cancel { target } => {
-            shared.resolve(&target, None);
+            shared.withdraw(&target);
             if let Some(id) = shared.session_of(&target) {
                 cx.send_notification(CancelNotification::new(id))?;
             }
@@ -593,6 +698,10 @@ fn dispatch(
         }
         AgentCommand::Resolve { target, option } => {
             shared.resolve(&target, option);
+            Ok(())
+        }
+        AgentCommand::Answer { target, response } => {
+            shared.answer_form(&target, response);
             Ok(())
         }
         AgentCommand::Attach {
@@ -626,7 +735,7 @@ fn dispatch(
                 .map(|(t, id)| (t.clone(), id.clone()))
                 .collect();
             for (target, id) in ids {
-                shared.resolve(&target, None);
+                shared.withdraw(&target);
                 shared.sessions.lock().unwrap().remove(&target);
                 shared.targets.lock().unwrap().remove(&id.to_string());
                 cx.send_notification(CancelNotification::new(id.clone()))?;
@@ -706,7 +815,7 @@ async fn run_prompt(
         .block_task()
         .await;
     // Whatever happened, nothing is waiting on an approval anymore.
-    shared.resolve(&target, None);
+    shared.withdraw(&target);
     match result {
         Ok(response) => {
             let status = match response.stop_reason {
@@ -887,6 +996,14 @@ mod v2 {
                     reported_cost: None,
                 },
             }),
+            U::Notice(notice) => {
+                if let Ok(json) = serde_json::to_value(&notice) {
+                    shared.send(AgentUpdate::Notice {
+                        target,
+                        text: notice_text(&json),
+                    });
+                }
+            }
             U::SessionInfoUpdate(info) => {
                 if let MaybeUndefined::Value(title) = info.title {
                     shared.send(AgentUpdate::Title { target, title });
@@ -962,6 +1079,7 @@ mod v2 {
         let not_v2_flag = not_v2.clone();
         let notify = shared.clone();
         let ask = shared.clone();
+        let ask_form = shared.clone();
         let program = config.command.display().to_string();
 
         let result = futures::executor::block_on(
@@ -991,12 +1109,40 @@ mod v2 {
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |request: s2::CreateElicitationRequest, responder, _cx| {
+                        let reply: FormReply = Box::new(move |json| {
+                            let response =
+                                serde_json::from_value::<s2::CreateElicitationResponse>(json)
+                                    .unwrap_or_else(|_| {
+                                        s2::CreateElicitationResponse::new(
+                                            s2::ElicitationAction::Cancel,
+                                        )
+                                    });
+                            let _ = responder.respond(response);
+                        });
+                        ask_form.on_form(serde_json::to_value(&request).unwrap_or_default(), reply);
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
                     let init = cx
-                        .send_request(s2::InitializeRequest::new(
-                            ProtocolVersion::V2,
-                            s2::Implementation::new("overhead", env!("CARGO_PKG_VERSION")),
-                        ))
+                        .send_request(
+                            s2::InitializeRequest::new(
+                                ProtocolVersion::V2,
+                                s2::Implementation::new("overhead", env!("CARGO_PKG_VERSION")),
+                            )
+                            // AskUserQuestion and MCP forms/links (notices need
+                            // no capability in v2).
+                            .capabilities(
+                                s2::ClientCapabilities::new().elicitation(
+                                    s2::ElicitationCapabilities::new()
+                                        .form(s2::ElicitationFormCapabilities::new())
+                                        .url(s2::ElicitationUrlCapabilities::new()),
+                                ),
+                            ),
+                        )
                         .block_task()
                         .await;
                     let init = match init {
@@ -1210,7 +1356,7 @@ mod v2 {
                 Ok(())
             }),
             AgentCommand::Interrupt { target } | AgentCommand::Cancel { target } => {
-                shared.resolve(&target, None);
+                shared.withdraw(&target);
                 if let Some(id) = shared.session_of(&target) {
                     cx.send_notification(s2::CancelSessionNotification::new(sid(&id)))?;
                 }
@@ -1231,7 +1377,7 @@ mod v2 {
                     .map(|(t, id)| (t.clone(), id.clone()))
                     .collect();
                 for (target, id) in ids {
-                    shared.resolve(&target, None);
+                    shared.withdraw(&target);
                     shared.sessions.lock().unwrap().remove(&target);
                     shared.targets.lock().unwrap().remove(&id.to_string());
                     let cx3 = cx.clone();
@@ -1247,6 +1393,7 @@ mod v2 {
             }
             // Bookkeeping is the same as v1.
             other @ (AgentCommand::Resolve { .. }
+            | AgentCommand::Answer { .. }
             | AgentCommand::Attach { .. }
             | AgentCommand::OpenTerminal { .. }) => local(&shared, other),
         }
@@ -1256,6 +1403,7 @@ mod v2 {
     fn local(shared: &Shared, command: AgentCommand) -> Result<(), agent_client_protocol::Error> {
         match command {
             AgentCommand::Resolve { target, option } => shared.resolve(&target, option),
+            AgentCommand::Answer { target, response } => shared.answer_form(&target, response),
             AgentCommand::Attach {
                 target,
                 agent_session,

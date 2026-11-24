@@ -77,6 +77,7 @@ impl Theme {
             EntryKind::Thought => self.text_muted,
             EntryKind::Tool => rgb(0x88c0d0).into(),
             EntryKind::Message => self.text,
+            EntryKind::Notice => rgb(0xd08770).into(),
         }
     }
 }

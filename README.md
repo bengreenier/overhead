@@ -12,8 +12,8 @@ with Claude Code as the first agent.
   prompt, let the agent explore alternatives in parallel, branch from any
   earlier message, choose a winner and fold the rest.
 - **Talk to agents.** A docked composer aimed at a branch; permission
-  requests as inline cards (approve ⌘Y / reject ⌘⇧Y); a "needs input" queue
-  (⌘J).
+  requests and agent questions (AskUserQuestion, MCP forms) as inline cards;
+  hook output shown inline; a "needs input" queue (⌘J).
 - **Command palette.** Everything is a command: ⌘K reaches every action and
   setting; menus, keybindings, buttons and the composer all dispatch the same
   actions.
@@ -53,7 +53,7 @@ model (Settings → Agents), regardless of your global Claude Code settings.
 | ⌘K | command palette (everything is in here) |
 | ⌘N / ⌘L / ⌘⇧D | composer: new session / reply / fork with prompt |
 | ⌘J | next branch needing input |
-| ⌘Y / ⌘⇧Y | allow / reject the selected permission request |
+| ⌘Y / ⌘⇧Y | allow / reject the selected permission request (submit / skip a question) |
 | ⌘D | let the agent explore alternatives |
 | ⌘⇧↵ | choose the selected branch (fold its siblings) |
 | ⌘. | interrupt the selected branch |
@@ -90,6 +90,7 @@ crates/
       settings.rs      settings, their single definitions table, overlay
       composer.rs      docked composer; palette.rs ⌘K; input.rs text input
       backend.rs       AgentBackend trait, AgentCommand, MockBackend
+      forms.rs         agent questions (ACP elicitation) <-> QuestionForm
       acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo
     examples/acp_probe.rs  print everything an ACP agent sends

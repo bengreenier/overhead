@@ -7,6 +7,7 @@ mod backend;
 mod canvas;
 mod commands;
 mod composer;
+mod forms;
 mod grouping;
 mod input;
 mod layout;

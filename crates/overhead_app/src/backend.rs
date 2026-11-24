@@ -11,7 +11,10 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use crate::model::{AgentUpdate, Entry, EntryKind, SessionId, Status, Target};
+use crate::model::{
+    AgentUpdate, Entry, EntryKind, FieldKind, FormAnswer, FormField, FormOption, FormResponse,
+    QuestionForm, SessionId, Status, Target,
+};
 
 /// Per-session agent settings applied when a session is created or forked.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +57,11 @@ pub enum AgentCommand {
         target: Target,
         option: Option<String>,
     },
+    /// Respond to the branch's pending form (AskUserQuestion, elicitation).
+    Answer {
+        target: Target,
+        response: FormResponse,
+    },
     /// After a restart: `target` was bound to the agent's `agent_session`.
     /// Backends resume it lazily, the first time the branch is used.
     Attach {
@@ -90,6 +98,8 @@ struct Script {
     entries: VecDeque<Entry>,
     started_entry: bool,
     end: Status,
+    /// Ask this instead of ending with `end`.
+    ask: Option<QuestionForm>,
 }
 
 struct TerminalScript {
@@ -140,6 +150,7 @@ impl MockBackend {
             entries: entries.into_iter().collect(),
             started_entry: false,
             end,
+            ask: None,
         });
     }
 
@@ -148,6 +159,42 @@ impl MockBackend {
             session,
             lines: lines.into_iter().collect(),
         });
+    }
+}
+
+/// The form the demo agent asks (shaped like Claude's AskUserQuestion).
+fn demo_question() -> QuestionForm {
+    let choice = |v: &str, d: &str| FormOption {
+        value: v.into(),
+        label: v.into(),
+        description: Some(d.into()),
+    };
+    QuestionForm {
+        message: "Which cache should the session store use?".into(),
+        fields: vec![
+            FormField {
+                key: "question_0".into(),
+                title: Some("Cache".into()),
+                prompt: None,
+                kind: FieldKind::Choice {
+                    options: vec![
+                        choice("Redis", "Fast, persistent, one more service to run"),
+                        choice("In-process LRU", "Simplest; lost on restart"),
+                    ],
+                    multi: false,
+                },
+                required: false,
+            },
+            FormField {
+                key: "question_0_custom".into(),
+                title: Some("Other".into()),
+                prompt: None,
+                kind: FieldKind::Text,
+                required: false,
+            },
+        ],
+        answers: Default::default(),
+        url: None,
     }
 }
 
@@ -165,6 +212,21 @@ impl AgentBackend for MockBackend {
     fn submit(&mut self, command: AgentCommand) {
         use EntryKind::*;
         match command {
+            AgentCommand::Start { target, prompt, .. } if prompt.contains("ask me") => {
+                // Demo of AskUserQuestion: think, then ask.
+                self.acknowledge_message(&target, false);
+                self.script(
+                    target.clone(),
+                    [Entry::new(
+                        Thought,
+                        "Two reasonable choices here; better to ask.",
+                    )],
+                    Status::Waiting,
+                );
+                if let Some(script) = self.scripts.last_mut() {
+                    script.ask = Some(demo_question());
+                }
+            }
             AgentCommand::Start { target, prompt, .. } => {
                 self.acknowledge_message(&target, false);
                 self.script(
@@ -251,6 +313,32 @@ impl AgentBackend for MockBackend {
             }
             AgentCommand::Cancel { target } => self.scripts.retain(|s| s.target != target),
             AgentCommand::Resolve { .. } | AgentCommand::Attach { .. } => {}
+            AgentCommand::Answer { target, response } => {
+                self.queued.push(AgentUpdate::QuestionResolved {
+                    target: target.clone(),
+                });
+                let reply = match &response {
+                    FormResponse::Accept(answers) => {
+                        let picked: Vec<String> = answers
+                            .values()
+                            .map(|a| match a {
+                                FormAnswer::Choices(c) => c.join(", "),
+                                FormAnswer::Text(t) => t.clone(),
+                                FormAnswer::Number(n) => n.to_string(),
+                                FormAnswer::Bool(b) => b.to_string(),
+                            })
+                            .collect();
+                        format!("Going with: {}.", picked.join("; "))
+                    }
+                    FormResponse::Decline => "No preference given; picking the default.".into(),
+                    FormResponse::Cancel => "Stopped, as requested.".into(),
+                };
+                self.queued.push(AgentUpdate::Notice {
+                    target: target.clone(),
+                    text: "ℹ Stop hook: formatted 2 files".into(),
+                });
+                self.script(target, [Entry::new(Message, reply)], Status::Waiting);
+            }
             AgentCommand::OpenTerminal { session } => self.script_terminal(
                 session,
                 [
@@ -279,9 +367,15 @@ impl AgentBackend for MockBackend {
 
         self.scripts.retain_mut(|script| {
             let Some(entry) = script.entries.front_mut() else {
-                out.push(AgentUpdate::SetStatus {
-                    target: script.target.clone(),
-                    status: script.end,
+                out.push(match script.ask.take() {
+                    Some(form) => AgentUpdate::QuestionAsked {
+                        target: script.target.clone(),
+                        form,
+                    },
+                    None => AgentUpdate::SetStatus {
+                        target: script.target.clone(),
+                        status: script.end,
+                    },
                 });
                 return false;
             };

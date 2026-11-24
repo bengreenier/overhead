@@ -59,6 +59,32 @@ pub struct ComposeBranchAt(pub Target, pub usize);
 #[action(namespace = overhead, no_json)]
 pub struct BranchAt(pub Target, pub usize, pub String);
 
+/// Pick (or toggle) option `.2` of field `.1` on `.0`'s pending form.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct PickAnswer(pub Target, pub String, pub String);
+
+/// How to finish a pending form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FormDecision {
+    /// Send the collected answers (for a link: open it and accept).
+    Submit,
+    /// Continue without answering.
+    Skip,
+    /// Abort the agent's request.
+    Cancel,
+}
+
+/// Finish `.0`'s pending form.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RespondToForm(pub Target, pub FormDecision);
+
+/// Free-text answer for `.0`'s pending form (from the composer); submits it.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct AnswerWithText(pub Target, pub String);
+
 /// Answer a branch's pending permission request with a specific option.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -338,6 +364,42 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 items.push(
                     PaletteItem::page("Agent", "Branch from earlier message…", branchable)
                         .detail(label.clone()),
+                );
+            }
+            if let Some(form) = &node.question {
+                let mut page: Vec<PaletteItem> = Vec::new();
+                for field in &form.fields {
+                    if let crate::model::FieldKind::Choice { options, .. } = &field.kind {
+                        for option in options {
+                            page.push(
+                                PaletteItem::run(
+                                    "Answer",
+                                    option.label.clone(),
+                                    PickAnswer(
+                                        target.clone(),
+                                        field.key.clone(),
+                                        option.value.clone(),
+                                    ),
+                                )
+                                .checked(form.is_picked(&field.key, &option.value))
+                                .detail(field.title.clone().unwrap_or_default()),
+                            );
+                        }
+                    }
+                }
+                page.push(PaletteItem::run(
+                    "Answer",
+                    "Submit answers",
+                    RespondToForm(target.clone(), FormDecision::Submit),
+                ));
+                page.push(PaletteItem::run(
+                    "Answer",
+                    "Skip question",
+                    RespondToForm(target.clone(), FormDecision::Skip),
+                ));
+                items.push(
+                    PaletteItem::page("Agent", "Answer question…", page)
+                        .detail(form.message.clone()),
                 );
             }
             if let Some(request) = &node.permission {

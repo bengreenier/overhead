@@ -16,15 +16,16 @@ use gpui::{
 use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
 use crate::canvas::CanvasView;
 use crate::commands::{
-    self, ActualSize, AllowSelected, BranchAt, ChooseSelectedBranch, CommandContext,
-    ComposeBranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn, ComposeReply,
-    DeleteSelectedSession, ExploreAlternatives, FocusSession, FocusTarget, ForkWithPrompt,
-    InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewTerminalSession,
-    NextNeedsInput, RejectSelected, ResolvePermission, SendMessage, StartSession,
-    ToggleCommandPalette, ToggleSettings, ZoomIn, ZoomOut, ZoomToFit,
+    self, ActualSize, AllowSelected, AnswerWithText, BranchAt, ChooseSelectedBranch,
+    CommandContext, ComposeBranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn,
+    ComposeReply, DeleteSelectedSession, ExploreAlternatives, FocusSession, FocusTarget,
+    ForkWithPrompt, FormDecision, InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm,
+    NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResolvePermission,
+    RespondToForm, SendMessage, StartSession, ToggleCommandPalette, ToggleSettings, ZoomIn,
+    ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
-use crate::model::{Board, BoardEvent, Placement, SessionBody};
+use crate::model::{Board, BoardEvent, FormResponse, Placement, SessionBody, Target};
 use crate::palette::{CommandPalette, PaletteEvent};
 use crate::settings::{Settings, SettingsOverlay};
 use crate::theme::Theme;
@@ -482,10 +483,79 @@ impl Workspace {
 
     /// Answer the selected branch's request with the first option matching
     /// `allow`, preferring one-time over "always".
+    /// Finish `target`'s pending form: send the collected answers, skip, or
+    /// cancel. A link (URL-mode) form is opened in the browser on submit.
+    fn respond_to_form(&mut self, target: &Target, decision: FormDecision, cx: &mut Context<Self>) {
+        let Some(form) = self
+            .board
+            .read(cx)
+            .node(target)
+            .and_then(|n| n.question.clone())
+        else {
+            return;
+        };
+        let response = match decision {
+            FormDecision::Submit => {
+                if let Some(url) = &form.url {
+                    cx.open_url(url);
+                }
+                FormResponse::Accept(form.answers)
+            }
+            FormDecision::Skip => FormResponse::Decline,
+            FormDecision::Cancel => FormResponse::Cancel,
+        };
+        self.backend.submit(AgentCommand::Answer {
+            target: target.clone(),
+            response,
+        });
+    }
+
+    fn pick_answer(&mut self, action: &PickAnswer, _: &mut Window, cx: &mut Context<Self>) {
+        let PickAnswer(target, key, value) = action;
+        let complete = self.board.update(cx, |board, cx| {
+            let complete = board.pick_answer(target, key, value);
+            cx.notify();
+            complete
+        });
+        if complete {
+            self.respond_to_form(target, FormDecision::Submit, cx);
+        }
+    }
+
+    fn answer_with_text(
+        &mut self,
+        action: &AnswerWithText,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let AnswerWithText(target, text) = action;
+        let typed = self
+            .board
+            .update(cx, |board, _| board.type_answer(target, text));
+        if typed {
+            self.respond_to_form(target, FormDecision::Submit, cx);
+        }
+    }
+
     fn answer_selected(&mut self, allow: bool, cx: &mut Context<Self>) {
         let Some(target) = self.canvas.read(cx).selected().cloned() else {
             return;
         };
+        // ⌘Y / ⌘⇧Y on a question submits / skips it.
+        if self
+            .board
+            .read(cx)
+            .node(&target)
+            .is_some_and(|n| n.question.is_some())
+        {
+            let decision = if allow {
+                FormDecision::Submit
+            } else {
+                FormDecision::Skip
+            };
+            self.respond_to_form(&target, decision, cx);
+            return;
+        }
         let option = self.board.read(cx).node(&target).and_then(|n| {
             let request = n.permission.as_ref()?;
             request
@@ -816,6 +886,11 @@ impl Render for Workspace {
                     option: Some(a.1.clone()),
                 });
             }))
+            .on_action(cx.listener(Self::pick_answer))
+            .on_action(cx.listener(Self::answer_with_text))
+            .on_action(
+                cx.listener(|this, a: &RespondToForm, _, cx| this.respond_to_form(&a.0, a.1, cx)),
+            )
             .on_action(cx.listener(Self::next_needs_input))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::delete_selected))

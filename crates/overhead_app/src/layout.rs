@@ -19,6 +19,9 @@ use crate::text::{TextMeasure, TextStyle};
 /// Borders scale with zoom, so this holds at every zoom level.
 pub const BORDER_ALLOWANCE: f32 = 3.0;
 
+/// Top + bottom border of an attached card (permission, question).
+pub const CARD_BORDER: f32 = 2.0;
+
 /// Appended to the last entry of a live node.
 pub const LIVE_CURSOR: char = '▍';
 
@@ -108,6 +111,8 @@ pub struct LayoutConfig {
     pub terminal_line_height: f32,
     /// Height of the row of approve/reject buttons on a permission card.
     pub permission_buttons: f32,
+    /// Height of one option / text row on a question card.
+    pub form_row: f32,
 }
 
 impl Default for LayoutConfig {
@@ -130,6 +135,7 @@ impl Default for LayoutConfig {
             terminal_width: 500.0,
             terminal_line_height: 16.0,
             permission_buttons: 26.0,
+            form_row: 22.0,
         }
     }
 }
@@ -180,6 +186,58 @@ pub struct NodeFrame {
     pub entries: Vec<EntryFrame>,
     /// A pending approval request, drawn below the entries.
     pub permission: Option<PermissionFrame>,
+    /// A pending question form (AskUserQuestion / elicitation).
+    pub question: Option<QuestionFrame>,
+}
+
+/// The question card: wrapped message, fields as rows, and buttons.
+#[derive(Clone, Debug)]
+pub struct QuestionFrame {
+    pub message: Arc<[SharedString]>,
+    /// URL-mode request: the link to open.
+    pub url: Option<SharedString>,
+    pub fields: Vec<FieldFrame>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldFrame {
+    pub key: String,
+    /// Title / question text, wrapped (empty for text fields, whose label is
+    /// on their row).
+    pub heading: Arc<[SharedString]>,
+    pub rows: Vec<FieldRow>,
+}
+
+#[derive(Clone, Debug)]
+pub enum FieldRow {
+    Option {
+        value: String,
+        label: SharedString,
+        detail: Option<SharedString>,
+        picked: bool,
+        multi: bool,
+    },
+    /// Answered by typing in the composer.
+    Text {
+        label: SharedString,
+        value: Option<SharedString>,
+    },
+}
+
+impl QuestionFrame {
+    pub fn height(&self, config: &LayoutConfig) -> f32 {
+        let line = config.line_height;
+        let mut h = 2.0 * config.entry_padding + self.message.len() as f32 * line;
+        if self.url.is_some() {
+            h += line;
+        }
+        for field in &self.fields {
+            h += config.entry_gap
+                + field.heading.len() as f32 * line
+                + field.rows.len() as f32 * config.form_row;
+        }
+        h + config.permission_buttons
+    }
 }
 
 /// The approval card: the request text, wrapped, and the agent's options.
@@ -204,7 +262,7 @@ pub struct EntryFrame {
 impl EntryKind {
     pub fn text_style(self) -> TextStyle {
         match self {
-            EntryKind::Thought => TextStyle::Italic,
+            EntryKind::Thought | EntryKind::Notice => TextStyle::Italic,
             EntryKind::Tool => TextStyle::Mono,
             EntryKind::User | EntryKind::Message => TextStyle::Body,
         }
@@ -426,15 +484,100 @@ fn measure_permission(cx: &mut LayoutCx, node: &ReasoningNode) -> Option<Permiss
     })
 }
 
+fn measure_question(cx: &mut LayoutCx, node: &ReasoningNode) -> Option<QuestionFrame> {
+    use crate::model::{FieldKind, FormAnswer};
+    let form = node.question.as_ref().filter(|_| !node.collapsed)?;
+    let width = cx.config.entry_text_width();
+    let fields = form
+        .fields
+        .iter()
+        .map(|field| {
+            let heading_text = match (&field.title, &field.prompt) {
+                (Some(t), Some(p)) => format!("{t}: {p}"),
+                (Some(t), None) => t.clone(),
+                (None, Some(p)) => p.clone(),
+                (None, None) => String::new(),
+            };
+            let option_row =
+                |value: &str, label: &str, detail: Option<&String>, multi| FieldRow::Option {
+                    picked: form.is_picked(&field.key, value),
+                    value: value.to_string(),
+                    label: label.to_string().into(),
+                    detail: detail.map(|d| d.clone().into()),
+                    multi,
+                };
+            let (heading, rows) = match &field.kind {
+                FieldKind::Choice { options, multi } => (
+                    heading_text,
+                    options
+                        .iter()
+                        .map(|o| option_row(&o.value, &o.label, o.description.as_ref(), *multi))
+                        .collect(),
+                ),
+                FieldKind::Boolean => (
+                    heading_text,
+                    vec![
+                        option_row("true", "Yes", None, false),
+                        option_row("false", "No", None, false),
+                    ],
+                ),
+                FieldKind::Text | FieldKind::Number { .. } => {
+                    let value = match form.answers.get(&field.key) {
+                        Some(FormAnswer::Text(t)) => Some(t.clone().into()),
+                        Some(FormAnswer::Number(n)) => Some(n.to_string().into()),
+                        _ => None,
+                    };
+                    let label = field.title.clone().unwrap_or_else(|| "Answer".into());
+                    (
+                        String::new(),
+                        vec![FieldRow::Text {
+                            label: label.into(),
+                            value,
+                        }],
+                    )
+                }
+            };
+            FieldFrame {
+                key: field.key.clone(),
+                heading: if heading.is_empty() {
+                    Arc::from([])
+                } else {
+                    cx.measure.wrap(&heading, TextStyle::Body, width)
+                },
+                rows,
+            }
+        })
+        .collect();
+    Some(QuestionFrame {
+        message: cx.measure.wrap(&form.message, TextStyle::Body, width),
+        url: form.url.clone().map(Into::into),
+        fields,
+    })
+}
+
+/// Heights of the cards attached below a node's entries.
+fn card_heights(
+    config: &LayoutConfig,
+    permission: Option<&PermissionFrame>,
+    question: Option<&QuestionFrame>,
+) -> Vec<f32> {
+    permission
+        .map(|p| config.entry_height(p.lines.len()) + config.permission_buttons)
+        .into_iter()
+        .chain(question.map(|q| q.height(config)))
+        .collect()
+}
+
 /// Size of a subtree without recording frames.
 fn measure_subtree(cx: &mut LayoutCx, node: &ReasoningNode) -> (f32, f32) {
     let config = cx.config;
     let permission = measure_permission(cx, node);
+    let question = measure_question(cx, node);
     let node_h = node_height(
         config,
         node.collapsed,
         &measure_entries(cx, node),
-        permission.as_ref(),
+        &card_heights(config, permission.as_ref(), question.as_ref()),
     );
     let sizes: Vec<_> = visible_forks(node)
         .map(|f| measure_subtree(cx, f))
@@ -461,26 +604,23 @@ fn node_height(
     config: &LayoutConfig,
     collapsed: bool,
     entries: &[EntryFrame],
-    permission: Option<&PermissionFrame>,
+    cards: &[f32],
 ) -> f32 {
     if collapsed {
         return config.node_header;
     }
-    let permission_h = permission.map_or(0.0, |p| {
-        config.entry_height(p.lines.len())
-            + config.permission_buttons
-            + if entries.is_empty() {
-                0.0
-            } else {
-                config.entry_gap
-            }
-    });
+    // Cards render below the entries block (which keeps its own bottom
+    // padding), each with a 1px border and a bottom margin of `node_padding`.
+    let cards_h: f32 = cards
+        .iter()
+        .map(|h| h + CARD_BORDER + config.node_padding)
+        .sum();
     let entries_h: f32 = entries
         .iter()
         .map(|e| config.entry_height(e.lines.len()))
         .sum::<f32>()
         + config.entry_gap * entries.len().saturating_sub(1) as f32;
-    config.node_header + entries_h + permission_h + 2.0 * config.node_padding
+    config.node_header + entries_h + cards_h + 2.0 * config.node_padding
 }
 
 /// Lays out `node` and its forks with the subtree's top-left at (x, y).
@@ -496,7 +636,13 @@ fn layout_node(
     let config = cx.config;
     let entries = measure_entries(cx, node);
     let permission = measure_permission(cx, node);
-    let node_h = node_height(config, node.collapsed, &entries, permission.as_ref());
+    let question = measure_question(cx, node);
+    let node_h = node_height(
+        config,
+        node.collapsed,
+        &entries,
+        &card_heights(config, permission.as_ref(), question.as_ref()),
+    );
 
     // Measure children first so the parent can center over them.
     let child_sizes: Vec<_> = visible_forks(node)
@@ -522,6 +668,7 @@ fn layout_node(
         collapsed: node.collapsed,
         entries,
         permission,
+        question,
     });
 
     let mut child_x = x + (subtree_w - children_w) / 2.0;
@@ -571,6 +718,84 @@ mod tests {
                 assert!((node.rect.h - expected).abs() < 1e-3);
             }
         }
+    }
+
+    #[test]
+    fn question_cards_add_their_measured_height() {
+        use crate::model::{FieldKind, FormField, FormOption, QuestionForm, SessionBody};
+        let config = LayoutConfig::default();
+        let lay = |board: &Board| {
+            layout(
+                board,
+                &build_clusters(board, &[]),
+                &config,
+                &mut FixedTextMeasure { advance: 6.5 },
+            )
+        };
+        let mut board = mock::board();
+        let session = board
+            .sessions
+            .iter()
+            .find(|s| matches!(s.body, SessionBody::Agent(_)))
+            .unwrap()
+            .id;
+        let target = board.root_target(session).unwrap();
+        let height = |scene: &Scene| {
+            let s = scene.sessions.iter().find(|s| s.id == session).unwrap();
+            let n = s.nodes.iter().find(|n| n.id == target.node).unwrap();
+            (n.rect.h, n.question.clone())
+        };
+        let (before, none) = height(&lay(&board));
+        assert!(none.is_none());
+
+        let option = |v: &str| FormOption {
+            value: v.into(),
+            label: v.into(),
+            description: None,
+        };
+        board.apply(crate::model::AgentUpdate::QuestionAsked {
+            target: target.clone(),
+            form: QuestionForm {
+                message:
+                    "A long enough question that it has to wrap onto a second line in the card"
+                        .into(),
+                fields: vec![
+                    FormField {
+                        key: "q".into(),
+                        title: Some("Pick".into()),
+                        prompt: None,
+                        kind: FieldKind::Choice {
+                            options: vec![option("a"), option("b"), option("c")],
+                            multi: false,
+                        },
+                        required: false,
+                    },
+                    FormField {
+                        key: "t".into(),
+                        title: Some("Other".into()),
+                        prompt: None,
+                        kind: FieldKind::Text,
+                        required: false,
+                    },
+                ],
+                answers: Default::default(),
+                url: None,
+            },
+        });
+        let (after, frame) = height(&lay(&board));
+        let frame = frame.unwrap();
+        assert!(frame.message.len() >= 2, "message wraps exactly");
+        assert_eq!(frame.fields[0].rows.len(), 3);
+        assert_eq!(
+            frame.fields[1].heading.len(),
+            0,
+            "text fields label their row"
+        );
+        let expected = frame.height(&config) + CARD_BORDER + config.node_padding;
+        assert!(
+            (after - before - expected).abs() < 1e-3,
+            "{after} - {before} != {expected}"
+        );
     }
 
     #[test]

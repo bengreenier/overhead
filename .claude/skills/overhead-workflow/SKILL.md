@@ -52,6 +52,8 @@ description: Working agreements for developing overhead — keeping NOTES.md cur
 
 ## Git
 
-Commit only when asked. If committing, branch off `main` first and end the
+When work is complete and verified (definition of done above), commit and
+open a PR without being asked; never commit unverified work. Use Conventional Commits (`feat(acp): …`,
+`fix: …`, `ci: …`, `docs: …`) for messages and PR titles. Branch off `main` first and end the
 message with the attribution line from the session instructions.
 `Cargo.lock` is committed; keep it updated with dependency changes.

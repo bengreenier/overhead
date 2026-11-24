@@ -3993,6 +3993,7 @@ dependencies = [
  "futures",
  "gpui",
  "serde",
+ "serde_json",
  "toml 1.2.2+spec-1.1.0",
  "unicode-segmentation",
 ]

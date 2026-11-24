@@ -12,8 +12,8 @@ use gpui::{
 
 use crate::canvas::CanvasView;
 use crate::commands::{
-    BranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn, ComposeReply, ForkWithPrompt,
-    SendMessage, StartSession, placements, target_label,
+    AnswerWithText, BranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn, ComposeReply,
+    ForkWithPrompt, SendMessage, StartSession, placements, target_label,
 };
 use crate::input::{InputEvent, TextInput};
 use crate::model::{Board, Placement, SessionBody, Target};
@@ -105,6 +105,13 @@ impl Composer {
         }
     }
 
+    fn has_question(&self, target: &Target, cx: &App) -> bool {
+        self.board
+            .read(cx)
+            .node(target)
+            .is_some_and(|n| n.question.is_some())
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().trim().to_string();
         if text.is_empty() {
@@ -112,6 +119,10 @@ impl Composer {
         }
         let action: Box<dyn Action> = match self.mode.clone() {
             ComposerMode::Reply => match self.target(cx) {
+                // A branch waiting on a question takes typed text as its answer.
+                Some(target) if self.has_question(&target, cx) => {
+                    Box::new(AnswerWithText(target, text))
+                }
                 Some(target) => Box::new(SendMessage(target, text)),
                 None => return,
             },
@@ -166,7 +177,7 @@ impl Render for Composer {
                 (format!("New agent in {label}"), true)
             }
             (_, Some(t)) => {
-                let status = board.node(t).map(|n| n.status.label()).unwrap_or("");
+                let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
                 (format!("{} · {status}", target_label(board, t)), true)
             }
             (_, None) => (
@@ -174,7 +185,9 @@ impl Render for Composer {
                 false,
             ),
         };
+        let answering = self.target(cx).is_some_and(|t| self.has_question(&t, cx));
         let placeholder = match self.mode {
+            ComposerMode::Reply if ready && answering => "Answer the question…",
             ComposerMode::Reply if ready => "Reply…",
             ComposerMode::Fork if ready => "Describe the alternative to explore…",
             ComposerMode::NewSession(_) => "What should the new agent work on?",

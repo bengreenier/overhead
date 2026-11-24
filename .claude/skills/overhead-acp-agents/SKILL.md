@@ -86,6 +86,12 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
   show `rtk …` — that's not us.
 - Agents auto-title sessions (`session_info_update`); only the trunk's title
   renames the session.
+- AskUserQuestion only works if the client declares `elicitation.form`
+  (else the adapter disables the tool); answers go back as
+  `CreateElicitationResponse` built in `forms.rs` (JSON, shared by v1/v2).
+- Hook output reaches clients only as `notice` updates (hook `systemMessage`,
+  "Stop says: …"); to test, put a Stop hook in the scratch repo's
+  `.claude/settings.json` that echoes `{"systemMessage": "…"}`.
 - Unknown session ids in notifications (e.g. subagents we haven't opted into)
   must be ignored, never panic.
 
