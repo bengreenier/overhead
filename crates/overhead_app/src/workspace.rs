@@ -375,6 +375,7 @@ impl Workspace {
                     key,
                     cwd,
                     command,
+                    timeout,
                 } => {
                     let demo = self.persistence.is_none();
                     let job = cx.background_executor().spawn(async move {
@@ -390,7 +391,7 @@ impl Workspace {
                                 ),
                             );
                         }
-                        crate::repo::run_check(&cwd, &command)
+                        crate::repo::run_check(&cwd, &command, timeout)
                     });
                     cx.spawn(async move |this, cx| {
                         let (ok, output) = job.await;

@@ -1,7 +1,9 @@
 //! Discovering the repository and its git worktrees.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::model::{Worktree, WorktreeId};
 
@@ -68,24 +70,130 @@ pub fn merge_branch(worktree: &Path, branch: &str, message: &str) -> Result<(), 
 }
 
 /// Run a loop's check command (`sh -c`) in `cwd`. Returns whether it exited
-/// 0, and the tail of its combined output.
-pub fn run_check(cwd: &Path, command: &str) -> (bool, String) {
-    match Command::new("sh")
-        .arg("-c")
+/// 0, and the tail of its combined output. Past `timeout` the command and
+/// everything it started (its process group) is stopped, and it fails.
+pub fn run_check(cwd: &Path, command: &str, timeout: Option<Duration>) -> (bool, String) {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Its own process group, so a timeout stops `cargo test`'s children too.
+    #[cfg(unix)]
     {
-        Ok(out) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            let tail: String = {
-                let chars: Vec<char> = text.chars().collect();
-                chars[chars.len().saturating_sub(4000)..].iter().collect()
-            };
-            (out.status.success(), tail)
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return (false, format!("couldn't run `{command}`: {e}")),
+    };
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {}
+            Err(_) => break false,
         }
-        Err(e) => (false, format!("couldn't run `{command}`: {e}")),
+        if timeout.is_some_and(|t| started.elapsed() >= t) {
+            stop_group(&mut child);
+            timed_out = true;
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Something it left running in the background may hold the pipes open:
+    // take what arrived and don't wait for it.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(stdout.is_finished() && stderr.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut text = String::new();
+    for reader in [stdout, stderr] {
+        if reader.is_finished()
+            && let Ok(buf) = reader.join()
+        {
+            text.push_str(&String::from_utf8_lossy(&buf));
+        }
+    }
+    if let (true, Some(t)) = (timed_out, timeout) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "⏱ Stopped: still running after {}.",
+            format_duration(t)
+        ));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (
+        ok,
+        chars[chars.len().saturating_sub(4000)..].iter().collect(),
+    )
+}
+
+/// Stop a command and its process group: TERM, then KILL if it lingers.
+fn stop_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        let signal = |sig: &str| {
+            let _ = Command::new("kill")
+                .args([sig, "--", group.as_str()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        };
+        signal("-TERM");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                // The shell is gone; make sure nothing it started outlives it.
+                signal("-KILL");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        signal("-KILL");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 && secs % 60 == 0 {
+        format!("{} min", secs / 60)
+    } else if secs >= 1 {
+        format!("{secs} s")
+    } else {
+        format!("{} ms", d.as_millis())
     }
 }
 
@@ -338,13 +446,39 @@ mod tests {
     #[test]
     fn checks_report_exit_status_and_output() {
         let dir = std::env::temp_dir();
-        let (ok, out) = run_check(&dir, "echo hello; echo oops >&2; exit 3");
+        let (ok, out) = run_check(&dir, "echo hello; echo oops >&2; exit 3", None);
         assert!(!ok);
         assert!(out.contains("hello") && out.contains("oops"));
-        let (ok, _) = run_check(&dir, "true");
+        let (ok, _) = run_check(&dir, "true", None);
         assert!(ok);
         // Long output keeps its tail.
-        let (_, out) = run_check(&dir, "seq 1 5000");
+        let (_, out) = run_check(&dir, "seq 1 5000", None);
         assert!(out.ends_with("5000\n") && out.chars().count() <= 4000);
+    }
+
+    #[test]
+    fn checks_past_their_timeout_are_stopped_with_their_children() {
+        let dir = std::env::temp_dir();
+        let marker = dir.join(format!("overhead-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let started = Instant::now();
+        // A child that would outlive the shell if only `sh` were killed.
+        let command = format!(
+            "echo started; (sleep 3; touch {}) & sleep 30",
+            marker.display()
+        );
+        let (ok, out) = run_check(&dir, &command, Some(Duration::from_millis(300)));
+        assert!(!ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.contains("started"), "{out}");
+        assert!(out.contains("Stopped: still running after 300 ms"), "{out}");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists(), "the background child was killed too");
+        // Within the limit, nothing changes.
+        assert!(run_check(&dir, "true", Some(Duration::from_secs(5))).0);
     }
 }

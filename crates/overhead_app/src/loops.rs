@@ -128,6 +128,8 @@ pub struct Guards {
     pub max_minutes: Option<u32>,
     /// Stop after this many iterations in a row end with the same reply.
     pub stall_after: u32,
+    /// A check command running longer than this is killed and fails.
+    pub check_timeout_minutes: Option<u32>,
 }
 
 impl Default for Guards {
@@ -137,6 +139,7 @@ impl Default for Guards {
             budget_usd: Some(5.0),
             max_minutes: Some(60),
             stall_after: 2,
+            check_timeout_minutes: Some(10),
         }
     }
 }
@@ -349,6 +352,7 @@ pub enum LoopChange {
     MaxIterations(u32),
     Budget(Option<f64>),
     TimeLimit(Option<u32>),
+    CheckTimeout(Option<u32>),
     StallAfter(u32),
 }
 
@@ -392,6 +396,7 @@ impl LoopPlan {
             LoopChange::MaxIterations(n) => self.guards.max_iterations = (*n).max(1),
             LoopChange::Budget(b) => self.guards.budget_usd = *b,
             LoopChange::TimeLimit(m) => self.guards.max_minutes = *m,
+            LoopChange::CheckTimeout(m) => self.guards.check_timeout_minutes = *m,
             LoopChange::StallAfter(n) => self.guards.stall_after = *n,
             LoopChange::Step(id, change) => {
                 self.template = LoopTemplate::Custom;
@@ -968,6 +973,8 @@ pub enum LoopEffect {
         key: usize,
         cwd: PathBuf,
         command: String,
+        /// Kill it and fail after this long (`None`: no limit).
+        timeout: Option<std::time::Duration>,
     },
 }
 
@@ -1531,6 +1538,10 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                     key,
                     cwd: (env.cwd_for)(board, session),
                     command: command.clone(),
+                    timeout: plan
+                        .guards
+                        .check_timeout_minutes
+                        .map(|m| std::time::Duration::from_secs(u64::from(m) * 60)),
                 });
             }
             if checks.is_empty() {
@@ -1554,6 +1565,10 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                     key: 0,
                     cwd,
                     command: command.clone(),
+                    timeout: plan
+                        .guards
+                        .check_timeout_minutes
+                        .map(|m| std::time::Duration::from_secs(u64::from(m) * 60)),
                 });
             }
             if let Some(run) = run_mut(board, swarm) {
@@ -2238,6 +2253,24 @@ pub fn fields() -> Vec<LoopField> {
                             label,
                             LoopChange::TimeLimit(m),
                             s.plan.guards.max_minutes == m,
+                        )
+                    })
+                    .into_iter()
+                    .collect()
+            }),
+            applies: always,
+        },
+        LoopField {
+            title: "Check timeout",
+            description: "A check command running longer is stopped and fails.",
+            control: FieldControl::Choice(|s| {
+                [Some(1), Some(5), Some(10), Some(30), None]
+                    .map(|m| {
+                        let label = m.map_or("No limit".to_string(), |m| format!("{m} min"));
+                        (
+                            label,
+                            LoopChange::CheckTimeout(m),
+                            s.plan.guards.check_timeout_minutes == m,
                         )
                     })
                     .into_iter()
@@ -3595,6 +3628,18 @@ mod tests {
     }
 
     #[test]
+    fn check_timeouts_are_configurable_and_default_for_old_plans() {
+        // Saved before the setting existed: gets the default.
+        let guards: Guards = toml::from_str("max_iterations = 3").unwrap();
+        assert_eq!(guards.check_timeout_minutes, Some(10));
+        let mut plan = LoopPlan::default();
+        plan.apply(&LoopChange::CheckTimeout(None));
+        assert_eq!(plan.guards.check_timeout_minutes, None);
+        plan.apply(&LoopChange::CheckTimeout(Some(30)));
+        assert_eq!(plan.guards.check_timeout_minutes, Some(30));
+    }
+
+    #[test]
     fn check_steps_wait_for_approval_then_gate_the_loop() {
         let (mut board, swarm) = board_with_swarm();
         board.update_loop(swarm, &LoopChange::Check("cargo test".into()));
@@ -3618,6 +3663,11 @@ mod tests {
         let checks = checks_of(&effects);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].3, "cargo test");
+        // With the plan's timeout (default 10 minutes).
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            LoopEffect::RunCheck { timeout: Some(t), .. } if *t == std::time::Duration::from_secs(600)
+        )));
         assert!(
             board
                 .swarm(swarm)
