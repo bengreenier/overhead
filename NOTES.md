@@ -72,8 +72,13 @@ project.
   one in-place "Plan · n/m" checklist entry. Verified live: Read/Bash output
   and an Edit diff (`notes.txt +1 −1`). The adapter didn't offer a todo tool
   in that session, so plans are unit-tested only.
+- v2 plans (2026-11-24): `plan_update` items map per plan id
+  (`plan-<id>` entries, so several plans coexist; cancelled steps show ✗
+  and count as finished); Markdown plans show their first 20 lines;
+  `plan_removed` drops the entry (`AgentUpdate::RemoveEntry`). Unit-tested;
+  the adapter (v0.110.0) offered no todo tool over v1 or v2 live.
 - [ ] Render agent text as **markdown** (needs styled runs within a line;
-  layout is one style per entry today). v2 `plan` updates aren't mapped yet.
+  layout is one style per entry today).
 - Settings → Agents (2026-11-24): an "Agent" row shows the resolved binary,
   where it came from (`acp::AgentSource`: $OVERHEAD_AGENT > Settings > PATH
   > bundled), its live status, and errors; "Choose…" (native file picker)

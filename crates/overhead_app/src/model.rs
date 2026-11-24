@@ -783,6 +783,12 @@ pub enum AgentUpdate {
         target: Target,
         detail: crate::tool_detail::ToolDetail,
     },
+    /// Drop a tool-style entry (e.g. a plan the agent withdrew; v2 only).
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    RemoveEntry {
+        target: Target,
+        id: String,
+    },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
         target: Target,
@@ -1589,6 +1595,15 @@ impl Board {
                 entry.detail = Some(detail);
                 true
             }
+            AgentUpdate::RemoveEntry { target, id } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                let before = node.entries.len();
+                node.entries
+                    .retain(|e| !(e.kind == EntryKind::Tool && e.id.as_deref() == Some(&id)));
+                node.entries.len() != before
+            }
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
                 let Some(run) = self
@@ -2078,6 +2093,38 @@ mod tests {
         // Entries saved before details existed still load.
         let old: Entry = toml::from_str("kind = \"Tool\"\ntext = \"ls\"").unwrap();
         assert_eq!(old.detail, None);
+    }
+
+    #[test]
+    fn withdrawn_plans_are_removed() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        for id in ["plan-a", "plan-b"] {
+            board.apply(AgentUpdate::ToolCall {
+                target: t.clone(),
+                id: id.into(),
+                title: Some("Plan".into()),
+                status: Some(ToolStatus::Done),
+                detail: None,
+            });
+        }
+        assert!(board.apply(AgentUpdate::RemoveEntry {
+            target: t.clone(),
+            id: "plan-a".into(),
+        }));
+        let ids: Vec<_> = board
+            .node(&t)
+            .unwrap()
+            .entries
+            .iter()
+            .filter_map(|e| e.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["plan-b".to_string()]);
+        // Removing what isn't there changes nothing.
+        assert!(!board.apply(AgentUpdate::RemoveEntry {
+            target: t,
+            id: "plan-a".into(),
+        }));
     }
 
     #[test]

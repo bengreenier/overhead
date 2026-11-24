@@ -483,22 +483,21 @@ impl Shared {
                 status: update.fields.status.map(tool_status),
             }),
             SessionUpdate::Plan(plan) => {
+                use agent_client_protocol::v1::schema::PlanEntryStatus as S;
                 let steps = plan
                     .entries
                     .iter()
                     .map(|e| {
-                        let done = matches!(
-                            e.status,
-                            agent_client_protocol::v1::schema::PlanEntryStatus::Completed
-                        );
-                        let active = matches!(
-                            e.status,
-                            agent_client_protocol::v1::schema::PlanEntryStatus::InProgress
-                        );
-                        (e.content.clone(), done, active)
+                        let step = match e.status {
+                            S::Completed => PlanStep::Done,
+                            S::InProgress => PlanStep::Active,
+                            _ => PlanStep::Pending,
+                        };
+                        (e.content.clone(), step)
                     })
                     .collect();
-                self.send(plan_update(target, steps));
+                // v1 has one plan per session.
+                self.send(plan_update(target, "plan".into(), steps));
             }
             SessionUpdate::UsageUpdate(usage) => self.send(AgentUpdate::Usage {
                 target,
@@ -600,38 +599,84 @@ fn tool_detail(call: &impl serde::Serialize) -> Option<crate::tool_detail::ToolD
     crate::tool_detail::ToolDetail::from_content(content)
 }
 
-/// The agent's plan as one tool-style entry, updated in place: a checklist
-/// under "Plan", running until every step is done.
-fn plan_update(target: Target, steps: Vec<(String, bool, bool)>) -> AgentUpdate {
+/// Where one step of an agent's plan is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanStep {
+    Pending,
+    Active,
+    Done,
+    /// Only v2 plans can cancel a step.
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    Cancelled,
+}
+
+/// The agent's plan as one tool-style entry (`id`), updated in place: a
+/// checklist, running until every step is done or cancelled.
+fn plan_update(target: Target, id: String, steps: Vec<(String, PlanStep)>) -> AgentUpdate {
     use crate::tool_detail::{DetailLine, Tone, ToolDetail};
-    let done = steps.iter().filter(|(_, d, _)| *d).count();
+    let finished = |s: &PlanStep| matches!(s, PlanStep::Done | PlanStep::Cancelled);
+    let done = steps.iter().filter(|(_, s)| *s == PlanStep::Done).count();
     let total = steps.len();
+    let all_finished = steps.iter().all(|(_, s)| finished(s));
     let lines = steps
         .into_iter()
-        .map(|(text, done, active)| DetailLine {
-            tone: if done { Tone::Faint } else { Tone::Output },
+        .map(|(text, step)| DetailLine {
+            tone: if finished(&step) {
+                Tone::Faint
+            } else {
+                Tone::Output
+            },
             text: format!(
                 "{} {text}",
-                if done {
-                    "✓"
-                } else if active {
-                    "▸"
-                } else {
-                    "○"
+                match step {
+                    PlanStep::Done => "✓",
+                    PlanStep::Cancelled => "✗",
+                    PlanStep::Active => "▸",
+                    PlanStep::Pending => "○",
                 }
             ),
         })
         .collect();
     AgentUpdate::ToolCall {
         target,
-        id: "plan".into(),
+        id,
         title: Some(format!("Plan · {done}/{total}")),
-        status: Some(if done == total {
+        status: Some(if all_finished {
             ToolStatus::Done
         } else {
             ToolStatus::Running
         }),
         detail: Some(ToolDetail { lines, more: 0 }),
+    }
+}
+
+/// A free-form (Markdown) plan as one entry, its first lines shown.
+#[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+fn plan_markdown(target: Target, id: String, markdown: &str) -> AgentUpdate {
+    use crate::tool_detail::{DetailLine, Tone, ToolDetail};
+    const SHOWN: usize = 20;
+    let lines: Vec<&str> = markdown
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let more = lines.len().saturating_sub(SHOWN);
+    AgentUpdate::ToolCall {
+        target,
+        id,
+        title: Some("Plan".into()),
+        status: Some(ToolStatus::Done),
+        detail: Some(ToolDetail {
+            lines: lines
+                .into_iter()
+                .take(SHOWN)
+                .map(|l| DetailLine {
+                    tone: Tone::Output,
+                    text: l.to_string(),
+                })
+                .collect(),
+            more,
+        }),
     }
 }
 
@@ -1218,6 +1263,35 @@ mod v2 {
                     _ => None,
                 },
             }),
+            // v2: several plans per session, by id; items or Markdown.
+            U::PlanUpdate(update) => match update.plan {
+                s2::PlanUpdateContent::Items(items) => {
+                    let steps = items
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            let step = match e.status {
+                                s2::PlanEntryStatus::Completed => super::PlanStep::Done,
+                                s2::PlanEntryStatus::InProgress => super::PlanStep::Active,
+                                s2::PlanEntryStatus::Cancelled => super::PlanStep::Cancelled,
+                                _ => super::PlanStep::Pending,
+                            };
+                            (e.content.clone(), step)
+                        })
+                        .collect();
+                    let id = format!("plan-{}", items.plan_id.0);
+                    shared.send(super::plan_update(target, id, steps));
+                }
+                s2::PlanUpdateContent::Markdown(md) => {
+                    let id = format!("plan-{}", md.plan_id.0);
+                    shared.send(super::plan_markdown(target, id, &md.content));
+                }
+                _ => {}
+            },
+            U::PlanRemoved(removed) => shared.send(AgentUpdate::RemoveEntry {
+                target,
+                id: format!("plan-{}", removed.plan_id.0),
+            }),
             U::StateUpdate(state) => match state {
                 s2::StateUpdate::Idle(idle) => {
                     // Only end a turn we saw start (an idle can be stale).
@@ -1777,8 +1851,15 @@ mod tool_tests {
         };
         let steps = |done: bool| {
             vec![
-                ("Edit notes.txt".to_string(), true, false),
-                ("Run wc -l".to_string(), done, !done),
+                ("Edit notes.txt".to_string(), PlanStep::Done),
+                (
+                    "Run wc -l".to_string(),
+                    if done {
+                        PlanStep::Done
+                    } else {
+                        PlanStep::Active
+                    },
+                ),
             ]
         };
         let AgentUpdate::ToolCall {
@@ -1787,7 +1868,7 @@ mod tool_tests {
             status,
             detail,
             ..
-        } = plan_update(target.clone(), steps(false))
+        } = plan_update(target.clone(), "plan".into(), steps(false))
         else {
             panic!()
         };
@@ -1796,9 +1877,37 @@ mod tool_tests {
         assert_eq!(status, Some(ToolStatus::Running));
         let lines: Vec<String> = detail.unwrap().lines.into_iter().map(|l| l.text).collect();
         assert_eq!(lines, vec!["✓ Edit notes.txt", "▸ Run wc -l"]);
-        let AgentUpdate::ToolCall { status, .. } = plan_update(target, steps(true)) else {
+        let AgentUpdate::ToolCall { status, .. } =
+            plan_update(target.clone(), "plan".into(), steps(true))
+        else {
             panic!()
         };
         assert_eq!(status, Some(ToolStatus::Done));
+
+        // Cancelled steps finish a plan too, and show as ✗.
+        let AgentUpdate::ToolCall { status, detail, .. } = plan_update(
+            target.clone(),
+            "plan-a".into(),
+            vec![
+                ("Ship".into(), PlanStep::Done),
+                ("Polish".into(), PlanStep::Cancelled),
+            ],
+        ) else {
+            panic!()
+        };
+        assert_eq!(status, Some(ToolStatus::Done));
+        assert_eq!(detail.unwrap().lines[1].text, "✗ Polish");
+
+        // Markdown plans: their non-empty lines, capped.
+        let md: String = (1..=25).map(|i| format!("- step {i}\n\n")).collect();
+        let AgentUpdate::ToolCall { id, detail, .. } = plan_markdown(target, "plan-b".into(), &md)
+        else {
+            panic!()
+        };
+        assert_eq!(id, "plan-b");
+        let detail = detail.unwrap();
+        assert_eq!(detail.lines.len(), 20);
+        assert_eq!(detail.more, 5);
+        assert_eq!(detail.lines[0].text, "- step 1");
     }
 }
