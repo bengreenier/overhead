@@ -195,7 +195,26 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     // that's missing or unreadable loses that session, not the board.
     let dir = sessions_dir(path);
     let mut sessions = file.sessions;
-    for id in file.session_order {
+    // Files the index doesn't list (e.g. an older build rewrote the index
+    // without `session_order`) are loaded too, after the listed ones, so
+    // switching builds can't hide sessions.
+    let mut order = file.session_order;
+    let mut unlisted: Vec<u64> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".toml")?
+                .parse::<u64>()
+                .ok()
+        })
+        .filter(|id| !order.contains(id) && !sessions.iter().any(|s| s.id.0 == *id))
+        .collect();
+    unlisted.sort_unstable();
+    order.extend(unlisted);
+    for id in order {
         let path = dir.join(format!("{id}.toml"));
         match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
@@ -437,6 +456,22 @@ mod tests {
         std::fs::write(files.join(format!("{b}.toml")), "not toml [").unwrap();
         let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
         assert_eq!(loaded.sessions.len(), board.sessions.len() - 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_files_missing_from_the_index_still_load() {
+        let board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("unlisted");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+        // An older build rewrote the index without `session_order`.
+        let mut index: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        index.remove("session_order");
+        std::fs::write(&path, toml::to_string(&index).unwrap()).unwrap();
+        let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(loaded.sessions.len(), board.sessions.len());
         let _ = std::fs::remove_dir_all(dir);
     }
 
