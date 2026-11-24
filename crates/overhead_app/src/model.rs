@@ -335,6 +335,9 @@ pub struct Entry {
     /// if it announced one. "Branch from here" forks the agent session there.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// For tool calls: what it produced (output tail or diff), capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<crate::tool_detail::ToolDetail>,
 }
 
 impl Entry {
@@ -345,6 +348,7 @@ impl Entry {
             id: None,
             tool: None,
             cursor: None,
+            detail: None,
         }
     }
 }
@@ -744,6 +748,8 @@ pub enum AgentUpdate {
         id: String,
         title: Option<String>,
         status: Option<ToolStatus>,
+        /// What it produced so far, when the agent says.
+        detail: Option<crate::tool_detail::ToolDetail>,
     },
     PermissionRequested {
         target: Target,
@@ -770,6 +776,12 @@ pub enum AgentUpdate {
     Usage {
         target: Target,
         usage: Usage,
+    },
+    /// The output/diff of the branch's latest tool call (the mock streams
+    /// tool entries as text, then attaches this).
+    EntryDetail {
+        target: Target,
+        detail: crate::tool_detail::ToolDetail,
     },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
@@ -1473,6 +1485,7 @@ impl Board {
                         id,
                         tool: None,
                         cursor: None,
+                        detail: None,
                     }),
                 }
                 true
@@ -1482,6 +1495,7 @@ impl Board {
                 id,
                 title,
                 status,
+                detail,
             } => {
                 let Some(node) = self.node_mut(&target) else {
                     return false;
@@ -1499,6 +1513,9 @@ impl Board {
                         if status.is_some() {
                             entry.tool = status;
                         }
+                        if detail.is_some() {
+                            entry.detail = detail;
+                        }
                     }
                     None => node.entries.push(Entry {
                         kind: EntryKind::Tool,
@@ -1506,6 +1523,7 @@ impl Board {
                         id: Some(id),
                         tool: Some(status.unwrap_or(ToolStatus::Pending)),
                         cursor: None,
+                        detail,
                     }),
                 }
                 true
@@ -1557,6 +1575,18 @@ impl Board {
                     return false;
                 };
                 node.entries.push(Entry::new(EntryKind::Notice, text));
+                true
+            }
+            AgentUpdate::EntryDetail { target, detail } => {
+                let Some(entry) = self.node_mut(&target).and_then(|n| {
+                    n.entries
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.kind == EntryKind::Tool)
+                }) else {
+                    return false;
+                };
+                entry.detail = Some(detail);
                 true
             }
             AgentUpdate::Verdict { target, verdict } => {
@@ -1678,6 +1708,7 @@ impl Board {
                         id: Some(id),
                         tool: None,
                         cursor: None,
+                        detail: None,
                     }),
                 }
                 true
@@ -1889,12 +1920,14 @@ mod tests {
             id: "tool1".into(),
             title: Some("Terminal".into()),
             status: Some(ToolStatus::Pending),
+            detail: None,
         });
         board.apply(AgentUpdate::ToolCall {
             target: t.clone(),
             id: "tool1".into(),
             title: Some("ls -la".into()),
             status: Some(ToolStatus::Done),
+            detail: None,
         });
         board.apply(chunk("m2", "Done."));
         let entries = &board.node(&t).unwrap().entries;
@@ -2006,6 +2039,45 @@ mod tests {
         assert!(!form.ready());
         form.focus = None;
         assert_eq!(form.type_text("api"), Ok(Typed::Ready));
+    }
+
+    #[test]
+    fn tool_output_lands_on_its_entry_and_survives_a_save() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        let detail = crate::tool_detail::ToolDetail::from_content(&serde_json::json!([{
+            "type": "content", "content": { "type": "text", "text": "3 notes.txt" }
+        }]));
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "c1".into(),
+            title: Some("wc -l notes.txt".into()),
+            status: Some(ToolStatus::Running),
+            detail: None,
+        });
+        // A later update with output fills it in; one without keeps it.
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "c1".into(),
+            title: None,
+            status: Some(ToolStatus::Done),
+            detail: detail.clone(),
+        });
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "c1".into(),
+            title: None,
+            status: None,
+            detail: None,
+        });
+        let entry = board.node(&t).unwrap().entries.last().unwrap().clone();
+        assert_eq!(entry.detail, detail);
+        let saved = toml::to_string(&entry).unwrap();
+        let loaded: Entry = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.detail, detail);
+        // Entries saved before details existed still load.
+        let old: Entry = toml::from_str("kind = \"Tool\"\ntext = \"ls\"").unwrap();
+        assert_eq!(old.detail, None);
     }
 
     #[test]

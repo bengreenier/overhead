@@ -472,6 +472,12 @@ impl AgentBackend for MockBackend {
                 text: chunk,
             });
             if entry.text.is_empty() {
+                if let Some(detail) = entry.detail.take() {
+                    out.push(AgentUpdate::EntryDetail {
+                        target: script.target.clone(),
+                        detail,
+                    });
+                }
                 script.entries.pop_front();
                 script.started_entry = false;
             }

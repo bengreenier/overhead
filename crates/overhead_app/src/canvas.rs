@@ -1706,13 +1706,33 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             } else {
                 base
             };
-            base.children(entry.lines.iter().map(|line| {
-                div()
-                    .h(px(line_h))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(line.clone())
-            }))
+            base.children(
+                entry
+                    .lines
+                    .iter()
+                    .zip(entry.tones.iter())
+                    .map(|(line, tone)| {
+                        use crate::tool_detail::Tone;
+                        let line = div()
+                            .h(px(line_h))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(line.clone());
+                        match tone {
+                            None => line,
+                            // Tool output / diff: small mono, colored by tone.
+                            Some(tone) => line
+                                .font_family(TextStyle::Mono.family())
+                                .text_size(px(TextStyle::Mono.size() * z))
+                                .text_color(match tone {
+                                    Tone::Output => theme.text_muted,
+                                    Tone::Added => theme.status(Status::Done),
+                                    Tone::Removed => theme.status(Status::Failed),
+                                    Tone::Faint => theme.text_faint,
+                                }),
+                        }
+                    }),
+            )
         }));
 
     let permission = frame

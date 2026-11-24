@@ -471,15 +471,35 @@ impl Shared {
             SessionUpdate::ToolCall(call) => self.send(AgentUpdate::ToolCall {
                 target,
                 id: call.tool_call_id.to_string(),
+                detail: tool_detail(&call),
                 title: Some(call.title),
                 status: Some(tool_status(call.status)),
             }),
             SessionUpdate::ToolCallUpdate(update) => self.send(AgentUpdate::ToolCall {
                 target,
                 id: update.tool_call_id.to_string(),
+                detail: tool_detail(&update),
                 title: update.fields.title,
                 status: update.fields.status.map(tool_status),
             }),
+            SessionUpdate::Plan(plan) => {
+                let steps = plan
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let done = matches!(
+                            e.status,
+                            agent_client_protocol::v1::schema::PlanEntryStatus::Completed
+                        );
+                        let active = matches!(
+                            e.status,
+                            agent_client_protocol::v1::schema::PlanEntryStatus::InProgress
+                        );
+                        (e.content.clone(), done, active)
+                    })
+                    .collect();
+                self.send(plan_update(target, steps));
+            }
             SessionUpdate::UsageUpdate(usage) => self.send(AgentUpdate::Usage {
                 target,
                 usage: Usage {
@@ -567,6 +587,51 @@ impl Shared {
             target,
             request: PermissionRequest { title, options },
         });
+    }
+}
+
+/// A tool call's output/diff (`content`, the same JSON in v1 and v2).
+fn tool_detail(call: &impl serde::Serialize) -> Option<crate::tool_detail::ToolDetail> {
+    let json = serde_json::to_value(call).ok()?;
+    let content = match &json["content"] {
+        serde_json::Value::Null => &json["fields"]["content"],
+        content => content,
+    };
+    crate::tool_detail::ToolDetail::from_content(content)
+}
+
+/// The agent's plan as one tool-style entry, updated in place: a checklist
+/// under "Plan", running until every step is done.
+fn plan_update(target: Target, steps: Vec<(String, bool, bool)>) -> AgentUpdate {
+    use crate::tool_detail::{DetailLine, Tone, ToolDetail};
+    let done = steps.iter().filter(|(_, d, _)| *d).count();
+    let total = steps.len();
+    let lines = steps
+        .into_iter()
+        .map(|(text, done, active)| DetailLine {
+            tone: if done { Tone::Faint } else { Tone::Output },
+            text: format!(
+                "{} {text}",
+                if done {
+                    "✓"
+                } else if active {
+                    "▸"
+                } else {
+                    "○"
+                }
+            ),
+        })
+        .collect();
+    AgentUpdate::ToolCall {
+        target,
+        id: "plan".into(),
+        title: Some(format!("Plan · {done}/{total}")),
+        status: Some(if done == total {
+            ToolStatus::Done
+        } else {
+            ToolStatus::Running
+        }),
+        detail: Some(ToolDetail { lines, more: 0 }),
     }
 }
 
@@ -1142,6 +1207,7 @@ mod v2 {
             }
             U::ToolCallUpdate(call) => shared.send(AgentUpdate::ToolCall {
                 target,
+                detail: super::tool_detail(&call),
                 id: call.tool_call_id.0.to_string(),
                 title: match call.title {
                     MaybeUndefined::Value(t) => Some(t),
@@ -1696,5 +1762,43 @@ mod tests {
             assert_eq!(expand_home("~/x"), PathBuf::from(home).join("x"));
         }
         assert_eq!(expand_home("/abs"), PathBuf::from("/abs"));
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    #[test]
+    fn plans_are_one_checklist_entry_until_done() {
+        let target = Target {
+            session: crate::model::SessionId(1),
+            node: crate::model::NodeId(0),
+        };
+        let steps = |done: bool| {
+            vec![
+                ("Edit notes.txt".to_string(), true, false),
+                ("Run wc -l".to_string(), done, !done),
+            ]
+        };
+        let AgentUpdate::ToolCall {
+            id,
+            title,
+            status,
+            detail,
+            ..
+        } = plan_update(target.clone(), steps(false))
+        else {
+            panic!()
+        };
+        assert_eq!(id, "plan");
+        assert_eq!(title.as_deref(), Some("Plan · 1/2"));
+        assert_eq!(status, Some(ToolStatus::Running));
+        let lines: Vec<String> = detail.unwrap().lines.into_iter().map(|l| l.text).collect();
+        assert_eq!(lines, vec!["✓ Edit notes.txt", "▸ Run wc -l"]);
+        let AgentUpdate::ToolCall { status, .. } = plan_update(target, steps(true)) else {
+            panic!()
+        };
+        assert_eq!(status, Some(ToolStatus::Done));
     }
 }
