@@ -750,17 +750,6 @@ fn dispatch(
             }
             Ok(())
         }
-        AgentCommand::OpenTerminal { session } => {
-            shared.send(AgentUpdate::TerminalLine {
-                session,
-                line: "Terminals aren't connected to a shell yet.".into(),
-            });
-            shared.send(AgentUpdate::TerminalStatus {
-                session,
-                status: Status::Idle,
-            });
-            Ok(())
-        }
     }
 }
 
@@ -1394,8 +1383,7 @@ mod v2 {
             // Bookkeeping is the same as v1.
             other @ (AgentCommand::Resolve { .. }
             | AgentCommand::Answer { .. }
-            | AgentCommand::Attach { .. }
-            | AgentCommand::OpenTerminal { .. }) => local(&shared, other),
+            | AgentCommand::Attach { .. }) => local(&shared, other),
         }
     }
 
@@ -1418,16 +1406,6 @@ mod v2 {
                         defaults,
                     },
                 );
-            }
-            AgentCommand::OpenTerminal { session } => {
-                shared.send(AgentUpdate::TerminalLine {
-                    session,
-                    line: "Terminals aren't connected to a shell yet.".into(),
-                });
-                shared.send(AgentUpdate::TerminalStatus {
-                    session,
-                    status: Status::Idle,
-                });
             }
             _ => {}
         }

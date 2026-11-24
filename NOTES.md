@@ -57,12 +57,67 @@ project.
 - [ ] Question forms: number/boolean fields have no direct input besides
   typed text / Yes-No rows; multiple text fields all take composer text in
   order. Fine for AskUserQuestion, thin for rich MCP forms.
-- [ ] Terminal sessions are still placeholders under the ACP backend.
+- [ ] Terminals, next: mouse selection + ⌘C copy, mouse reporting to apps,
+  IME/dead keys (keys go through `on_key_down`, not the IME input handler),
+  cursor blink, drag-to-resize, a terminal font setting, keeping scrollback
+  across restarts (today a restored terminal starts a fresh shell). Real
+  terminals untested on Linux beyond CI's PTY test.
 - [ ] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
   deliberately; v0.110.1 shipped without binaries.
 - [ ] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
   main don't run release-plz; re-enable `push: main` once a crate is meant
   for crates.io.
+
+## Terminal sessions (2026-11-23)
+
+- Real shells via `alacritty_terminal` 0.26 (PTY + VT parser + grid, the core
+  Zed uses; pure Rust). `terminal.rs`: pure `screen()` (grid → styled runs)
+  and `key_bytes()` (keystroke → bytes, xterm modifiers, DECCKM), a
+  `Terminal` per shell, and the `Terminals` gpui entity keyed by session.
+  Terminals don't go through `AgentBackend`; the old placeholder
+  `OpenTerminal`/`TerminalLine`/`TerminalStatus` plumbing is gone.
+- The board stores only shell name, cwd, cols × rows (persisted) and the exit
+  code (runtime). Output lives in the emulator; restore = fresh shell in the
+  same cwd and size.
+- Layout is exact: card = cols × Menlo cell advance (via `TextMeasure`) +
+  padding; drawing uses `shape_line(.., force_width = cell × zoom)`. Zoom
+  never resizes the PTY; ⌘K "Resize terminal…" does.
+- Shell: `$SHELL -l` directly. Leaving alacritty's shell unset goes through
+  macOS `/usr/bin/login`, which always exits 0 (found live: `exit 3` showed
+  0). Nerd Font families are font fallbacks after Menlo so prompt glyphs
+  render.
+- Input: a "Terminal" key context wrapping the canvas with `on_key_down`;
+  bindings win first, so ⌘ shortcuts still work. ⌘⎋ never reaches the app
+  on macOS, so ⌘E leaves. Plain scroll over the focused terminal moves its
+  scrollback; typing returns to the bottom.
+- Verified live: colors/bold, prompt glyphs, vim (insert, Esc, app-cursor
+  arrows, alternate screen), Ctrl-C, scrollback by wheel, `exit 3` → failed
+  status, resize (`tput` 80×24) and restart from ⌘K, restore after quit at
+  120×36 in the repo dir, click-to-focus, ⌘E, palette focus-out. Idle CPU
+  ~1.5% with a shell open.
+
+## Proposed: swarm loops + planning mode (2026-11-23, awaiting decisions)
+
+Proposal page: https://claude.ai/artifact/MZxbxd4jcsKUkCuyjPAzHa (private).
+- A swarm optionally owns a `LoopPlan` (steps: Agent / Check / Judge / Human /
+  Choose, edges Always/Pass/Fail, guards: iterations, $, minutes, stall) and
+  `LoopRun`s pinned to a plan revision, checkpointed every transition.
+- The **app** drives the loop with a pure `advance(plan, run, board, event) ->
+  effects` state machine over existing primitives (Send / Fork / new session /
+  fork_alternatives / choose_branch / needs-input). Not agent-side Stop hooks:
+  clients can't register hooks over ACP.
+- Visual: per-swarm planning mode (cluster becomes a computed flow diagram +
+  right-hand inspector; edits are `StepChange` actions shared with ⌘K) and a
+  run rail (steps, iteration, budget, pause/step/stop) with an iteration ×
+  step grouping.
+- Phases: (1) engine + Ralph template, (2) planning mode, (3) fan-out with
+  worktrees, check/judge/choose, (4) graph editing + app-hosted MCP verdict tool.
+- **Decided (2026-11-23):** every swarm has a loop (not optional); the app
+  drives it; worktrees are the agent's business (Claude Code puts them in
+  `.claude/worktrees/`; if we ever create them ourselves, use that path);
+  templates + parameters before free graph editing.
+- [ ] TODO: check steps (shell commands from the app): approval/sandbox model
+  undecided. Finish the plan after terminal support.
 
 ## Elicitation (AskUserQuestion) and notices (2026-11-23)
 

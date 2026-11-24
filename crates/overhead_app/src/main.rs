@@ -17,6 +17,7 @@ mod palette;
 mod persist;
 mod repo;
 mod settings;
+mod terminal;
 mod text;
 mod theme;
 mod workspace;
@@ -118,6 +119,9 @@ fn main() {
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
             KeyBinding::new("cmd-,", ToggleSettings, None),
             KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
+            // ⌘⎋ never reaches the app on macOS, so ⌘E leaves a terminal.
+            KeyBinding::new("cmd-e", commands::BlurTerminal, Some("Terminal")),
+            KeyBinding::new("cmd-v", commands::TerminalPaste, Some("Terminal")),
             KeyBinding::new("cmd-=", ZoomIn, None),
             KeyBinding::new("cmd--", ZoomOut, None),
             KeyBinding::new("cmd-0", ZoomToFit, None),

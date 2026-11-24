@@ -70,23 +70,6 @@ pub fn seed() -> (Board, MockBackend) {
         ],
         Status::Waiting,
     );
-    backend.script_terminal(
-        SessionId(5),
-        [
-            "Benchmark 1: ./target/release/overhead",
-            "  Time (mean ± σ):     742.1 ms ±  12.3 ms",
-            "  Range (min … max):   728.4 ms … 761.0 ms    10 runs",
-            "",
-            "$ cargo build --release",
-            "   Compiling overhead_app v0.1.0",
-            "    Finished `release` profile [optimized] target(s) in 41.2s",
-            "$ hyperfine --warmup 3 ./target/release/overhead",
-            "Benchmark 1: ./target/release/overhead",
-            "  Time (mean ± σ):     418.7 ms ±   8.9 ms",
-            "  Range (min … max):   409.2 ms … 433.5 ms    10 runs",
-        ]
-        .map(String::from),
-    );
 
     (board, backend)
 }
@@ -235,8 +218,9 @@ pub fn board() -> Board {
         body: SessionBody::Terminal(TerminalBody {
             shell: "zsh".into(),
             cwd: "~/src/overhead/.worktrees/perf-startup".into(),
-            lines: vec!["$ hyperfine --warmup 3 ./target/release/overhead".into()],
-            visible_lines: 10,
+            cols: 100,
+            rows: 20,
+            exit: None,
         }),
     };
 
@@ -249,15 +233,9 @@ pub fn board() -> Board {
         body: SessionBody::Terminal(TerminalBody {
             shell: "zsh".into(),
             cwd: "~/src/overhead".into(),
-            lines: vec![
-                "$ git worktree list".into(),
-                "~/src/overhead                           main".into(),
-                "~/src/overhead/.worktrees/auth-tokens    auth/tokens".into(),
-                "~/src/overhead/.worktrees/auth-migration auth/migration".into(),
-                "~/src/overhead/.worktrees/perf-startup   perf/startup".into(),
-                "$ ".into(),
-            ],
-            visible_lines: 6,
+            cols: 80,
+            rows: 16,
+            exit: None,
         }),
     };
 

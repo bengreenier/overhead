@@ -71,7 +71,6 @@ pub enum AgentCommand {
         defaults: AgentDefaults,
     },
     /// A terminal session was opened.
-    OpenTerminal { session: SessionId },
     /// The session was deleted; drop any in-flight work.
     Close { session: SessionId },
 }
@@ -102,15 +101,9 @@ struct Script {
     ask: Option<QuestionForm>,
 }
 
-struct TerminalScript {
-    session: SessionId,
-    lines: VecDeque<String>,
-}
-
 #[derive(Default)]
 pub struct MockBackend {
     scripts: Vec<Script>,
-    terminals: Vec<TerminalScript>,
     queued: Vec<AgentUpdate>,
     /// For fake user message ids.
     next_message: u64,
@@ -151,13 +144,6 @@ impl MockBackend {
             started_entry: false,
             end,
             ask: None,
-        });
-    }
-
-    pub fn script_terminal(&mut self, session: SessionId, lines: impl IntoIterator<Item = String>) {
-        self.terminals.push(TerminalScript {
-            session,
-            lines: lines.into_iter().collect(),
         });
     }
 }
@@ -339,19 +325,8 @@ impl AgentBackend for MockBackend {
                 });
                 self.script(target, [Entry::new(Message, reply)], Status::Waiting);
             }
-            AgentCommand::OpenTerminal { session } => self.script_terminal(
-                session,
-                [
-                    "    Checking overhead v0.1.0",
-                    "    Checking overhead_app v0.1.0",
-                    "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.31s",
-                    "$ ",
-                ]
-                .map(String::from),
-            ),
             AgentCommand::Close { session } => {
                 self.scripts.retain(|s| s.target.session != session);
-                self.terminals.retain(|t| t.session != session);
             }
         }
     }
@@ -402,24 +377,6 @@ impl AgentBackend for MockBackend {
             }
             true
         });
-
-        self.terminals
-            .retain_mut(|term| match term.lines.pop_front() {
-                Some(line) => {
-                    out.push(AgentUpdate::TerminalLine {
-                        session: term.session,
-                        line,
-                    });
-                    true
-                }
-                None => {
-                    out.push(AgentUpdate::TerminalStatus {
-                        session: term.session,
-                        status: Status::Idle,
-                    });
-                    false
-                }
-            });
         out
     }
 }

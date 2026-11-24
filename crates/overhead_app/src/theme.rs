@@ -18,7 +18,6 @@ pub struct Theme {
     pub accent: Hsla,
     pub backdrop: Hsla,
     pub terminal_bg: Hsla,
-    pub terminal_text: Hsla,
     /// Cluster tints, cycled by nesting depth.
     pub cluster_fills: Vec<Hsla>,
     pub cluster_borders: Vec<Hsla>,
@@ -46,7 +45,6 @@ impl Theme {
             accent: rgb(0x7aa2ff).into(),
             backdrop: a(0x000000, 0.55),
             terminal_bg: rgb(0x0a0c0f).into(),
-            terminal_text: rgb(0xc8d3c5).into(),
             cluster_fills: vec![a(0x7aa2ff, 0.05), a(0xb48ead, 0.06), a(0xa3be8c, 0.06)],
             cluster_borders: vec![a(0x7aa2ff, 0.28), a(0xb48ead, 0.30), a(0xa3be8c, 0.30)],
         }

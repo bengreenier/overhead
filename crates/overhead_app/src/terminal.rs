@@ -1,0 +1,831 @@
+//! Real terminal sessions: a shell on a PTY, parsed by `alacritty_terminal`.
+//!
+//! Layers, so most of it is testable without a PTY or a window:
+//! - [`screen`]: a terminal grid -> rows of styled runs ([`Screen`]), pure.
+//! - [`key_bytes`]: a keystroke -> the bytes a terminal sends, pure.
+//! - [`Terminal`]: one live shell (PTY + parser thread).
+//! - [`Terminals`]: the gpui entity holding every live shell by session,
+//!   turning PTY events into notifications and [`TerminalEvent`]s.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{self, Config, Term, TermMode};
+use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use futures::StreamExt;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use gpui::{ClipboardItem, Context, EventEmitter, Keystroke};
+
+use crate::model::SessionId;
+
+/// Terminal text metrics in canvas units (scaled by zoom when drawn).
+pub const FONT_SIZE: f32 = 12.0;
+pub const LINE_HEIGHT: f32 = 16.0;
+/// The terminal font: Menlo sets the cell metrics; Nerd Font families (when
+/// installed) supply the icon glyphs prompt themes use.
+pub fn font() -> gpui::Font {
+    let mut font = gpui::font(crate::text::MONO_FONT);
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        [
+            "Symbols Nerd Font Mono",
+            "FiraCode Nerd Font Mono",
+            "JetBrainsMono Nerd Font Mono",
+            "MesloLGS NF",
+            "MesloLGS Nerd Font Mono",
+            "Hack Nerd Font Mono",
+            "Apple Color Emoji",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ));
+    font
+}
+
+/// Lines of scrollback kept per terminal.
+const SCROLLBACK: usize = 10_000;
+
+/// Columns × rows of a terminal grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl GridSize {
+    pub const DEFAULT: GridSize = GridSize {
+        cols: 100,
+        rows: 28,
+    };
+    /// Sizes offered by "Resize terminal…".
+    pub const PRESETS: [GridSize; 4] = [
+        GridSize { cols: 80, rows: 24 },
+        GridSize {
+            cols: 100,
+            rows: 28,
+        },
+        GridSize {
+            cols: 120,
+            rows: 36,
+        },
+        GridSize {
+            cols: 160,
+            rows: 48,
+        },
+    ];
+
+    fn window_size(self) -> WindowSize {
+        WindowSize {
+            num_lines: self.rows,
+            num_cols: self.cols,
+            cell_width: 7,
+            cell_height: LINE_HEIGHT as u16,
+        }
+    }
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.cols as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screen snapshot (pure)
+
+/// 0xRRGGBB colors for the 16 ANSI colors plus defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Palette {
+    pub ansi: [u32; 16],
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+}
+
+impl Palette {
+    pub fn dark() -> Self {
+        Palette {
+            ansi: [
+                0x1d2128, 0xe06c75, 0xa3be8c, 0xebcb8b, 0x7aa2ff, 0xb48ead, 0x88c0d0, 0xd8dee9,
+                0x5f6878, 0xf08a8a, 0xb8d4a0, 0xf2d8a0, 0x9bb8ff, 0xc9a5c4, 0x9fd3e0, 0xeceff4,
+            ],
+            foreground: 0xc8d3c5,
+            background: 0x0a0c0f,
+            cursor: 0x7aa2ff,
+        }
+    }
+}
+
+/// What's visible in a terminal right now, ready to draw.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Screen {
+    pub rows: Vec<ScreenRow>,
+    pub cursor: Option<ScreenCursor>,
+    /// Lines scrolled back from the bottom (0 = following output).
+    pub scrolled: usize,
+}
+
+/// One row: its text (one char per cell, wide-char spacers dropped) and
+/// runs of identically styled cells covering it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenRow {
+    pub text: String,
+    pub runs: Vec<CellRun>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellRun {
+    /// Length in bytes of `text`.
+    pub len: usize,
+    pub style: CellStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellStyle {
+    pub fg: u32,
+    /// `None` = the terminal's background.
+    pub bg: Option<u32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenCursor {
+    pub row: usize,
+    pub col: usize,
+    pub shape: CursorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CursorKind {
+    Block,
+    Beam,
+    Underline,
+}
+
+fn rgb(c: Rgb) -> u32 {
+    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+}
+
+fn dim(c: u32) -> u32 {
+    let ch = |shift: u32| (((c >> shift) & 0xff) * 2 / 3) << shift;
+    ch(16) | ch(8) | ch(0)
+}
+
+/// The xterm 256-color palette beyond the 16 ANSI colors.
+fn indexed(i: u8, palette: &Palette) -> u32 {
+    match i {
+        0..=15 => palette.ansi[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * u32::from(v) };
+            (level(i / 36) << 16) | (level((i / 6) % 6) << 8) | level(i % 6)
+        }
+        _ => {
+            let v = 8 + 10 * u32::from(i - 232);
+            (v << 16) | (v << 8) | v
+        }
+    }
+}
+
+fn resolve(color: Color, colors: &Colors, palette: &Palette) -> u32 {
+    match color {
+        Color::Spec(c) => rgb(c),
+        Color::Indexed(i) => colors[i as usize].map_or_else(|| indexed(i, palette), rgb),
+        Color::Named(n) => {
+            if let Some(c) = colors[n as usize] {
+                return rgb(c);
+            }
+            match n {
+                NamedColor::Foreground | NamedColor::BrightForeground => palette.foreground,
+                NamedColor::Background => palette.background,
+                NamedColor::Cursor => palette.cursor,
+                NamedColor::DimForeground => dim(palette.foreground),
+                NamedColor::DimBlack
+                | NamedColor::DimRed
+                | NamedColor::DimGreen
+                | NamedColor::DimYellow
+                | NamedColor::DimBlue
+                | NamedColor::DimMagenta
+                | NamedColor::DimCyan
+                | NamedColor::DimWhite => {
+                    dim(palette.ansi[n as usize - NamedColor::DimBlack as usize])
+                }
+                other => palette.ansi[(other as usize) & 0xf],
+            }
+        }
+    }
+}
+
+/// Snapshot the visible part of `term` (honoring scrollback position).
+pub fn screen<T: EventListener>(term: &Term<T>, palette: &Palette) -> Screen {
+    let content = term.renderable_content();
+    let offset = content.display_offset;
+    let lines = term.screen_lines();
+    let colors = content.colors;
+    let mut rows = vec![ScreenRow::default(); lines];
+    for cell in content.display_iter {
+        let Some(point) = term::point_to_viewport(offset, cell.point) else {
+            continue;
+        };
+        if point.line >= lines
+            || cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let mut fg = resolve(cell.fg, colors, palette);
+        let mut bg = resolve(cell.bg, colors, palette);
+        if cell.flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.flags.contains(Flags::DIM) {
+            fg = dim(fg);
+        }
+        if cell.flags.contains(Flags::HIDDEN) {
+            fg = bg;
+        }
+        let style = CellStyle {
+            fg,
+            bg: (bg != palette.background).then_some(bg),
+            bold: cell.flags.contains(Flags::BOLD),
+            italic: cell.flags.contains(Flags::ITALIC),
+            underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+            strike: cell.flags.contains(Flags::STRIKEOUT),
+        };
+        let row = &mut rows[point.line];
+        let before = row.text.len();
+        row.text.push(cell.c);
+        if let Some(extra) = cell.zerowidth() {
+            row.text.extend(extra);
+        }
+        let len = row.text.len() - before;
+        match row.runs.last_mut() {
+            Some(run) if run.style == style => run.len += len,
+            _ => row.runs.push(CellRun { len, style }),
+        }
+    }
+    let cursor = (content.cursor.shape != CursorShape::Hidden)
+        .then(|| term::point_to_viewport(offset, content.cursor.point))
+        .flatten()
+        .filter(|p| p.line < lines)
+        .map(|p| ScreenCursor {
+            row: p.line,
+            col: p.column.0,
+            shape: match content.cursor.shape {
+                CursorShape::Beam => CursorKind::Beam,
+                CursorShape::Underline => CursorKind::Underline,
+                _ => CursorKind::Block,
+            },
+        });
+    Screen {
+        rows,
+        cursor,
+        scrolled: offset,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys (pure)
+
+/// Terminal modes that change what keys send.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyMode {
+    /// DECCKM: arrows send `ESC O x` instead of `ESC [ x`.
+    pub app_cursor: bool,
+}
+
+/// The bytes a terminal sends for `keystroke`, or `None` to let the app
+/// handle it (anything with ⌘, which stays app shortcuts).
+pub fn key_bytes(keystroke: &Keystroke, mode: KeyMode) -> Option<Vec<u8>> {
+    let m = &keystroke.modifiers;
+    if m.platform || m.function && keystroke.key.len() == 1 {
+        return None;
+    }
+    // xterm modifier parameter: 1 + shift + 2·alt + 4·ctrl.
+    let param = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
+    let csi = |final_byte: char| -> Vec<u8> {
+        if param > 1 {
+            format!("\x1b[1;{param}{final_byte}").into_bytes()
+        } else if mode.app_cursor {
+            format!("\x1bO{final_byte}").into_bytes()
+        } else {
+            format!("\x1b[{final_byte}").into_bytes()
+        }
+    };
+    let tilde = |n: u8| -> Vec<u8> {
+        if param > 1 {
+            format!("\x1b[{n};{param}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
+    let alt_prefixed = |bytes: &[u8]| -> Vec<u8> {
+        if m.alt {
+            [b"\x1b".as_slice(), bytes].concat()
+        } else {
+            bytes.to_vec()
+        }
+    };
+    let bytes = match keystroke.key.as_str() {
+        "up" => csi('A'),
+        "down" => csi('B'),
+        "right" => csi('C'),
+        "left" => csi('D'),
+        "home" => csi('H'),
+        "end" => csi('F'),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "delete" => tilde(3),
+        "insert" => tilde(2),
+        "f1" => csi('P'),
+        "f2" => csi('Q'),
+        "f3" => csi('R'),
+        "f4" => csi('S'),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        "enter" => alt_prefixed(b"\r"),
+        "tab" if m.shift => b"\x1b[Z".to_vec(),
+        "tab" => b"\t".to_vec(),
+        "escape" => b"\x1b".to_vec(),
+        "backspace" if m.control => b"\x08".to_vec(),
+        "backspace" => alt_prefixed(b"\x7f"),
+        "space" if m.control => vec![0],
+        key if m.control => {
+            let c = key.chars().next().filter(|_| key.chars().count() == 1)?;
+            let byte = match c.to_ascii_lowercase() {
+                c @ 'a'..='z' => c as u8 & 0x1f,
+                '@' | '2' => 0,
+                '[' | '3' => 0x1b,
+                '\\' | '4' => 0x1c,
+                ']' | '5' => 0x1d,
+                '^' | '6' => 0x1e,
+                '_' | '-' | '7' => 0x1f,
+                '/' => 0x1f,
+                '8' | '?' => 0x7f,
+                _ => return None,
+            };
+            alt_prefixed(&[byte])
+        }
+        key => {
+            // Option produces characters on macOS (like Terminal.app's
+            // default), so prefer what the platform typed.
+            let text = keystroke
+                .key_char
+                .clone()
+                .or_else(|| (key == "space").then(|| " ".to_string()))
+                .or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
+            text.into_bytes()
+        }
+    };
+    Some(bytes)
+}
+
+/// What pasting `text` sends: newlines become carriage returns, and the text
+/// is bracketed when the program asked for it.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        // Strip any end marker inside the paste so it can't break out.
+        let text = text.replace("\x1b[201~", "");
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.into_bytes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live terminals
+
+#[derive(Clone)]
+struct Listener(UnboundedSender<Event>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let _ = self.0.unbounded_send(event);
+    }
+}
+
+/// One live shell.
+pub struct Terminal {
+    term: Arc<FairMutex<Term<Listener>>>,
+    tx: EventLoopSender,
+    size: GridSize,
+    generation: u64,
+    /// Set by the program (OSC 0/2), e.g. the running command.
+    pub title: Option<String>,
+    /// Exit code once the shell has exited.
+    pub exit: Option<Option<i32>>,
+}
+
+impl Terminal {
+    fn spawn(
+        shell: Option<&str>,
+        cwd: &Path,
+        size: GridSize,
+        generation: u64,
+    ) -> std::io::Result<(Terminal, UnboundedReceiver<Event>)> {
+        // Run the shell directly as a login shell. (Leaving `shell` unset
+        // makes alacritty go through macOS `login`, which always exits 0 and
+        // hides the shell's exit code.)
+        let shell = match shell {
+            Some(program) => tty::Shell::new(program.to_string(), Vec::new()),
+            None => tty::Shell::new(login_shell(), vec!["-l".into()]),
+        };
+        // `..Default` covers Windows-only fields (`escape_args`).
+        #[allow(clippy::needless_update)]
+        let options = tty::Options {
+            shell: Some(shell),
+            working_directory: Some(cwd.to_path_buf()),
+            drain_on_exit: true,
+            env: HashMap::from([
+                ("TERM".to_string(), "xterm-256color".to_string()),
+                ("COLORTERM".to_string(), "truecolor".to_string()),
+                ("TERM_PROGRAM".to_string(), "overhead".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let pty = tty::new(&options, size.window_size(), generation)?;
+        let (events_tx, events_rx) = unbounded();
+        let listener = Listener(events_tx);
+        let config = Config {
+            scrolling_history: SCROLLBACK,
+            ..Default::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let tx = event_loop.channel();
+        event_loop.spawn();
+        Ok((
+            Terminal {
+                term,
+                tx,
+                size,
+                generation,
+                title: None,
+                exit: None,
+            },
+            events_rx,
+        ))
+    }
+
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        if self.exit.is_some() {
+            return;
+        }
+        // Typing returns to the live screen, like every terminal.
+        self.term.lock().scroll_display(Scroll::Bottom);
+        let _ = self.tx.send(Msg::Input(bytes.into()));
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    pub fn screen(&self, palette: &Palette) -> Screen {
+        screen(&self.term.lock(), palette)
+    }
+
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn resize(&mut self, size: GridSize) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.term.lock().resize(size);
+        let _ = self.tx.send(Msg::Resize(size.window_size()));
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Shutdown);
+    }
+}
+
+/// What happened to a terminal that the board cares about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TerminalEvent {
+    Exited(SessionId, Option<i32>),
+}
+
+/// Every live terminal, by session.
+pub struct Terminals {
+    live: HashMap<SessionId, Terminal>,
+    palette: Palette,
+    next_generation: u64,
+}
+
+impl EventEmitter<TerminalEvent> for Terminals {}
+
+impl Terminals {
+    pub fn new() -> Self {
+        Terminals {
+            live: HashMap::new(),
+            palette: Palette::dark(),
+            next_generation: 1,
+        }
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
+    pub fn get(&self, id: SessionId) -> Option<&Terminal> {
+        self.live.get(&id)
+    }
+
+    /// Start (or restart) the shell for `id`. A missing `cwd` falls back to
+    /// the home directory.
+    pub fn open(
+        &mut self,
+        id: SessionId,
+        shell: Option<&str>,
+        cwd: &str,
+        size: GridSize,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let expanded = expand_home(cwd);
+        let cwd = if expanded.is_dir() {
+            expanded
+        } else {
+            home_dir()
+        };
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let (terminal, mut events) = Terminal::spawn(shell, &cwd, size, generation)?;
+        self.live.insert(id, terminal);
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let alive = this.update(cx, |this, cx| this.on_event(id, generation, event, cx));
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn close(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if self.live.remove(&id).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn scroll(&mut self, id: SessionId, lines: i32, cx: &mut Context<Self>) {
+        if let Some(t) = self.live.get(&id) {
+            t.scroll(lines);
+            cx.notify();
+        }
+    }
+
+    pub fn resize(&mut self, id: SessionId, size: GridSize, cx: &mut Context<Self>) {
+        if let Some(t) = self.live.get_mut(&id) {
+            t.resize(size);
+            cx.notify();
+        }
+    }
+
+    /// Handle one PTY event; returns false once the terminal is gone.
+    fn on_event(
+        &mut self,
+        id: SessionId,
+        generation: u64,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(t) = self
+            .live
+            .get_mut(&id)
+            .filter(|t| t.generation == generation)
+        else {
+            return false;
+        };
+        match event {
+            Event::Wakeup | Event::CursorBlinkingChange | Event::MouseCursorDirty => cx.notify(),
+            Event::Title(title) => {
+                t.title = Some(title);
+                cx.notify();
+            }
+            Event::ResetTitle => {
+                t.title = None;
+                cx.notify();
+            }
+            Event::PtyWrite(text) => t.write(text.into_bytes()),
+            Event::TextAreaSizeRequest(reply) => {
+                let size = t.size.window_size();
+                t.write(reply(size).into_bytes());
+            }
+            Event::ColorRequest(index, reply) => {
+                let c = match index {
+                    256 => self.palette.foreground,
+                    257 => self.palette.background,
+                    258 => self.palette.cursor,
+                    i => indexed(i.min(255) as u8, &self.palette),
+                };
+                let color = Rgb {
+                    r: (c >> 16) as u8,
+                    g: (c >> 8) as u8,
+                    b: c as u8,
+                };
+                t.write(reply(color).into_bytes());
+            }
+            // OSC 52 copy is allowed; reading the clipboard from a program is not.
+            Event::ClipboardStore(_, text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text))
+            }
+            Event::ClipboardLoad(..) | Event::Bell => {}
+            Event::ChildExit(status) => {
+                let code = status.code();
+                t.exit = Some(code);
+                cx.emit(TerminalEvent::Exited(id, code));
+                cx.notify();
+            }
+            Event::Exit => {
+                if t.exit.is_none() {
+                    t.exit = Some(None);
+                    cx.emit(TerminalEvent::Exited(id, None));
+                    cx.notify();
+                }
+            }
+        }
+        true
+    }
+}
+
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME").map_or_else(|| "/".into(), Into::into)
+}
+
+fn expand_home(path: &str) -> std::path::PathBuf {
+    match path.strip_prefix('~') {
+        Some(rest) => home_dir().join(rest.trim_start_matches('/')),
+        None => path.into(),
+    }
+}
+
+/// The user's shell program (`$SHELL`, else `/bin/sh`).
+fn login_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// The user's shell name, for display (`zsh`).
+pub fn shell_name() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .and_then(|s| s.rsplit('/').next().map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "sh".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    fn term_with(bytes: &[u8], size: GridSize) -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        parser.advance(&mut term, bytes);
+        term
+    }
+
+    #[test]
+    fn colors_and_styles_become_runs() {
+        let palette = Palette::dark();
+        let term = term_with(
+            b"\x1b[31mred\x1b[0m plain \x1b[1;38;2;1;2;3mrgb\x1b[0m",
+            GridSize { cols: 20, rows: 3 },
+        );
+        let s = screen(&term, &palette);
+        assert_eq!(s.rows.len(), 3);
+        let row = &s.rows[0];
+        assert_eq!(row.text.trim_end(), "red plain rgb");
+        assert_eq!(row.runs[0].len, 3);
+        assert_eq!(row.runs[0].style.fg, palette.ansi[1]);
+        assert_eq!(row.runs[1].style.fg, palette.foreground);
+        let rgb_run = row.runs[2];
+        assert_eq!(rgb_run.style.fg, 0x010203);
+        assert!(rgb_run.style.bold);
+        assert_eq!(
+            row.runs.iter().map(|r| r.len).sum::<usize>(),
+            row.text.len()
+        );
+        assert_eq!(s.cursor.map(|c| (c.row, c.col)), Some((0, 13)));
+    }
+
+    #[test]
+    fn inverse_and_background_and_256_colors() {
+        let palette = Palette::dark();
+        let term = term_with(
+            b"\x1b[7mi\x1b[0m\x1b[48;5;196mb\x1b[0m\x1b[38;5;244mg",
+            GridSize { cols: 10, rows: 1 },
+        );
+        let runs = screen(&term, &palette).rows[0].runs.clone();
+        assert_eq!(runs[0].style.fg, palette.background);
+        assert_eq!(runs[0].style.bg, Some(palette.foreground));
+        assert_eq!(runs[1].style.bg, Some(0xff0000));
+        assert_eq!(runs[2].style.fg, 0x808080);
+        assert_eq!(runs[3].style.bg, None);
+    }
+
+    #[test]
+    fn wide_chars_take_one_char_and_lines_wrap_into_rows() {
+        let term = term_with("你好\r\nabc".as_bytes(), GridSize { cols: 6, rows: 2 });
+        let s = screen(&term, &Palette::dark());
+        assert_eq!(s.rows[0].text.trim_end(), "你好");
+        assert_eq!(s.rows[1].text.trim_end(), "abc");
+    }
+
+    #[test]
+    fn hidden_cursor_is_none() {
+        let term = term_with(b"\x1b[?25l", GridSize { cols: 4, rows: 1 });
+        assert_eq!(screen(&term, &Palette::dark()).cursor, None);
+    }
+
+    /// A real PTY: the shell's exit code reaches us.
+    #[test]
+    fn exit_code_comes_through_the_pty() {
+        let dir = std::env::temp_dir();
+        let (term, mut events) =
+            Terminal::spawn(Some("/bin/sh"), &dir, GridSize { cols: 20, rows: 4 }, 1).unwrap();
+        term.write(b"exit 3\r".as_slice());
+        let code = futures::executor::block_on(async {
+            while let Some(event) = events.next().await {
+                if let Event::ChildExit(status) = event {
+                    return status.code();
+                }
+            }
+            None
+        });
+        assert_eq!(code, Some(3));
+    }
+
+    fn ks(s: &str) -> Keystroke {
+        Keystroke::parse(s).unwrap()
+    }
+
+    #[test]
+    fn keys_map_to_terminal_bytes() {
+        let normal = KeyMode::default();
+        let app = KeyMode { app_cursor: true };
+        let mut typed = ks("a");
+        typed.key_char = Some("a".into());
+        assert_eq!(key_bytes(&typed, normal).unwrap(), b"a");
+        assert_eq!(key_bytes(&ks("ctrl-c"), normal).unwrap(), [3]);
+        assert_eq!(key_bytes(&ks("ctrl-["), normal).unwrap(), [0x1b]);
+        assert_eq!(key_bytes(&ks("enter"), normal).unwrap(), b"\r");
+        assert_eq!(key_bytes(&ks("backspace"), normal).unwrap(), b"\x7f");
+        assert_eq!(key_bytes(&ks("up"), normal).unwrap(), b"\x1b[A");
+        assert_eq!(key_bytes(&ks("up"), app).unwrap(), b"\x1bOA");
+        assert_eq!(key_bytes(&ks("shift-right"), app).unwrap(), b"\x1b[1;2C");
+        assert_eq!(key_bytes(&ks("ctrl-left"), normal).unwrap(), b"\x1b[1;5D");
+        assert_eq!(key_bytes(&ks("pagedown"), normal).unwrap(), b"\x1b[6~");
+        assert_eq!(key_bytes(&ks("shift-tab"), normal).unwrap(), b"\x1b[Z");
+        assert_eq!(key_bytes(&ks("f5"), normal).unwrap(), b"\x1b[15~");
+        assert_eq!(key_bytes(&ks("space"), normal).unwrap(), b" ");
+        // ⌘ combos stay app shortcuts.
+        assert_eq!(key_bytes(&ks("cmd-k"), normal), None);
+    }
+
+    #[test]
+    fn paste_converts_newlines_and_brackets() {
+        assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
+        assert_eq!(
+            paste_bytes("x\x1b[201~y", true),
+            b"\x1b[200~xy\x1b[201~".to_vec()
+        );
+    }
+}

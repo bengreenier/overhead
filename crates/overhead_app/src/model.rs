@@ -550,11 +550,25 @@ pub struct Usage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalBody {
+    /// Display name of the shell (`zsh`); the user's login shell runs.
     pub shell: String,
     pub cwd: String,
-    pub lines: Vec<String>,
-    /// How many trailing lines the card shows.
-    pub visible_lines: usize,
+    #[serde(default = "default_terminal_cols")]
+    pub cols: u16,
+    #[serde(default = "default_terminal_rows")]
+    pub rows: u16,
+    /// Set once the shell exited: its exit code (`None` if killed by a
+    /// signal). Not persisted: a restored terminal starts a fresh shell.
+    #[serde(skip)]
+    pub exit: Option<Option<i32>>,
+}
+
+fn default_terminal_cols() -> u16 {
+    crate::terminal::GridSize::DEFAULT.cols
+}
+
+fn default_terminal_rows() -> u16 {
+    crate::terminal::GridSize::DEFAULT.rows
 }
 
 /// Where input goes: one branch of one session. Terminal sessions have no
@@ -663,14 +677,6 @@ pub enum AgentUpdate {
     },
     SetStatus {
         target: Target,
-        status: Status,
-    },
-    TerminalLine {
-        session: SessionId,
-        line: String,
-    },
-    TerminalStatus {
-        session: SessionId,
         status: Status,
     },
 }
@@ -920,7 +926,7 @@ impl Board {
         Target { session: id, node }
     }
 
-    pub fn create_terminal_session(&mut self, placement: Placement) -> SessionId {
+    pub fn create_terminal_session(&mut self, placement: Placement, shell: String) -> SessionId {
         let id = self.next_session_id();
         let cwd = placement
             .worktree
@@ -933,13 +939,60 @@ impl Board {
             swarm: placement.swarm,
             worktree: placement.worktree,
             body: SessionBody::Terminal(TerminalBody {
-                shell: "zsh".into(),
+                shell,
                 cwd,
-                lines: vec!["$ cargo check".into()],
-                visible_lines: 6,
+                cols: default_terminal_cols(),
+                rows: default_terminal_rows(),
+                exit: None,
             }),
         });
         id
+    }
+
+    fn terminal_mut(&mut self, id: SessionId) -> Option<(&mut Status, &mut TerminalBody)> {
+        match self.session_mut(id)? {
+            Session {
+                status,
+                body: SessionBody::Terminal(term),
+                ..
+            } => Some((status, term)),
+            _ => None,
+        }
+    }
+
+    /// The terminal's shell is (re)started.
+    pub fn terminal_started(&mut self, id: SessionId) -> bool {
+        let Some((status, term)) = self.terminal_mut(id) else {
+            return false;
+        };
+        *status = Status::Running;
+        term.exit = None;
+        true
+    }
+
+    /// The terminal's shell exited (or couldn't start: `None`).
+    pub fn terminal_exited(&mut self, id: SessionId, code: Option<i32>) -> bool {
+        let Some((status, term)) = self.terminal_mut(id) else {
+            return false;
+        };
+        *status = if code == Some(0) {
+            Status::Done
+        } else {
+            Status::Failed
+        };
+        term.exit = Some(code);
+        true
+    }
+
+    pub fn resize_terminal(&mut self, id: SessionId, cols: u16, rows: u16) -> bool {
+        match self.terminal_mut(id) {
+            Some((_, term)) if (term.cols, term.rows) != (cols, rows) => {
+                term.cols = cols;
+                term.rows = rows;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn remove_session(&mut self, id: SessionId) -> Option<Session> {
@@ -1198,17 +1251,6 @@ impl Board {
                 self.refresh_status(target.session);
                 true
             }
-            AgentUpdate::TerminalLine { session, line } => {
-                let Some(Session {
-                    body: SessionBody::Terminal(term),
-                    ..
-                }) = self.session_mut(session)
-                else {
-                    return false;
-                };
-                term.lines.push(line);
-                true
-            }
             AgentUpdate::Chunk {
                 target,
                 kind,
@@ -1428,13 +1470,6 @@ impl Board {
                     return false;
                 };
                 node.agent_session = Some(agent_session);
-                true
-            }
-            AgentUpdate::TerminalStatus { session, status } => {
-                let Some(s) = self.session_mut(session) else {
-                    return false;
-                };
-                s.status = status;
                 true
             }
         }

@@ -16,18 +16,21 @@ use gpui::{
 use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
 use crate::canvas::CanvasView;
 use crate::commands::{
-    self, ActualSize, AllowSelected, AnswerWithText, BranchAt, ChooseSelectedBranch,
+    self, ActualSize, AllowSelected, AnswerWithText, BlurTerminal, BranchAt, ChooseSelectedBranch,
     CommandContext, ComposeBranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn,
     ComposeReply, DeleteSelectedSession, ExploreAlternatives, FocusSession, FocusTarget,
-    ForkWithPrompt, FormDecision, InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm,
-    NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResolvePermission,
-    RespondToForm, SendMessage, StartSession, ToggleCommandPalette, ToggleSettings, ZoomIn,
-    ZoomOut, ZoomToFit,
+    FocusTerminal, ForkWithPrompt, FormDecision, InterruptSelected, MoveSelectedToNewSwarm,
+    MoveSelectedToSwarm, NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected,
+    ResizeTerminal, ResolvePermission, RespondToForm, RestartSelectedTerminal, SendMessage,
+    StartSession, TerminalPaste, ToggleCommandPalette, ToggleSettings, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
-use crate::model::{Board, BoardEvent, FormResponse, Placement, SessionBody, Target};
+use crate::model::{
+    Board, BoardEvent, FormResponse, NodeId, Placement, SessionBody, SessionId, Target,
+};
 use crate::palette::{CommandPalette, PaletteEvent};
 use crate::settings::{Settings, SettingsOverlay};
+use crate::terminal::{GridSize, KeyMode, TerminalEvent, Terminals};
 use crate::theme::Theme;
 
 const BACKEND_POLL: Duration = Duration::from_millis(90);
@@ -55,6 +58,10 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Workspace {
     focus_handle: FocusHandle,
+    /// Held while keystrokes go to a terminal (`active_terminal`).
+    terminal_focus: FocusHandle,
+    active_terminal: Option<SessionId>,
+    terminals: Entity<Terminals>,
     board: Entity<Board>,
     canvas: Entity<CanvasView>,
     composer: Entity<Composer>,
@@ -97,7 +104,9 @@ impl Workspace {
             }
         }
         let board = cx.new(|_| board);
-        let canvas = cx.new(|cx| CanvasView::new(board.clone(), cx));
+        let terminals = cx.new(|_| Terminals::new());
+        let canvas = cx.new(|cx| CanvasView::new(board.clone(), terminals.clone(), cx));
+        let terminal_focus = cx.focus_handle();
         let composer = cx.new(|cx| Composer::new(board.clone(), canvas.clone(), window, cx));
 
         let subscriptions = vec![
@@ -111,7 +120,32 @@ impl Workspace {
                 this.known_waiting = waiting;
                 cx.notify()
             }),
-            cx.observe(&canvas, |_, _, cx| cx.notify()),
+            cx.observe_in(&canvas, window, |this, canvas, window, cx| {
+                // Selecting something else takes the keyboard out of a terminal.
+                if let Some(id) = this.active_terminal
+                    && canvas.read(cx).selected_session() != Some(id)
+                {
+                    this.leave_terminal(window, cx);
+                }
+                cx.notify()
+            }),
+            cx.on_focus_out(&terminal_focus, window, |this, _, _, cx| {
+                this.active_terminal = None;
+                this.with_canvas(cx, |c, cx| c.set_focused_terminal(None, cx));
+            }),
+            cx.subscribe(
+                &terminals,
+                |this, _, event: &TerminalEvent, cx| match event {
+                    TerminalEvent::Exited(id, code) => {
+                        let (id, code) = (*id, *code);
+                        this.board.update(cx, |board, cx| {
+                            if board.terminal_exited(id, code) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+            ),
             // Don't lose the last second of changes on quit.
             cx.on_app_quit(|this: &mut Self, cx| {
                 this.save_now(cx);
@@ -185,8 +219,11 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
-        Self {
+        let mut this = Self {
             focus_handle,
+            terminal_focus,
+            active_terminal: None,
+            terminals,
             board,
             canvas,
             composer,
@@ -201,6 +238,136 @@ impl Workspace {
             _pulse: pulse,
             _save: save,
             _subscriptions: subscriptions,
+        };
+        // Terminals on the board (restored or demo) get a fresh shell.
+        let ids: Vec<SessionId> = this
+            .board
+            .read(cx)
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.body, SessionBody::Terminal(_)))
+            .map(|s| s.id)
+            .collect();
+        for id in ids {
+            this.start_terminal(id, cx);
+        }
+        this
+    }
+
+    // --- terminals ---------------------------------------------------------
+
+    /// Start (or restart) the shell behind terminal session `id`.
+    fn start_terminal(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        let Some((cwd, size)) = self.board.read(cx).session(id).and_then(|s| match &s.body {
+            SessionBody::Terminal(t) => Some((
+                t.cwd.clone(),
+                GridSize {
+                    cols: t.cols,
+                    rows: t.rows,
+                },
+            )),
+            SessionBody::Agent(_) => None,
+        }) else {
+            return;
+        };
+        let started = self
+            .terminals
+            .update(cx, |t, cx| t.open(id, None, &cwd, size, cx));
+        self.board.update(cx, |board, cx| {
+            let changed = match started {
+                Ok(()) => board.terminal_started(id),
+                Err(e) => {
+                    eprintln!("overhead: couldn't start a shell in {cwd}: {e}");
+                    board.terminal_exited(id, None)
+                }
+            };
+            if changed {
+                cx.notify();
+            }
+        });
+    }
+
+    fn selected_terminal(&self, cx: &App) -> Option<SessionId> {
+        let id = self.canvas.read(cx).selected_session()?;
+        matches!(
+            self.board.read(cx).session(id)?.body,
+            SessionBody::Terminal(_)
+        )
+        .then_some(id)
+    }
+
+    /// Select terminal `id` and send the keyboard to it.
+    fn focus_terminal(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_canvas(cx, |c, cx| {
+            c.select_target(
+                Target {
+                    session: id,
+                    node: NodeId(0),
+                },
+                cx,
+            );
+            c.set_focused_terminal(Some(id), cx);
+        });
+        self.active_terminal = Some(id);
+        self.terminal_focus.focus(window);
+        cx.notify();
+    }
+
+    /// Take the keyboard back from the terminal to the canvas.
+    fn leave_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_terminal = None;
+        self.with_canvas(cx, |c, cx| c.set_focused_terminal(None, cx));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn terminal_key(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_terminal else {
+            return;
+        };
+        let terminals = self.terminals.read(cx);
+        let Some(term) = terminals.get(id) else {
+            return;
+        };
+        let mode = KeyMode {
+            app_cursor: term
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::APP_CURSOR),
+        };
+        if let Some(bytes) = crate::terminal::key_bytes(&event.keystroke, mode) {
+            term.write(bytes);
+            cx.stop_propagation();
+        }
+    }
+
+    fn terminal_paste(&mut self, _: &TerminalPaste, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(id), Some(text)) = (
+            self.active_terminal,
+            cx.read_from_clipboard().and_then(|c| c.text()),
+        ) else {
+            return;
+        };
+        let terminals = self.terminals.read(cx);
+        if let Some(term) = terminals.get(id) {
+            let bracketed = term
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+            term.write(crate::terminal::paste_bytes(&text, bracketed));
+        }
+    }
+
+    fn resize_terminal(&mut self, a: &ResizeTerminal, _: &mut Window, cx: &mut Context<Self>) {
+        let ResizeTerminal(id, cols, rows) = *a;
+        let resized = self.board.update(cx, |board, cx| {
+            let resized = board.resize_terminal(id, cols, rows);
+            if resized {
+                cx.notify();
+            }
+            resized
+        });
+        if resized {
+            self.terminals
+                .update(cx, |t, cx| t.resize(id, GridSize { cols, rows }, cx));
         }
     }
 
@@ -625,16 +792,21 @@ impl Workspace {
 
     // --- session actions ---------------------------------------------------
 
-    fn new_terminal(&mut self, _: &NewTerminalSession, _: &mut Window, cx: &mut Context<Self>) {
+    fn new_terminal(
+        &mut self,
+        _: &NewTerminalSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let placement = self.default_placement(cx);
         let id = self.board.update(cx, |board, cx| {
-            let id = board.create_terminal_session(placement);
+            let id = board.create_terminal_session(placement, crate::terminal::shell_name());
             cx.notify();
             id
         });
-        self.backend
-            .submit(AgentCommand::OpenTerminal { session: id });
+        self.start_terminal(id, cx);
         self.with_canvas(cx, |c, cx| c.focus_session(id, cx));
+        self.focus_terminal(id, window, cx);
     }
 
     fn delete_selected(
@@ -647,6 +819,7 @@ impl Workspace {
             return;
         };
         self.backend.submit(AgentCommand::Close { session: id });
+        self.terminals.update(cx, |t, cx| t.close(id, cx));
         self.board.update(cx, |board, cx| {
             if let Some(session) = board.remove_session(id) {
                 cx.emit(BoardEvent::SessionRemoved(Box::new(session)));
@@ -852,8 +1025,28 @@ impl Render for Workspace {
                 this.with_canvas(cx, |c, cx| c.focus(target, cx))
             }))
             .on_action(cx.listener(|this, _: &ComposeReply, window, cx| {
-                this.compose(ComposerMode::Reply, window, cx)
+                // On a terminal, "reply" means typing into it.
+                match this.selected_terminal(cx) {
+                    Some(id) => this.focus_terminal(id, window, cx),
+                    None => this.compose(ComposerMode::Reply, window, cx),
+                }
             }))
+            .on_action(cx.listener(|this, a: &FocusTerminal, window, cx| {
+                this.focus_terminal(a.0, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &BlurTerminal, window, cx| this.leave_terminal(window, cx)),
+            )
+            .on_action(cx.listener(Self::terminal_paste))
+            .on_action(cx.listener(Self::resize_terminal))
+            .on_action(
+                cx.listener(|this, _: &RestartSelectedTerminal, window, cx| {
+                    if let Some(id) = this.selected_terminal(cx) {
+                        this.start_terminal(id, cx);
+                        this.focus_terminal(id, window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ComposeFork, window, cx| {
                 this.compose(ComposerMode::Fork, window, cx)
             }))
@@ -910,6 +1103,11 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    // Keystrokes reach the active terminal from here; ⌘
+                    // shortcuts still resolve as bindings first.
+                    .key_context("Terminal")
+                    .track_focus(&self.terminal_focus)
+                    .on_key_down(cx.listener(Self::terminal_key))
                     .child(
                         gpui::AnyView::from(self.canvas.clone())
                             .cached(gpui::StyleRefinement::default().size_full()),

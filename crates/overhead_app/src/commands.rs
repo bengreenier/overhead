@@ -28,6 +28,12 @@ actions!(
         ActualSize,
         Quit,
         NewTerminalSession,
+        /// Return the keyboard from the focused terminal to the canvas.
+        BlurTerminal,
+        /// Paste the clipboard into the focused terminal.
+        TerminalPaste,
+        /// Start a fresh shell in the selected terminal.
+        RestartSelectedTerminal,
         DeleteSelectedSession,
         ExploreAlternatives,
         MoveSelectedToNewSwarm,
@@ -58,6 +64,16 @@ pub struct ComposeBranchAt(pub Target, pub usize);
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
 pub struct BranchAt(pub Target, pub usize, pub String);
+
+/// Select terminal `.0` and send keystrokes to it.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FocusTerminal(pub SessionId);
+
+/// Resize terminal `.0` to `.1` columns × `.2` rows.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ResizeTerminal(pub SessionId, pub u16, pub u16);
 
 /// Pick (or toggle) option `.2` of field `.1` on `.0`'s pending form.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -200,6 +216,8 @@ pub fn keybound_commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Actual size", Box::new(ActualSize)),
         ("New agent session", Box::new(ComposeNewSession)),
         ("New terminal session", Box::new(NewTerminalSession)),
+        ("Leave terminal", Box::new(BlurTerminal)),
+        ("Paste into terminal", Box::new(TerminalPaste)),
         ("Reply to selected branch", Box::new(ComposeReply)),
         ("Fork selected branch with prompt", Box::new(ComposeFork)),
         ("Explore alternatives", Box::new(ExploreAlternatives)),
@@ -460,6 +478,32 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
             PaletteItem::page("Session", "Move selected to swarm…", swarms)
                 .detail(selected.title.clone()),
         );
+        if let SessionBody::Terminal(term) = &selected.body {
+            let id = selected.id;
+            items.push(
+                PaletteItem::run("Terminal", "Focus terminal", FocusTerminal(id))
+                    .detail(selected.title.clone()),
+            );
+            items.push(
+                PaletteItem::run("Terminal", "Restart terminal", RestartSelectedTerminal)
+                    .detail(selected.title.clone()),
+            );
+            let sizes = crate::terminal::GridSize::PRESETS
+                .iter()
+                .map(|g| {
+                    PaletteItem::run(
+                        "Terminal",
+                        format!("{} × {}", g.cols, g.rows),
+                        ResizeTerminal(id, g.cols, g.rows),
+                    )
+                    .checked((term.cols, term.rows) == (g.cols, g.rows))
+                })
+                .collect();
+            items.push(
+                PaletteItem::page("Terminal", "Resize terminal…", sizes)
+                    .detail(format!("{} × {}", term.cols, term.rows)),
+            );
+        }
         items.push(
             PaletteItem::run("Session", "Delete selected session", DeleteSelectedSession)
                 .detail(selected.title.clone()),

@@ -17,11 +17,14 @@ with Claude Code as the first agent.
 - **Command palette.** Everything is a command: ⌘K reaches every action and
   setting; menus, keybindings, buttons and the composer all dispatch the same
   actions.
+- **Real terminals.** ⌘T opens your login shell in the session's worktree,
+  right on the canvas (full VT emulation via `alacritty_terminal`: colors,
+  vim/htop, scrollback, Nerd Font prompt glyphs). Click or ⌘L to type, ⌘E to
+  hand the keyboard back to the canvas.
 - **Persistent.** Boards (including which Claude session backs each branch)
   survive restarts and resume where you left off.
 
-> Status: early. macOS is the only platform exercised so far. Terminal
-> sessions are placeholders.
+> Status: early. macOS is the only platform exercised so far.
 
 ## Quick start
 
@@ -57,6 +60,8 @@ model (Settings → Agents), regardless of your global Claude Code settings.
 | ⌘D | let the agent explore alternatives |
 | ⌘⇧↵ | choose the selected branch (fold its siblings) |
 | ⌘. | interrupt the selected branch |
+| ⌘T | new terminal (focused); ⌘L / click to type into the selected one |
+| ⌘E / ⌘V | in a terminal: back to the canvas / paste |
 | ⌘, | settings |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
 | ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |
@@ -90,6 +95,7 @@ crates/
       settings.rs      settings, their single definitions table, overlay
       composer.rs      docked composer; palette.rs ⌘K; input.rs text input
       backend.rs       AgentBackend trait, AgentCommand, MockBackend
+      terminal.rs      terminal sessions: PTY + alacritty_terminal emulation
       forms.rs         agent questions (ACP elicitation) <-> QuestionForm
       acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo

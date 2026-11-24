@@ -96,6 +96,15 @@ impl Composer {
         cx.notify();
     }
 
+    fn selected_terminal(&self, cx: &App) -> Option<crate::model::SessionId> {
+        let id = self.canvas.read(cx).selected_session()?;
+        matches!(
+            self.board.read(cx).session(id)?.body,
+            SessionBody::Terminal(_)
+        )
+        .then_some(id)
+    }
+
     fn target(&self, cx: &App) -> Option<Target> {
         let target = self.canvas.read(cx).selected()?.clone();
         // Terminals take keystrokes directly (later); the composer is for agents.
@@ -180,6 +189,10 @@ impl Render for Composer {
                 let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
                 (format!("{} · {status}", target_label(board, t)), true)
             }
+            (_, None) if self.selected_terminal(cx).is_some() => (
+                "Terminal: click it or ⌘L to type · ⌘E back to the canvas · ⌘V pastes".into(),
+                false,
+            ),
             (_, None) => (
                 "Select a branch on the canvas, or start a new session".into(),
                 false,

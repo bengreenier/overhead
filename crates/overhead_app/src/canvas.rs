@@ -27,7 +27,7 @@ use gpui::{
 
 use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
-    ComposeBranchAt, FormDecision, PickAnswer, ResolvePermission, RespondToForm,
+    ComposeBranchAt, FocusTerminal, FormDecision, PickAnswer, ResolvePermission, RespondToForm,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
@@ -35,9 +35,9 @@ use crate::layout::{
 };
 use crate::model::{
     Board, BoardEvent, EntryKind, NodeId, Session, SessionBody, SessionId, Status, Target,
-    TerminalBody,
 };
 use crate::settings::Settings;
+use crate::terminal::{CursorKind, Screen, Terminals};
 use crate::text::{GpuiTextMeasure, MONO_FONT, TextStyle, UI_FONT};
 use crate::theme::Theme;
 
@@ -177,10 +177,26 @@ struct Paint<'a> {
     theme: &'a Theme,
     lod: bool,
     selected: Option<&'a Target>,
+    terms: &'a HashMap<SessionId, TermView>,
+}
+
+/// What a terminal card draws this frame.
+struct TermView {
+    /// `None` if no shell is running (e.g. it failed to start).
+    screen: Option<Screen>,
+    cell_width: f32,
+    title: Option<String>,
+    focused: bool,
+    cursor: u32,
 }
 
 pub struct CanvasView {
     board: Entity<Board>,
+    terminals: Entity<Terminals>,
+    /// The terminal receiving keystrokes, if any (set by the workspace).
+    focused_terminal: Option<SessionId>,
+    /// Fractional lines of scrollback from trackpad scrolling.
+    scroll_carry: f32,
     layout_config: LayoutConfig,
     measure: GpuiTextMeasure,
     scene: Scene,
@@ -213,8 +229,10 @@ pub struct CanvasView {
 }
 
 impl CanvasView {
-    pub fn new(board: Entity<Board>, cx: &mut Context<Self>) -> Self {
+    pub fn new(board: Entity<Board>, terminals: Entity<Terminals>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
+            // Terminal output repaints; it never changes layout.
+            cx.observe(&terminals, |_, _, cx| cx.notify()),
             cx.observe(&board, |this, _, cx| {
                 this.layout_dirty = true;
                 cx.notify()
@@ -239,6 +257,9 @@ impl CanvasView {
         ];
         Self {
             board,
+            terminals,
+            focused_terminal: None,
+            scroll_carry: 0.0,
             layout_config: LayoutConfig::default(),
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
             scene: Scene::default(),
@@ -351,10 +372,41 @@ impl CanvasView {
         )
     }
 
+    /// The workspace moved keyboard focus into (or out of) a terminal.
+    pub fn set_focused_terminal(&mut self, id: Option<SessionId>, cx: &mut Context<Self>) {
+        if self.focused_terminal != id {
+            self.focused_terminal = id;
+            self.scroll_carry = 0.0;
+            cx.notify();
+        }
+    }
+
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(16.));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         let camera = self.current_camera();
+
+        // Over the focused terminal, plain scroll moves through its scrollback.
+        if let Some(id) = self.focused_terminal
+            && !(event.modifiers.shift || event.modifiers.platform)
+        {
+            let (ax, ay) = self.local(event.position);
+            let (wx, wy) = camera.to_world(ax, ay);
+            if self
+                .hit_cards
+                .iter()
+                .any(|(s, r)| *s == id && r.contains_point(wx, wy))
+            {
+                self.scroll_carry += dy / (crate::terminal::LINE_HEIGHT * camera.zoom);
+                let lines = self.scroll_carry.trunc();
+                self.scroll_carry -= lines;
+                if lines != 0.0 {
+                    self.terminals
+                        .update(cx, |t, cx| t.scroll(id, lines as i32, cx));
+                }
+                return;
+            }
+        }
         let settings = cx.global::<Settings>();
 
         if event.modifiers.shift || event.modifiers.platform {
@@ -532,11 +584,32 @@ impl Render for CanvasView {
         let window_size = window.viewport_size();
         let visible = cam.visible(f32::from(window_size.width), f32::from(window_size.height));
         let board = self.board.read(cx);
+        let terms = {
+            let terminals = self.terminals.read(cx);
+            let palette = terminals.palette();
+            self.scene
+                .sessions
+                .iter()
+                .filter(|f| f.cell_width > 0.0)
+                .map(|f| {
+                    let live = terminals.get(f.id);
+                    let view = TermView {
+                        screen: live.map(|t| t.screen(palette)),
+                        cell_width: f.cell_width,
+                        title: live.and_then(|t| t.title.clone()),
+                        focused: self.focused_terminal == Some(f.id),
+                        cursor: palette.cursor,
+                    };
+                    (f.id, view)
+                })
+                .collect::<HashMap<_, _>>()
+        };
         let paint = Paint {
             cam,
             theme: &theme,
             lod: settings.level_of_detail && z < LOD_ZOOM,
             selected: self.selected.as_ref(),
+            terms: &terms,
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -749,6 +822,7 @@ fn push_session(
         paint.lod,
         &paint.cam,
         paint.theme,
+        paint.terms.get(&session.id),
     ));
     for (a, frame) in nodes {
         if let Some(parent) = frame.parent
@@ -845,6 +919,7 @@ fn render_card(
     lod: bool,
     cam: &Camera,
     theme: &Theme,
+    term_view: Option<&TermView>,
 ) -> AnyElement {
     let z = cam.zoom;
     let (badge, detail) = match &session.body {
@@ -859,10 +934,26 @@ fn render_card(
             }
             ("AGENT", detail)
         }
-        SessionBody::Terminal(term) => ("TERM", format!("{} · {}", term.shell, term.cwd)),
+        SessionBody::Terminal(term) => {
+            let mut detail = match term_view.and_then(|v| v.title.clone()) {
+                Some(title) => format!("{title} · {}", term.cwd),
+                None => format!("{} · {}", term.shell, term.cwd),
+            };
+            match term.exit {
+                Some(Some(code)) => detail.push_str(&format!(" · exited {code}")),
+                Some(None) => detail.push_str(" · ended"),
+                None => {}
+            }
+            ("TERM", detail)
+        }
     };
 
-    let border = if selected { theme.accent } else { theme.border };
+    let focused = term_view.is_some_and(|v| v.focused);
+    let border = if selected || focused {
+        theme.accent
+    } else {
+        theme.border
+    };
     let card = placed(a, cam)
         .rounded(px(10. * z))
         .border(px(if selected { 2. } else { 1. }))
@@ -931,39 +1022,136 @@ fn render_card(
 
     let card = card.flex().flex_col().child(header);
     match &session.body {
-        SessionBody::Terminal(term) => card
-            .child(render_terminal(term, cam, theme))
+        SessionBody::Terminal(_) => card
+            .child(render_terminal(session.id, term_view, cam, theme))
             .into_any_element(),
         // Agent nodes are positioned separately (see `render_node`).
         SessionBody::Agent(_) => card.into_any_element(),
     }
 }
 
-fn render_terminal(term: &TerminalBody, cam: &Camera, theme: &Theme) -> impl IntoElement {
+fn render_terminal(
+    session: SessionId,
+    view: Option<&TermView>,
+    cam: &Camera,
+    theme: &Theme,
+) -> impl IntoElement {
     let z = cam.zoom;
-    let start = term.lines.len().saturating_sub(term.visible_lines);
-    div()
+    let pad = LayoutConfig::default().terminal_padding;
+    let body = div()
+        .id(SharedString::from(format!("term-{session}")))
         .flex_1()
-        .m(px(1. * z))
-        .p(px(12. * z))
+        .m(px(1.))
+        .p(px(pad * z))
         .bg(theme.terminal_bg)
-        .font_family(MONO_FONT)
-        .text_size(px(11.5 * z))
-        .line_height(px(16. * z))
-        .text_color(theme.terminal_text)
-        .overflow_hidden()
-        .children(term.lines[start..].iter().map(|line| {
-            // Terminals have fixed columns: clip, never wrap.
-            div()
-                .h(px(16. * z))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .child(if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.clone()
-                })
-        }))
+        .cursor(gpui::CursorStyle::IBeam)
+        // Clicking a terminal puts the keyboard in it.
+        .on_click(move |_, window, cx| {
+            window.dispatch_action(FocusTerminal(session).boxed_clone(), cx)
+        });
+    let Some(view) = view else {
+        return body.into_any_element();
+    };
+    let Some(screen) = view.screen.clone() else {
+        return body
+            .font_family(MONO_FONT)
+            .text_size(px(crate::terminal::FONT_SIZE * z))
+            .text_color(theme.text_muted)
+            .child("No shell running. ⌘K → Restart terminal")
+            .into_any_element();
+    };
+    let cell = view.cell_width * z;
+    let line_h = crate::terminal::LINE_HEIGHT * z;
+    let size = crate::terminal::FONT_SIZE * z;
+    let focused = view.focused;
+    let cursor_color = view.cursor;
+    let grid = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            if size < 3.0 {
+                return; // Too small to read; the card background stands in.
+            }
+            let base = crate::terminal::font();
+            let color = |c: u32| -> Hsla { gpui::rgb(c).into() };
+            let cursor_bounds = screen.cursor.map(|c| {
+                let origin = point(
+                    bounds.origin.x + px(cell * c.col as f32),
+                    bounds.origin.y + px(line_h * c.row as f32),
+                );
+                let (w, h, dy) = match c.shape {
+                    CursorKind::Block => (cell, line_h, 0.0),
+                    CursorKind::Beam => ((2.0 * z).max(1.0), line_h, 0.0),
+                    CursorKind::Underline => {
+                        (cell, (2.0 * z).max(1.0), line_h - (2.0 * z).max(1.0))
+                    }
+                };
+                (
+                    Bounds::new(origin + point(px(0.), px(dy)), gpui::size(px(w), px(h))),
+                    c.shape,
+                )
+            });
+            // A focused block cursor sits behind its character.
+            if focused && let Some((b, CursorKind::Block)) = cursor_bounds {
+                window.paint_quad(gpui::fill(b, color(cursor_color)));
+            }
+            for (i, row) in screen.rows.iter().enumerate() {
+                if row.runs.iter().all(|r| r.style.bg.is_none()) && row.text.trim().is_empty() {
+                    continue;
+                }
+                let runs: Vec<gpui::TextRun> = row
+                    .runs
+                    .iter()
+                    .map(|r| {
+                        let mut font = base.clone();
+                        if r.style.bold {
+                            font.weight = gpui::FontWeight::BOLD;
+                        }
+                        if r.style.italic {
+                            font.style = gpui::FontStyle::Italic;
+                        }
+                        let fg = color(r.style.fg);
+                        gpui::TextRun {
+                            len: r.len,
+                            font,
+                            color: fg,
+                            background_color: r.style.bg.map(color),
+                            underline: r.style.underline.then_some(gpui::UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(fg),
+                                wavy: false,
+                            }),
+                            strikethrough: r.style.strike.then_some(gpui::StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(fg),
+                            }),
+                        }
+                    })
+                    .collect();
+                let line = window.text_system().shape_line(
+                    row.text.clone().into(),
+                    px(size),
+                    &runs,
+                    Some(px(cell)),
+                );
+                let origin = point(bounds.origin.x, bounds.origin.y + px(line_h * i as f32));
+                let _ = line.paint_background(origin, px(line_h), window, cx);
+                let _ = line.paint(origin, px(line_h), window, cx);
+            }
+            match cursor_bounds {
+                Some((b, CursorKind::Block)) if !focused => window.paint_quad(gpui::outline(
+                    b,
+                    color(cursor_color),
+                    gpui::BorderStyle::Solid,
+                )),
+                Some((b, CursorKind::Beam | CursorKind::Underline)) => {
+                    window.paint_quad(gpui::fill(b, color(cursor_color)))
+                }
+                _ => {}
+            }
+        },
+    )
+    .size_full();
+    body.child(grid).into_any_element()
 }
 
 fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint) -> AnyElement {
