@@ -116,6 +116,7 @@ pub enum BoolSetting {
     SimulateActivity,
     LevelOfDetail,
     CleanupWorktrees,
+    MergeWinner,
 }
 
 /// A single change to [`Settings`].
@@ -153,6 +154,9 @@ pub struct Settings {
     /// Remove a Best-of-N run's candidate worktrees (and losing branches)
     /// when it finishes. Off: clean up from ⌘K when you're ready.
     pub cleanup_worktrees: bool,
+    /// Merge a completed Best-of-N run's winning branch into the branch the
+    /// run started from.
+    pub merge_winner: bool,
 }
 
 impl Default for Settings {
@@ -170,6 +174,7 @@ impl Default for Settings {
             agent_mode: AgentMode::Manual,
             agent_model: "default".into(),
             cleanup_worktrees: true,
+            merge_winner: false,
         }
     }
 }
@@ -191,6 +196,7 @@ impl Settings {
             BoolSetting::SimulateActivity => self.simulate_activity,
             BoolSetting::LevelOfDetail => self.level_of_detail,
             BoolSetting::CleanupWorktrees => self.cleanup_worktrees,
+            BoolSetting::MergeWinner => self.merge_winner,
         }
     }
 
@@ -207,6 +213,7 @@ impl Settings {
                     BoolSetting::SimulateActivity => &mut self.simulate_activity,
                     BoolSetting::LevelOfDetail => &mut self.level_of_detail,
                     BoolSetting::CleanupWorktrees => &mut self.cleanup_worktrees,
+                    BoolSetting::MergeWinner => &mut self.merge_winner,
                 };
                 *value = !*value;
             }
@@ -327,6 +334,12 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Simulate live activity",
             description: "Stream mock reasoning and terminal output.",
             control: Control::Toggle(BoolSetting::SimulateActivity),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Merge the winner",
+            description: "When a Best-of-N run completes, merge the winning branch into the branch the run started from (a merge commit). Skipped if that checkout has uncommitted changes; conflicts are aborted.",
+            control: Control::Toggle(BoolSetting::MergeWinner),
         },
         SettingDef {
             section: Section::Agents,

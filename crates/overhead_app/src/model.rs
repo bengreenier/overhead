@@ -838,6 +838,17 @@ impl Board {
         true
     }
 
+    /// Record that a swarm's finished run merged its winner.
+    pub fn mark_loop_merged(&mut self, id: SwarmId, branch: String) -> bool {
+        match self.swarm_mut(id).and_then(|s| s.run.as_mut()) {
+            Some(run) if run.merged.is_none() => {
+                run.merged = Some(branch);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Record that a swarm's finished run had its worktrees cleaned up.
     pub fn mark_loop_cleaned(&mut self, id: SwarmId) -> bool {
         match self.swarm_mut(id).and_then(|s| s.run.as_mut()) {

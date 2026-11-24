@@ -135,7 +135,17 @@ project.
   worktrees" is on (default on); otherwise ⌘K "Loop · <swarm>… → Clean up
   worktrees". Verified live on the scratch repo (loser branch deleted,
   winner kept, both dirs removed) and in the demo (auto on / manual off).
-- [ ] "Merge winner" command for Best-of-N results.
+- Merge winner (2026-11-24): `loops::merge_plan` merges a finished run's
+  latest winner branch into the checkout the run started from (`git merge
+  --no-ff`, message names the branch, goal and swarm). `repo::merge_branch`
+  refuses a target with uncommitted (tracked) changes and aborts on conflict.
+  ⌘K "Merge winner" any time after a winner exists; automatic on completed
+  runs if Settings → Agents → "Merge the winner" is on (default **off**).
+  Auto order: merge, then cleanup (which keeps the winner's branch). Verified
+  live (scratch repo `main` got the merge commit + greeting.txt) and in the
+  demo (auto, status "merged …").
+- Palette rows: titles never truncate; details shrink and stay one line;
+  shortcut chips stay right-aligned.
 - Fixed: `--demo` saved settings into the real data dir (toggling anything
   in the demo changed your settings). The demo now reads settings but never
   writes them.

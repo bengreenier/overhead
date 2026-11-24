@@ -20,10 +20,11 @@ use crate::commands::{
     CleanUpWorktrees, CommandContext, ComposeBranchAt, ComposeFork, ComposeLoopText,
     ComposeNewSession, ComposeNewSessionIn, ComposeReply, ControlLoop, DeleteSelectedSession,
     ExploreAlternatives, FocusSession, FocusTarget, FocusTerminal, ForkWithPrompt, FormDecision,
-    InterruptSelected, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm, NewTerminalSession,
-    NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal, ResolvePermission, RespondToForm,
-    RestartSelectedTerminal, SendMessage, StartSession, TerminalPaste, ToggleCommandPalette,
-    TogglePlanning, TogglePlanningSelected, ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
+    InterruptSelected, MergeWinner, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm,
+    NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal,
+    ResolvePermission, RespondToForm, RestartSelectedTerminal, SendMessage, StartSession,
+    TerminalPaste, ToggleCommandPalette, TogglePlanning, TogglePlanningSelected, ToggleSettings,
+    UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
@@ -349,14 +350,50 @@ impl Workspace {
     /// Runs that just finished get their worktrees cleaned up, if the setting
     /// says so.
     fn after_runs_finish(&mut self, before: Vec<SwarmId>, cx: &mut Context<Self>) {
-        if !cx.global::<Settings>().cleanup_worktrees {
-            return;
-        }
+        let settings = cx.global::<Settings>();
+        let (merge, cleanup) = (settings.merge_winner, settings.cleanup_worktrees);
         let still = Self::unfinished_swarms(self.board.read(cx));
         for swarm in before.into_iter().filter(|s| !still.contains(s)) {
-            if crate::loops::cleanup_plan(self.board.read(cx), swarm).is_some() {
+            // Merge first: cleanup keeps the winner's branch either way.
+            if merge && crate::loops::merge_plan(self.board.read(cx), swarm, true).is_some() {
+                self.merge_winner(swarm, true, cx);
+            }
+            if cleanup && crate::loops::cleanup_plan(self.board.read(cx), swarm).is_some() {
                 self.clean_up_worktrees(swarm, cx);
             }
+        }
+    }
+
+    /// Merge a finished run's winning branch into the checkout it started
+    /// from. Never touches a dirty checkout; conflicts are aborted.
+    fn merge_winner(&mut self, swarm: SwarmId, completed_only: bool, cx: &mut Context<Self>) {
+        let Some(merge) = crate::loops::merge_plan(self.board.read(cx), swarm, completed_only)
+        else {
+            self.flash("No winner to merge", cx);
+            return;
+        };
+        // The demo has no repo: record the merge without touching git.
+        let result = match &self.persistence {
+            Some(_) => crate::repo::merge_branch(
+                std::path::Path::new(&merge.into_path),
+                &merge.branch,
+                &merge.message,
+            ),
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                self.board.update(cx, |board, cx| {
+                    if board.mark_loop_merged(swarm, merge.branch.clone()) {
+                        cx.notify();
+                    }
+                });
+                self.flash(
+                    format!("Merged {} into {}", merge.branch, merge.into_branch),
+                    cx,
+                );
+            }
+            Err(e) => self.flash(format!("Didn't merge {}: {e}", merge.branch), cx),
         }
     }
 
@@ -1455,6 +1492,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_planning_selected))
             .on_action(
                 cx.listener(|this, a: &CleanUpWorktrees, _, cx| this.clean_up_worktrees(a.0, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &MergeWinner, _, cx| this.merge_winner(a.0, false, cx)),
             )
             .on_action(cx.listener(Self::resize_terminal))
             .on_action(

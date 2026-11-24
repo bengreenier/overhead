@@ -91,6 +91,11 @@ pub struct ComposeLoopText(pub SwarmId, pub crate::loops::TextField);
 #[action(namespace = overhead, no_json)]
 pub struct CleanUpWorktrees(pub SwarmId);
 
+/// Merge swarm `.0`'s Best-of-N winner into the branch the run started from.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct MergeWinner(pub SwarmId);
+
 /// Enter (or leave) planning mode for swarm `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -662,11 +667,14 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 .guards
                 .budget_usd
                 .map_or(String::new(), |b| format!(" / ${b:.2}"));
-            let winner = run
-                .history
-                .last()
-                .and_then(|r| r.winner_branch.as_ref())
-                .map_or(String::new(), |b| format!(" · winner {b}"));
+            let winner = match (
+                &run.merged,
+                run.history.last().and_then(|r| r.winner_branch.as_ref()),
+            ) {
+                (Some(b), _) => format!(" · merged {b}"),
+                (None, Some(b)) => format!(" · winner {b}"),
+                _ => String::new(),
+            };
             format!(
                 "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}{winner}",
                 run.iteration, plan.guards.max_iterations
@@ -695,6 +703,12 @@ fn loop_items(board: &Board, swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
         }
     }
     items.push(PaletteItem::run("Loop", "Plan loop", TogglePlanning(id)));
+    if let Some(merge) = crate::loops::merge_plan(board, id, false) {
+        items.push(
+            PaletteItem::run("Loop", "Merge winner", MergeWinner(id))
+                .detail(format!("{} → {}", merge.branch, merge.into_branch)),
+        );
+    }
     if let Some(plan) = crate::loops::cleanup_plan(board, id) {
         items.push(
             PaletteItem::run("Loop", "Clean up worktrees", CleanUpWorktrees(id)).detail(format!(

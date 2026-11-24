@@ -351,6 +351,9 @@ pub struct LoopRun {
     /// Its candidate worktrees were cleaned up.
     #[serde(default)]
     pub cleaned: bool,
+    /// The winning branch it merged, once merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<String>,
 }
 
 /// Runs saved before parallel workers stored one `active` table.
@@ -484,6 +487,7 @@ pub fn control(
                 active: Vec::new(),
                 history: Vec::new(),
                 cleaned: false,
+                merged: None,
             });
             begin_iteration(board, swarm, env, &mut out);
         }
@@ -1551,6 +1555,50 @@ pub fn cleanup_plan(board: &Board, swarm: SwarmId) -> Option<Cleanup> {
     (!worktrees.is_empty()).then_some(Cleanup { worktrees, keep })
 }
 
+/// Merging a Best-of-N winner back where the run started.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Merge {
+    pub branch: String,
+    /// The worktree (checkout) to merge into, and its branch.
+    pub into_path: String,
+    pub into_branch: String,
+    pub message: String,
+}
+
+/// The merge for a finished run's latest winner, if any (and not merged
+/// yet). `completed_only` restricts it to runs whose judge passed.
+pub fn merge_plan(board: &Board, swarm: SwarmId, completed_only: bool) -> Option<Merge> {
+    let s = board.swarm(swarm)?;
+    let run = s.run.as_ref()?;
+    let RunState::Finished(reason) = &run.state else {
+        return None;
+    };
+    if run.merged.is_some() || (completed_only && *reason != FinishReason::Completed) {
+        return None;
+    }
+    let branch = run
+        .history
+        .iter()
+        .rev()
+        .find_map(|r| r.winner_branch.clone())?;
+    let into = valid_placement(board, swarm, run.placement)
+        .worktree
+        .and_then(|id| board.worktree(id))?;
+    if into.branch == branch {
+        return None;
+    }
+    Some(Merge {
+        message: format!(
+            "Merge {branch}: {} (overhead loop \"{}\")",
+            excerpt(&s.goal, 60),
+            s.name
+        ),
+        branch,
+        into_path: into.path.clone(),
+        into_branch: into.branch.clone(),
+    })
+}
+
 /// The plan was edited after the running iteration started: the edits apply
 /// from the next iteration.
 pub fn edits_pending(swarm: &crate::model::Swarm) -> bool {
@@ -1967,6 +2015,57 @@ mod tests {
     }
 
     #[test]
+    fn merge_targets_the_checkout_the_run_started_from() {
+        let (mut board, swarm) = board_with_swarm();
+        let main = board.add_worktree("/r".into(), "main".into());
+        let _ = main;
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        board.update_loop(swarm, &LoopChange::Workers(2));
+        let (defaults, cwd) = env(0);
+        let make = |name: &str, _: Option<&str>| {
+            Ok((
+                format!("/r/.claude/worktrees/{name}"),
+                format!("overhead/{name}"),
+            ))
+        };
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &make,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(merge_plan(&board, swarm, false), None, "running");
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in &run.active {
+            reply(&mut board, &a.target, "done");
+        }
+        tick(&mut board, &e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(&mut board, &judge, "VERDICT: PASS\nWINNER: 2");
+        tick(&mut board, &e);
+        let merge = merge_plan(&board, swarm, true).unwrap();
+        assert_eq!(merge.branch, "overhead/loop-1-2");
+        assert_eq!(
+            (merge.into_path.as_str(), merge.into_branch.as_str()),
+            ("/r", "main")
+        );
+        assert!(merge.message.contains("Make the tests pass"));
+        board.swarm_mut(swarm).unwrap().run.as_mut().unwrap().merged = Some(merge.branch);
+        assert_eq!(merge_plan(&board, swarm, false), None, "once");
+    }
+
+    #[test]
     fn stopped_runs_without_a_winner_keep_every_branch() {
         let (mut board, swarm) = board_with_swarm();
         board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
@@ -2286,6 +2385,7 @@ mod tests {
             active: Vec::new(),
             history: Vec::new(),
             cleaned: false,
+            merged: None,
         };
         assert_eq!(format!("{:.2}", spent(&board, &run)), "0.00");
     }

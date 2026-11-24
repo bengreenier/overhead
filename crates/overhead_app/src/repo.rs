@@ -38,6 +38,35 @@ pub fn remove_worktree(repo: &Path, path: &str) -> Result<(), String> {
     git(repo, &["worktree", "remove", path])
 }
 
+/// Merge `branch` into whatever is checked out at `worktree`, with a merge
+/// commit. Refuses if that worktree has uncommitted changes; on conflicts the
+/// merge is aborted (nothing left half-merged) and the error returned.
+pub fn merge_branch(worktree: &Path, branch: &str, message: &str) -> Result<(), String> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !status.status.success() {
+        return Err(String::from_utf8_lossy(&status.stderr).trim().to_string());
+    }
+    if !status.stdout.is_empty() {
+        return Err("the target worktree has uncommitted changes".into());
+    }
+    match git(worktree, &["merge", "--no-ff", "-m", message, branch]) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = git(worktree, &["merge", "--abort"]);
+            Err(if e.is_empty() {
+                "merge conflict".into()
+            } else {
+                e
+            })
+        }
+    }
+}
+
 /// Delete a branch, merged or not.
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
     git(repo, &["branch", "-D", branch])
@@ -199,6 +228,85 @@ mod tests {
         assert!(!std::path::Path::new(&path).exists());
         delete_branch(&dir, &branch).unwrap();
         assert!(delete_branch(&dir, &branch).is_err(), "already gone");
+
+        // Merging a candidate's branch back into the main checkout.
+        let (wt, b) = add_worktree(&dir, "m-1-1", None).unwrap();
+        let commit = |at: &str, file: &str, text: &str| {
+            std::fs::write(std::path::Path::new(at).join(file), text).unwrap();
+            let run = |args: &[&str]| {
+                assert!(
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(at)
+                        .args(args)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success(),
+                    "{args:?}"
+                );
+            };
+            run(&["add", file]);
+            run(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                file,
+            ]);
+        };
+        commit(&wt, "a.txt", "from the candidate");
+        let main = dir.to_string_lossy().into_owned();
+        // Uncommitted changes in the target: refused.
+        std::fs::write(dir.join("tracked.txt"), "1").unwrap();
+        super::git(&dir, &["add", "tracked.txt"]).unwrap();
+        assert!(
+            merge_branch(&dir, &b, "merge")
+                .unwrap_err()
+                .contains("uncommitted")
+        );
+        super::git(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "t",
+            ],
+        )
+        .unwrap();
+        // Clean target: merged.
+        merge_branch(&dir, &b, "Merge loop winner").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "from the candidate"
+        );
+        // A conflict is aborted, leaving the target as it was.
+        let (wt2, b2) = add_worktree(&dir, "m-1-2", Some("HEAD~1")).unwrap();
+        commit(&wt2, "a.txt", "conflicting");
+        assert!(merge_branch(&dir, &b2, "merge").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "from the candidate"
+        );
+        let clean = Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&clean.stdout)
+                .lines()
+                .all(|l| !l.starts_with("UU"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
