@@ -1,8 +1,12 @@
 //! Saving and loading app state as TOML.
 //!
 //! - `settings.toml`: the user's [`Settings`].
-//! - `boards/<repo>-<hash>.toml`: one board per repository — swarms, worktrees,
-//!   sessions and each branch's agent session id, so branches can be resumed.
+//! - `boards/<repo>-<hash>.toml`: one board per repository — swarms,
+//!   worktrees and the order of its sessions.
+//! - `boards/<repo>-<hash>.sessions/<id>.toml`: one file per session, with
+//!   its transcript and each branch's agent session id (so branches can be
+//!   resumed). Only sessions that changed are rewritten on save, so a long
+//!   transcript isn't rewritten every second.
 //!
 //! Files live in the platform data directory (override with
 //! `$OVERHEAD_DATA_DIR`), never inside the user's repository. Writes are
@@ -90,23 +94,84 @@ struct BoardFile {
     swarms: Vec<Swarm>,
     #[serde(default)]
     worktrees: Vec<Worktree>,
-    #[serde(default)]
+    /// Boards saved before sessions had their own files keep them inline;
+    /// they move out on the next save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sessions: Vec<Session>,
+    /// The sessions in `<board>.sessions/`, in board order.
+    #[serde(default)]
+    session_order: Vec<u64>,
 }
 
-/// Serialize a board for `repo`.
-pub fn board_to_toml(board: &Board, repo: &Path) -> Result<String, toml::ser::Error> {
-    toml::to_string(&BoardFile {
+/// One session's file.
+#[derive(Serialize, Deserialize)]
+struct SessionFile {
+    session: Session,
+}
+
+/// A board serialized for saving: the index plus one TOML text per session.
+pub struct BoardSnapshot {
+    index: String,
+    sessions: Vec<(u64, String)>,
+}
+
+/// `<board>.sessions/`, next to the board file.
+fn sessions_dir(board_path: &Path) -> PathBuf {
+    board_path.with_extension("sessions")
+}
+
+/// Serialize a board for `repo` (cheap enough for the UI thread; the
+/// writing happens in [`save_board`]).
+pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml::ser::Error> {
+    let index = toml::to_string(&BoardFile {
         version: BOARD_VERSION,
         repo: repo.display().to_string(),
         swarms: board.swarms.clone(),
         worktrees: board.worktrees.clone(),
-        sessions: board.sessions.clone(),
-    })
+        sessions: Vec::new(),
+        session_order: board.sessions.iter().map(|s| s.id.0).collect(),
+    })?;
+    let sessions = board
+        .sessions
+        .iter()
+        .map(|s| toml::to_string(&SessionFile { session: s.clone() }).map(|text| (s.id.0, text)))
+        .collect::<Result<_, _>>()?;
+    Ok(BoardSnapshot { index, sessions })
 }
 
-pub fn save_board_toml(path: &Path, toml: &str) -> io::Result<()> {
-    write_atomic(path, toml)
+/// What's on disk, so unchanged sessions aren't rewritten: session id →
+/// hash of the text last written.
+pub type Written = HashMap<u64, u64>;
+
+/// Write a snapshot: the index, sessions whose text changed since the last
+/// save (per `written`), and remove files of sessions that are gone.
+pub fn save_board(path: &Path, snapshot: &BoardSnapshot, written: &mut Written) -> io::Result<()> {
+    let dir = sessions_dir(path);
+    std::fs::create_dir_all(&dir)?;
+    for (id, text) in &snapshot.sessions {
+        let hash = stable_hash(text.as_bytes());
+        if written.get(id) != Some(&hash) {
+            write_atomic(&dir.join(format!("{id}.toml")), text)?;
+            written.insert(*id, hash);
+        }
+    }
+    // The index last: it only names sessions whose files exist.
+    write_atomic(path, &snapshot.index)?;
+    let live: std::collections::HashSet<u64> =
+        snapshot.sessions.iter().map(|(id, _)| *id).collect();
+    written.retain(|id, _| live.contains(id));
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let name = entry.file_name();
+        let stale = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".toml"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|id| !live.contains(&id));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// Load the saved board for a repository and reconcile it with the worktrees
@@ -126,8 +191,41 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
             file.version
         ));
     }
+    // Sessions inline (older boards), then those in their own files. A file
+    // that's missing or unreadable loses that session, not the board.
+    let dir = sessions_dir(path);
+    let mut sessions = file.sessions;
+    // Files the index doesn't list (e.g. an older build rewrote the index
+    // without `session_order`) are loaded too, after the listed ones, so
+    // switching builds can't hide sessions.
+    let mut order = file.session_order;
+    let mut unlisted: Vec<u64> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".toml")?
+                .parse::<u64>()
+                .ok()
+        })
+        .filter(|id| !order.contains(id) && !sessions.iter().any(|s| s.id.0 == *id))
+        .collect();
+    unlisted.sort_unstable();
+    order.extend(unlisted);
+    for id in order {
+        let path = dir.join(format!("{id}.toml"));
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| toml::from_str::<SessionFile>(&t).map_err(|e| e.to_string()))
+        {
+            Ok(f) => sessions.push(f.session),
+            Err(e) => eprintln!("overhead: skipping {}: {e}", path.display()),
+        }
+    }
     // `Board::new` assigns ids to nodes saved before ids existed.
-    let mut board = Board::new(file.swarms, current, file.sessions);
+    let mut board = Board::new(file.swarms, current, sessions);
     reconcile_worktrees(&mut board, file.worktrees);
     board.settle_after_load();
     Ok(Some(board))
@@ -175,6 +273,33 @@ mod tests {
     use super::*;
     use crate::model::{AgentUpdate, Placement, Status};
 
+    /// Save in the current (split) format.
+    fn save(path: &Path, board: &Board, repo: &Path) {
+        save_board(
+            path,
+            &snapshot_board(board, repo).unwrap(),
+            &mut Written::new(),
+        )
+        .unwrap();
+    }
+
+    /// The single-file format boards had before sessions got their own
+    /// files (still loaded).
+    fn board_to_toml(board: &Board, repo: &Path) -> Result<String, toml::ser::Error> {
+        toml::to_string(&BoardFile {
+            version: BOARD_VERSION,
+            repo: repo.display().to_string(),
+            swarms: board.swarms.clone(),
+            worktrees: board.worktrees.clone(),
+            sessions: board.sessions.clone(),
+            session_order: Vec::new(),
+        })
+    }
+
+    fn save_board_toml(path: &Path, toml: &str) -> io::Result<()> {
+        write_atomic(path, toml)
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("overhead-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -188,7 +313,7 @@ mod tests {
         let text = board_to_toml(&board, repo).unwrap();
         let dir = temp_dir("roundtrip");
         let path = board_path(&dir, repo);
-        save_board_toml(&path, &text).unwrap();
+        save(&path, &board, repo);
 
         let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
         assert_eq!(loaded.sessions.len(), board.sessions.len());
@@ -215,7 +340,7 @@ mod tests {
         let repo = Path::new("/src/demo");
         let dir = temp_dir("settle");
         let path = board_path(&dir, repo);
-        save_board_toml(&path, &board_to_toml(&board, repo).unwrap()).unwrap();
+        save(&path, &board, repo);
 
         let loaded = load_board(&path, Vec::new()).unwrap().unwrap();
         assert_eq!(loaded.node(&trunk).unwrap().status, Status::Waiting);
@@ -244,7 +369,7 @@ mod tests {
         let repo = Path::new("/src/demo");
         let dir = temp_dir("worktrees");
         let path = board_path(&dir, repo);
-        save_board_toml(&path, &board_to_toml(&board, repo).unwrap()).unwrap();
+        save(&path, &board, repo);
 
         let loaded = load_board(&path, current).unwrap().unwrap();
         let wt = loaded.session(session).unwrap().worktree.unwrap();
@@ -289,6 +414,81 @@ mod tests {
         assert_ne!(root.node.0, 0);
         let fresh = loaded.alloc_node();
         assert_ne!(fresh, root.node);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sessions_live_in_their_own_files_and_only_changes_are_rewritten() {
+        let mut board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("split");
+        let path = board_path(&dir, repo);
+        let mut written = Written::new();
+        save_board(&path, &snapshot_board(&board, repo).unwrap(), &mut written).unwrap();
+        let files = sessions_dir(&path);
+        assert_eq!(
+            std::fs::read_dir(&files).unwrap().count(),
+            board.sessions.len()
+        );
+        // The index doesn't carry transcripts.
+        let index = std::fs::read_to_string(&path).unwrap();
+        assert!(!index.contains("Design token refresh"), "{index}");
+
+        // Change one session: only its file is rewritten.
+        let mtime = |id: u64| {
+            std::fs::metadata(files.join(format!("{id}.toml")))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        let (a, b) = (board.sessions[0].id.0, board.sessions[1].id.0);
+        let before = (mtime(a), mtime(b));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        board.retitle(board.sessions[1].id, "Renamed".into());
+        save_board(&path, &snapshot_board(&board, repo).unwrap(), &mut written).unwrap();
+        assert_eq!(mtime(a), before.0, "unchanged session not rewritten");
+        assert_ne!(mtime(b), before.1);
+
+        // A deleted session's file goes away; a corrupt file skips just it.
+        let gone = board.sessions.remove(0).id.0;
+        save_board(&path, &snapshot_board(&board, repo).unwrap(), &mut written).unwrap();
+        assert!(!files.join(format!("{gone}.toml")).exists());
+        std::fs::write(files.join(format!("{b}.toml")), "not toml [").unwrap();
+        let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(loaded.sessions.len(), board.sessions.len() - 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_files_missing_from_the_index_still_load() {
+        let board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("unlisted");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+        // An older build rewrote the index without `session_order`.
+        let mut index: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        index.remove("session_order");
+        std::fs::write(&path, toml::to_string(&index).unwrap()).unwrap();
+        let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(loaded.sessions.len(), board.sessions.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_file_boards_load_and_move_out_on_save() {
+        let board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("migrate");
+        let path = board_path(&dir, repo);
+        save_board_toml(&path, &board_to_toml(&board, repo).unwrap()).unwrap();
+        let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(loaded.sessions.len(), board.sessions.len());
+        save(&path, &loaded, repo);
+        let index = std::fs::read_to_string(&path).unwrap();
+        assert!(!index.contains("[[sessions]]"));
+        let again = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(again.sessions.len(), board.sessions.len());
         let _ = std::fs::remove_dir_all(dir);
     }
 
