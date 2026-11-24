@@ -80,6 +80,8 @@ pub struct Workspace {
     persistence: Option<Persistence>,
     /// The board changed since it was last saved.
     board_dirty: bool,
+    /// What the saves so far wrote, so unchanged sessions aren't rewritten.
+    written: std::sync::Arc<std::sync::Mutex<crate::persist::Written>>,
     started: std::time::Instant,
     /// Rings breathe until this instant; set when a new branch starts waiting.
     pulse_until: std::time::Instant,
@@ -258,6 +260,7 @@ impl Workspace {
             overlay: None,
             persistence,
             board_dirty: false,
+            written: Default::default(),
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
@@ -1270,10 +1273,13 @@ impl Workspace {
 
     // --- persistence -------------------------------------------------------
 
-    fn board_toml(&self, cx: &App) -> Option<(std::path::PathBuf, String)> {
+    fn board_snapshot(
+        &self,
+        cx: &App,
+    ) -> Option<(std::path::PathBuf, crate::persist::BoardSnapshot)> {
         let p = self.persistence.as_ref()?;
-        match crate::persist::board_to_toml(self.board.read(cx), &p.repo) {
-            Ok(toml) => Some((p.path.clone(), toml)),
+        match crate::persist::snapshot_board(self.board.read(cx), &p.repo) {
+            Ok(snapshot) => Some((p.path.clone(), snapshot)),
             Err(e) => {
                 eprintln!("overhead: couldn't serialize board: {e}");
                 None
@@ -1281,15 +1287,18 @@ impl Workspace {
         }
     }
 
-    /// Serialize now (cheap) and write on a background thread.
+    /// Serialize now (cheap) and write on a background thread; only changed
+    /// sessions' files are rewritten.
     fn save_if_dirty(&mut self, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.board_dirty) {
             return;
         }
-        if let Some((path, toml)) = self.board_toml(cx) {
+        if let Some((path, snapshot)) = self.board_snapshot(cx) {
+            let written = self.written.clone();
             cx.background_executor()
                 .spawn(async move {
-                    if let Err(e) = crate::persist::save_board_toml(&path, &toml) {
+                    let mut written = written.lock().unwrap();
+                    if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
                         eprintln!("overhead: couldn't save {}: {e}", path.display());
                     }
                 })
@@ -1300,10 +1309,11 @@ impl Workspace {
     /// Write synchronously (on quit).
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.board_dirty = false;
-        if let Some((path, toml)) = self.board_toml(cx)
-            && let Err(e) = crate::persist::save_board_toml(&path, &toml)
-        {
-            eprintln!("overhead: couldn't save {}: {e}", path.display());
+        if let Some((path, snapshot)) = self.board_snapshot(cx) {
+            let mut written = self.written.lock().unwrap();
+            if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
+                eprintln!("overhead: couldn't save {}: {e}", path.display());
+            }
         }
     }
 

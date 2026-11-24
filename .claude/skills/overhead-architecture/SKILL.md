@@ -47,7 +47,8 @@ loops.rs       swarm loops as step graphs (Agent/Judge/Check, pass/fail
 acp.rs         AcpBackend (ACP v1, and `mod v2` behind the acp-v2 feature)
 app_tools.rs   the app's own MCP server for agents (judges' submit_verdict),
                pure; served over ACP by acp.rs
-persist.rs     TOML load/save of settings and per-repo boards
+persist.rs     TOML load/save of settings and per-repo boards (an index +
+               one file per session; only changed sessions are rewritten)
 repo.rs        git worktree discovery, path display
 mock.rs        demo board + seeded MockBackend
 theme.rs       colors

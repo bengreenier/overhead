@@ -39,10 +39,16 @@ project.
   - Hard parts: forking mid-conversation (the SDK does it by rewriting the
     session JSONL transcript, an undocumented format); the SDK↔CLI stream-json
     control protocol is semi-internal and may change between CLI versions.
-- [ ] Persistence keeps full transcripts in the board TOML; very long sessions
-      will make it large (and it's rewritten up to once a second). Consider
-      splitting entries out per session or trimming, or replaying via
-      `session/load` instead of storing text.
+- Board persistence split (2026-11-24): `<board>.toml` is now an index
+  (swarms, worktrees, `session_order`); each session lives in
+  `<board>.sessions/<id>.toml`. A save rewrites only sessions whose TOML
+  changed (`persist::Written`: id → hash, shared with the background
+  writer), writes the index last, and removes files of deleted sessions.
+  Single-file boards still load and move out on their next save; an
+  unreadable session file skips that session, not the board. Verified live:
+  the scratch board migrated (3.7 KB index + 4 files) and reloaded intact.
+  Still stores full transcripts; trimming / `session/load` replay remain
+  options if files get large.
 - [ ] [P2] ACP v2 is opt-in (`--features acp-v2`) while it's Preview in both the
       Rust crate and the adapter. Make it the default once it stabilizes.
 - The hover "⑂ branch" button (2026-11-24): verified with real mouse events
