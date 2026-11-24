@@ -56,8 +56,18 @@ project.
 - [ ] Opt into **subagents** (`subagents` client capability) and render
       Claude's child sessions as read-only live forks. Today their updates are
       ignored (unknown session ids).
-- [ ] Show tool call **output/diffs** (`tool_call_update.content`), plans,
-      and render agent text as **markdown** (currently plain text).
+- Tool output, diffs and plans (2026-11-24): `tool_detail::ToolDetail` is
+  built from a tool call's ACP `content` JSON (same in v1 and v2): output
+  text (code fence stripped, last 10 lines) or a line diff of
+  `oldText`→`newText` (header `file +a −r`, changed lines only, removals
+  first; edits over 400 lines are summarized). Stored on `Entry.detail`
+  (serde-optional), laid out as extra mono lines with a `Tone` per line
+  (`EntryFrame.tones`) and colored on the card. v1 `plan` updates become
+  one in-place "Plan · n/m" checklist entry. Verified live: Read/Bash output
+  and an Edit diff (`notes.txt +1 −1`). The adapter didn't offer a todo tool
+  in that session, so plans are unit-tested only.
+- [ ] Render agent text as **markdown** (needs styled runs within a line;
+  layout is one style per entry today). v2 `plan` updates aren't mapped yet.
 - Settings → Agents (2026-11-24): an "Agent" row shows the resolved binary,
   where it came from (`acp::AgentSource`: $OVERHEAD_AGENT > Settings > PATH
   > bundled), its live status, and errors; "Choose…" (native file picker)
