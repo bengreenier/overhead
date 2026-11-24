@@ -119,8 +119,10 @@ project.
   each swarm's cluster header with status and controls.
 - Verified: demo loop completes on iteration 3 (mock agent scripted for loop
   prompts); live with Sonnet: count.txt 1→2→3, done on iteration 4, $0.29.
-- [ ] Empty swarms (no sessions yet) aren't drawn on the canvas, so a new
-  swarm is only visible in ⌘K until its first iteration starts.
+- Empty swarms are drawn: `build_clusters` adds a root-level cluster for any
+  swarm without sessions (whatever the grouping), layout reserves
+  `empty_cluster` room, and the canvas shows "Set goal…" / "▶ Start loop".
+  "New swarm…" pans to it.
 - [ ] Phase 2: planning mode (flow diagram + inspector over `LoopChange`);
   phase 3: fan-out with worktrees, judge/check/choose steps (check steps'
   approval model still TODO).

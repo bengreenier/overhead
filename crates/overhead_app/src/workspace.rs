@@ -971,6 +971,7 @@ impl Workspace {
             cx.notify();
             id
         });
+        self.with_canvas(cx, |c, cx| c.focus_swarm(swarm, cx));
         self.compose(ComposerMode::LoopGoal(swarm), window, cx);
     }
 

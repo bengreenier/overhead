@@ -96,6 +96,9 @@ pub struct LayoutConfig {
     pub cluster_header: f32,
     /// Extra header row on swarm clusters for the loop's run rail.
     pub rail_row: f32,
+    /// Size of a cluster with nothing in it yet (an empty swarm): room for
+    /// its header, rail and a line of guidance.
+    pub empty_cluster: (f32, f32),
 
     pub card_header: f32,
     pub card_padding: f32,
@@ -125,6 +128,7 @@ impl Default for LayoutConfig {
             cluster_padding: 20.0,
             cluster_header: 46.0,
             rail_row: 24.0,
+            empty_cluster: (460.0, 40.0),
             card_header: 44.0,
             card_padding: 12.0,
             node_width: 300.0,
@@ -399,10 +403,14 @@ fn layout_cluster(
     }
 
     let main = (cursor - config.gap).max(0.0);
-    let (content_w, content_h) = match axis {
+    let (mut content_w, mut content_h) = match axis {
         Axis::Horizontal => (main, cross),
         Axis::Vertical => (cross, main),
     };
+    if framed && cluster.children.is_empty() && cluster.sessions.is_empty() {
+        content_w = content_w.max(config.empty_cluster.0);
+        content_h = content_h.max(config.empty_cluster.1);
+    }
     let w = content_w + 2.0 * inset_x;
     let h = content_h + inset_y + if framed { config.cluster_padding } else { 0.0 };
     scene.bounds = Rect::new(0.0, 0.0, w, h);
@@ -812,6 +820,36 @@ mod tests {
             (after - before - expected).abs() < 1e-3,
             "{after} - {before} != {expected}"
         );
+    }
+
+    #[test]
+    fn empty_swarms_get_a_cluster_with_room_for_their_rail() {
+        let mut board = mock::board();
+        let id = board.create_swarm("fresh");
+        let config = LayoutConfig::default();
+        let scene = layout(
+            &board,
+            &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
+            &config,
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        let frame = scene
+            .clusters
+            .iter()
+            .find(|c| c.key == ClusterKey::Swarm(Some(id)))
+            .expect("empty swarm is drawn");
+        assert_eq!(frame.session_count, 0);
+        assert!(frame.rect.w >= config.empty_cluster.0);
+        let min_h = config.cluster_header + config.rail_row + config.empty_cluster.1;
+        assert!(frame.rect.h >= min_h, "{} < {min_h}", frame.rect.h);
+        // It doesn't overlap the other clusters.
+        for other in scene
+            .clusters
+            .iter()
+            .filter(|c| c.depth == frame.depth && c.key != frame.key)
+        {
+            assert!(!other.rect.intersects(&frame.rect));
+        }
     }
 
     #[test]

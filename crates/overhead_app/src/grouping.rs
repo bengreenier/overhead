@@ -104,10 +104,22 @@ impl Cluster {
 /// Build the cluster tree for `board` using `levels` as the nesting order.
 /// Cluster order follows first appearance in `board.sessions`, so the mock (or
 /// a future persisted order) controls layout stability.
+///
+/// Swarms with no sessions yet still get a (root-level) cluster, whatever the
+/// grouping: a swarm is where its loop lives, so it must be visible and
+/// startable before its first iteration exists.
 pub fn build_clusters(board: &Board, levels: &[GroupKey]) -> Cluster {
     let sessions: Vec<&Session> = board.sessions.iter().collect();
     let mut root = Cluster::default();
     fill(&mut root, &sessions, levels);
+    for swarm in &board.swarms {
+        if !board.sessions.iter().any(|s| s.swarm == Some(swarm.id)) {
+            root.children.push(Cluster {
+                key: Some(ClusterKey::Swarm(Some(swarm.id))),
+                ..Default::default()
+            });
+        }
+    }
     root
 }
 
@@ -133,6 +145,30 @@ fn fill(cluster: &mut Cluster, sessions: &[&Session], levels: &[GroupKey]) {
         };
         fill(&mut child, &bucket, rest);
         cluster.children.push(child);
+    }
+}
+
+#[cfg(test)]
+mod empty_swarm_tests {
+    use super::*;
+
+    #[test]
+    fn swarms_without_sessions_still_get_a_cluster() {
+        let mut board = Board::default();
+        let empty = board.create_swarm("new");
+        for levels in [
+            vec![GroupKey::Swarm, GroupKey::Worktree],
+            vec![GroupKey::Worktree],
+            vec![],
+        ] {
+            let root = build_clusters(&board, &levels);
+            assert!(
+                root.children.iter().any(
+                    |c| c.key == Some(ClusterKey::Swarm(Some(empty))) && c.session_count() == 0
+                ),
+                "{levels:?}"
+            );
+        }
     }
 }
 
