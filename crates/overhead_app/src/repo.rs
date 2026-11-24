@@ -200,6 +200,9 @@ mod tests {
             );
         };
         git(&["init", "-q"]);
+        // CI runners have no global git identity; merges need one.
+        git(&["config", "user.name", "overhead-test"]);
+        git(&["config", "user.email", "test@overhead.invalid"]);
         git(&[
             "-c",
             "user.name=t",
