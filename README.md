@@ -88,6 +88,7 @@ model (Settings → Agents), regardless of your global Claude Code settings.
 | ⌘. | interrupt the selected branch |
 | ⌘T | new terminal (focused); ⌘L / click to type into the selected one |
 | ⌘E / ⌘V | in a terminal: back to the canvas / paste |
+| ⌘C | copy: the selected branch's latest reply, or a terminal's selection (drag; double/triple-click for words/lines). Hover an entry for "⧉ copy" |
 | ⌘⇧L | plan the selected swarm's loop (toggle) |
 | ⌘, | settings |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |

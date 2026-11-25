@@ -1061,6 +1061,45 @@ impl Workspace {
         true
     }
 
+    /// The selected text of the focused (else selected) terminal.
+    fn terminal_selection(&self, cx: &App) -> Option<String> {
+        let id = self
+            .active_terminal
+            .or_else(|| self.selected_terminal(cx))?;
+        self.terminals.read(cx).get(id)?.selection_text()
+    }
+
+    /// Put text on the clipboard and say how much.
+    fn copy(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        match text.filter(|t| !t.trim().is_empty()) {
+            Some(text) => {
+                let lines = text.lines().count();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.flash(
+                    format!("Copied {lines} line{}", if lines == 1 { "" } else { "s" }),
+                    cx,
+                );
+            }
+            None => self.flash("Nothing to copy there yet.", cx),
+        }
+    }
+
+    fn copy_from(
+        &mut self,
+        target: &crate::model::Target,
+        what: crate::commands::CopyWhat,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::commands::CopyWhat;
+        let board = self.board.read(cx);
+        let text = match what {
+            CopyWhat::LatestReply => board.latest_reply(target),
+            CopyWhat::LatestOutput => board.latest_output(target),
+            CopyWhat::Transcript => Some(board.branch_transcript(target)),
+        };
+        self.copy(text, cx);
+    }
+
     fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.flash = Some((message.into(), std::time::Instant::now()));
         cx.notify();
@@ -1994,6 +2033,38 @@ impl Render for Workspace {
                 });
             }))
             .on_action(cx.listener(Self::pick_answer))
+            .on_action(cx.listener(|this, a: &crate::commands::CopyEntry, _, cx| {
+                let text = this
+                    .board
+                    .read(cx)
+                    .node(&a.0)
+                    .and_then(|n| n.entries.get(a.1))
+                    .map(crate::model::Entry::copy_text);
+                this.copy(text, cx);
+            }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::CopyFromBranch, _, cx| {
+                    this.copy_from(&a.0, a.1, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::CopySelected, _, cx| {
+                    // A selected terminal with text selected copies that.
+                    if let Some(text) = this.terminal_selection(cx) {
+                        this.copy(Some(text), cx);
+                    } else if let Some(target) = this.canvas.read(cx).selected().cloned() {
+                        this.copy_from(&target, crate::commands::CopyWhat::LatestReply, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::TerminalCopy, _, cx| {
+                    match this.terminal_selection(cx) {
+                        Some(text) => this.copy(Some(text), cx),
+                        None => cx.propagate(),
+                    }
+                }),
+            )
             .on_action(
                 cx.listener(|this, a: &crate::commands::FocusFormField, window, cx| {
                     let crate::commands::FocusFormField(target, key) = a;

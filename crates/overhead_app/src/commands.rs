@@ -126,6 +126,34 @@ pub struct FocusFormField(pub Target, pub String);
 #[action(namespace = overhead, no_json)]
 pub struct StepFormNumber(pub Target, pub String, pub i8);
 
+/// Copy entry `.1` of branch `.0` (its text, or a tool's command + output).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CopyEntry(pub Target, pub usize);
+
+/// What to copy from a branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyWhat {
+    LatestReply,
+    LatestOutput,
+    Transcript,
+}
+
+/// Copy something from branch `.0` (⌘C: its latest reply).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CopyFromBranch(pub Target, pub CopyWhat);
+
+/// ⌘C in a terminal: its selected text (else the canvas's ⌘C).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct TerminalCopy;
+
+/// ⌘C on the canvas: the selected branch's latest reply.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CopySelected;
+
 /// Pick (or toggle) option `.2` of field `.1` on `.0`'s pending form.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -381,6 +409,21 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         ),
         PaletteItem::run("Session", "New terminal session", NewTerminalSession),
     ];
+
+    // Copy out of the selected branch.
+    if let Some(target) = cx.selected.filter(|t| cx.board.node(t).is_some()) {
+        for (label, what) in [
+            ("Copy latest reply", CopyWhat::LatestReply),
+            ("Copy latest command output", CopyWhat::LatestOutput),
+            ("Copy branch transcript (Markdown)", CopyWhat::Transcript),
+        ] {
+            items.push(PaletteItem::run(
+                "Agent",
+                label,
+                CopyFromBranch(target.clone(), what),
+            ));
+        }
+    }
 
     let waiting = cx.board.waiting_targets();
     if !waiting.is_empty() {

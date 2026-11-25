@@ -130,6 +130,10 @@ fn main() {
             KeyBinding::new("cmd-e", commands::BlurTerminal, Some("Terminal")),
             KeyBinding::new("cmd-shift-l", commands::TogglePlanningSelected, None),
             KeyBinding::new("cmd-v", commands::TerminalPaste, Some("Terminal")),
+            // On the canvas: copy the selected branch's latest reply. Text
+            // inputs bind their own ⌘C, which wins while they're focused.
+            KeyBinding::new("cmd-c", commands::CopySelected, None),
+            KeyBinding::new("cmd-c", commands::TerminalCopy, Some("Terminal")),
             KeyBinding::new("cmd-=", ZoomIn, None),
             KeyBinding::new("cmd--", ZoomOut, None),
             KeyBinding::new("cmd-0", ZoomToFit, None),

@@ -27,8 +27,9 @@ use gpui::{
 
 use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
-    ComposeBranchAt, ComposeLoopText, ControlLoop, FocusFormField, FocusTerminal, FormDecision,
-    PickAnswer, ResolvePermission, RespondToForm, SelectPlanStep, StepFormNumber, TogglePlanning,
+    ComposeBranchAt, ComposeLoopText, ControlLoop, CopyEntry, FocusFormField, FocusTerminal,
+    FormDecision, PickAnswer, ResolvePermission, RespondToForm, SelectPlanStep, StepFormNumber,
+    TogglePlanning,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
@@ -185,18 +186,38 @@ struct Paint<'a> {
     terms: &'a HashMap<SessionId, TermView>,
 }
 
+/// The cell at an offset (px) from a terminal grid's origin: (row, col,
+/// whether the point is in the cell's right half).
+fn cell_at(dx: f32, dy: f32, cell: f32, line_h: f32) -> (usize, usize, bool) {
+    let col = (dx / cell).floor().max(0.0);
+    let row = (dy / line_h).floor().max(0.0);
+    let right = dx - col * cell > cell / 2.0;
+    (row as usize, col as usize, right)
+}
+
 /// What a terminal card draws this frame.
 struct TermView {
     /// `None` if no shell is running (e.g. it failed to start).
     screen: Option<Screen>,
+    /// Where the grid lands on screen, written while painting (for mouse
+    /// selection): origin, cell width, line height.
+    grid_at: GridAt,
     cell_width: f32,
     title: Option<String>,
     focused: bool,
     cursor: u32,
 }
 
+/// A terminal grid's on-screen origin and cell size, per session, as last
+/// painted.
+type GridAt = std::rc::Rc<std::cell::RefCell<HashMap<SessionId, (Point<Pixels>, f32, f32)>>>;
+
 pub struct CanvasView {
     board: Entity<Board>,
+    /// Terminal grids as last painted (mouse selection maps through these).
+    grids: GridAt,
+    /// The terminal being selected with the mouse.
+    selecting: Option<SessionId>,
     terminals: Entity<Terminals>,
     /// The terminal receiving keystrokes, if any (set by the workspace).
     focused_terminal: Option<SessionId>,
@@ -292,6 +313,8 @@ impl CanvasView {
             plan_step: None,
             last_plan_size: None,
             drag_last: None,
+            grids: Default::default(),
+            selecting: None,
             pending_fit: Some(true),
             last_frame: None,
             rings: Rc::default(),
@@ -485,6 +508,21 @@ impl CanvasView {
     /// Clicking a branch targets it; clicking elsewhere on a card targets the
     /// session's active branch; clicking empty canvas clears the target.
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Pressing on a terminal's text selects it (click: characters,
+        // double: words, triple: lines) instead of panning.
+        if event.button == MouseButton::Left
+            && let Some((id, row, col, right)) = self.grid_cell(event.position, cx)
+        {
+            self.terminals.update(cx, |t, _| {
+                if let Some(term) = t.get(id) {
+                    term.select_start(row, col, right, event.click_count);
+                }
+            });
+            self.selecting = Some(id);
+            self.drag_last = None;
+            cx.notify();
+            return;
+        }
         let (x, y) = self.local(event.position);
         let (wx, wy) = self.current_camera().to_world(x, y);
         let node = self
@@ -506,6 +544,21 @@ impl CanvasView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selecting {
+            if event.pressed_button.is_none() {
+                self.selecting = None;
+                return;
+            }
+            if let Some((row, col, right)) = self.cell_in(id, event.position, cx) {
+                self.terminals.update(cx, |t, _| {
+                    if let Some(term) = t.get(id) {
+                        term.select_to(row, col, right);
+                    }
+                });
+                cx.notify();
+            }
+            return;
+        }
         let Some(last) = self.drag_last else { return };
         if event.pressed_button.is_none() {
             self.drag_last = None;
@@ -524,6 +577,52 @@ impl CanvasView {
 
     fn end_drag(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.drag_last = None;
+        self.selecting = None;
+    }
+
+    /// The terminal cell under a window position, if it's on a terminal's
+    /// text: (session, row, col, right half of the cell).
+    fn grid_cell(
+        &self,
+        position: Point<Pixels>,
+        cx: &gpui::App,
+    ) -> Option<(SessionId, usize, usize, bool)> {
+        let ids: Vec<SessionId> = self.grids.borrow().keys().copied().collect();
+        ids.into_iter().find_map(|id| {
+            let (origin, cell, line_h) = *self.grids.borrow().get(&id)?;
+            let size = self.terminals_size(id, cx)?;
+            let (dx, dy) = (
+                f32::from(position.x - origin.x),
+                f32::from(position.y - origin.y),
+            );
+            let inside =
+                dx >= 0.0 && dy >= 0.0 && dx < cell * size.0 as f32 && dy < line_h * size.1 as f32;
+            inside.then(|| {
+                let (row, col, right) = cell_at(dx, dy, cell, line_h);
+                (id, row, col, right)
+            })
+        })
+    }
+
+    /// The cell of terminal `id` under a position, clamped to its grid (a
+    /// drag may leave it).
+    fn cell_in(
+        &self,
+        id: SessionId,
+        position: Point<Pixels>,
+        cx: &gpui::App,
+    ) -> Option<(usize, usize, bool)> {
+        let (origin, cell, line_h) = *self.grids.borrow().get(&id)?;
+        let (cols, rows) = self.terminals_size(id, cx)?;
+        let dx = f32::from(position.x - origin.x).clamp(0.0, cell * cols as f32 - 0.5);
+        let dy = f32::from(position.y - origin.y).clamp(0.0, line_h * rows as f32 - 0.5);
+        Some(cell_at(dx, dy, cell, line_h))
+    }
+
+    /// (columns, rows) of terminal `id` as laid out.
+    fn terminals_size(&self, id: SessionId, cx: &gpui::App) -> Option<(usize, usize)> {
+        let size = self.terminals.read(cx).get(id)?.size();
+        Some((usize::from(size.cols), usize::from(size.rows)))
     }
 
     /// Recompute layout and remember what disappeared so it can fade out.
@@ -709,6 +808,7 @@ impl Render for CanvasView {
                 .map(|f| {
                     let live = terminals.get(f.id);
                     let view = TermView {
+                        grid_at: self.grids.clone(),
                         screen: live.map(|t| t.screen(palette)),
                         cell_width: f.cell_width,
                         title: live.and_then(|t| t.title.clone()),
@@ -1478,9 +1578,13 @@ fn render_terminal(
     let size = crate::terminal::FONT_SIZE * z;
     let focused = view.focused;
     let cursor_color = view.cursor;
+    let grid_at = view.grid_at.clone();
     let grid = canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
+            grid_at
+                .borrow_mut()
+                .insert(session, (bounds.origin, cell, line_h));
             if size < 3.0 {
                 return; // Too small to read; the card background stands in.
             }
@@ -1683,40 +1787,50 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     d.bg(theme.surface_raised)
                 })
                 .when(entry.kind == EntryKind::Tool, |d| d.bg(theme.surface));
-            // "Branch from here": fork the agent just before this message.
-            let base = if entry.branchable {
-                let group =
-                    SharedString::from(format!("entry-{session}-{}-{}", frame.id, entry.index));
-                let action = ComposeBranchAt(
-                    Target {
-                        session,
-                        node: frame.id,
-                    },
-                    entry.index,
-                );
-                base.relative().group(group.clone()).child(
-                    div()
-                        .id(SharedString::from(format!("{group}-branch")))
-                        .absolute()
-                        .top(px(2. * z))
-                        .right(px(2. * z))
-                        .px(px(5. * z))
-                        .rounded(px(3. * z))
-                        .bg(theme.background)
-                        .text_size(px(11. * z))
-                        .line_height(px(16. * z))
-                        .text_color(theme.accent)
-                        .cursor_pointer()
-                        .opacity(0.)
-                        .group_hover(group, |s| s.opacity(1.))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(action.boxed_clone(), cx)
-                        })
-                        .child("⑂ branch"),
-                )
-            } else {
-                base
+            // Hover actions: copy any entry; branch from a user message.
+            let group = SharedString::from(format!("entry-{session}-{}-{}", frame.id, entry.index));
+            let target = Target {
+                session,
+                node: frame.id,
             };
+            let hover_button = |id: &str, label: &'static str, action: Box<dyn Action>| {
+                div()
+                    .id(SharedString::from(format!("{group}-{id}")))
+                    .px(px(5. * z))
+                    .rounded(px(3. * z))
+                    .bg(theme.background)
+                    .text_size(px(11. * z))
+                    .line_height(px(16. * z))
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(action.boxed_clone(), cx)
+                    })
+                    .child(label)
+            };
+            let base = base.relative().group(group.clone()).child(
+                div()
+                    .absolute()
+                    .top(px(2. * z))
+                    .right(px(2. * z))
+                    .flex()
+                    .gap(px(4. * z))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .child(hover_button(
+                        "copy",
+                        "⧉ copy",
+                        Box::new(CopyEntry(target.clone(), entry.index)),
+                    ))
+                    .when(entry.branchable, |d| {
+                        d.child(hover_button(
+                            "branch",
+                            "⑂ branch",
+                            Box::new(ComposeBranchAt(target.clone(), entry.index)),
+                        ))
+                    }),
+            );
             if let Some(rich) = &entry.rich {
                 let key = format!("md-{session}-{}-{}", frame.id, entry.index);
                 return base.children(
@@ -2357,6 +2471,15 @@ fn paint_connector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixels_map_to_terminal_cells() {
+        // 7 px cells, 16 px lines.
+        assert_eq!(cell_at(0.0, 0.0, 7.0, 16.0), (0, 0, false));
+        assert_eq!(cell_at(3.0, 15.9, 7.0, 16.0), (0, 0, false));
+        assert_eq!(cell_at(4.0, 16.0, 7.0, 16.0), (1, 0, true));
+        assert_eq!(cell_at(70.5, 33.0, 7.0, 16.0), (2, 10, false));
+    }
 
     #[test]
     fn camera_rig_keeps_center() {
