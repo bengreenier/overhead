@@ -90,6 +90,9 @@ pub struct Workspace {
     /// Held while keystrokes go to a terminal (`active_terminal`).
     terminal_focus: FocusHandle,
     active_terminal: Option<SessionId>,
+    /// Text the input method is composing for the active terminal (dead
+    /// key, IME), drawn at its cursor until committed.
+    terminal_preedit: Option<String>,
     terminals: Entity<Terminals>,
     board: Entity<Board>,
     canvas: Entity<CanvasView>,
@@ -358,6 +361,7 @@ impl Workspace {
             flash: None,
             announced_approvals: Default::default(),
             terminal_focus,
+            terminal_preedit: None,
             active_terminal: None,
             terminals,
             board,
@@ -1363,6 +1367,11 @@ impl Workspace {
         let Some(term) = terminals.get(id) else {
             return;
         };
+        // Text keys go through the input method (`EntityInputHandler`
+        // below), so dead keys and IME composition work.
+        if crate::terminal::types_text(&event.keystroke) {
+            return;
+        }
         let mode = KeyMode {
             app_cursor: term
                 .mode()
@@ -1372,6 +1381,57 @@ impl Workspace {
             term.write(bytes);
             cx.stop_propagation();
         }
+    }
+
+    /// While a terminal has the keyboard: the input-method handler (an
+    /// invisible layer over the canvas) and any text being composed, drawn
+    /// at the terminal's cursor.
+    fn terminal_input_layer(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let Some(id) = self.active_terminal else {
+            return Vec::new();
+        };
+        if !self.terminal_focus.is_focused(window) {
+            return Vec::new();
+        }
+        let theme = cx.global::<Theme>().clone();
+        let focus = self.terminal_focus.clone();
+        let entity = cx.entity();
+        let mut out = vec![
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, entity), cx)
+                },
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
+        ];
+        if let Some(text) = &self.terminal_preedit
+            && let Some(at) = self.canvas.read(cx).terminal_cursor_bounds(id, cx)
+        {
+            out.push(
+                gpui::deferred(
+                    gpui::anchored().position(at.origin).child(
+                        div()
+                            .h(at.size.height)
+                            .px(px(1.))
+                            .bg(theme.surface_raised)
+                            .text_color(theme.text)
+                            .font(crate::terminal::font())
+                            .text_size(at.size.height * 0.8)
+                            .underline()
+                            .child(text.clone()),
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        out
     }
 
     fn terminal_paste(&mut self, _: &TerminalPaste, _: &mut Window, cx: &mut Context<Self>) {
@@ -2538,6 +2598,7 @@ impl Render for Workspace {
                                     .cached(gpui::StyleRefinement::default().size_full()),
                             )
                             .child(self.render_pulse_rings(cx))
+                            .children(self.terminal_input_layer(window, cx))
                             .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
                             .when(cx.global::<Settings>().show_fps, |d| {
                                 d.child(self.fps.clone())
@@ -2552,6 +2613,105 @@ impl Render for Workspace {
             )
             .child(self.composer.clone())
             .children(overlay)
+    }
+}
+
+/// The active terminal as a text-input target: the input method commits
+/// text into it (written to the shell) and composes text drawn at its cursor.
+impl gpui::EntityInputHandler for Workspace {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        actual: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.terminal_preedit.clone().unwrap_or_default();
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let range = range.start.min(utf16.len())..range.end.min(utf16.len());
+        actual.replace(range.clone());
+        Some(String::from_utf16_lossy(&utf16[range]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        let len = self
+            .terminal_preedit
+            .as_ref()
+            .map_or(0, |t| t.encode_utf16().count());
+        Some(gpui::UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.terminal_preedit
+            .as_ref()
+            .map(|t| 0..t.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_preedit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_preedit = None;
+        if let Some(id) = self.active_terminal
+            && let Some(term) = self.terminals.read(cx).get(id)
+            && !text.is_empty()
+        {
+            term.write(text.as_bytes().to_vec());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_preedit = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let id = self.active_terminal?;
+        self.canvas.read(cx).terminal_cursor_bounds(id, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
