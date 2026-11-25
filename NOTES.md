@@ -157,8 +157,12 @@ project.
   logs notices, authorization and delivery. Verified live: badge counted
   needs-input in the dock (dev and bundle); with the window hidden, a turn
   ending showed a banner (dev build and bundle); with it frontmost, none.
-  Follow-ups: sign install.sh's bundle with an Apple Development identity
-  when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+  Follow-ups: [P2] Linux/Windows notifiers. Signing (2026-11-25):
+  install.sh now signs with `$SIGN_IDENTITY`, else the keychain's first
+  "Apple Development"/"Developer ID Application" identity, else ad-hoc (and
+  says which). Click-through is still unverified: this machine has no
+  identity (add an Apple ID in Xcode → Settings → Accounts → Manage
+  Certificates, re-run install.sh, allow notifications when asked).
 - ACP v2 background work (2026-11-24): probed live on the v2 build. The
   adapter lists background work on every `state_update` (`background`:
   `[{"type":"terminal","terminalId":…}]`), exactly as the spec says:

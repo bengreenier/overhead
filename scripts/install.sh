@@ -8,6 +8,15 @@
 #
 #   scripts/install.sh            # ~/Applications/Overhead.app + ~/.local/bin/overhead
 #   APP_DIR=/Applications BIN_DIR=/usr/local/bin scripts/install.sh
+#   SIGN_IDENTITY="Apple Development: …" scripts/install.sh
+#
+# macOS only lets a bundle use UNUserNotificationCenter (notifications you
+# can click to land on a branch) when it's signed with a real identity; an
+# ad-hoc signature gets "Notifications are not allowed for this
+# application" and overhead falls back to plain osascript notifications.
+# The first "Apple Development" (else "Developer ID Application") identity
+# in your keychain is used if there is one; a free Apple ID added in Xcode →
+# Settings → Accounts → Manage Certificates gives you one.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -46,8 +55,21 @@ Darwin)
 </dict>
 </plist>
 PLIST
-  # Ad-hoc signature so macOS runs a locally built bundle.
-  codesign --force --deep --sign - "$STAGE" >/dev/null
+  # A real identity if there is one (notifications need it), else ad-hoc so
+  # macOS still runs a locally built bundle.
+  IDENTITY="${SIGN_IDENTITY:-}"
+  if [ -z "$IDENTITY" ]; then
+    IDENTITY="$(security find-identity -p codesigning -v 2>/dev/null \
+      | grep -E '"(Apple Development|Developer ID Application):' \
+      | head -1 | sed -E 's/.*"(.*)"/\1/' || true)"
+  fi
+  if [ -n "$IDENTITY" ]; then
+    echo "Signing with: $IDENTITY"
+    codesign --force --deep --sign "$IDENTITY" "$STAGE" >/dev/null
+  else
+    echo "No signing identity found: ad-hoc signature (notifications fall back to osascript)."
+    codesign --force --deep --sign - "$STAGE" >/dev/null
+  fi
   mkdir -p "$APP_DIR"
   rm -rf "$APP"
   mv "$STAGE" "$APP"
