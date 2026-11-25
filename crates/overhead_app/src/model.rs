@@ -972,6 +972,12 @@ pub enum AgentUpdate {
         path: String,
         branch: String,
     },
+    /// The agent left its worktree (Claude Code's ExitWorktree) for `path`:
+    /// regroup its session under the worktree holding that directory.
+    ExitedWorktree {
+        target: Target,
+        path: String,
+    },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
         target: Target,
@@ -1303,6 +1309,17 @@ impl Board {
             }
             _ => false,
         }
+    }
+
+    /// The worktree whose directory holds `path` (the deepest, since linked
+    /// worktrees can live inside the main checkout).
+    pub fn worktree_containing(&self, path: &str) -> Option<WorktreeId> {
+        let path = std::path::Path::new(path);
+        self.worktrees
+            .iter()
+            .filter(|w| path.starts_with(&w.path))
+            .max_by_key(|w| w.path.len())
+            .map(|w| w.id)
     }
 
     pub fn worktree(&self, id: WorktreeId) -> Option<&Worktree> {
@@ -2036,6 +2053,10 @@ impl Board {
                 let id = self.add_worktree(path, branch);
                 self.move_session_to_worktree(target.session, id)
             }
+            AgentUpdate::ExitedWorktree { target, path } => match self.worktree_containing(&path) {
+                Some(id) => self.move_session_to_worktree(target.session, id),
+                None => false,
+            },
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
                 let Some(run) = self
@@ -2813,6 +2834,23 @@ mod tests {
         }));
         let probe = board.session(s.session).unwrap().worktree.unwrap();
         assert_eq!(board.worktree(probe).unwrap().branch, "worktree-probe");
+        // ExitWorktree moves it to the worktree holding the directory it went
+        // back to: the main checkout, not the linked one inside it.
+        let main = board.add_worktree("/r".into(), "main".into());
+        assert!(board.apply(AgentUpdate::ExitedWorktree {
+            target: s.clone(),
+            path: "/r/sub".into(),
+        }));
+        assert_eq!(board.session(s.session).unwrap().worktree, Some(main));
+        assert_eq!(
+            board.worktree_containing("/r/.claude/worktrees/probe/x"),
+            Some(probe)
+        );
+        assert_eq!(board.worktree_containing("/rr"), None);
+        assert!(!board.apply(AgentUpdate::ExitedWorktree {
+            target: s.clone(),
+            path: "/elsewhere".into(),
+        }));
     }
 
     #[test]

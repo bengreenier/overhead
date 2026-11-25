@@ -348,7 +348,14 @@ project.
   (`acp::entered_worktree`) → `AgentUpdate::EnteredWorktree` regroups the
   session (adding the worktree ahead of the rescan). Empty worktrees show
   in "New session in…" lists, not as clusters (clusters come from
-  sessions). ExitWorktree isn't followed yet (move it back by hand).
+  sessions). ExitWorktree is followed too (2026-11-25): its response has
+  `action`, `originalCwd`, `worktreePath`, optional `restoredCwd` (where
+  the cwd ended up when the original was gone); `acp::exited_worktree` →
+  `AgentUpdate::ExitedWorktree` moves the session to the deepest board
+  worktree holding that directory (`Board::worktree_containing`). A
+  removed worktree is then marked missing by the rescan as usual. Verified
+  live (Sonnet, ~$0.08): Enter "exitprobe" then Exit keep → the session
+  sat in the main cluster at the end.
   Verified live: a shell-made worktree listed within 5 s; New worktree
   created `overhead/ui-made` and opened a prompt there; Remove worktree
   removed `shellmade` and kept its branch; an agent's EnterWorktree moved

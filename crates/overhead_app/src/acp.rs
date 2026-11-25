@@ -593,6 +593,12 @@ impl Shared {
                         branch,
                     });
                 }
+                if let Some(path) = exited_worktree(&update) {
+                    self.send(AgentUpdate::ExitedWorktree {
+                        target: target.clone(),
+                        path,
+                    });
+                }
                 if let Some(id) = background_task(&update) {
                     self.send(AgentUpdate::BackgroundStarted {
                         target: target.clone(),
@@ -848,6 +854,21 @@ fn entered_worktree(update: &impl serde::Serialize) -> Option<(String, String)> 
         .map(String::from)
         .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_string());
     Some((path, branch))
+}
+
+/// Claude Code's ExitWorktree finishing: the directory the session went
+/// back to (`restoredCwd` when the original was gone, else `originalCwd`).
+fn exited_worktree(update: &impl serde::Serialize) -> Option<String> {
+    let json = serde_json::to_value(update).ok()?;
+    let claude = &json["_meta"]["claudeCode"];
+    if claude["toolName"].as_str() != Some("ExitWorktree") {
+        return None;
+    }
+    let response = &claude["toolResponse"];
+    response["restoredCwd"]
+        .as_str()
+        .or_else(|| response["originalCwd"].as_str())
+        .map(String::from)
 }
 
 /// A tool call's output/diff (`content`, the same JSON in v1 and v2).
@@ -1638,6 +1659,7 @@ mod v2 {
             }
             U::ToolCallUpdate(call)
                 if super::entered_worktree(&call).is_some()
+                    || super::exited_worktree(&call).is_some()
                     || super::background_task(&call).is_some() =>
             {
                 if let Some((path, branch)) = super::entered_worktree(&call) {
@@ -1645,6 +1667,12 @@ mod v2 {
                         target: target.clone(),
                         path,
                         branch,
+                    });
+                }
+                if let Some(path) = super::exited_worktree(&call) {
+                    shared.send(AgentUpdate::ExitedWorktree {
+                        target: target.clone(),
+                        path,
                     });
                 }
                 if let Some(id) = super::background_task(&call)
@@ -2526,6 +2554,43 @@ mod tool_tests {
             }))
             .unwrap();
         assert_eq!(entered_worktree(&other), None);
+    }
+
+    #[test]
+    fn exit_worktree_names_where_the_session_went_back_to() {
+        let exit = |response: serde_json::Value| {
+            let update: agent_client_protocol::v1::schema::ToolCallUpdate =
+                serde_json::from_value(serde_json::json!({
+                    "toolCallId": "toolu_3",
+                    "_meta": {"claudeCode": {
+                        "toolName": "ExitWorktree",
+                        "toolResponse": response
+                    }}
+                }))
+                .unwrap();
+            exited_worktree(&update)
+        };
+        // Shape from Claude Code 2.1's ExitWorktree output schema.
+        assert_eq!(
+            exit(serde_json::json!({
+                "action": "keep",
+                "originalCwd": "/r",
+                "worktreePath": "/r/.claude/worktrees/probe",
+                "message": "Exited worktree."
+            })),
+            Some("/r".to_string())
+        );
+        // The original was gone: it says where it went instead.
+        assert_eq!(
+            exit(serde_json::json!({
+                "action": "remove",
+                "originalCwd": "/gone",
+                "restoredCwd": "/r",
+                "worktreePath": "/r/.claude/worktrees/probe"
+            })),
+            Some("/r".to_string())
+        );
+        assert_eq!(exit(serde_json::json!(null)), None);
     }
 
     #[test]
