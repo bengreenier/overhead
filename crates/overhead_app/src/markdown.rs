@@ -35,7 +35,10 @@ pub struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
     Paragraph,
-    Heading,
+    /// `#` = 1, `##` = 2, …
+    Heading {
+        level: u8,
+    },
     /// A list item at `depth` (0 = top level).
     Item {
         depth: u8,
@@ -87,6 +90,36 @@ impl RichLine {
 
 /// Pixels per indent step (a list level, or a quote).
 pub const INDENT_PX: f32 = 14.0;
+
+/// A heading's font size (body text is 12; the 17 px line height fits all).
+pub fn heading_size(level: u8) -> f32 {
+    match level {
+        1 => 15.0,
+        2 => 14.0,
+        _ => 13.0,
+    }
+}
+
+/// The text to wrap a block by: its plain text, with inline code made
+/// unbreakable (its spaces and punctuation, where wrappers break, become
+/// letters of the same byte length) so `refresh()` never splits at `(`.
+fn measure_text(block: &Block) -> String {
+    let mut out = String::new();
+    for run in &block.runs {
+        if run.style.code && block.kind != BlockKind::Code {
+            out.extend(run.text.chars().map(|c| {
+                if c == ' ' || c.is_ascii_punctuation() {
+                    'x'
+                } else {
+                    c
+                }
+            }));
+        } else {
+            out.push_str(&run.text);
+        }
+    }
+    out
+}
 
 /// Parse Markdown (CommonMark + tables, strikethrough, task lists).
 pub fn parse(text: &str) -> Vec<Block> {
@@ -147,8 +180,9 @@ pub fn parse(text: &str) -> Vec<Block> {
                     let marker = pending_marker.take();
                     start(&mut current, &mut blocks, kind, marker);
                 }
-                Tag::Heading { .. } => {
-                    start(&mut current, &mut blocks, BlockKind::Heading, None);
+                Tag::Heading { level, .. } => {
+                    let kind = BlockKind::Heading { level: level as u8 };
+                    start(&mut current, &mut blocks, kind, None);
                     style.bold = true;
                 }
                 Tag::BlockQuote(_) => quote += 1,
@@ -353,14 +387,19 @@ pub fn layout(blocks: &[Block], measure: &mut dyn TextMeasure, width: f32) -> Ve
             _ => 0,
         };
         let styled = block.runs.iter().any(|r| r.style.bold || r.style.code);
-        let slack = if styled { 0.9 } else { 1.0 };
+        let slack = match block.kind {
+            // Larger and bold: wrap narrower in proportion.
+            BlockKind::Heading { level } => TextStyle::Body.size() / heading_size(level) * 0.92,
+            _ if styled => 0.9,
+            _ => 1.0,
+        };
         let text_style = if block.kind == BlockKind::Code {
             TextStyle::Mono
         } else {
             TextStyle::Body
         };
         let avail = ((width - f32::from(indent) * INDENT_PX) * slack).max(8.0);
-        let plain = block.plain();
+        let plain = measure_text(block);
         let wrapped = measure.wrap(&plain, text_style, avail);
         let mut cursor = 0usize;
         for (n, line) in wrapped.iter().enumerate() {
@@ -428,7 +467,7 @@ mod tests {
         assert_eq!(
             kinds(&blocks),
             vec![
-                BlockKind::Heading,
+                BlockKind::Heading { level: 1 },
                 BlockKind::Paragraph,
                 BlockKind::Item { depth: 0 },
                 BlockKind::Item { depth: 0 },
@@ -486,6 +525,34 @@ mod tests {
         assert!(item.iter().all(|l| l.indent == 1));
         assert_eq!(item[0].marker.as_ref().map(|m| m.as_ref()), Some("•"));
         assert!(item[1..].iter().all(|l| l.marker.is_none()));
+    }
+
+    #[test]
+    fn inline_code_never_splits_and_keeps_its_text() {
+        // Without the guard, a wrapper may break `refresh()` at `(`.
+        let blocks = parse("wait on the same `refresh()` call");
+        assert_eq!(measure_text(&blocks[0]), "wait on the same refreshxx call");
+        let mut m = FixedTextMeasure { advance: 1.0 };
+        for width in 8..40 {
+            let lines = layout(&blocks, &mut m, width as f32);
+            let all: String = lines.iter().map(|l| l.text()).collect::<Vec<_>>().join("|");
+            assert!(all.contains("refresh()"), "split at width {width}: {all}");
+        }
+    }
+
+    #[test]
+    fn headings_carry_their_level_and_wrap_narrower() {
+        let blocks = parse("# One\n\n## Two\n\n#### Four");
+        assert_eq!(blocks[0].kind, BlockKind::Heading { level: 1 });
+        assert_eq!(blocks[2].kind, BlockKind::Heading { level: 4 });
+        assert!(heading_size(1) > heading_size(2) && heading_size(2) > heading_size(3));
+        assert!(heading_size(1) <= 17.0, "fits the line height");
+        // A heading wraps where the same words as body text wouldn't.
+        let mut m = FixedTextMeasure { advance: 1.0 };
+        let body = layout(&parse("aaaa bbbb cc"), &mut m, 12.0);
+        let head = layout(&parse("# aaaa bbbb cc"), &mut m, 12.0);
+        assert_eq!(body.len(), 1);
+        assert!(head.len() > 1);
     }
 
     #[test]

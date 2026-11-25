@@ -104,9 +104,10 @@ project.
   flattened to `a │ b` rows. Lines with bold or code wrap at 90% width,
   since styled runs are wider than the plain text measured. Plain prose,
   user messages and thoughts keep the plain path.
-- [ ] Markdown follow-ups: links aren't clickable yet; the wrapper may
-  split an inline code span at `(`; headings are bold at body size (one
-  line height throughout).
+  Links open in the browser on click; inline code is measured with its
+  spaces/punctuation swapped for same-length letters so the wrapper never
+  splits it (`refresh()` stays whole); headings are 15/14/13 px by level
+  inside the 17 px line height, wrapped narrower in proportion.
 - Settings → Agents (2026-11-24): an "Agent" row shows the resolved binary,
   where it came from (`acp::AgentSource`: $OVERHEAD_AGENT > Settings > PATH
   > bundled), its live status, and errors; "Choose…" (native file picker)

@@ -1718,9 +1718,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 base
             };
             if let Some(rich) = &entry.rich {
+                let key = format!("md-{session}-{}-{}", frame.id, entry.index);
                 return base.children(
                     rich.iter()
-                        .map(|line| render_rich_line(line, line_h, z, theme)),
+                        .enumerate()
+                        .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
                 );
             }
             base.children(
@@ -2045,6 +2047,8 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
 /// One line of an agent's Markdown reply: indent and marker, then its
 /// styled runs (bold, italic, `code`, links), drawn without re-wrapping.
 fn render_rich_line(
+    key: &str,
+    n: usize,
     line: &crate::markdown::RichLine,
     line_h: f32,
     z: f32,
@@ -2084,10 +2088,12 @@ fn render_rich_line(
             .border_color(theme.border)
             .italic()
             .text_color(theme.text_muted),
-        BlockKind::Heading => row.text_color(theme.text),
+        BlockKind::Heading { level } => row
+            .text_color(theme.text)
+            .text_size(px(crate::markdown::heading_size(level) * z)),
         _ => row,
     };
-    row.children(line.runs.iter().map(|(text, style)| {
+    row.children(line.runs.iter().enumerate().map(|(r, (text, style))| {
         let run = div().flex_none().child(text.clone());
         let run = if style.bold {
             run.font_weight(gpui::FontWeight::BOLD)
@@ -2110,8 +2116,20 @@ fn render_rich_line(
             run
         };
         match &style.link {
-            Some(_) => run.text_color(theme.accent).underline(),
-            None => run,
+            // Links open in the browser.
+            Some(url) => {
+                let url = url.clone();
+                run.id(SharedString::from(format!("{key}-{n}-{r}")))
+                    .text_color(theme.accent)
+                    .underline()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    })
+                    .into_any_element()
+            }
+            None => run.into_any_element(),
         }
     }))
 }
