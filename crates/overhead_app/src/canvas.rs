@@ -246,6 +246,8 @@ pub struct CanvasView {
     pending_entry: Option<usize>,
     /// An entry drawn highlighted (the current find match).
     highlight: Option<(Target, usize)>,
+    /// Where each render is noted, for the FPS meter.
+    frame_log: Option<crate::fps::SharedFrameLog>,
     /// Frame this swarm's cluster on the next frame (e.g. a new, empty one).
     pending_swarm: Option<SwarmId>,
     /// Step selected in planning mode.
@@ -316,6 +318,7 @@ impl CanvasView {
             pending_focus: None,
             pending_entry: None,
             highlight: None,
+            frame_log: None,
             pending_swarm: None,
             last_viewport: (0.0, 0.0),
             plan_step: None,
@@ -371,6 +374,10 @@ impl CanvasView {
         self.pending_focus = Some(target);
         self.pending_entry = Some(entry);
         cx.notify();
+    }
+
+    pub fn set_frame_log(&mut self, log: crate::fps::SharedFrameLog) {
+        self.frame_log = Some(log);
     }
 
     pub fn clear_highlight(&mut self, cx: &mut Context<Self>) {
@@ -722,6 +729,11 @@ impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
         let settings = cx.global::<Settings>().clone();
+        if settings.show_fps
+            && let Some(log) = &self.frame_log
+        {
+            log.borrow_mut().record(std::time::Instant::now());
+        }
 
         let now = Instant::now();
         let dt = self

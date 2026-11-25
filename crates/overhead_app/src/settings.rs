@@ -118,6 +118,7 @@ pub enum BoolSetting {
     CleanupWorktrees,
     MergeWinner,
     Notifications,
+    ShowFps,
 }
 
 /// A single change to [`Settings`].
@@ -170,6 +171,8 @@ pub struct Settings {
     pub notifications: bool,
     /// Turns a branch shows before folding older ones (0: all).
     pub visible_turns: usize,
+    /// The FPS meter over the canvas.
+    pub show_fps: bool,
 }
 
 impl Default for Settings {
@@ -191,6 +194,7 @@ impl Default for Settings {
             agent_command: None,
             notifications: true,
             visible_turns: 3,
+            show_fps: false,
         }
     }
 }
@@ -232,6 +236,7 @@ impl Settings {
             BoolSetting::CleanupWorktrees => self.cleanup_worktrees,
             BoolSetting::MergeWinner => self.merge_winner,
             BoolSetting::Notifications => self.notifications,
+            BoolSetting::ShowFps => self.show_fps,
         }
     }
 
@@ -250,6 +255,7 @@ impl Settings {
                     BoolSetting::CleanupWorktrees => &mut self.cleanup_worktrees,
                     BoolSetting::MergeWinner => &mut self.merge_winner,
                     BoolSetting::Notifications => &mut self.notifications,
+                    BoolSetting::ShowFps => &mut self.show_fps,
                 };
                 *value = !*value;
             }
@@ -416,6 +422,12 @@ pub fn definitions() -> Vec<SettingDef> {
                     .map(|(label, id)| ((*label).into(), SettingChange::AgentModel(id)))
                     .collect()
             }),
+        },
+        SettingDef {
+            section: Section::General,
+            title: "FPS meter",
+            description: "A small frames-per-second counter and graph at the top right of the canvas. Counts frames the canvas draws: 0 while nothing moves.",
+            control: Control::Toggle(BoolSetting::ShowFps),
         },
         SettingDef {
             section: Section::Canvas,

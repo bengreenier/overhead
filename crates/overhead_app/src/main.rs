@@ -10,6 +10,7 @@ mod commands;
 mod composer;
 mod find;
 mod forms;
+mod fps;
 mod grouping;
 mod input;
 mod layout;

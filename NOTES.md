@@ -159,6 +159,14 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- FPS meter (2026-11-24, user request): Settings → General → "FPS meter"
+  (off by default) shows a small counter and a 15 s line graph at the top
+  right of the canvas (`fps.rs`). It counts frames the canvas renders
+  (`FrameLog`, fed from `CanvasView::render` only while on): 0 when idle,
+  up while panning/zooming/animating/streaming. Sampled every 250 ms; the
+  graph scales to 30/60/120/240. The find bar moved to top center to make
+  room. Verified live (demo): 31 fps while panning, 0 after, the spike kept
+  in the graph; 19 fps during a find's camera flight, both panels showing.
 - Self-hosting gap #4, part 2 (2026-11-24): ⌘F find. A bar over the
   canvas (`find.rs`) searches every entry's model text on the board, any
   case (`Board::search` → (branch, entry)); shows "n of m"; ↵/⌘G next,
