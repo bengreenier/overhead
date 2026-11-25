@@ -20,6 +20,8 @@ agent-client-protocol = { version = "=5.5.1", features = [
 ] }
 # Terminal emulation (PTY, VT parser, grid); the same core Zed uses.
 alacritty_terminal = "0.26"
+# Image attachments go to agents as base64.
+base64 = "0.22"
 futures = "0.3"
 gpui = "0.2.2"
 pulldown-cmark = { version = "0.13.6", default-features = false }

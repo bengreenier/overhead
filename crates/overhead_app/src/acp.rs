@@ -35,7 +35,7 @@ use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use futures::StreamExt;
 use futures::channel::mpsc as fmpsc;
 
-use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
+use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, Attachment, BackendStatus};
 use crate::forms;
 use crate::model::{
     AgentUpdate, EntryKind, FormResponse, PermissionChoice, PermissionRequest, QuestionForm,
@@ -218,6 +218,8 @@ struct Shared {
     prompting: Mutex<std::collections::HashSet<Target>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
+    /// The agent takes images in prompts (`prompt_capabilities.image`).
+    images: AtomicBool,
     /// Our MCP-over-ACP server ids → the branch each was offered to.
     app_servers: Mutex<HashMap<String, Target>>,
     next_server: AtomicU64,
@@ -896,8 +898,81 @@ fn tool_status(status: ToolCallStatus) -> ToolStatus {
     }
 }
 
-fn text(prompt: &str) -> Vec<ContentBlock> {
-    vec![ContentBlock::Text(TextContent::new(prompt))]
+/// An attachment as the prompt carries it (either protocol version).
+#[derive(Debug, PartialEq)]
+enum Part {
+    Image { data: String, mime: String },
+    Link { name: String, uri: String },
+}
+
+/// Attachments as prompt parts. Images go only to agents that take them;
+/// the second value counts the ones left out.
+fn attachment_parts(attachments: &[Attachment], images: bool) -> (Vec<Part>, usize) {
+    use base64::Engine as _;
+    let mut dropped = 0;
+    let parts = attachments
+        .iter()
+        .filter_map(|a| match a {
+            Attachment::Image { mime, data, .. } if images => Some(Part::Image {
+                data: base64::engine::general_purpose::STANDARD.encode(data),
+                mime: mime.clone(),
+            }),
+            Attachment::Image { .. } => {
+                dropped += 1;
+                None
+            }
+            Attachment::File { path } => Some(Part::Link {
+                name: a.label(),
+                uri: file_uri(path),
+            }),
+        })
+        .collect();
+    (parts, dropped)
+}
+
+/// `file://` URI for an absolute path, escaping what a URI can't hold.
+fn file_uri(path: &std::path::Path) -> String {
+    let mut uri = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                uri.push(b as char)
+            }
+            _ => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    uri
+}
+
+impl Shared {
+    /// Attachments the agent can take, saying so on the branch when some
+    /// can't go.
+    fn parts_for(&self, target: &Target, attachments: &[Attachment]) -> Vec<Part> {
+        let (parts, dropped) = attachment_parts(attachments, self.images.load(Ordering::Relaxed));
+        if dropped > 0 {
+            self.send(AgentUpdate::Notice {
+                target: target.clone(),
+                text: format!(
+                    "This agent can't take images: sent without {dropped} {}.",
+                    if dropped == 1 { "image" } else { "images" }
+                ),
+            });
+        }
+        parts
+    }
+}
+
+fn blocks(prompt: &str, parts: Vec<Part>) -> Vec<ContentBlock> {
+    let mut out = vec![ContentBlock::Text(TextContent::new(prompt))];
+    out.extend(parts.into_iter().map(|p| match p {
+        Part::Image { data, mime } => ContentBlock::Image(
+            agent_client_protocol::v1::schema::ImageContent::new(data, mime),
+        ),
+        Part::Link { name, uri } => ContentBlock::ResourceLink(
+            agent_client_protocol::v1::schema::ResourceLink::new(name, uri),
+        ),
+    }));
+    out
 }
 
 const EXPLORE_PROMPT: &str = "Explore one alternative approach to the problem above, different from \
@@ -926,6 +1001,7 @@ impl AcpBackend {
             active: Mutex::default(),
             replaying: Mutex::default(),
             mcp_over_acp: AtomicBool::new(false),
+            images: AtomicBool::new(false),
             app_servers: Mutex::default(),
             next_server: AtomicU64::new(0),
             pending_children: Mutex::default(),
@@ -1096,6 +1172,10 @@ fn run(
                     init.agent_capabilities.mcp_capabilities.acp,
                     Ordering::Relaxed,
                 );
+                shared.images.store(
+                    init.agent_capabilities.prompt_capabilities.image,
+                    Ordering::Relaxed,
+                );
                 let name = init
                     .agent_info
                     .map(|i| format!("{} {}", i.title.unwrap_or(i.name), i.version))
@@ -1142,6 +1222,7 @@ fn dispatch(
         AgentCommand::Start {
             target,
             prompt,
+            attachments,
             cwd,
             defaults,
         } => cx.spawn(async move {
@@ -1156,15 +1237,23 @@ fn dispatch(
                 Ok(session) => {
                     shared.bind(&target, session.session_id.clone());
                     configure(&cx2, &shared, &target, &session.session_id, &defaults).await;
-                    run_prompt(&cx2, &shared, target, session.session_id, &prompt).await;
+                    let parts = shared.parts_for(&target, &attachments);
+                    run_prompt(&cx2, &shared, target, session.session_id, &prompt, parts).await;
                 }
                 Err(e) => shared.error(&target, format!("Couldn't start a session: {e}")),
             }
             Ok(())
         }),
-        AgentCommand::Send { target, text } => cx.spawn(async move {
+        AgentCommand::Send {
+            target,
+            text,
+            attachments,
+        } => cx.spawn(async move {
             match shared.live_session(&cx2, &target).await {
-                Some(id) => run_prompt(&cx2, &shared, target, id, &text).await,
+                Some(id) => {
+                    let parts = shared.parts_for(&target, &attachments);
+                    run_prompt(&cx2, &shared, target, id, &text, parts).await
+                }
                 None => {
                     if shared.forkable_session(&target).is_none() {
                         shared.error(&target, "This branch has no agent session to continue.");
@@ -1178,6 +1267,7 @@ fn dispatch(
             target,
             source,
             prompt,
+            attachments,
             cwd,
             defaults,
         } => cx.spawn(async move {
@@ -1198,7 +1288,8 @@ fn dispatch(
                     shared.bind(&target, fork.session_id.clone());
                     configure(&cx2, &shared, &target, &fork.session_id, &defaults).await;
                     let prompt = prompt.as_deref().unwrap_or(EXPLORE_PROMPT);
-                    run_prompt(&cx2, &shared, target, fork.session_id, prompt).await;
+                    let parts = shared.parts_for(&target, &attachments);
+                    run_prompt(&cx2, &shared, target, fork.session_id, prompt, parts).await;
                 }
                 Err(e) => shared.error(&target, format!("Couldn't fork: {e}")),
             }
@@ -1335,10 +1426,11 @@ async fn run_prompt(
     target: Target,
     id: AcpSessionId,
     prompt: &str,
+    parts: Vec<Part>,
 ) {
     shared.prompting.lock().unwrap().insert(target.clone());
     let result = cx
-        .send_request(PromptRequest::new(id, text(prompt)))
+        .send_request(PromptRequest::new(id, blocks(prompt, parts)))
         .block_task()
         .await;
     shared.prompting.lock().unwrap().remove(&target);
@@ -1819,6 +1911,14 @@ mod v2 {
                             .is_some_and(|m| m.acp.is_some()),
                         Ordering::Relaxed,
                     );
+                    shared.images.store(
+                        init.capabilities
+                            .session
+                            .as_ref()
+                            .and_then(|c| c.prompt.as_ref())
+                            .is_some_and(|p| p.image.is_some()),
+                        Ordering::Relaxed,
+                    );
                     let name = format!(
                         "{} {} · ACP v2",
                         init.info.title.clone().unwrap_or(init.info.name.clone()),
@@ -1849,8 +1949,17 @@ mod v2 {
         }
     }
 
-    fn text(prompt: &str) -> Vec<s2::ContentBlock> {
-        vec![s2::ContentBlock::Text(s2::TextContent::new(prompt))]
+    fn blocks(prompt: &str, parts: Vec<super::Part>) -> Vec<s2::ContentBlock> {
+        let mut out = vec![s2::ContentBlock::Text(s2::TextContent::new(prompt))];
+        out.extend(parts.into_iter().map(|p| match p {
+            super::Part::Image { data, mime } => {
+                s2::ContentBlock::Image(s2::ImageContent::new(data, &mime))
+            }
+            super::Part::Link { name, uri } => {
+                s2::ContentBlock::ResourceLink(s2::ResourceLink::new(name, uri))
+            }
+        }));
+        out
     }
 
     fn cwd(path: PathBuf) -> s2::AbsolutePath {
@@ -1892,9 +2001,10 @@ mod v2 {
         target: Target,
         id: AcpSessionId,
         prompt: &str,
+        parts: Vec<super::Part>,
     ) {
         match cx
-            .send_request(s2::PromptRequest::new(sid(&id), text(prompt)))
+            .send_request(s2::PromptRequest::new(sid(&id), blocks(prompt, parts)))
             .block_task()
             .await
         {
@@ -1956,6 +2066,7 @@ mod v2 {
             AgentCommand::Start {
                 target,
                 prompt: text,
+                attachments,
                 cwd: dir,
                 defaults,
             } => cx.spawn(async move {
@@ -1971,15 +2082,23 @@ mod v2 {
                         let id = v1_sid(&session.session_id);
                         shared.bind(&target, id.clone());
                         configure(&cx2, &shared, &target, &id, &defaults).await;
-                        prompt(&cx2, &shared, target, id, &text).await;
+                        let parts = shared.parts_for(&target, &attachments);
+                        prompt(&cx2, &shared, target, id, &text, parts).await;
                     }
                     Err(e) => shared.error(&target, format!("Couldn't start a session: {e}")),
                 }
                 Ok(())
             }),
-            AgentCommand::Send { target, text } => cx.spawn(async move {
+            AgentCommand::Send {
+                target,
+                text,
+                attachments,
+            } => cx.spawn(async move {
                 match live_session(&cx2, &shared, &target).await {
-                    Some(id) => prompt(&cx2, &shared, target, id, &text).await,
+                    Some(id) => {
+                        let parts = shared.parts_for(&target, &attachments);
+                        prompt(&cx2, &shared, target, id, &text, parts).await
+                    }
                     None => {
                         if shared.forkable_session(&target).is_none() {
                             shared.error(&target, "This branch has no agent session to continue.");
@@ -1993,6 +2112,7 @@ mod v2 {
                 target,
                 source,
                 prompt: text,
+                attachments,
                 cwd: dir,
                 defaults,
             } => cx.spawn(async move {
@@ -2014,7 +2134,8 @@ mod v2 {
                         shared.bind(&target, id.clone());
                         configure(&cx2, &shared, &target, &id, &defaults).await;
                         let text = text.as_deref().unwrap_or(EXPLORE_PROMPT);
-                        prompt(&cx2, &shared, target, id, text).await;
+                        let parts = shared.parts_for(&target, &attachments);
+                        prompt(&cx2, &shared, target, id, text, parts).await;
                     }
                     Err(e) => shared.error(&target, format!("Couldn't fork: {e}")),
                 }
@@ -2150,6 +2271,43 @@ mod tool_tests {
             session_message_text(&json!([{"type": "text", "text": " plain "}])),
             "plain"
         );
+    }
+
+    #[test]
+    fn attachments_become_prompt_parts() {
+        let image = Attachment::Image {
+            name: "pasted-1.png".into(),
+            mime: "image/png".into(),
+            data: vec![1u8, 2, 3].into(),
+        };
+        let file = Attachment::File {
+            path: "/r/My Notes/a#1.md".into(),
+        };
+        let (parts, dropped) = attachment_parts(&[image.clone(), file.clone()], true);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            parts,
+            vec![
+                Part::Image {
+                    data: "AQID".into(),
+                    mime: "image/png".into()
+                },
+                Part::Link {
+                    name: "a#1.md".into(),
+                    uri: "file:///r/My%20Notes/a%231.md".into()
+                },
+            ]
+        );
+        // An agent without image support gets the file, not the image.
+        let (parts, dropped) = attachment_parts(&[image, file], false);
+        assert_eq!(dropped, 1);
+        assert!(matches!(parts.as_slice(), [Part::Link { .. }]));
+        // Text leads; attachments follow as their own blocks.
+        let blocks = blocks("look", parts);
+        assert!(matches!(
+            blocks.as_slice(),
+            [ContentBlock::Text(_), ContentBlock::ResourceLink(_)]
+        ));
     }
 
     #[test]

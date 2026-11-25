@@ -28,17 +28,72 @@ pub struct AgentDefaults {
     pub verdict_tool: bool,
 }
 
+/// Something sent with a prompt besides its text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Attachment {
+    /// Image bytes (a pasted screenshot, a dropped PNG).
+    Image {
+        name: String,
+        mime: String,
+        data: std::sync::Arc<[u8]>,
+    },
+    /// A file, sent as a link the agent reads itself.
+    File { path: PathBuf },
+}
+
+impl Attachment {
+    /// For chips and the board's user entry: "screenshot.png · 120 KB".
+    pub fn label(&self) -> String {
+        match self {
+            Attachment::Image { name, data, .. } => {
+                format!("{name} · {}", human_size(data.len()))
+            }
+            Attachment::File { path } => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            ),
+        }
+    }
+
+    /// The user's message as the board shows it: the text, then a line per
+    /// attachment.
+    pub fn annotate(text: &str, attachments: &[Attachment]) -> String {
+        let mut out = text.to_string();
+        for a in attachments {
+            let icon = match a {
+                Attachment::Image { .. } => "🖼",
+                Attachment::File { .. } => "📎",
+            };
+            out.push_str(&format!("\n{icon} {}", a.label()));
+        }
+        out
+    }
+}
+
+fn human_size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KB", bytes.div_ceil(1024)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentCommand {
     /// A new session's trunk was created with its first prompt.
     Start {
         target: Target,
         prompt: String,
+        attachments: Vec<Attachment>,
         cwd: PathBuf,
         defaults: AgentDefaults,
     },
     /// A user message was added to `target`; respond on that branch.
-    Send { target: Target, text: String },
+    Send {
+        target: Target,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// `target` is a new branch forked from `parent`. With a prompt, the human
     /// steered it; without, the agent explores an alternative on its own.
     Fork {
@@ -48,6 +103,7 @@ pub enum AgentCommand {
         /// board). Falls back to the parent's live session when `None`.
         source: Option<(String, Option<String>)>,
         prompt: Option<String>,
+        attachments: Vec<Attachment>,
         cwd: PathBuf,
         defaults: AgentDefaults,
     },
@@ -284,6 +340,7 @@ impl AgentBackend for MockBackend {
             | AgentCommand::Send {
                 target,
                 text: prompt,
+                ..
             }
             | AgentCommand::Fork {
                 target,
@@ -332,7 +389,7 @@ impl AgentBackend for MockBackend {
                 Status::Waiting,
             );
             }
-            AgentCommand::Send { target, text } => {
+            AgentCommand::Send { target, text, .. } => {
                 self.acknowledge_message(&target, true);
                 self.script(
                     target,
@@ -514,6 +571,23 @@ mod tests {
     }
 
     #[test]
+    fn attachments_are_listed_under_the_message() {
+        let image = Attachment::Image {
+            name: "pasted-1.png".into(),
+            mime: "image/png".into(),
+            data: vec![0u8; 3000].into(),
+        };
+        let file = Attachment::File {
+            path: "/r/src/main.rs".into(),
+        };
+        assert_eq!(
+            Attachment::annotate("What's wrong here?", &[image, file]),
+            "What's wrong here?\n🖼 pasted-1.png · 3 KB\n📎 main.rs"
+        );
+        assert_eq!(Attachment::annotate("hi", &[]), "hi");
+    }
+
+    #[test]
     fn start_streams_a_reply_and_waits_for_input() {
         let mut board = Board::default();
         let mut backend = MockBackend::default();
@@ -521,6 +595,7 @@ mod tests {
         backend.submit(AgentCommand::Start {
             target: trunk.clone(),
             prompt: "Refactor auth".into(),
+            attachments: Vec::new(),
             cwd: PathBuf::new(),
             defaults: test_defaults(),
         });
@@ -540,6 +615,7 @@ mod tests {
         backend.submit(AgentCommand::Start {
             target: trunk.clone(),
             prompt: "x".into(),
+            attachments: Vec::new(),
             cwd: PathBuf::new(),
             defaults: test_defaults(),
         });

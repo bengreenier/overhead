@@ -13,7 +13,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 
-use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, BackendStatus};
+use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, Attachment, BackendStatus};
 use crate::canvas::CanvasView;
 use crate::commands::{
     self, ActualSize, AllowSelected, AnswerWithText, BlurTerminal, BranchAt, ChooseSelectedBranch,
@@ -1609,12 +1609,13 @@ impl Workspace {
     }
 
     fn send_message(&mut self, action: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
-        let SendMessage(target, text) = action;
+        let SendMessage(target, text, attachments) = action;
         if self.refuse_subagent(target, cx) {
             return;
         }
+        let shown = Attachment::annotate(text, attachments);
         let Some(reply_on) = self.board.update(cx, |board, cx| {
-            let t = board.send(target, text);
+            let t = board.send(target, &shown);
             cx.notify();
             t
         }) else {
@@ -1624,6 +1625,7 @@ impl Workspace {
             self.backend.submit(AgentCommand::Send {
                 target: reply_on,
                 text: text.clone(),
+                attachments: attachments.clone(),
             });
         } else {
             // Replying to a branch that already forked starts a new fork; follow it.
@@ -1632,6 +1634,7 @@ impl Workspace {
                 parent: target.clone(),
                 target: reply_on.clone(),
                 prompt: Some(text.clone()),
+                attachments: attachments.clone(),
                 cwd: self.cwd_for(target.session, cx),
                 defaults: Self::agent_defaults(cx),
             });
@@ -1645,12 +1648,13 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ForkWithPrompt(target, text) = action;
+        let ForkWithPrompt(target, text, attachments) = action;
         if self.refuse_subagent(target, cx) {
             return;
         }
+        let shown = Attachment::annotate(text, attachments);
         let Some(fork) = self.board.update(cx, |board, cx| {
-            let t = board.fork_with_prompt(target, text);
+            let t = board.fork_with_prompt(target, &shown);
             cx.notify();
             t
         }) else {
@@ -1661,6 +1665,7 @@ impl Workspace {
             parent: target.clone(),
             target: fork.clone(),
             prompt: Some(text.clone()),
+            attachments: attachments.clone(),
             cwd: self.cwd_for(target.session, cx),
             defaults: Self::agent_defaults(cx),
         });
@@ -1668,17 +1673,19 @@ impl Workspace {
     }
 
     fn start_session(&mut self, action: &StartSession, _: &mut Window, cx: &mut Context<Self>) {
-        let StartSession(placement, prompt) = action;
+        let StartSession(placement, prompt, attachments) = action;
         let defaults = Self::agent_defaults(cx);
         let model = Self::model_label(&defaults);
+        let shown = Attachment::annotate(prompt, attachments);
         let trunk = self.board.update(cx, |board, cx| {
-            let t = board.create_agent_session(*placement, prompt, &model);
+            let t = board.create_agent_session(*placement, &shown, &model);
             cx.notify();
             t
         });
         self.backend.submit(AgentCommand::Start {
             target: trunk.clone(),
             prompt: prompt.clone(),
+            attachments: attachments.clone(),
             cwd: self.cwd_for(trunk.session, cx),
             defaults,
         });
@@ -1714,6 +1721,7 @@ impl Workspace {
                 parent: parent.clone(),
                 target,
                 prompt: None,
+                attachments: Vec::new(),
                 cwd: cwd.clone(),
                 defaults: Self::agent_defaults(cx),
             });
@@ -1724,12 +1732,13 @@ impl Workspace {
     /// then fork the agent session at the message's cursor. The original
     /// branch keeps its id through the split, so nothing else needs to know.
     fn branch_at(&mut self, action: &BranchAt, _: &mut Window, cx: &mut Context<Self>) {
-        let BranchAt(target, entry, text) = action;
+        let BranchAt(target, entry, text, attachments) = action;
         if self.refuse_subagent(target, cx) {
             return;
         }
+        let shown = Attachment::annotate(text, attachments);
         let Some(split) = self.board.update(cx, |board, cx| {
-            let split = board.fork_at(target, *entry, text);
+            let split = board.fork_at(target, *entry, &shown);
             cx.notify();
             split
         }) else {
@@ -1743,6 +1752,7 @@ impl Workspace {
                 .clone()
                 .map(|s| (s, Some(split.cursor.clone()))),
             prompt: Some(text.clone()),
+            attachments: attachments.clone(),
             cwd: self.cwd_for(target.session, cx),
             defaults: Self::agent_defaults(cx),
         });

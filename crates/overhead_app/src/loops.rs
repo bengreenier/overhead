@@ -1606,6 +1606,7 @@ fn start_worker(
             if target == prev {
                 out.push(
                     AgentCommand::Send {
+                        attachments: Vec::new(),
                         target: target.clone(),
                         text: prompt,
                     }
@@ -1637,6 +1638,7 @@ fn start_worker(
             );
             out.push(
                 AgentCommand::Start {
+                    attachments: Vec::new(),
                     target: target.clone(),
                     prompt,
                     cwd: (env.cwd_for)(board, target.session),
@@ -1711,6 +1713,7 @@ fn start_candidates(
         );
         out.push(
             AgentCommand::Start {
+                attachments: Vec::new(),
                 target: target.clone(),
                 prompt,
                 cwd: (env.cwd_for)(board, target.session),
@@ -1801,6 +1804,7 @@ fn start_judge(
     );
     out.push(
         AgentCommand::Start {
+            attachments: Vec::new(),
             target: target.clone(),
             prompt,
             cwd: (env.cwd_for)(board, target.session),
@@ -1965,6 +1969,7 @@ fn fork_command(
     env: &LoopEnv,
 ) -> AgentCommand {
     AgentCommand::Fork {
+        attachments: Vec::new(),
         source: board.fork_source(parent),
         parent: parent.clone(),
         target: target.clone(),
@@ -3548,7 +3553,7 @@ mod tests {
         let cmds = agent_cmds(tick(&mut board, &e));
         // Same conversation: the feedback goes back to the implementer.
         assert!(
-            matches!(&cmds[..], [AgentCommand::Send { target, text }] if *target == implementer && text.contains("handle empty input"))
+            matches!(&cmds[..], [AgentCommand::Send { target, text, .. }] if *target == implementer && text.contains("handle empty input"))
         );
         reply(&mut board, &implementer, "Handled it.");
         agent_cmds(tick(&mut board, &e));
