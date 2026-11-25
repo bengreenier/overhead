@@ -202,6 +202,8 @@ pub struct NodeFrame {
     pub subagent: Option<SharedString>,
     /// Background tasks the agent is still waiting on.
     pub background: usize,
+    /// How full this branch's context window is (0–1).
+    pub context: Option<f32>,
 }
 
 /// The question card: wrapped message, fields as rows, and buttons.
@@ -872,6 +874,7 @@ fn layout_node(
         question,
         subagent: node.subagent.clone().map(Into::into),
         background: node.background.len(),
+        context: node.usage.and_then(|u| u.context_fraction()),
     });
 
     let mut child_x = x + (subtree_w - children_w) / 2.0;

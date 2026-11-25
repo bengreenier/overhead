@@ -702,6 +702,54 @@ pub struct Usage {
     pub reported_cost: Option<f64>,
 }
 
+impl Usage {
+    /// How full the context window is (0–1), if the agent said its size.
+    pub fn context_fraction(&self) -> Option<f32> {
+        (self.context_size > 0)
+            .then(|| (self.context_used as f64 / self.context_size as f64).min(1.0) as f32)
+    }
+}
+
+/// How worried to look about a context window this full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextLevel {
+    Normal,
+    /// Past 80%: compaction is coming.
+    High,
+    /// Past 95%.
+    Critical,
+}
+
+pub fn context_level(fraction: f32) -> ContextLevel {
+    if fraction >= 0.95 {
+        ContextLevel::Critical
+    } else if fraction >= 0.8 {
+        ContextLevel::High
+    } else {
+        ContextLevel::Normal
+    }
+}
+
+/// "26k", "1.2M": a token count at a glance.
+pub fn tokens_label(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}k", (n as f64 / 1_000.0).round() as u64),
+        _ => {
+            let m = n as f64 / 1_000_000.0;
+            if (m - m.round()).abs() < 0.05 {
+                format!("{}M", m.round() as u64)
+            } else {
+                format!("{m:.1}M")
+            }
+        }
+    }
+}
+
+/// Context that falls by more than half (from a meaningful size) was
+/// compacted: `/compact`, or the agent's own auto-compaction.
+const COMPACTION_FLOOR: u64 = 10_000;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalBody {
     /// Display name of the shell (`zsh`); the user's login shell runs.
@@ -1924,6 +1972,19 @@ impl Board {
                 // Agents report a running total that restarts with the agent
                 // process: accumulate increases, and treat a drop as a restart.
                 let previous = node.usage.unwrap_or_default();
+                if previous.context_used >= COMPACTION_FLOOR
+                    && usage.context_used > 0
+                    && usage.context_used < previous.context_used / 2
+                {
+                    node.entries.push(Entry::new(
+                        EntryKind::Notice,
+                        format!(
+                            "↻ Context compacted ({} → {})",
+                            tokens_label(previous.context_used),
+                            tokens_label(usage.context_used)
+                        ),
+                    ));
+                }
                 let (total, reported) = match usage.cost_usd {
                     Some(raw) => {
                         let delta = match previous.reported_cost {
@@ -2645,6 +2706,59 @@ mod tests {
         let node = board.node(&t).unwrap();
         assert_eq!(node.status, Status::Running);
         assert!(node.background.is_empty());
+    }
+
+    #[test]
+    fn context_levels_and_labels() {
+        assert_eq!(context_level(0.5), ContextLevel::Normal);
+        assert_eq!(context_level(0.8), ContextLevel::High);
+        assert_eq!(context_level(0.95), ContextLevel::Critical);
+        assert_eq!(tokens_label(840), "840");
+        assert_eq!(tokens_label(25_942), "26k");
+        assert_eq!(tokens_label(200_000), "200k");
+        assert_eq!(tokens_label(1_000_000), "1M");
+        assert_eq!(tokens_label(1_250_000), "1.2M");
+        let usage = |used, size| Usage {
+            context_used: used,
+            context_size: size,
+            ..Default::default()
+        };
+        assert_eq!(usage(50, 200).context_fraction(), Some(0.25));
+        assert_eq!(usage(50, 0).context_fraction(), None);
+    }
+
+    #[test]
+    fn a_context_that_halves_was_compacted() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        let report = |board: &mut Board, used| {
+            board.apply(AgentUpdate::Usage {
+                target: t.clone(),
+                usage: Usage {
+                    context_used: used,
+                    context_size: 1_000_000,
+                    ..Default::default()
+                },
+            });
+        };
+        let notices = |board: &Board| -> Vec<String> {
+            board
+                .node(&t)
+                .unwrap()
+                .entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::Notice)
+                .map(|e| e.text.clone())
+                .collect()
+        };
+        report(&mut board, 21_764);
+        report(&mut board, 25_942);
+        report(&mut board, 8_315); // after /compact (live numbers)
+        assert_eq!(notices(&board), ["↻ Context compacted (26k → 8k)"]);
+        // Small contexts and ordinary dips don't count.
+        report(&mut board, 6_000);
+        report(&mut board, 2_000);
+        assert_eq!(notices(&board).len(), 1);
     }
 
     #[test]

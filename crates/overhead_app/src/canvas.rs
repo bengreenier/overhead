@@ -1447,6 +1447,16 @@ fn render_card(
             }
             // Kept separate so a narrow card truncates the detail, not this.
             let cost = agent.root.total_cost().map(|c| format!("${c:.2}"));
+            // The trunk's context fill, for the session at a glance.
+            let context = agent
+                .root
+                .usage
+                .and_then(|u| u.context_fraction())
+                .map(|f| format!("{}% ctx", (f * 100.0).round() as u32));
+            let cost = match (cost, context) {
+                (Some(c), Some(x)) => Some(format!("{c} · {x}")),
+                (c, x) => c.or(x),
+            };
             ("AGENT", detail, cost)
         }
         SessionBody::Terminal(term) => {
@@ -1751,6 +1761,40 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     .when(frame.collapsed, |d| d.line_through())
                     .child(frame.label.clone()),
             )
+            .when_some(frame.context, |d, fraction| {
+                let color = match crate::model::context_level(fraction) {
+                    crate::model::ContextLevel::Normal => theme.text_faint,
+                    crate::model::ContextLevel::High => theme.status(Status::Waiting),
+                    crate::model::ContextLevel::Critical => theme.status(Status::Failed),
+                };
+                let pct = (fraction * 100.0).round() as u32;
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3. * z))
+                        .child(
+                            div()
+                                .w(px(24. * z))
+                                .h(px(3. * z))
+                                .rounded(px(2. * z))
+                                .bg(theme.border)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded(px(2. * z))
+                                        .w(px(24. * z * fraction.max(0.04)))
+                                        .bg(color),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9. * z))
+                                .text_color(color)
+                                .child(format!("{pct}%")),
+                        ),
+                )
+            })
             .when(frame.background > 0, |d| {
                 d.child(
                     div()

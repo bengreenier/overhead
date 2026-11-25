@@ -159,6 +159,17 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- Self-hosting gap #7 done (2026-11-24): context fill. Each branch header
+  has a thin meter + percent (`Usage::context_fraction`), faint below 80%,
+  the waiting color from 80% and the failed color from 95%
+  (`context_level`); the card header shows the trunk's figure beside the
+  cost ("$0.06 · 3% ctx"). A context that more than halves from 10k+ tokens
+  adds a notice "↻ Context compacted (26k → 8k)" (`/compact` or the agent's
+  auto-compaction; live probe: usage_update `used` 25942 → 8315 right after
+  the compact tool). No hover tooltip (the app has none yet), so the
+  window size isn't shown. Verified live: meters and card figures on the
+  scratch board (Sonnet's 1M window: 3%). Not seen live: the high/critical
+  colors and the notice (unit-tested with the live numbers).
 - Self-hosting gap #6, part 2 (2026-11-24): slash commands and @files.
   Each session's `available_commands_update` (v1 and v2, read as JSON by
   `acp::slash_commands`) lands on the board (`Board::commands_for`, runtime;
