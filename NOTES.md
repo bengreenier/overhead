@@ -23,6 +23,15 @@ installed `claude` (`CLAUDE_CODE_EXECUTABLE`) when one is on `PATH`.
 invariant, recipe or workflow changes — they're how future agents learn the
 project.
 
+- Dogfooding (2026-11-25): development moves into overhead itself.
+  `scripts/install.sh` installed `~/Applications/Overhead.app` (ad-hoc
+  signed: osascript notifications) and `~/.local/bin/overhead`; open the
+  repo with `overhead ~/src/overhead`. Rebuild with `scripts/install.sh`
+  after merges (quit Overhead first). Session rules that lived only in chat
+  are now in the skills: clipboard save/restore, REST fallback and merge
+  retries for GitHub, merge-not-force-push for stacked PRs, fmt after any
+  edit.
+
 ## Follow-ups
 
 - [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**

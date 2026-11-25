@@ -58,6 +58,14 @@ open a PR without being asked; never commit unverified work. Use Conventional Co
 message with the attribution line from the session instructions.
 `Cargo.lock` is committed; keep it updated with dependency changes.
 
+GitHub's GraphQL API is flaky here: if `gh pr create` fails, create the PR
+with REST (`gh api repos/<owner>/<repo>/pulls -f title=… -f head=… -f
+base=main -F body=@file`). Merges can 502 or say "merge already in
+progress": retry `gh api -X PUT …/pulls/<n>/merge -f merge_method=squash`
+a few times, checking `"merged":true`, before assuming it failed. Run
+`cargo fmt` after *any* edit (including sed one-liners): CI's Format check
+fails otherwise.
+
 Merging PRs (when asked): wait for CI, merge only on green, then confirm
 `gh pr view <n> --json state` says `MERGED` **before** deleting the branch.
 Deleting the head branch of an unmerged PR closes it. If CI fails, read
@@ -65,8 +73,10 @@ Deleting the head branch of an unmerged PR closes it. If CI fails, read
 git identity, no Metal, etc.), fix, push, and wait again.
 
 Stacked PRs (B based on A's branch): CI (`pr_validation`) only runs for PRs
-targeting `main`. Squash-merge A, then `git rebase --onto origin/main
-<A-branch> <B-branch>`, force-push B (`--force-with-lease`), and `gh pr edit
-B --base main`. Retargeting fires no CI event, so close and reopen B to start
-it. Delete A's branch only once A is `MERGED` **and** no open PR targets it
+targeting `main`. Squash-merge A, retarget B (`gh api -X PATCH
+repos/<owner>/<repo>/pulls/<B> -f base=main`), then `git merge origin/main`
+into B's branch (conflicts are usually A's own lines: keep B's side) and
+push. Don't rebase + force-push: force-pushes are blocked by the permission
+classifier. The push starts B's CI; if a bare retarget doesn't, close and
+reopen B. Delete A's branch only once A is `MERGED` **and** no open PR targets it
 (deleting a PR's base branch closes that PR).
