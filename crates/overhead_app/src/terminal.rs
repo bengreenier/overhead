@@ -429,15 +429,114 @@ pub fn types_text(keystroke: &Keystroke) -> bool {
 /// A terminal's scrollback and screen as text (oldest first): the last
 /// `max_lines` lines, trailing blank lines dropped.
 fn history_of<T>(term: &Term<T>, max_lines: usize) -> String {
-    let start = GridPoint::new(term.topmost_line(), Column(0));
-    let end = GridPoint::new(term.bottommost_line(), term.last_column());
-    let text = term.bounds_to_string(start, end);
-    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let grid = term.grid();
+    let mut lines: Vec<String> = Vec::new();
+    for line in term.topmost_line().0..=term.bottommost_line().0 {
+        let row = &grid[alacritty_terminal::index::Line(line)];
+        lines.push(styled_row((0..term.columns()).map(|c| &row[Column(c)])));
+    }
     let used = lines
         .iter()
         .rposition(|l| !l.is_empty())
         .map_or(0, |i| i + 1);
     lines[used.saturating_sub(max_lines)..used].join("\n")
+}
+
+/// One grid row as text with SGR escapes for its colors and styles, so a
+/// replay draws it the same. Plain cells add no escapes; trailing blank
+/// cells are dropped; a row that styled anything ends with a reset.
+fn styled_row<'a>(cells: impl Iterator<Item = &'a alacritty_terminal::term::cell::Cell>) -> String {
+    use alacritty_terminal::term::cell::Cell;
+    let cells: Vec<&Cell> = cells
+        .filter(|c| !c.flags.contains(Flags::WIDE_CHAR_SPACER))
+        .collect();
+    let blank = |c: &Cell| {
+        c.c == ' '
+            && c.bg == Color::Named(NamedColor::Background)
+            && !c.flags.intersects(Flags::INVERSE)
+    };
+    let end = cells.iter().rposition(|c| !blank(c)).map_or(0, |i| i + 1);
+    let mut out = String::new();
+    let mut current: Option<(Color, Color, Flags)> = None;
+    let mut styled = false;
+    const STYLE: Flags = Flags::BOLD
+        .union(Flags::DIM)
+        .union(Flags::ITALIC)
+        .union(Flags::ALL_UNDERLINES)
+        .union(Flags::INVERSE)
+        .union(Flags::HIDDEN)
+        .union(Flags::STRIKEOUT);
+    for cell in &cells[..end] {
+        let attrs = (cell.fg, cell.bg, cell.flags & STYLE);
+        if current != Some(attrs) {
+            let sgr = sgr_for(attrs.0, attrs.1, attrs.2);
+            if current.is_some() || sgr != "0" {
+                out.push_str(&format!("\x1b[{sgr}m"));
+                styled |= sgr != "0";
+            }
+            current = Some(attrs);
+        }
+        out.push(cell.c);
+    }
+    if styled {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// SGR parameters for a cell's colors and styles ("0" = defaults).
+fn sgr_for(fg: Color, bg: Color, flags: Flags) -> String {
+    let mut p = vec!["0".to_string()];
+    for (flag, code) in [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::ALL_UNDERLINES, "4"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+    ] {
+        if flags.intersects(flag) {
+            p.push(code.into());
+        }
+    }
+    let color = |c: Color, base: u8, bright: u8, ext: u8| -> Option<String> {
+        use NamedColor as N;
+        Some(match c {
+            Color::Named(n) => {
+                let i = match n {
+                    N::Black | N::DimBlack => 0,
+                    N::Red | N::DimRed => 1,
+                    N::Green | N::DimGreen => 2,
+                    N::Yellow | N::DimYellow => 3,
+                    N::Blue | N::DimBlue => 4,
+                    N::Magenta | N::DimMagenta => 5,
+                    N::Cyan | N::DimCyan => 6,
+                    N::White | N::DimWhite => 7,
+                    N::BrightBlack => return Some(format!("{}", bright)),
+                    N::BrightRed => return Some(format!("{}", bright + 1)),
+                    N::BrightGreen => return Some(format!("{}", bright + 2)),
+                    N::BrightYellow => return Some(format!("{}", bright + 3)),
+                    N::BrightBlue => return Some(format!("{}", bright + 4)),
+                    N::BrightMagenta => return Some(format!("{}", bright + 5)),
+                    N::BrightCyan => return Some(format!("{}", bright + 6)),
+                    N::BrightWhite => return Some(format!("{}", bright + 7)),
+                    // The defaults (and cursor colors) need no code.
+                    _ => return None,
+                };
+                format!("{}", base + i)
+            }
+            Color::Indexed(i) => format!("{ext};5;{i}"),
+            Color::Spec(rgb) => format!("{ext};2;{};{};{}", rgb.r, rgb.g, rgb.b),
+        })
+    };
+    p.extend(color(fg, 30, 90, 38));
+    p.extend(color(bg, 40, 100, 48));
+    if p.len() == 1 {
+        "0".into()
+    } else {
+        p.join(";")
+    }
 }
 
 /// Saved history as terminal input: lines (CRLF) and a faint divider, so
@@ -949,6 +1048,31 @@ mod tests {
         let mut enter = key("enter");
         enter.key_char = Some("\r".into());
         assert!(!types_text(&enter));
+    }
+
+    #[test]
+    fn history_keeps_colors_and_styles() {
+        let size = GridSize { cols: 40, rows: 3 };
+        // Red, bold green on blue, a 256-color and a truecolor run, plain.
+        let term = term_with(
+            b"\x1b[31mred\x1b[0m \x1b[1;32;44mok\x1b[0m \x1b[38;5;208mo\x1b[38;2;1;2;3mt\x1b[0m plain",
+            size,
+        );
+        let saved = history_of(&term, 10);
+        assert_eq!(
+            saved,
+            "\x1b[0;31mred\x1b[0m \x1b[0;1;32;44mok\x1b[0m \x1b[0;38;5;208mo\x1b[0;38;2;1;2;3mt\x1b[0m plain\x1b[0m"
+        );
+        // Replayed, the cells come back with the same colors.
+        // (Wide enough that the divider doesn't wrap the line away.)
+        let back = term_with(&restored_bytes(&saved), GridSize { cols: 80, rows: 5 });
+        let row = &back.grid()[alacritty_terminal::index::Line(0)];
+        assert_eq!(row[Column(0)].fg, Color::Named(NamedColor::Red));
+        assert_eq!(row[Column(4)].bg, Color::Named(NamedColor::Blue));
+        assert!(row[Column(4)].flags.contains(Flags::BOLD));
+        assert_eq!(row[Column(7)].fg, Color::Indexed(208));
+        assert_eq!(row[Column(8)].fg, Color::Spec(Rgb { r: 1, g: 2, b: 3 }));
+        assert_eq!(row[Column(10)].fg, Color::Named(NamedColor::Foreground));
     }
 
     #[test]

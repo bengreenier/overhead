@@ -183,8 +183,13 @@ project.
   with its session. A relaunch replays it into the new terminal before the
   shell starts (`restored_bytes`: CRLF lines plus a faint "restored from
   the last session · new shell below" divider); a restart (⌘K) carries the
-  current history over instead of the saved one. Colors aren't kept
-  (plain text). Verified live (scratch repo): `echo kept-across-restarts;
+  current history over instead of the saved one. Colors and styles are
+  kept: each row is saved as text with SGR escapes (`styled_row`,
+  `sgr_for`: named/bright, 256-color and truecolor fg/bg; bold, dim,
+  italic, underline, inverse, hidden, strikeout); plain rows have none, so
+  older plain-text files still load. Verified live: `RED` (red) and
+  `GREEN-BG` (green background) and the prompt's colors came back after a
+  relaunch. Verified live (scratch repo): `echo kept-across-restarts;
   ls` and its output showed again above the divider after relaunching.
 - Long branches, finished (2026-11-25): tool output folds per entry. A
   tool call's output shows in its branch's latest turn and folds to
