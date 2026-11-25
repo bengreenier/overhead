@@ -163,6 +163,19 @@ project.
   says which). Click-through is still unverified: this machine has no
   identity (add an Apple ID in Xcode → Settings → Accounts → Manage
   Certificates, re-run install.sh, allow notifications when asked).
+- Terminal niceties (2026-11-25): (1) the focused terminal's cursor
+  blinks (530 ms half-period, `cursor_phase_on`; a redraw task runs only
+  while a terminal has focus; typing restarts it, `reset_blink`); (2) a
+  "◢" grip at a terminal card's bottom-right drags to resize it in whole
+  cells (`grip_at`, `resized_grid`, 20×4 to 400×200, via `ResizeTerminal`);
+  (3) Settings → Terminals → Font size (11/12/13/14/16, default 12): the
+  terminal's text size and line height (`terminal::line_height`) flow
+  through `LayoutConfig::terminal_font`, `TextMeasure::cell_width(size)` and
+  `TermView`, so cards keep cols × rows and resize with the text. Verified
+  live (demo): cursor absent then present 530 ms apart; dragging the grip
+  gave `tput` 69 × 18; font 16 enlarged the card with the grid intact.
+  Text typed or composed through the input method (#36) restarts the
+  blink too.
 - Terminal mouse for programs (2026-11-25): when the focused terminal's
   program turns on mouse reporting (1000/1002/1003, SGR 1006), presses,
   drags and releases (left, middle, right) and the wheel go to it as xterm

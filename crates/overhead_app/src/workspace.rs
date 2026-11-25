@@ -1409,6 +1409,7 @@ impl Workspace {
         if let Some(bytes) = crate::terminal::key_bytes(&event.keystroke, mode) {
             term.write(bytes);
             cx.stop_propagation();
+            self.with_canvas(cx, |c, cx| c.reset_blink(cx));
         }
     }
 
@@ -2763,6 +2764,8 @@ impl gpui::EntityInputHandler for Workspace {
         {
             term.write(text.as_bytes().to_vec());
         }
+        // Typing keeps the cursor showing.
+        self.with_canvas(cx, |c, cx| c.reset_blink(cx));
         cx.notify();
     }
 
@@ -2775,6 +2778,7 @@ impl gpui::EntityInputHandler for Workspace {
         cx: &mut Context<Self>,
     ) {
         self.terminal_preedit = (!text.is_empty()).then(|| text.to_string());
+        self.with_canvas(cx, |c, cx| c.reset_blink(cx));
         cx.notify();
     }
 
