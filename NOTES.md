@@ -42,8 +42,16 @@ project.
         session (a running loop's agents keep the loop's own override).
         Verified live: Ask first → Auto mid-session, then the next Bash call
         ran without a prompt.
-  - [ ] [P0] **Boxes grow without limit**: output got too long too fast.
-        Wanted branch boxes capped with their own scroll.
+  - [x] [P0] **Boxes grow without limit**: output got too long too fast.
+        A branch's entries are capped at `LayoutConfig::max_entries_height`
+        (420 world px) and scroll inside the box, following the latest
+        output until you scroll up (back to the bottom to follow again).
+        Plain scroll over an overflowing box scrolls it; elsewhere it still
+        zooms. A thumb shows position; find jumps scroll to the match. The
+        real swarm board went from boxes thousands of px tall to fitting on
+        one screen at 100%.
+    - [ ] Maybe a setting for the cap, and a "↓ new output" hint while
+          scrolled up on a live branch.
   - [x] [P1] **Need-input highlight is taller than the box it marks.**
         The pulse overlay wasn't clipped, so a ring around a box taller
         than the view ran over the status bar and composer. Now drawn under
