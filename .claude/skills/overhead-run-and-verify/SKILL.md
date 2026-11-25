@@ -116,6 +116,9 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
 
 - In `--demo`, a new session whose prompt contains "ask me" makes the mock
   agent ask an AskUserQuestion-style form, then emit a hook notice on answer.
+- **Clipboard:** tests that copy or paste overwrite the user's clipboard.
+  Save it first (`pbpaste > $SCRATCH/clip.saved`) and restore it after
+  (`pbcopy < $SCRATCH/clip.saved`), even when the test fails.
 - **Clicking:** System Events' `click at` doesn't reach gpui. Compile a tiny
   CGEvent helper (`swiftc` a script that posts mouseMoved/leftMouseDown/
   leftMouseUp at a point) and click in *points* (screenshot pixels ÷ 2).
