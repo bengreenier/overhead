@@ -108,6 +108,10 @@ pub struct Workspace {
     pulse_until: std::time::Instant,
     /// Branches that were waiting at the last board change.
     known_waiting: Vec<crate::model::Target>,
+    /// The find bar (⌘F), its matches (branch, entry) and the current one.
+    find: Option<(Entity<crate::find::FindBar>, Subscription)>,
+    find_hits: Vec<(crate::model::Target, usize)>,
+    find_at: usize,
     /// OS notifications and the dock badge.
     notifier: Box<dyn crate::notify::Notifier>,
     notices: crate::notify::Rules,
@@ -362,6 +366,9 @@ impl Workspace {
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
+            find: None,
+            find_hits: Vec::new(),
+            find_at: 0,
             notifier: crate::notify::system(),
             notices: Default::default(),
             notice_timer: None,
@@ -1534,6 +1541,72 @@ impl Workspace {
         }
     }
 
+    // --- find --------------------------------------------------------------
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((bar, _)) = &self.find {
+            bar.update(cx, |bar, cx| bar.focus(window, cx));
+            return;
+        }
+        let bar = cx.new(crate::find::FindBar::new);
+        let sub = cx.subscribe_in(
+            &bar,
+            window,
+            |this, _, event: &crate::find::FindEvent, window, cx| match event {
+                crate::find::FindEvent::Query(q) => {
+                    this.find_hits = this.board.read(cx).search(q);
+                    this.find_at = 0;
+                    this.show_hit(cx);
+                }
+                crate::find::FindEvent::Next => this.step_find(1, cx),
+                crate::find::FindEvent::Close => this.close_find(window, cx),
+            },
+        );
+        bar.update(cx, |bar, cx| bar.focus(window, cx));
+        self.find = Some((bar, sub));
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.find_hits.clear();
+        self.with_canvas(cx, |c, cx| c.clear_highlight(cx));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn step_find(&mut self, step: isize, cx: &mut Context<Self>) {
+        let n = self.find_hits.len() as isize;
+        if n == 0 {
+            return;
+        }
+        self.find_at = (self.find_at as isize + step).rem_euclid(n) as usize;
+        self.show_hit(cx);
+    }
+
+    /// Fly to the current match (unfolding its turn) and say where we are.
+    fn show_hit(&mut self, cx: &mut Context<Self>) {
+        let status = match self.find_hits.get(self.find_at).cloned() {
+            Some((target, entry)) => {
+                let keep = cx.global::<Settings>().visible_turns;
+                self.board.update(cx, |board, cx| {
+                    if board.reveal(&target, entry, keep) {
+                        cx.notify();
+                    }
+                });
+                self.with_canvas(cx, |c, cx| c.focus_entry(target, entry, cx));
+                format!("{} of {}", self.find_at + 1, self.find_hits.len())
+            }
+            None => {
+                self.with_canvas(cx, |c, cx| c.clear_highlight(cx));
+                "No matches".into()
+            }
+        };
+        if let Some((bar, _)) = &self.find {
+            bar.update(cx, |bar, cx| bar.set_status(status, cx));
+        }
+    }
+
     // --- notifications -------------------------------------------------------
 
     /// Hold events for a notification (sent once the burst settles), unless
@@ -2181,6 +2254,19 @@ impl Render for Workspace {
                 this.with_canvas(cx, |c, cx| c.focus_session(id, cx))
             }))
             .on_action(
+                cx.listener(|this, _: &crate::commands::Find, window, cx| {
+                    this.open_find(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::FindNext, _, cx| this.step_find(1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::FindPrevious, _, cx| {
+                    this.step_find(-1, cx)
+                }),
+            )
+            .on_action(
                 cx.listener(|this, a: &crate::commands::ToggleHistory, _, cx| {
                     this.board.update(cx, |board, cx| {
                         if board.toggle_history(&a.0) {
@@ -2403,7 +2489,8 @@ impl Render for Workspace {
                                 gpui::AnyView::from(self.canvas.clone())
                                     .cached(gpui::StyleRefinement::default().size_full()),
                             )
-                            .child(self.render_pulse_rings(cx)),
+                            .child(self.render_pulse_rings(cx))
+                            .children(self.find.as_ref().map(|(bar, _)| bar.clone())),
                     )
                     .children(
                         self.canvas

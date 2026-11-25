@@ -159,6 +159,19 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- Self-hosting gap #4, part 2 (2026-11-24): ⌘F find. A bar over the
+  canvas (`find.rs`) searches every entry's model text on the board, any
+  case (`Board::search` → (branch, entry)); shows "n of m"; ↵/⌘G next,
+  ⇧⌘G previous, esc closes. Each match unfolds its turn if folded
+  (`Board::reveal`), flies the camera to the entry itself (`focus_entry`,
+  `entry_rect` from the laid-out lines, not the whole branch) and tints it
+  (`Paint::highlight`). View menu: Find…, Find Next, Find Previous.
+  Verified live (demo): "turn number 2" in folded history → "1 of 2", the
+  branch unfolded and the message tinted; ↵ → "2 of 2" on the reply that
+  quotes it; esc cleared it. Not done from the plan: per-entry folding of
+  bulky tool output (details already cap at 10 lines), and a measured
+  200-turn frame-rate check (folded turns aren't laid out at all; covered
+  by the fold layout test, not a benchmark).
 - Self-hosting gap #4, part 1 (2026-11-24): long branches fold. A node
   shows its last N turns (a turn starts at a user message;
   `ReasoningNode::fold_point`; Settings → Canvas → "Turns shown per branch",

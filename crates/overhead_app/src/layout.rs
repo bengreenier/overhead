@@ -167,7 +167,7 @@ impl LayoutConfig {
         self.node_width - 2.0 * (self.node_padding + self.entry_padding + BORDER_ALLOWANCE)
     }
 
-    fn entry_height(&self, lines: usize) -> f32 {
+    pub fn entry_height(&self, lines: usize) -> f32 {
         lines.max(1) as f32 * self.line_height + 2.0 * self.entry_padding
     }
 }
