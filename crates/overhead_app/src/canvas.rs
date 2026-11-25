@@ -1751,6 +1751,14 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     .when(frame.collapsed, |d| d.line_through())
                     .child(frame.label.clone()),
             )
+            .when(frame.background > 0, |d| {
+                d.child(
+                    div()
+                        .text_size(px(10. * z))
+                        .text_color(theme.text_muted)
+                        .child(format!("⧗ {} background", frame.background)),
+                )
+            })
             .child(div().text_size(px(10. * z)).text_color(status_color).child(
                 if frame.collapsed {
                     "folded"

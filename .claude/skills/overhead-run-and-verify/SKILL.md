@@ -86,6 +86,13 @@ screencapture -x $SCRATCH/shot.png                     # full screen (pixels)
 screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (half the pixel coords on Retina)
 ```
 
+- **Capture without stealing focus:** the user may be using the machine
+  mid-test. Find the dev window's id by pid with a small Swift script
+  (`CGWindowListCopyWindowInfo([.optionAll], …)`, filter
+  `kCGWindowOwnerPID == pid`, layer 0, height > 200, print
+  `kCGWindowNumber`) and `screencapture -x -o -l <id>` — it captures the
+  window even when it's covered, without raising it.
+
 - In `--demo`, a new session whose prompt contains "ask me" makes the mock
   agent ask an AskUserQuestion-style form, then emit a hook notice on answer.
 - **Clicking:** System Events' `click at` doesn't reach gpui. Compile a tiny

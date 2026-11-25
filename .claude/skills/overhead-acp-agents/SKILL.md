@@ -126,6 +126,24 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
   per child); prompting or forking one is refused by the adapter.
 - `OVERHEAD_DEBUG_ACP=1` prints every raw v1 session update (stderr).
 
+## Background tasks (agents waking themselves)
+
+- Claude's Bash with `run_in_background` works over ACP (probed on v1,
+  adapter v0.110.0). The call's `tool_call_update` carries
+  `_meta.claudeCode.toolResponse.backgroundTaskId`; our prompt then returns
+  normally. When the command finishes, the adapter runs a turn *we didn't
+  prompt*: plain updates (message chunks, tool calls), closed by a cost-bearing
+  `usage_update` whose `_meta._claude/origin.kind` is `"task-notification"`
+  (our own turns say `"human"`). Nothing names the task at the wake, so the
+  board retires the oldest.
+- The board: `BackgroundStarted` adds the id to `node.background` (runtime
+  only; the card shows "⧗ N background"); output on a waiting branch with
+  tasks out marks it running; `BackgroundTurnEnded { idle }` drops one and,
+  if no prompt of ours is in flight (`Shared::prompting`), sets it waiting.
+- v2 parses the same two signals but only counts; its run states drive
+  status. Not probed live on v2. The adapter also has a richer v2-only
+  background list (`host.background.changed`) we don't consume yet.
+
 ## Adding agent capabilities
 
 1. Probe first: extend `examples/acp_probe.rs`, run it in a temp dir with

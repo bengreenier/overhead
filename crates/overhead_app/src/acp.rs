@@ -213,6 +213,9 @@ struct Shared {
     pending_children: Mutex<HashMap<String, PendingChild>>,
     /// Agent session ids that are subagents (bound to their branch).
     children: Mutex<std::collections::HashSet<String>>,
+    /// v1: branches with a prompt of ours in flight (so a turn the agent
+    /// started itself can tell whether it ends with the branch idle).
+    prompting: Mutex<std::collections::HashSet<Target>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
     /// Our MCP-over-ACP server ids → the branch each was offered to.
@@ -563,6 +566,12 @@ impl Shared {
                         branch,
                     });
                 }
+                if let Some(id) = background_task(&update) {
+                    self.send(AgentUpdate::BackgroundStarted {
+                        target: target.clone(),
+                        id,
+                    });
+                }
                 self.send(AgentUpdate::ToolCall {
                     target,
                     id: update.tool_call_id.to_string(),
@@ -644,15 +653,22 @@ impl Shared {
                     text,
                 });
             }
-            SessionUpdate::UsageUpdate(usage) => self.send(AgentUpdate::Usage {
-                target,
-                usage: Usage {
-                    context_used: usage.used,
-                    context_size: usage.size,
-                    cost_usd: usage.cost.map(|c| c.amount),
-                    reported_cost: None,
-                },
-            }),
+            SessionUpdate::UsageUpdate(usage) => {
+                let woken = ends_woken_turn(&usage);
+                self.send(AgentUpdate::Usage {
+                    target: target.clone(),
+                    usage: Usage {
+                        context_used: usage.used,
+                        context_size: usage.size,
+                        cost_usd: usage.cost.map(|c| c.amount),
+                        reported_cost: None,
+                    },
+                });
+                if woken {
+                    let idle = !self.prompting.lock().unwrap().contains(&target);
+                    self.send(AgentUpdate::BackgroundTurnEnded { target, idle });
+                }
+            }
             SessionUpdate::Notice(notice) => {
                 if let Ok(json) = serde_json::to_value(&notice) {
                     self.send(AgentUpdate::Notice {
@@ -746,6 +762,24 @@ impl Shared {
 
 /// Claude Code's EnterWorktree finishing: (worktree path, branch), from the
 /// update's `_meta.claudeCode.toolResponse`.
+/// A command the agent sent to the background (Claude Code's Bash with
+/// `run_in_background`): its tool response carries the task's id.
+fn background_task(update: &impl serde::Serialize) -> Option<String> {
+    let json = serde_json::to_value(update).ok()?;
+    json["_meta"]["claudeCode"]["toolResponse"]["backgroundTaskId"]
+        .as_str()
+        .map(String::from)
+}
+
+/// Whether a usage update closes a turn the agent started itself because a
+/// background task finished (`_meta._claude/origin.kind`). Claude Code wakes
+/// the agent with the task's result after our prompt has already returned.
+fn ends_woken_turn(usage: &impl serde::Serialize) -> bool {
+    serde_json::to_value(usage).is_ok_and(|json| {
+        json["_meta"]["_claude/origin"]["kind"].as_str() == Some("task-notification")
+    })
+}
+
 fn entered_worktree(update: &impl serde::Serialize) -> Option<(String, String)> {
     let json = serde_json::to_value(update).ok()?;
     let claude = &json["_meta"]["claudeCode"];
@@ -896,6 +930,7 @@ impl AcpBackend {
             next_server: AtomicU64::new(0),
             pending_children: Mutex::default(),
             children: Mutex::default(),
+            prompting: Mutex::default(),
         });
 
         let thread_status = status.clone();
@@ -1301,10 +1336,12 @@ async fn run_prompt(
     id: AcpSessionId,
     prompt: &str,
 ) {
+    shared.prompting.lock().unwrap().insert(target.clone());
     let result = cx
         .send_request(PromptRequest::new(id, text(prompt)))
         .block_task()
         .await;
+    shared.prompting.lock().unwrap().remove(&target);
     // Whatever happened, nothing is waiting on an approval anymore.
     shared.withdraw(&target);
     match result {
@@ -1448,12 +1485,21 @@ mod v2 {
                     });
                 }
             }
-            U::ToolCallUpdate(call) if super::entered_worktree(&call).is_some() => {
+            U::ToolCallUpdate(call)
+                if super::entered_worktree(&call).is_some()
+                    || super::background_task(&call).is_some() =>
+            {
                 if let Some((path, branch)) = super::entered_worktree(&call) {
                     shared.send(AgentUpdate::EnteredWorktree {
                         target: target.clone(),
                         path,
                         branch,
+                    });
+                }
+                if let Some(id) = super::background_task(&call) {
+                    shared.send(AgentUpdate::BackgroundStarted {
+                        target: target.clone(),
+                        id,
                     });
                 }
                 shared.send(AgentUpdate::ToolCall {
@@ -1527,18 +1573,28 @@ mod v2 {
                     shared.active.lock().unwrap().insert(target);
                 }
             },
-            U::UsageUpdate(usage) => shared.send(AgentUpdate::Usage {
-                target,
-                usage: Usage {
-                    context_used: usage.used,
-                    context_size: usage.size,
-                    cost_usd: match usage.cost {
-                        MaybeUndefined::Value(c) => Some(c.amount),
-                        _ => None,
+            U::UsageUpdate(usage) => {
+                let woken = super::ends_woken_turn(&usage);
+                shared.send(AgentUpdate::Usage {
+                    target: target.clone(),
+                    usage: Usage {
+                        context_used: usage.used,
+                        context_size: usage.size,
+                        cost_usd: match usage.cost {
+                            MaybeUndefined::Value(c) => Some(c.amount),
+                            _ => None,
+                        },
+                        reported_cost: None,
                     },
-                    reported_cost: None,
-                },
-            }),
+                });
+                if woken {
+                    // v2's run states already move the branch; just count.
+                    shared.send(AgentUpdate::BackgroundTurnEnded {
+                        target,
+                        idle: false,
+                    });
+                }
+            }
             U::Notice(notice) => {
                 if let Ok(json) = serde_json::to_value(&notice) {
                     shared.send(AgentUpdate::Notice {
@@ -2094,6 +2150,32 @@ mod tool_tests {
             session_message_text(&json!([{"type": "text", "text": " plain "}])),
             "plain"
         );
+    }
+
+    #[test]
+    fn background_tasks_and_their_wake_ups_are_recognized() {
+        // As logged from the adapter (v0.110.0): the Bash call's response...
+        let update: agent_client_protocol::v1::schema::ToolCallUpdate =
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": "toolu_1",
+                "_meta": {"claudeCode": {"toolName": "Bash", "toolResponse": {
+                    "stdout": "", "stderr": "", "interrupted": false,
+                    "backgroundTaskId": "b2i6oroxd"
+                }}}
+            }))
+            .unwrap();
+        assert_eq!(background_task(&update).as_deref(), Some("b2i6oroxd"));
+        // ...and the usage update closing the turn it woke the agent for.
+        let usage = |kind: &str| -> agent_client_protocol::v1::schema::UsageUpdate {
+            serde_json::from_value(serde_json::json!({
+                "used": 26459, "size": 1000000,
+                "cost": {"amount": 0.07, "currency": "USD"},
+                "_meta": {"_claude/origin": {"kind": kind}}
+            }))
+            .unwrap()
+        };
+        assert!(ends_woken_turn(&usage("task-notification")));
+        assert!(!ends_woken_turn(&usage("human")));
     }
 
     #[test]
