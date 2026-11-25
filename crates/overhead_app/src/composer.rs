@@ -32,6 +32,8 @@ pub enum ComposerMode {
     BranchAt(Target, usize),
     /// Edit a swarm's goal / prompt / marker.
     LoopText(crate::model::SwarmId, crate::loops::TextField),
+    /// Name a new worktree (and its branch).
+    NewWorktree,
 }
 
 pub enum ComposerEvent {
@@ -170,6 +172,7 @@ impl Composer {
             ComposerMode::LoopText(id, field) => {
                 Box::new(crate::commands::UpdateLoop(id, field.change(text)))
             }
+            ComposerMode::NewWorktree => Box::new(crate::commands::CreateWorktree(text)),
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
@@ -209,6 +212,10 @@ impl Render for Composer {
                     true,
                 )
             }
+            (ComposerMode::NewWorktree, _) => (
+                "New worktree: name its branch (overhead/<name>, in .claude/worktrees/)".into(),
+                true,
+            ),
             (ComposerMode::LoopText(id, field), _) => {
                 let name = board.swarm(id).map_or("swarm", |s| s.name.as_str());
                 let aim = match field {
@@ -267,6 +274,7 @@ impl Render for Composer {
             ComposerMode::Reply if ready => "Reply…",
             ComposerMode::Fork if ready => "Describe the alternative to explore…",
             ComposerMode::NewSession(_) => "What should the new agent work on?",
+            ComposerMode::NewWorktree => "feature-name",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
             ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {
                 "What should this swarm achieve?"

@@ -14,7 +14,7 @@
 
 use gpui::{Action, SharedString, actions};
 
-use crate::model::{Board, Placement, SessionBody, SessionId, SwarmId, Target};
+use crate::model::{Board, Placement, SessionBody, SessionId, SwarmId, Target, WorktreeId};
 use crate::settings::{self, Control, SettingChange, Settings};
 
 actions!(
@@ -153,6 +153,26 @@ pub struct TerminalCopy;
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
 pub struct CopySelected;
+
+/// Name a new worktree in the composer.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeNewWorktree;
+
+/// Create worktree `.0` (branch `overhead/<.0>` in `.claude/worktrees/`).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CreateWorktree(pub String);
+
+/// Remove worktree `.0` from git (refused with uncommitted changes).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RemoveWorktree(pub WorktreeId);
+
+/// Move session `.0` under worktree `.1`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct MoveSessionToWorktree(pub SessionId, pub WorktreeId);
 
 /// Pick (or toggle) option `.2` of field `.1` on `.0`'s pending form.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -408,6 +428,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 .collect(),
         ),
         PaletteItem::run("Session", "New terminal session", NewTerminalSession),
+        PaletteItem::run("Worktree", "New worktree…", ComposeNewWorktree),
     ];
 
     // Copy out of the selected branch.
@@ -422,6 +443,43 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 label,
                 CopyFromBranch(target.clone(), what),
             ));
+        }
+    }
+
+    // Worktrees besides the main checkout (git lists it first).
+    let removable: Vec<PaletteItem> = cx
+        .board
+        .worktrees
+        .iter()
+        .skip(1)
+        .map(|w| {
+            PaletteItem::run("Worktree", w.branch.clone(), RemoveWorktree(w.id))
+                .detail(w.path.clone())
+        })
+        .collect();
+    if !removable.is_empty() {
+        items.push(PaletteItem::page("Worktree", "Remove worktree…", removable));
+    }
+    if let Some(session) = cx.selected.and_then(|t| cx.board.session(t.session)) {
+        let targets: Vec<PaletteItem> = cx
+            .board
+            .worktrees
+            .iter()
+            .filter(|w| session.worktree != Some(w.id))
+            .map(|w| {
+                PaletteItem::run(
+                    "Worktree",
+                    w.branch.clone(),
+                    MoveSessionToWorktree(session.id, w.id),
+                )
+                .detail(w.path.clone())
+            })
+            .collect();
+        if !targets.is_empty() {
+            items.push(
+                PaletteItem::page("Worktree", "Move session to worktree…", targets)
+                    .detail(session.title.clone()),
+            );
         }
     }
 
