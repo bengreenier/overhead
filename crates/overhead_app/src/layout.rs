@@ -123,6 +123,8 @@ pub struct LayoutConfig {
     pub form_row: f32,
     /// Turns a node shows before folding older ones (0: show all).
     pub visible_turns: usize,
+    /// Height of image thumbnails under a message.
+    pub thumbnail: f32,
 }
 
 impl Default for LayoutConfig {
@@ -149,6 +151,7 @@ impl Default for LayoutConfig {
             permission_buttons: 26.0,
             form_row: 22.0,
             visible_turns: 3,
+            thumbnail: 72.0,
         }
     }
 }
@@ -288,6 +291,19 @@ pub struct EntryFrame {
     pub rich: Option<crate::markdown::RichLines>,
     /// Not an entry: the row that folds (or shows) this many earlier turns.
     pub fold: Option<Fold>,
+    /// Thumbnails drawn under the text (images sent with a message).
+    pub images: Arc<[std::path::PathBuf]>,
+}
+
+impl EntryFrame {
+    pub fn height(&self, config: &LayoutConfig) -> f32 {
+        let thumbs = if self.images.is_empty() {
+            0.0
+        } else {
+            config.thumbnail + config.entry_padding
+        };
+        config.entry_height(self.lines.len()) + thumbs
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -642,6 +658,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             tones: vec![None].into(),
             rich: None,
             fold: Some(fold),
+            images: Arc::from([]),
         }
     });
     fold_row
@@ -681,6 +698,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                             lines: lines.into(),
                             rich: Some(rich),
                             fold: None,
+                            images: entry.images.clone().into(),
                         };
                     }
                     let head = cx.measure.wrap(&text, style, width);
@@ -718,6 +736,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                         tones: tones.into(),
                         rich: None,
                         fold: None,
+                        images: entry.images.clone().into(),
                     }
                 }),
         )
@@ -869,10 +888,7 @@ fn node_height(
         .iter()
         .map(|h| h + CARD_BORDER + config.node_padding)
         .sum();
-    let entries_h: f32 = entries
-        .iter()
-        .map(|e| config.entry_height(e.lines.len()))
-        .sum::<f32>()
+    let entries_h: f32 = entries.iter().map(|e| e.height(config)).sum::<f32>()
         + config.entry_gap * entries.len().saturating_sub(1) as f32;
     config.node_header + entries_h + cards_h + 2.0 * config.node_padding
 }
@@ -1181,6 +1197,28 @@ mod tests {
                 .nodes
                 .iter()
                 .all(|n| !backfill_children.contains(&n.id))
+        );
+    }
+
+    #[test]
+    fn thumbnails_add_a_row_to_the_entry() {
+        let config = LayoutConfig::default();
+        let mut frame = EntryFrame {
+            index: 0,
+            branchable: false,
+            kind: EntryKind::User,
+            style: TextStyle::Body,
+            lines: vec![SharedString::from("look")].into(),
+            tones: vec![None].into(),
+            rich: None,
+            fold: None,
+            images: Arc::from([]),
+        };
+        let plain = frame.height(&config);
+        frame.images = vec![std::path::PathBuf::from("/a.png")].into();
+        assert_eq!(
+            frame.height(&config),
+            plain + config.thumbnail + config.entry_padding
         );
     }
 

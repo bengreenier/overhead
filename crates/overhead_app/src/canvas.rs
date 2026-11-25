@@ -1960,6 +1960,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                             .enumerate()
                             .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
                     )
+                    .children(thumbnails(&entry.images, &config, z, theme))
                     .into_any_element();
             }
             base.children(
@@ -1989,6 +1990,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         }
                     }),
             )
+            .children(thumbnails(&entry.images, &config, z, theme))
             .into_any_element()
         }));
 
@@ -2592,6 +2594,33 @@ fn paint_connector(
     }
 }
 
+/// Images sent with a message, as a row of thumbnails (fixed height, as
+/// laid out by `EntryFrame::height`).
+fn thumbnails(
+    images: &[std::path::PathBuf],
+    config: &LayoutConfig,
+    z: f32,
+    theme: &Theme,
+) -> Option<gpui::Div> {
+    (!images.is_empty()).then(|| {
+        div()
+            .mt(px(config.entry_padding * z))
+            .h(px(config.thumbnail * z))
+            .flex()
+            .gap(px(6. * z))
+            .overflow_hidden()
+            .children(images.iter().map(|path| {
+                gpui::img(path.clone())
+                    .h(px(config.thumbnail * z))
+                    .max_w(px(config.thumbnail * 2. * z))
+                    .rounded(px(4. * z))
+                    .border_1()
+                    .border_color(theme.border)
+                    .object_fit(gpui::ObjectFit::Contain)
+            }))
+    })
+}
+
 /// Where entry `index` of a laid-out branch sits (world coordinates).
 fn entry_rect(
     config: &LayoutConfig,
@@ -2600,7 +2629,7 @@ fn entry_rect(
 ) -> Option<Rect> {
     let mut y = node.rect.y + config.node_header + config.node_padding;
     for entry in &node.entries {
-        let h = config.entry_height(entry.lines.len());
+        let h = entry.height(config);
         if entry.index == index && entry.fold.is_none() {
             return Some(Rect::new(node.rect.x, y, node.rect.w, h));
         }

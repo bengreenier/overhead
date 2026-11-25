@@ -248,8 +248,12 @@ project.
   resumes/forks don't resend them. Verified live: a pasted card screenshot
   reached Sonnet, which read its title and "BG DONE". Not verified live:
   dropping files (unit-tested mapping only). Remaining for #6: slash
-  commands (`available_commands_update`) and @file picking; [P2] thumbnails
-  on the card.
+  commands (`available_commands_update`) and @file picking. Thumbnails
+  (2026-11-25): sent images are saved as `<data dir>/images/<hash>.<ext>`
+  (`store_images_in`, once per content) and listed on the user entry
+  (`Entry::images`, persisted); layout adds a 72 px row
+  (`EntryFrame::height`), the canvas draws them with `gpui::img`. Verified
+  live (demo): a pasted card shows as a thumbnail under its message.
 - Self-hosting gap #8 done (2026-11-24): background tasks work over ACP.
   Probe (v1, Sonnet, ~$0.07 per run): Bash `run_in_background` returns a
   `backgroundTaskId` in the tool response, the turn ends, and when the
