@@ -176,6 +176,21 @@ project.
   "café naño" with the accent shown while pending; Enter ran it, Tab
   completed /tm → /tmp, Ctrl-C cleared a line. CJK input not tried (no
   such input source here).
+- Terminal scrollback across restarts (2026-11-25): each terminal's
+  history (scrollback + screen as plain text, last 5,000 lines,
+  `history_of`) is written to `<board>.sessions/<id>.scrollback` when it
+  changed (checked every 5 s on the save timer, and on quit), and deleted
+  with its session. A relaunch replays it into the new terminal before the
+  shell starts (`restored_bytes`: CRLF lines plus a faint "restored from
+  the last session · new shell below" divider); a restart (⌘K) carries the
+  current history over instead of the saved one. Colors and styles are
+  kept: each row is saved as text with SGR escapes (`styled_row`,
+  `sgr_for`: named/bright, 256-color and truecolor fg/bg; bold, dim,
+  italic, underline, inverse, hidden, strikeout); plain rows have none, so
+  older plain-text files still load. Verified live: `RED` (red) and
+  `GREEN-BG` (green background) and the prompt's colors came back after a
+  relaunch. Verified live (scratch repo): `echo kept-across-restarts;
+  ls` and its output showed again above the divider after relaunching.
 - Long branches, finished (2026-11-25): tool output folds per entry. A
   tool call's output shows in its branch's latest turn and folds to
   "▸ N lines" once a newer message arrives (`tool_output_open`); clicking
@@ -338,9 +353,9 @@ project.
   (input → IME, palette → Command, settings, inspector, toasts), then
   markdown/Kbd/Tooltip/Menu. Canvas, layout, terminal and domain stay ours.
   Open decisions are listed in the doc.
-- [ ] Terminals, next (mouse selection + ⌘C and IME/dead keys done): mouse
-      reporting to apps, cursor blink, drag-to-resize, a terminal font setting, keeping scrollback
-      across restarts (today a restored terminal starts a fresh shell). Real
+- [ ] Terminals, next (selection/⌘C done; IME and scrollback in PRs):
+      mouse reporting to apps, cursor blink, drag-to-resize, a terminal font
+      setting. Real
       terminals untested on Linux beyond CI's PTY test.
 - [ ] [P2] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
       deliberately; v0.110.1 shipped without binaries.

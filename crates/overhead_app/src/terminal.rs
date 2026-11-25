@@ -426,6 +426,127 @@ pub fn types_text(keystroke: &Keystroke) -> bool {
     keystroke.key == "space" || keystroke.key.chars().count() == 1
 }
 
+/// A terminal's scrollback and screen as text (oldest first): the last
+/// `max_lines` lines, trailing blank lines dropped.
+fn history_of<T>(term: &Term<T>, max_lines: usize) -> String {
+    let grid = term.grid();
+    let mut lines: Vec<String> = Vec::new();
+    for line in term.topmost_line().0..=term.bottommost_line().0 {
+        let row = &grid[alacritty_terminal::index::Line(line)];
+        lines.push(styled_row((0..term.columns()).map(|c| &row[Column(c)])));
+    }
+    let used = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |i| i + 1);
+    lines[used.saturating_sub(max_lines)..used].join("\n")
+}
+
+/// One grid row as text with SGR escapes for its colors and styles, so a
+/// replay draws it the same. Plain cells add no escapes; trailing blank
+/// cells are dropped; a row that styled anything ends with a reset.
+fn styled_row<'a>(cells: impl Iterator<Item = &'a alacritty_terminal::term::cell::Cell>) -> String {
+    use alacritty_terminal::term::cell::Cell;
+    let cells: Vec<&Cell> = cells
+        .filter(|c| !c.flags.contains(Flags::WIDE_CHAR_SPACER))
+        .collect();
+    let blank = |c: &Cell| {
+        c.c == ' '
+            && c.bg == Color::Named(NamedColor::Background)
+            && !c.flags.intersects(Flags::INVERSE)
+    };
+    let end = cells.iter().rposition(|c| !blank(c)).map_or(0, |i| i + 1);
+    let mut out = String::new();
+    let mut current: Option<(Color, Color, Flags)> = None;
+    let mut styled = false;
+    const STYLE: Flags = Flags::BOLD
+        .union(Flags::DIM)
+        .union(Flags::ITALIC)
+        .union(Flags::ALL_UNDERLINES)
+        .union(Flags::INVERSE)
+        .union(Flags::HIDDEN)
+        .union(Flags::STRIKEOUT);
+    for cell in &cells[..end] {
+        let attrs = (cell.fg, cell.bg, cell.flags & STYLE);
+        if current != Some(attrs) {
+            let sgr = sgr_for(attrs.0, attrs.1, attrs.2);
+            if current.is_some() || sgr != "0" {
+                out.push_str(&format!("\x1b[{sgr}m"));
+                styled |= sgr != "0";
+            }
+            current = Some(attrs);
+        }
+        out.push(cell.c);
+    }
+    if styled {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// SGR parameters for a cell's colors and styles ("0" = defaults).
+fn sgr_for(fg: Color, bg: Color, flags: Flags) -> String {
+    let mut p = vec!["0".to_string()];
+    for (flag, code) in [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::ALL_UNDERLINES, "4"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+    ] {
+        if flags.intersects(flag) {
+            p.push(code.into());
+        }
+    }
+    let color = |c: Color, base: u8, bright: u8, ext: u8| -> Option<String> {
+        use NamedColor as N;
+        Some(match c {
+            Color::Named(n) => {
+                let i = match n {
+                    N::Black | N::DimBlack => 0,
+                    N::Red | N::DimRed => 1,
+                    N::Green | N::DimGreen => 2,
+                    N::Yellow | N::DimYellow => 3,
+                    N::Blue | N::DimBlue => 4,
+                    N::Magenta | N::DimMagenta => 5,
+                    N::Cyan | N::DimCyan => 6,
+                    N::White | N::DimWhite => 7,
+                    N::BrightBlack => return Some(format!("{}", bright)),
+                    N::BrightRed => return Some(format!("{}", bright + 1)),
+                    N::BrightGreen => return Some(format!("{}", bright + 2)),
+                    N::BrightYellow => return Some(format!("{}", bright + 3)),
+                    N::BrightBlue => return Some(format!("{}", bright + 4)),
+                    N::BrightMagenta => return Some(format!("{}", bright + 5)),
+                    N::BrightCyan => return Some(format!("{}", bright + 6)),
+                    N::BrightWhite => return Some(format!("{}", bright + 7)),
+                    // The defaults (and cursor colors) need no code.
+                    _ => return None,
+                };
+                format!("{}", base + i)
+            }
+            Color::Indexed(i) => format!("{ext};5;{i}"),
+            Color::Spec(rgb) => format!("{ext};2;{};{};{}", rgb.r, rgb.g, rgb.b),
+        })
+    };
+    p.extend(color(fg, 30, 90, 38));
+    p.extend(color(bg, 40, 100, 48));
+    if p.len() == 1 {
+        "0".into()
+    } else {
+        p.join(";")
+    }
+}
+
+/// Saved history as terminal input: lines (CRLF) and a faint divider, so
+/// the new shell's prompt starts below it.
+fn restored_bytes(history: &str) -> Vec<u8> {
+    let mut out = history.replace('\n', "\r\n");
+    out.push_str("\r\n\x1b[2m── restored from the last session · new shell below ──\x1b[0m\r\n");
+    out.into_bytes()
+}
+
 /// What pasting `text` sends: newlines become carriage returns, and the text
 /// is bracketed when the program asked for it.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -500,6 +621,7 @@ impl Terminal {
         cwd: &Path,
         size: GridSize,
         generation: u64,
+        history: Option<&str>,
     ) -> std::io::Result<(Terminal, UnboundedReceiver<Event>)> {
         // Run the shell directly as a login shell. (Leaving `shell` unset
         // makes alacritty go through macOS `login`, which always exits 0 and
@@ -529,6 +651,13 @@ impl Terminal {
             ..Default::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+        // A previous run's history first, then the new shell's output.
+        if let Some(history) = history {
+            let mut parser = alacritty_terminal::vte::ansi::Processor::<
+                alacritty_terminal::vte::ansi::StdSyncHandler,
+            >::new();
+            parser.advance(&mut *term.lock(), &restored_bytes(history));
+        }
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let tx = event_loop.channel();
         event_loop.spawn();
@@ -556,6 +685,13 @@ impl Terminal {
         term.selection = None;
         drop(term);
         let _ = self.tx.send(Msg::Input(bytes.into()));
+    }
+
+    /// The text of the scrollback and screen (oldest first), the last
+    /// `max_lines` lines with trailing blank lines dropped: what's kept
+    /// across restarts.
+    pub fn history_text(&self, max_lines: usize) -> String {
+        history_of(&self.term.lock(), max_lines)
     }
 
     pub fn mode(&self) -> TermMode {
@@ -651,6 +787,7 @@ impl Terminals {
         shell: Option<&str>,
         cwd: &str,
         size: GridSize,
+        history: Option<&str>,
         cx: &mut Context<Self>,
     ) -> std::io::Result<()> {
         let expanded = expand_home(cwd);
@@ -661,7 +798,7 @@ impl Terminals {
         };
         let generation = self.next_generation;
         self.next_generation += 1;
-        let (terminal, mut events) = Terminal::spawn(shell, &cwd, size, generation)?;
+        let (terminal, mut events) = Terminal::spawn(shell, &cwd, size, generation, history)?;
         self.live.insert(id, terminal);
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -674,6 +811,11 @@ impl Terminals {
         .detach();
         cx.notify();
         Ok(())
+    }
+
+    /// The sessions with a terminal open.
+    pub fn ids(&self) -> Vec<SessionId> {
+        self.live.keys().copied().collect()
     }
 
     pub fn close(&mut self, id: SessionId, cx: &mut Context<Self>) {
@@ -909,6 +1051,46 @@ mod tests {
     }
 
     #[test]
+    fn history_keeps_colors_and_styles() {
+        let size = GridSize { cols: 40, rows: 3 };
+        // Red, bold green on blue, a 256-color and a truecolor run, plain.
+        let term = term_with(
+            b"\x1b[31mred\x1b[0m \x1b[1;32;44mok\x1b[0m \x1b[38;5;208mo\x1b[38;2;1;2;3mt\x1b[0m plain",
+            size,
+        );
+        let saved = history_of(&term, 10);
+        assert_eq!(
+            saved,
+            "\x1b[0;31mred\x1b[0m \x1b[0;1;32;44mok\x1b[0m \x1b[0;38;5;208mo\x1b[0;38;2;1;2;3mt\x1b[0m plain\x1b[0m"
+        );
+        // Replayed, the cells come back with the same colors.
+        // (Wide enough that the divider doesn't wrap the line away.)
+        let back = term_with(&restored_bytes(&saved), GridSize { cols: 80, rows: 5 });
+        let row = &back.grid()[alacritty_terminal::index::Line(0)];
+        assert_eq!(row[Column(0)].fg, Color::Named(NamedColor::Red));
+        assert_eq!(row[Column(4)].bg, Color::Named(NamedColor::Blue));
+        assert!(row[Column(4)].flags.contains(Flags::BOLD));
+        assert_eq!(row[Column(7)].fg, Color::Indexed(208));
+        assert_eq!(row[Column(8)].fg, Color::Spec(Rgb { r: 1, g: 2, b: 3 }));
+        assert_eq!(row[Column(10)].fg, Color::Named(NamedColor::Foreground));
+    }
+
+    #[test]
+    fn history_is_kept_and_replayed_above_a_divider() {
+        let size = GridSize { cols: 60, rows: 4 };
+        // Six lines through a four-row screen: two go to scrollback.
+        let term = term_with(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix", size);
+        assert_eq!(history_of(&term, 100), "one\ntwo\nthree\nfour\nfive\nsix");
+        assert_eq!(history_of(&term, 2), "five\nsix");
+        // Replayed into a new terminal: the lines, then the divider.
+        let restored = term_with(&restored_bytes("five\nsix"), size);
+        let s = screen(&restored, &Palette::dark());
+        assert_eq!(s.rows[0].text.trim_end(), "five");
+        assert_eq!(s.rows[1].text.trim_end(), "six");
+        assert!(s.rows[2].text.contains("restored from the last session"));
+    }
+
+    #[test]
     fn hidden_cursor_is_none() {
         let term = term_with(b"\x1b[?25l", GridSize { cols: 4, rows: 1 });
         assert_eq!(screen(&term, &Palette::dark()).cursor, None);
@@ -918,8 +1100,14 @@ mod tests {
     #[test]
     fn exit_code_comes_through_the_pty() {
         let dir = std::env::temp_dir();
-        let (term, mut events) =
-            Terminal::spawn(Some("/bin/sh"), &dir, GridSize { cols: 20, rows: 4 }, 1).unwrap();
+        let (term, mut events) = Terminal::spawn(
+            Some("/bin/sh"),
+            &dir,
+            GridSize { cols: 20, rows: 4 },
+            1,
+            None,
+        )
+        .unwrap();
         term.write(b"exit 3\r".as_slice());
         let code = futures::executor::block_on(async {
             while let Some(event) = events.next().await {
