@@ -72,37 +72,44 @@ impl FindBar {
 impl Render for FindBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
+        // Top center, clear of the FPS meter at the top right.
         div()
             .absolute()
             .top_2()
-            .right_2()
-            .w(px(420.))
+            .left_0()
+            .right_0()
             .flex()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.accent.opacity(0.5))
-            .bg(theme.surface)
-            .shadow_lg()
-            .font_family(UI_FONT)
-            .text_size(px(13.))
-            .child(div().flex_1().min_w_0().child(self.input.clone()))
+            .justify_center()
             .child(
                 div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(self.status.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.text_faint)
-                    .child("↵ next · ⇧⌘G prev · esc"),
+                    .w(px(420.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.accent.opacity(0.5))
+                    .bg(theme.surface)
+                    .shadow_lg()
+                    .font_family(UI_FONT)
+                    .text_size(px(13.))
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(self.status.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.text_faint)
+                            .child("↵ next · ⇧⌘G prev · esc"),
+                    ),
             )
     }
 }

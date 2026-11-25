@@ -108,6 +108,7 @@ pub struct Workspace {
     pulse_until: std::time::Instant,
     /// Branches that were waiting at the last board change.
     known_waiting: Vec<crate::model::Target>,
+    fps: Entity<crate::fps::FpsMeter>,
     /// The find bar (⌘F), its matches (branch, entry) and the current one.
     find: Option<(Entity<crate::find::FindBar>, Subscription)>,
     find_hits: Vec<(crate::model::Target, usize)>,
@@ -152,6 +153,9 @@ impl Workspace {
         let board = cx.new(|_| board);
         let terminals = cx.new(|_| Terminals::new());
         let canvas = cx.new(|cx| CanvasView::new(board.clone(), terminals.clone(), cx));
+        let frame_log = crate::fps::SharedFrameLog::default();
+        canvas.update(cx, |c, _| c.set_frame_log(frame_log.clone()));
+        let fps = cx.new(|cx| crate::fps::FpsMeter::new(frame_log, cx));
         let terminal_focus = cx.focus_handle();
         let composer = cx.new(|cx| Composer::new(board.clone(), canvas.clone(), window, cx));
 
@@ -162,6 +166,8 @@ impl Workspace {
                 if wanted != this.agent_command {
                     this.switch_agent(wanted, cx);
                 }
+                // e.g. the FPS meter turned on or off.
+                cx.notify();
             }),
             cx.observe(&board, |this, board, cx| {
                 this.board_dirty = true;
@@ -366,6 +372,7 @@ impl Workspace {
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
+            fps,
             find: None,
             find_hits: Vec::new(),
             find_at: 0,
@@ -2490,7 +2497,10 @@ impl Render for Workspace {
                                     .cached(gpui::StyleRefinement::default().size_full()),
                             )
                             .child(self.render_pulse_rings(cx))
-                            .children(self.find.as_ref().map(|(bar, _)| bar.clone())),
+                            .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
+                            .when(cx.global::<Settings>().show_fps, |d| {
+                                d.child(self.fps.clone())
+                            }),
                     )
                     .children(
                         self.canvas
