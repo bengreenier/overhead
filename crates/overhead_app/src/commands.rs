@@ -234,6 +234,11 @@ pub struct StartSession(
 #[action(namespace = overhead, no_json)]
 pub struct ComposeNewSessionIn(pub Placement);
 
+/// Show or fold a branch's older turns.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ToggleHistory(pub Target);
+
 /// Select a branch and bring it into view.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -490,6 +495,27 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                     .detail(session.title.clone()),
             );
         }
+    }
+
+    // Every branch on the board, for when the canvas is crowded.
+    let mut branches = Vec::new();
+    for session in &cx.board.sessions {
+        let SessionBody::Agent(agent) = &session.body else {
+            continue;
+        };
+        agent.root.walk(&mut Vec::new(), &mut |_, node| {
+            let t = Target {
+                session: session.id,
+                node: node.id,
+            };
+            branches.push(
+                PaletteItem::run("Agent", target_label(cx.board, &t), FocusTarget(t))
+                    .detail(node.status_label()),
+            );
+        });
+    }
+    if !branches.is_empty() {
+        items.push(PaletteItem::page("Agent", "Go to branch…", branches));
     }
 
     let waiting = cx.board.waiting_targets();

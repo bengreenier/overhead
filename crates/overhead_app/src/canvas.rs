@@ -29,7 +29,7 @@ use crate::anim::{Animated, Spring, Tracks, omega_for};
 use crate::commands::{
     ComposeBranchAt, ComposeLoopText, ControlLoop, CopyEntry, FocusFormField, FocusTerminal,
     FormDecision, PickAnswer, ResolvePermission, RespondToForm, SelectPlanStep, StepFormNumber,
-    TogglePlanning,
+    ToggleHistory, TogglePlanning,
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
@@ -628,6 +628,7 @@ impl CanvasView {
     /// Recompute layout and remember what disappeared so it can fade out.
     fn relayout(&mut self, settings: &Settings, cx: &mut Context<Self>) {
         self.layout_config.axes = settings.flow.axes();
+        self.layout_config.visible_turns = settings.visible_turns;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
         let scene = layout(board, &clusters, &self.layout_config, &mut self.measure);
@@ -1825,6 +1826,28 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .gap(px(config.entry_gap * z))
         .p(px(config.node_padding * z))
         .children(frame.entries.iter().map(|entry| {
+            // The fold row: one clickable line that shows/folds older turns.
+            if entry.fold.is_some() {
+                let target = Target {
+                    session,
+                    node: frame.id,
+                };
+                return div()
+                    .id(SharedString::from(format!("fold-{session}-{}", frame.id)))
+                    .p(px(config.entry_padding * z))
+                    .rounded(px(5. * z))
+                    .text_size(px(entry.style.size() * z))
+                    .line_height(px(line_h))
+                    .text_color(theme.text_faint)
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(theme.text).bg(theme.surface))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(Box::new(ToggleHistory(target.clone())), cx)
+                    })
+                    .children(entry.lines.iter().cloned())
+                    .into_any_element();
+            }
             // Lines were broken by layout with gpui's line wrapper; draw them
             // exactly, without re-wrapping, so heights match layout.
             let base = div()
@@ -1885,11 +1908,13 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             );
             if let Some(rich) = &entry.rich {
                 let key = format!("md-{session}-{}-{}", frame.id, entry.index);
-                return base.children(
-                    rich.iter()
-                        .enumerate()
-                        .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
-                );
+                return base
+                    .children(
+                        rich.iter()
+                            .enumerate()
+                            .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
+                    )
+                    .into_any_element();
             }
             base.children(
                 entry
@@ -1918,6 +1943,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         }
                     }),
             )
+            .into_any_element()
         }));
 
     let permission = frame

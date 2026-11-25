@@ -2180,6 +2180,15 @@ impl Render for Workspace {
                 let id = a.0;
                 this.with_canvas(cx, |c, cx| c.focus_session(id, cx))
             }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ToggleHistory, _, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if board.toggle_history(&a.0) {
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
             .on_action(cx.listener(|this, a: &FocusTarget, _, cx| {
                 let target = a.0.clone();
                 this.with_canvas(cx, |c, cx| c.focus(target, cx))
