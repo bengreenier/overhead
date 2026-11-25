@@ -140,9 +140,13 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
   only; the card shows "⧗ N background"); output on a waiting branch with
   tasks out marks it running; `BackgroundTurnEnded { idle }` drops one and,
   if no prompt of ours is in flight (`Shared::prompting`), sets it waiting.
-- v2 parses the same two signals but only counts; its run states drive
-  status. Not probed live on v2. The adapter also has a richer v2-only
-  background list (`host.background.changed`) we don't consume yet.
+- v2 is exact: every `state_update` carries `background` (terminals, tool
+  calls, detached subagent sessions). `BackgroundSnapshot` replaces the
+  branch's set from it, and once seen the v1 heuristics above switch off
+  (`Shared::lists_background`). A `running` state with no turn of ours in
+  flight marks the branch running (the agent woke itself). Live sequence
+  for a background sleep: running [] → running [term] → idle [term] →
+  idle [] → running [] → idle [].
 
 ## Adding agent capabilities
 

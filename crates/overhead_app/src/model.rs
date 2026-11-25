@@ -915,6 +915,13 @@ pub enum AgentUpdate {
         target: Target,
         id: String,
     },
+    /// The agent's full list of background work on a branch (ACP v2 state
+    /// updates): replaces whatever was counted.
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    BackgroundSnapshot {
+        target: Target,
+        items: Vec<String>,
+    },
     /// A turn the agent started for a finished background task ended. `idle`:
     /// no prompt of ours is in flight, so the branch waits again.
     BackgroundTurnEnded {
@@ -1953,6 +1960,16 @@ impl Board {
                     return false;
                 }
                 node.background.push(id);
+                true
+            }
+            AgentUpdate::BackgroundSnapshot { target, items } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                if node.background == items {
+                    return false;
+                }
+                node.background = items;
                 true
             }
             AgentUpdate::BackgroundTurnEnded { target, idle } => {

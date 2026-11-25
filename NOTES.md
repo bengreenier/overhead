@@ -159,6 +159,21 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- ACP v2 background work (2026-11-24): probed live on the v2 build. The
+  adapter lists background work on every `state_update` (`background`:
+  `[{"type":"terminal","terminalId":…}]`), exactly as the spec says:
+  running [] → running [term] → idle [term] → (task ends) idle [] →
+  running [] (the agent woke itself) → idle []. Now `BackgroundSnapshot`
+  replaces the branch's set from that list, and once an agent lists
+  background work the v1 heuristics (count starts, retire the oldest on a
+  task-notification turn) switch off for the connection. Fixed: a running
+  state when no turn was in flight now marks the branch running (the woken
+  turn showed "needs input" before). `OVERHEAD_DEBUG_ACP=1` now also logs
+  raw v2 updates (`[acp2]`); `Shared::new` lets tests drive
+  `v2::on_notification` with recorded JSON. v2 slash commands use the same
+  `availableCommands` shape (seen live). Verified live (v2, Sonnet, ~$0.15):
+  "⧗ 1 background" during the sleep, "running" during the woken turn,
+  waiting with no chip after.
 - FPS meter (2026-11-24, user request): Settings → General → "FPS meter"
   (off by default) shows a small counter and a 15 s line graph at the top
   right of the canvas (`fps.rs`). It counts frames the canvas renders
@@ -245,9 +260,7 @@ project.
   it wakes and back to waiting when that turn ends (unless a prompt of ours
   is in flight). Details in the ACP skill. Verified live: chip shown during
   a 45 s sleep; the agent woke itself, said "woke", chip cleared, branch
-  waiting. Follow-ups: [P2] v2 not probed live (it counts but its run
-  states drive status); [P2] the adapter's v2 background list
-  (`host.background.changed`) would give exact per-task state; [P2] a
+  waiting. Follow-ups: [P2] a
   waiting branch with tasks out still counts as "needs input".
 - Self-hosting gap #3 done (2026-11-24): worktrees while running. The
   workspace re-reads `git worktree list` every 3 s on a background thread

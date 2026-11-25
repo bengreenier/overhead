@@ -220,6 +220,10 @@ struct Shared {
     mcp_over_acp: AtomicBool,
     /// The agent takes images in prompts (`prompt_capabilities.image`).
     images: AtomicBool,
+    /// v2: the agent lists its background work on state updates, so counting
+    /// task starts and wake-ups (the v1 heuristic) is off.
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    lists_background: AtomicBool,
     /// Our MCP-over-ACP server ids → the branch each was offered to.
     app_servers: Mutex<HashMap<String, Target>>,
     next_server: AtomicU64,
@@ -370,6 +374,27 @@ impl Shared {
             target: target.clone(),
             message: message.to_string(),
         });
+    }
+
+    fn new(updates: mpsc::Sender<AgentUpdate>) -> Self {
+        Self {
+            updates,
+            targets: Mutex::default(),
+            sessions: Mutex::default(),
+            permissions: Mutex::default(),
+            forms: Mutex::default(),
+            dormant: Mutex::default(),
+            active: Mutex::default(),
+            replaying: Mutex::default(),
+            mcp_over_acp: AtomicBool::new(false),
+            images: AtomicBool::new(false),
+            lists_background: AtomicBool::new(false),
+            app_servers: Mutex::default(),
+            next_server: AtomicU64::new(0),
+            pending_children: Mutex::default(),
+            children: Mutex::default(),
+            prompting: Mutex::default(),
+        }
     }
 
     fn bind(&self, target: &Target, id: AcpSessionId) {
@@ -1019,23 +1044,7 @@ impl AcpBackend {
         let (cmd_tx, cmd_rx) = fmpsc::unbounded();
         let (upd_tx, upd_rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(BackendStatus::Starting));
-        let shared = Arc::new(Shared {
-            updates: upd_tx,
-            targets: Mutex::default(),
-            sessions: Mutex::default(),
-            permissions: Mutex::default(),
-            forms: Mutex::default(),
-            dormant: Mutex::default(),
-            active: Mutex::default(),
-            replaying: Mutex::default(),
-            mcp_over_acp: AtomicBool::new(false),
-            images: AtomicBool::new(false),
-            app_servers: Mutex::default(),
-            next_server: AtomicU64::new(0),
-            pending_children: Mutex::default(),
-            children: Mutex::default(),
-            prompting: Mutex::default(),
-        });
+        let shared = Arc::new(Shared::new(upd_tx));
 
         let thread_status = status.clone();
         std::thread::Builder::new()
@@ -1551,7 +1560,29 @@ mod v2 {
         }
     }
 
-    fn on_notification(shared: &Shared, n: s2::UpdateSessionNotification) {
+    /// A background item's id: its terminal, tool call or subagent session.
+    fn background_id(item: &s2::BackgroundWork) -> String {
+        serde_json::to_value(item)
+            .ok()
+            .and_then(|v| {
+                ["terminalId", "toolCallId", "sessionId"]
+                    .iter()
+                    .find_map(|k| v[*k].as_str().map(String::from))
+            })
+            .unwrap_or_else(|| "background".into())
+    }
+
+    pub(super) fn on_notification(shared: &Shared, n: s2::UpdateSessionNotification) {
+        if std::env::var_os("OVERHEAD_DEBUG_ACP").is_some() {
+            eprintln!(
+                "[acp2] {}",
+                serde_json::to_string(&n)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(600)
+                    .collect::<String>()
+            );
+        }
         let Some(target) = shared.target_of(&v1_sid(&n.session_id)) else {
             return;
         };
@@ -1616,7 +1647,9 @@ mod v2 {
                         branch,
                     });
                 }
-                if let Some(id) = super::background_task(&call) {
+                if let Some(id) = super::background_task(&call)
+                    && !shared.lists_background.load(Ordering::Relaxed)
+                {
                     shared.send(AgentUpdate::BackgroundStarted {
                         target: target.clone(),
                         id,
@@ -1678,21 +1711,41 @@ mod v2 {
                 target,
                 id: format!("plan-{}", removed.plan_id.0),
             }),
-            U::StateUpdate(state) => match state {
-                s2::StateUpdate::Idle(idle) => {
-                    // Only end a turn we saw start (an idle can be stale).
-                    if shared.active.lock().unwrap().remove(&target) {
-                        let status = match idle.stop_reason {
-                            Some(s2::StopReason::Refusal) => Status::Failed,
-                            _ => Status::Waiting,
-                        };
-                        shared.send(AgentUpdate::SetStatus { target, status });
+            U::StateUpdate(state) => {
+                // The agent's own list of what's still running: exact.
+                if let Some(items) = state.background() {
+                    shared.lists_background.store(true, Ordering::Relaxed);
+                    shared.send(AgentUpdate::BackgroundSnapshot {
+                        target: target.clone(),
+                        items: items.iter().map(background_id).collect(),
+                    });
+                }
+                match state {
+                    // Running without a prompt of ours in flight: the agent
+                    // started a turn itself (a background task woke it).
+                    s2::StateUpdate::Running(_) => {
+                        if shared.active.lock().unwrap().insert(target.clone()) {
+                            shared.send(AgentUpdate::SetStatus {
+                                target,
+                                status: Status::Running,
+                            });
+                        }
+                    }
+                    s2::StateUpdate::Idle(idle) => {
+                        // Only end a turn we saw start (an idle can be stale).
+                        if shared.active.lock().unwrap().remove(&target) {
+                            let status = match idle.stop_reason {
+                                Some(s2::StopReason::Refusal) => Status::Failed,
+                                _ => Status::Waiting,
+                            };
+                            shared.send(AgentUpdate::SetStatus { target, status });
+                        }
+                    }
+                    _ => {
+                        shared.active.lock().unwrap().insert(target);
                     }
                 }
-                _ => {
-                    shared.active.lock().unwrap().insert(target);
-                }
-            },
+            }
             U::AvailableCommandsUpdate(update) => shared.send(AgentUpdate::Commands {
                 target,
                 commands: super::slash_commands(&update),
@@ -1711,7 +1764,7 @@ mod v2 {
                         reported_cost: None,
                     },
                 });
-                if woken {
+                if woken && !shared.lists_background.load(Ordering::Relaxed) {
                     // v2's run states already move the branch; just count.
                     shared.send(AgentUpdate::BackgroundTurnEnded {
                         target,
@@ -2358,6 +2411,63 @@ mod tool_tests {
             blocks.as_slice(),
             [ContentBlock::Text(_), ContentBlock::ResourceLink(_)]
         ));
+    }
+
+    /// The v2 sequence logged live (adapter v0.110.0) for a background
+    /// `sleep 30`: the agent's list drives the count, and the turn it starts
+    /// on its own shows as running.
+    #[cfg(feature = "acp-v2")]
+    #[test]
+    fn v2_background_lists_and_self_started_turns() {
+        use agent_client_protocol::v2::schema as s2;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Shared::new(tx);
+        let target = Target {
+            session: crate::model::SessionId(1),
+            node: crate::model::NodeId(0),
+        };
+        shared.bind(&target, AcpSessionId::new("s1"));
+        rx.try_iter().for_each(drop); // `Bound`
+        let term = serde_json::json!([{"type": "terminal", "terminalId": "toolu_1"}]);
+        let state = |state: &str, background: serde_json::Value| {
+            let n: s2::UpdateSessionNotification = serde_json::from_value(serde_json::json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "state_update", "state": state, "background": background}
+            }))
+            .unwrap();
+            v2::on_notification(&shared, n);
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let snapshot = |items: &[&str]| AgentUpdate::BackgroundSnapshot {
+            target: target.clone(),
+            items: items.iter().map(|s| s.to_string()).collect(),
+        };
+        let set = |status| AgentUpdate::SetStatus {
+            target: target.clone(),
+            status,
+        };
+        // Our prompt starts (we're already running), then Bash backgrounds.
+        assert_eq!(
+            state("running", serde_json::json!([])),
+            [snapshot(&[]), set(Status::Running)]
+        );
+        assert_eq!(state("running", term.clone()), [snapshot(&["toolu_1"])]);
+        // The turn ends with the task still out.
+        assert_eq!(
+            state("idle", term),
+            [snapshot(&["toolu_1"]), set(Status::Waiting)]
+        );
+        // It finishes; then the agent wakes itself and answers.
+        assert_eq!(state("idle", serde_json::json!([])), [snapshot(&[])]);
+        assert_eq!(
+            state("running", serde_json::json!([])),
+            [snapshot(&[]), set(Status::Running)]
+        );
+        assert_eq!(
+            state("idle", serde_json::json!([])),
+            [snapshot(&[]), set(Status::Waiting)]
+        );
+        assert!(shared.lists_background.load(Ordering::Relaxed));
     }
 
     #[test]
