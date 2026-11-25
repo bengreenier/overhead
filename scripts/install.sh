@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Install overhead as an app you work in, kept apart from the dev builds you
+# work on: a release build in its own bundle (process name "Overhead", not
+# "overhead_app"), with the pinned Claude ACP adapter inside, plus an
+# `overhead` command that opens a repo in it. Dev builds (`cargo run`,
+# target/debug/overhead_app) use a separate data dir, so the two never share
+# boards or settings.
+#
+#   scripts/install.sh            # ~/Applications/Overhead.app + ~/.local/bin/overhead
+#   APP_DIR=/Applications BIN_DIR=/usr/local/bin scripts/install.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP_DIR="${APP_DIR:-$HOME/Applications}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+
+cd "$ROOT"
+cargo build --release -p overhead_app
+ADAPTER="$("$ROOT/scripts/fetch-claude-acp.sh")"
+ADAPTER_DIR="$(dirname "$ADAPTER")"
+VERSION="$(basename "$ADAPTER_DIR")"
+APP_VERSION="$(cargo metadata --no-deps --format-version 1 \
+  | sed -n 's/.*"name":"overhead_app","version":"\([^"]*\)".*/\1/p')"
+
+case "$(uname -s)" in
+Darwin)
+  APP="$APP_DIR/Overhead.app"
+  STAGE="$(mktemp -d)/Overhead.app"
+  mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources/agents/claude-agent-acp"
+  cp "$ROOT/target/release/overhead_app" "$STAGE/Contents/MacOS/Overhead"
+  cp -R "$ADAPTER_DIR" "$STAGE/Contents/Resources/agents/claude-agent-acp/$VERSION"
+  cat > "$STAGE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Overhead</string>
+  <key>CFBundleDisplayName</key><string>Overhead</string>
+  <key>CFBundleIdentifier</key><string>dev.overhead.app</string>
+  <key>CFBundleExecutable</key><string>Overhead</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${APP_VERSION:-0.0.0}</string>
+  <key>CFBundleVersion</key><string>${APP_VERSION:-0.0.0}</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+  # Ad-hoc signature so macOS runs a locally built bundle.
+  codesign --force --deep --sign - "$STAGE" >/dev/null
+  mkdir -p "$APP_DIR"
+  rm -rf "$APP"
+  mv "$STAGE" "$APP"
+  EXE="$APP/Contents/MacOS/Overhead"
+  ;;
+Linux)
+  SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/overhead/install"
+  rm -rf "$SHARE"
+  mkdir -p "$SHARE/bin" "$SHARE/agents/claude-agent-acp"
+  # bin/../agents mirrors target/<profile>/../agents, which the app searches.
+  cp "$ROOT/target/release/overhead_app" "$SHARE/bin/Overhead"
+  cp -R "$ADAPTER_DIR" "$SHARE/agents/claude-agent-acp/$VERSION"
+  EXE="$SHARE/bin/Overhead"
+  ;;
+*)
+  echo "unsupported platform: $(uname -s)" >&2
+  exit 1
+  ;;
+esac
+
+mkdir -p "$BIN_DIR"
+cat > "$BIN_DIR/overhead" <<SHIM
+#!/usr/bin/env bash
+# Open a repo (default: the current directory) in the installed overhead.
+exec "$EXE" "\$@"
+SHIM
+chmod +x "$BIN_DIR/overhead"
+
+echo "Installed $EXE"
+echo "Run: overhead [repo-dir]   (make sure $BIN_DIR is on your PATH)"

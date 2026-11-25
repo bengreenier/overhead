@@ -53,6 +53,12 @@ enum Overlay {
 pub struct Persistence {
     pub path: std::path::PathBuf,
     pub repo: std::path::PathBuf,
+    /// This window's hold on the board; `None` when another overhead has it
+    /// (see `read_only`).
+    pub _lock: Option<crate::persist::BoardLock>,
+    /// Another overhead (this pid, if known) holds the board: show it, never
+    /// save it.
+    pub read_only: Option<Option<u32>>,
 }
 
 /// Save at most this often while the board changes (streaming changes it a lot).
@@ -1309,7 +1315,7 @@ impl Workspace {
     /// Serialize now (cheap) and write on a background thread; only changed
     /// sessions' files are rewritten.
     fn save_if_dirty(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.board_dirty) {
+        if !std::mem::take(&mut self.board_dirty) || self.read_only() {
             return;
         }
         if let Some((path, snapshot)) = self.board_snapshot(cx) {
@@ -1326,8 +1332,18 @@ impl Workspace {
     }
 
     /// Write synchronously (on quit).
+    /// Another overhead holds this board: nothing here is saved.
+    fn read_only(&self) -> bool {
+        self.persistence
+            .as_ref()
+            .is_some_and(|p| p.read_only.is_some())
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.board_dirty = false;
+        if self.read_only() {
+            return;
+        }
         if let Some((path, snapshot)) = self.board_snapshot(cx) {
             let mut written = self.written.lock().unwrap();
             if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
@@ -1816,6 +1832,21 @@ impl Workspace {
                         div()
                             .text_color(theme.status(crate::model::Status::Blocked))
                             .child(message.clone())
+                    }),
+            )
+            .children(
+                self.persistence
+                    .as_ref()
+                    .and_then(|p| p.read_only)
+                    .map(|pid| {
+                        let who = pid.map_or("another overhead".to_string(), |pid| {
+                            format!("another overhead (pid {pid})")
+                        });
+                        div()
+                            .text_color(theme.status(crate::model::Status::Blocked))
+                            .child(format!(
+                                "Read-only: this board is open in {who}; changes won't be saved"
+                            ))
                     }),
             )
             .child(match self.backend.status() {

@@ -9,20 +9,41 @@ Unit tests don't cover rendering, input or real agents. Anything user-visible
 must be seen working in the running app before you call it done — and say
 what you verified and how.
 
+## The app you work in vs. the build you test
+
+You may be running inside overhead itself. The installed app
+(`scripts/install.sh` → `Overhead.app`, process name **`Overhead`**) is the
+one hosting you and your sibling agents; a dev build
+(`target/debug/overhead_app`, process name `overhead_app`) is what you test.
+
+- **Never address an overhead by process name.** Start the dev instance,
+  keep its pid, and act on that pid only: `kill $PID`, and in AppleScript
+  `first process whose unix id is $PID`. `pkill overhead_app` /
+  `whose name is "overhead_app"` can hit another agent's test instance;
+  anything naming `Overhead` can kill the app you're running in.
+- Debug builds keep their data in `…/overhead-dev`, release in
+  `…/overhead`, so a dev run never touches the host's boards or settings.
+  Still prefer a scratch `OVERHEAD_DATA_DIR` per test run.
+- One overhead per board: a second instance on the same repo + data dir
+  opens it read-only (status bar: "Read-only: this board is open in another
+  overhead (pid N)…") and never saves.
+
 ## Build and run
 
 ```sh
 cargo build -p overhead_app [--features acp-v2]
-./target/debug/overhead_app --demo                 # scripted board, mock agent, never saved
-./target/debug/overhead_app <repo-dir>             # real worktrees + ACP agent (default: cwd)
-./scripts/fetch-claude-acp.sh                      # once, for real agents (pinned + checksummed)
+./target/debug/overhead_app --demo & PID=$!         # scripted board, mock agent, never saved
+OVERHEAD_DATA_DIR=$SCRATCH/data ./target/debug/overhead_app <repo-dir> & PID=$!   # real worktrees + ACP agent
+./scripts/fetch-claude-acp.sh                       # once, for real agents (pinned + checksummed)
+kill $PID                                           # when done (board saved on ⌘Q only)
+scripts/install.sh                                  # (the user) install/update the app you work in
 ```
 
 Environment:
 
 | Var | Effect |
 |---|---|
-| `OVERHEAD_DATA_DIR` | where settings/boards are saved (use a scratch dir when testing!) |
+| `OVERHEAD_DATA_DIR` | where settings/boards are saved (default: `…/overhead-dev` for debug builds, `…/overhead` for release; use a scratch dir when testing!) |
 | `OVERHEAD_AGENT` | ACP agent binary (else `claude-agent-acp` on PATH, else `target/agents/...`) |
 | `CLAUDE_CODE_EXECUTABLE` | which `claude` the adapter runs (defaults to the one on PATH) |
 
@@ -52,9 +73,9 @@ Needs Accessibility (keystrokes) and Screen Recording (screenshots) for the
 terminal; ask the user to grant them if `osascript` or `screencapture` fail.
 
 ```sh
-osascript <<'AS'
+osascript <<AS
 tell application "System Events"
-  set frontmost of (first process whose name is "overhead_app") to true
+  set frontmost of (first process whose unix id is $PID) to true   -- never by name
   keystroke "k" using command down      -- ⌘K
   delay 0.4
   keystroke "branch from"
@@ -84,12 +105,12 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   immediately and again ~150ms later.
 - Read screenshots back and check specifics (labels, statuses, exact answers),
   not just "something rendered".
-- `pkill -x overhead_app` between runs; quit with ⌘Q when you want the board
-  flushed to disk.
+- `kill $PID` between runs (only the instance you started); quit it with ⌘Q
+  (frontmost by pid first) when you want the board flushed to disk.
 
 ## Performance checks
 
-- Idle CPU: `top -l 3 -pid $(pgrep -x overhead_app) -stats pid,cpu | tail -1`.
+- Idle CPU: `top -l 3 -pid $PID -stats pid,cpu | tail -1`.
   Expect ~0–2% idle once animations/pulse settle. Debug builds are ~3–4×
   slower than release.
 - Render rate: temporarily count renders with an `AtomicUsize` per view and a

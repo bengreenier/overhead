@@ -29,6 +29,22 @@ pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OVERHEAD_DATA_DIR") {
         return Some(PathBuf::from(dir));
     }
+    default_data_dir().map(|dir| {
+        // Dev builds keep to themselves, so a test run never touches the
+        // boards and settings of the overhead you work in.
+        if cfg!(debug_assertions) {
+            dir.with_file_name(format!(
+                "{}-dev",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        } else {
+            dir
+        }
+    })
+}
+
+/// Where a release build keeps its data, per platform.
+fn default_data_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {
         home.map(|h| h.join("Library/Application Support/overhead"))
@@ -39,6 +55,47 @@ pub fn data_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| home.map(|h| h.join(".local/share")))
             .map(|d| d.join("overhead"))
+    }
+}
+
+/// Holds a board's advisory lock (`<board>.lock`) while alive.
+pub struct BoardLock {
+    _file: std::fs::File,
+}
+
+/// Lock the board at `path` for this process. `Err(pid)` when another
+/// overhead holds it (its pid, if it wrote one): open the board read-only
+/// then, so two instances never overwrite each other. A filesystem that
+/// can't lock counts as unlocked.
+pub fn lock_board(path: &Path) -> Result<BoardLock, Option<u32>> {
+    use std::io::{Read, Seek, Write};
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return Err(None);
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.set_len(0);
+            let _ = file.rewind();
+            let _ = write!(file, "{}", std::process::id());
+            let _ = file.flush();
+            Ok(BoardLock { _file: file })
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut text = String::new();
+            let _ = file.read_to_string(&mut text);
+            Err(text.trim().parse().ok())
+        }
+        Err(std::fs::TryLockError::Error(_)) => Ok(BoardLock { _file: file }),
     }
 }
 
@@ -490,6 +547,44 @@ mod tests {
         let again = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
         assert_eq!(again.sessions.len(), board.sessions.len());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_overhead_holds_a_board_at_a_time() {
+        let dir = temp_dir("lock");
+        let path = board_path(&dir, Path::new("/src/demo"));
+        let first = lock_board(&path).expect("free board locks");
+        // A second holder (another overhead) is refused, and told who has it.
+        assert_eq!(lock_board(&path).err(), Some(Some(std::process::id())));
+        drop(first);
+        // Released when the holder goes away (quits or crashes). Other tests
+        // fork processes, and a child holds a copy of our descriptors until it
+        // execs (they're close-on-exec), so allow the release a moment.
+        let relocked = (0..100).any(|_| {
+            lock_board(&path).is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(relocked, "lock released after its holder dropped it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dev_builds_keep_their_own_data() {
+        // `$OVERHEAD_DATA_DIR` always wins; nothing to check then.
+        if std::env::var_os("OVERHEAD_DATA_DIR").is_some() {
+            return;
+        }
+        let (Some(dev), Some(release)) = (data_dir(), default_data_dir()) else {
+            return;
+        };
+        // Tests build with debug assertions, like `cargo run`.
+        assert_eq!(dev.parent(), release.parent());
+        assert_eq!(
+            dev.file_name().unwrap().to_string_lossy(),
+            format!("{}-dev", release.file_name().unwrap().to_string_lossy())
+        );
     }
 
     #[test]

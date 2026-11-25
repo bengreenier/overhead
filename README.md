@@ -58,6 +58,20 @@ cargo run -p overhead_app -- /path/to/repo
 cargo run -p overhead_app --features acp-v2 -- /path/to/repo
 ```
 
+### Install (the overhead you work in)
+
+```sh
+scripts/install.sh   # ~/Applications/Overhead.app + ~/.local/bin/overhead
+overhead ~/src/your-repo
+```
+
+The installed app (release build, its own bundle id and process name
+`Overhead`, adapter inside) is separate from dev builds you run with
+`cargo run`: dev builds keep their data in `overhead-dev`, so working on
+overhead *in* overhead never touches the app you're working in. Re-run the
+script to update. Only one overhead edits a board at a time; a second one on
+the same repo opens it read-only.
+
 New agent sessions default to **"Ask first"** permissions and your chosen
 model (Settings → Agents), regardless of your global Claude Code settings.
 
@@ -88,8 +102,10 @@ model (Settings → Agents), regardless of your global Claude Code settings.
 | `OVERHEAD_DATA_DIR` | where settings and boards are saved |
 
 Data lives in `~/Library/Application Support/overhead/` on macOS
-(`$XDG_DATA_HOME/overhead` on Linux): `settings.toml` and one
-`boards/<repo>-<hash>.toml` per repository. Never inside your repo.
+(`$XDG_DATA_HOME/overhead` on Linux), or `overhead-dev/` for debug builds:
+`settings.toml` and per repository `boards/<repo>-<hash>.toml` (an index),
+`boards/<repo>-<hash>.sessions/` (one file per session) and a `.lock` held
+by the overhead that has it open. Never inside your repo.
 
 ## Repository layout
 
@@ -116,6 +132,7 @@ crates/
     examples/acp_probe.rs  print everything an ACP agent sends
   overhead/            template library crate (placeholder)
 scripts/fetch-claude-acp.sh   pinned standalone Claude ACP adapter
+scripts/install.sh            install Overhead.app + the `overhead` command
 NOTES.md               decisions, findings and follow-ups (the project log)
 .claude/skills/        guides for agents working on this repo (see below)
 ```
