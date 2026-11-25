@@ -108,6 +108,8 @@ pub struct Workspace {
     backend: Box<dyn AgentBackend>,
     /// The Settings agent choice the running backend was started with.
     agent_command: Option<String>,
+    /// The mode and model running agents were last configured with.
+    agent_defaults: AgentDefaults,
     overlay: Option<Overlay>,
     persistence: Option<Persistence>,
     /// The board changed since it was last saved.
@@ -176,6 +178,15 @@ impl Workspace {
                 let wanted = cx.global::<Settings>().agent_command.clone();
                 if wanted != this.agent_command {
                     this.switch_agent(wanted, cx);
+                }
+                // A new permission mode or model applies to running agents
+                // too, not just to sessions started from now on.
+                let defaults = Self::agent_defaults(cx);
+                if defaults != this.agent_defaults {
+                    this.agent_defaults = defaults.clone();
+                    for command in crate::loops::reconfigure(this.board.read(cx), &defaults) {
+                        this.backend.submit(command);
+                    }
                 }
                 // e.g. the FPS meter turned on or off.
                 cx.notify();
@@ -385,6 +396,7 @@ impl Workspace {
             composer,
             backend,
             agent_command: cx.global::<Settings>().agent_command.clone(),
+            agent_defaults: Self::agent_defaults(cx),
             overlay: None,
             persistence,
             board_dirty: false,

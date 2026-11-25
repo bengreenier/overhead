@@ -34,6 +34,29 @@ project.
 
 ## Follow-ups
 
+- Dogfooding feedback, round 1 (2026-11-25). Tried a 3-worker Best-of-N
+  swarm on overhead itself and quit after ~5 minutes. What hurt:
+  - [x] [P0] **Permission mode didn't reach running agents**, and the
+        default was "Ask first". The default is now Auto; changing mode or
+        model in Settings sends `AgentCommand::Reconfigure` for every agent
+        session (a running loop's agents keep the loop's own override).
+        Verified live: Ask first → Auto mid-session, then the next Bash call
+        ran without a prompt.
+  - [ ] [P0] **Boxes grow without limit**: output got too long too fast.
+        Wanted branch boxes capped with their own scroll.
+  - [ ] [P1] **Need-input highlight is taller than the box it marks.**
+  - [ ] [P1] **Picking a loop type needs guidance**: a ⌘K wizard that asks
+        what you want and recommends a template, with advice.
+  - [ ] [P1] **Typing "yes" in the composer while a tool waits for
+        approval just queues a prompt**: the approval stayed pending. Make
+        the pending approval obvious, or treat a bare yes/no as the answer.
+  - [ ] [P2] Settings → General "Simulate live activity" also pauses *real*
+        agent output (it gates backend polling). Rename it or ungate the
+        real backend. (Cost a verify run: the agent answered and nothing
+        showed.)
+  - [ ] [P2] The palette has no permission-mode entries ("auto" finds
+        nothing).
+
 - [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
       We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
       ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The

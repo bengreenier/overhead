@@ -288,6 +288,34 @@ impl Shared {
         let _ = self.updates.send(update);
     }
 
+    /// New mode and model for `session`: dormant branches pick them up when
+    /// resumed; returns the live agent sessions to reconfigure now
+    /// (subagents follow their parent, so they're left out).
+    fn retune(
+        &self,
+        session: crate::model::SessionId,
+        defaults: &AgentDefaults,
+    ) -> Vec<(Target, AcpSessionId)> {
+        for (_, d) in self
+            .dormant
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|(t, _)| t.session == session)
+        {
+            d.defaults.mode = defaults.mode.clone();
+            d.defaults.model = defaults.model.clone();
+        }
+        let children = self.children.lock().unwrap();
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, id)| t.session == session && !children.contains(&id.to_string()))
+            .map(|(t, id)| (t.clone(), id.clone()))
+            .collect()
+    }
+
     /// Register the app's MCP server for a new or forked session, returning
     /// its id: the verdict tool for loop judges, if the agent can take it.
     /// Each transport wraps the id in its own `McpServer::Acp`.
@@ -1364,6 +1392,16 @@ fn dispatch(
             shared.resolve(&target, option);
             Ok(())
         }
+        AgentCommand::Reconfigure { session, defaults } => {
+            for (target, id) in shared.retune(session, &defaults) {
+                let (cx3, shared, defaults) = (cx.clone(), shared.clone(), defaults.clone());
+                cx.spawn(async move {
+                    configure(&cx3, &shared, &target, &id, &defaults).await;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
         AgentCommand::Answer { target, response } => {
             shared.answer_form(&target, response);
             Ok(())
@@ -2285,6 +2323,16 @@ mod v2 {
                             .send_request(s2::CloseSessionRequest::new(sid(&id)))
                             .block_task()
                             .await;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }
+            AgentCommand::Reconfigure { session, defaults } => {
+                for (target, id) in shared.retune(session, &defaults) {
+                    let (cx3, shared, defaults) = (cx.clone(), shared.clone(), defaults.clone());
+                    cx.spawn(async move {
+                        configure(&cx3, &shared, &target, &id, &defaults).await;
                         Ok(())
                     })?;
                 }
