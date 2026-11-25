@@ -157,6 +157,7 @@ pub fn notice_for(board: &Board, events: &[Event]) -> Option<Notice> {
 }
 
 /// A target as a notification identifier (so a click can find it again).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn target_id(target: &Target) -> String {
     format!("overhead.{}.{}", target.session.0, target.node.0)
 }
