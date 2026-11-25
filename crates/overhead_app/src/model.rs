@@ -831,6 +831,11 @@ pub enum AgentUpdate {
         /// Its kind, e.g. "general-purpose".
         description: Option<String>,
     },
+    /// The commands the agent on `target`'s session offers.
+    Commands {
+        target: Target,
+        commands: Vec<SlashCommand>,
+    },
     /// The agent sent command `id` to the background; it will wake itself
     /// (a turn we didn't prompt) when the command finishes.
     BackgroundStarted {
@@ -898,6 +903,21 @@ pub struct Board {
     /// their sessions stay grouped; shown as gone.
     #[serde(skip)]
     missing_worktrees: std::collections::HashSet<WorktreeId>,
+    /// Slash commands each session's agent offers (runtime), and the latest
+    /// list any agent sent (for sessions that haven't been told yet).
+    #[serde(skip)]
+    commands: std::collections::HashMap<SessionId, Vec<SlashCommand>>,
+    #[serde(skip)]
+    latest_commands: Vec<SlashCommand>,
+}
+
+/// A command the agent accepts as `/name …` (ACP `available_commands_update`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    /// What to type after it, if it takes input.
+    pub hint: Option<String>,
 }
 
 impl Board {
@@ -909,6 +929,8 @@ impl Board {
             next_node: 0,
             subagent_binds: Vec::new(),
             missing_worktrees: Default::default(),
+            commands: Default::default(),
+            latest_commands: Vec::new(),
         };
         board.assign_ids();
         board
@@ -1844,6 +1866,11 @@ impl Board {
                 self.refresh_status(parent.session);
                 true
             }
+            AgentUpdate::Commands { target, commands } => {
+                self.latest_commands = commands.clone();
+                self.commands.insert(target.session, commands);
+                true
+            }
             AgentUpdate::BackgroundStarted { target, id } => {
                 let Some(node) = self.node_mut(&target) else {
                     return false;
@@ -2015,6 +2042,13 @@ impl Board {
     }
 
     /// An agent session's status summarizes its branches.
+    /// Slash commands for `session`'s agent (else the latest any agent sent).
+    pub fn commands_for(&self, session: Option<SessionId>) -> &[SlashCommand] {
+        session
+            .and_then(|s| self.commands.get(&s))
+            .unwrap_or(&self.latest_commands)
+    }
+
     /// Output on a waiting branch with background tasks out is the agent
     /// waking itself for one (Claude Code's task notification): it's running
     /// again, though we sent nothing.

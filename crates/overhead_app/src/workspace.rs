@@ -2409,7 +2409,7 @@ impl Render for Workspace {
 }
 
 /// The directory a session's agent works in: its worktree, else the cwd.
-fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::path::PathBuf {
+pub(crate) fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::path::PathBuf {
     let path = board
         .session(session)
         .and_then(|s| s.worktree)
