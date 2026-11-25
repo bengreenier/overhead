@@ -438,6 +438,29 @@ impl Composer {
         // A form's answer is text only: attachments wait for the next prompt.
         let answering_form = matches!(self.mode, ComposerMode::Reply)
             && self.target(cx).is_some_and(|t| self.has_question(&t, cx));
+        // A branch waiting on an approval takes "yes"/"no" as the answer;
+        // anything said beyond that goes on to the agent as a message.
+        let approval = match self.target(cx) {
+            Some(t) if matches!(self.mode, ComposerMode::Reply) && !answering_form => self
+                .board
+                .read(cx)
+                .node(&t)
+                .and_then(|n| n.permission.as_ref())
+                .and_then(|p| p.option_for_reply(&text))
+                .map(|a| (t, a)),
+            _ => None,
+        };
+        if let Some((target, approval)) = approval {
+            window.dispatch_action(
+                Box::new(crate::commands::ResolvePermission(target, approval.option)),
+                cx,
+            );
+            if !approval.message {
+                self.input.update(cx, |input, cx| input.clear(cx));
+                self.refresh_suggestions(cx);
+                return;
+            }
+        }
         let action: Box<dyn Action> = match self.mode.clone() {
             ComposerMode::Reply => match self.target(cx) {
                 // A branch waiting on a question takes typed text as its answer.
@@ -571,8 +594,17 @@ impl Render for Composer {
         let subagent = self
             .target(cx)
             .is_some_and(|t| self.board.read(cx).is_subagent(&t));
+        let approving = self.target(cx).is_some_and(|t| {
+            self.board
+                .read(cx)
+                .node(&t)
+                .is_some_and(|n| n.permission.is_some() && n.question.is_none())
+        });
         let placeholder = match self.mode {
             ComposerMode::Reply if ready && answering => "Answer the question…",
+            ComposerMode::Reply if ready && approving => {
+                "Waiting for your approval: type yes or no (⌘Y / ⇧⌘Y), or add why…"
+            }
             ComposerMode::Reply | ComposerMode::Fork if ready && subagent => {
                 "A subagent is run by its agent: reply on the parent branch. Stop it with ⌘."
             }

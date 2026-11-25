@@ -476,6 +476,64 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionChoice>,
 }
 
+/// How a typed reply answers a pending permission request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedApproval {
+    /// The option the reply picks.
+    pub option: String,
+    /// The reply said more than yes/no ("no, use cargo check"): send it on
+    /// to the agent as a message too.
+    pub message: bool,
+}
+
+impl PermissionRequest {
+    /// Read a reply typed while this request waits: "yes", "ok", "go ahead"
+    /// allow once; "always" / "yes always" pick the always option when there
+    /// is one; "no", "deny", "stop" reject. Anything else isn't an answer.
+    pub fn option_for_reply(&self, text: &str) -> Option<TypedApproval> {
+        const ALLOW: &[&str] = &[
+            "yes", "y", "yep", "yeah", "yup", "ok", "okay", "sure", "allow", "approve", "approved",
+            "proceed", "lgtm", "go", "do",
+        ];
+        const DENY: &[&str] = &[
+            "no", "n", "nope", "nah", "deny", "reject", "don't", "dont", "stop", "cancel",
+        ];
+        const FILLER: &[&str] = &["ahead", "it", "that", "please", "thanks"];
+        let lower = text.trim().to_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| c.is_whitespace() || ",.!;:".contains(c))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let first = *words.first()?;
+        let (allow, mut used) = if first == "always" || ALLOW.contains(&first) {
+            (true, 1)
+        } else if DENY.contains(&first) {
+            (false, 1)
+        } else {
+            return None;
+        };
+        // "go"/"do" only count as "go ahead"/"do it".
+        if matches!(first, "go" | "do") && !words.get(1).is_some_and(|w| FILLER.contains(w)) {
+            return None;
+        }
+        let always = allow && words.iter().take(3).any(|w| *w == "always");
+        while words.get(used).is_some_and(|w| {
+            FILLER.contains(w) || (always && (*w == "always" || ALLOW.contains(w)))
+        }) {
+            used += 1;
+        }
+        let option = self
+            .options
+            .iter()
+            .filter(|o| o.allows == allow)
+            .min_by_key(|o| o.always != always)?;
+        Some(TypedApproval {
+            option: option.id.clone(),
+            message: used < words.len(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionChoice {
     pub id: String,
@@ -2520,6 +2578,53 @@ mod tests {
                 (EntryKind::Message, "Done.", None),
             ]
         );
+    }
+
+    #[test]
+    fn a_typed_yes_or_no_answers_a_pending_approval() {
+        let choice = |id: &str, allows, always| PermissionChoice {
+            id: id.into(),
+            label: id.into(),
+            allows,
+            always,
+        };
+        let request = PermissionRequest {
+            title: "cargo test".into(),
+            options: vec![
+                choice("always", true, true),
+                choice("once", true, false),
+                choice("reject", false, false),
+            ],
+        };
+        let answer = |text: &str| {
+            request
+                .option_for_reply(text)
+                .map(|a| (a.option, a.message))
+        };
+        let bare = |id: &str| Some((id.to_string(), false));
+        for yes in ["yes", "Y", "ok!", "Go ahead", "do it please", "LGTM."] {
+            assert_eq!(answer(yes), bare("once"), "{yes}");
+        }
+        for always in ["always", "yes, always", "always allow"] {
+            assert_eq!(answer(always), bare("always"), "{always}");
+        }
+        for no in ["no", "Nope.", "don't", "stop"] {
+            assert_eq!(answer(no), bare("reject"), "{no}");
+        }
+        assert_eq!(
+            answer("no, use cargo check instead"),
+            Some(("reject".into(), true)),
+            "the reason goes on to the agent"
+        );
+        for other in [
+            "",
+            "what does it do?",
+            "go home",
+            "nothing yet",
+            "yesterday",
+        ] {
+            assert_eq!(answer(other), None, "{other}");
+        }
     }
 
     #[test]
