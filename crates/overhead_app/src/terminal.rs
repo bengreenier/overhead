@@ -547,6 +547,87 @@ fn restored_bytes(history: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// A mouse event a terminal program can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseReport {
+    Press(MouseButtonCode),
+    Release(MouseButtonCode),
+    /// Movement with a button held (drag).
+    Drag(MouseButtonCode),
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButtonCode {
+    Left,
+    Middle,
+    Right,
+}
+
+/// The bytes reporting `event` at visible cell (`row`, `col`), 0-based, to a
+/// program that turned mouse reporting on (`mode`), or `None` if it didn't
+/// ask for this kind of event. SGR encoding (1006) when requested, else the
+/// classic X10 form (coordinates up to 223).
+pub fn mouse_bytes(
+    event: MouseReport,
+    row: usize,
+    col: usize,
+    modifiers: &gpui::Modifiers,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
+    }
+    let button = |b: MouseButtonCode| match b {
+        MouseButtonCode::Left => 0u8,
+        MouseButtonCode::Middle => 1,
+        MouseButtonCode::Right => 2,
+    };
+    let (mut code, pressed) = match event {
+        MouseReport::Press(b) => (button(b), true),
+        MouseReport::Release(b) => (button(b), false),
+        MouseReport::Drag(b) => {
+            if !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                return None;
+            }
+            (button(b) + 32, true)
+        }
+        MouseReport::WheelUp => (64, true),
+        MouseReport::WheelDown => (65, true),
+    };
+    code += 4 * u8::from(modifiers.shift)
+        + 8 * u8::from(modifiers.alt)
+        + 16 * u8::from(modifiers.control);
+    let (x, y) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes());
+    }
+    // X10: a release doesn't say which button (3), and coordinates are bytes.
+    if !pressed {
+        code = 3 + (code & !3);
+    }
+    let x = u8::try_from(x + 32).ok().filter(|v| *v < 255)?;
+    let y = u8::try_from(y + 32).ok().filter(|v| *v < 255)?;
+    Some(vec![0x1b, b'[', b'M', 32 + code, x, y])
+}
+
+/// Scrolling a full-screen program that didn't ask for the mouse (less,
+/// man): arrow keys, like other terminals ("alternate scroll").
+pub fn alternate_scroll_bytes(lines: i32, mode: TermMode) -> Option<Vec<u8>> {
+    if !mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) || lines == 0 {
+        return None;
+    }
+    let key: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+        (true, false) => b"\x1b[A",
+        (true, true) => b"\x1bOA",
+        (false, false) => b"\x1b[B",
+        (false, true) => b"\x1bOB",
+    };
+    Some(key.repeat(lines.unsigned_abs() as usize))
+}
+
 /// What pasting `text` sends: newlines become carriage returns, and the text
 /// is bracketed when the program asked for it.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -1088,6 +1169,76 @@ mod tests {
         assert_eq!(s.rows[0].text.trim_end(), "five");
         assert_eq!(s.rows[1].text.trim_end(), "six");
         assert!(s.rows[2].text.contains("restored from the last session"));
+    }
+
+    #[test]
+    fn mouse_reports_follow_the_programs_mode() {
+        let none = gpui::Modifiers::default();
+        let click = TermMode::MOUSE_REPORT_CLICK;
+        let left = MouseButtonCode::Left;
+        // Not asked for: nothing (the click selects text instead).
+        assert_eq!(
+            mouse_bytes(MouseReport::Press(left), 0, 0, &none, TermMode::empty()),
+            None
+        );
+        // X10: ESC [ M, button+32, col+33, row+33; a release is button 3.
+        assert_eq!(
+            mouse_bytes(MouseReport::Press(left), 4, 9, &none, click),
+            Some(b"\x1b[M\x20\x2a\x25".to_vec())
+        );
+        assert_eq!(
+            mouse_bytes(MouseReport::Release(left), 4, 9, &none, click),
+            Some(b"\x1b[M\x23\x2a\x25".to_vec())
+        );
+        // Drags only when the program asked for motion.
+        assert_eq!(
+            mouse_bytes(MouseReport::Drag(left), 0, 0, &none, click),
+            None
+        );
+        // SGR: decimal, 1-based, M / m; ctrl adds 16; wheel is 64 / 65.
+        let sgr = click | TermMode::SGR_MOUSE | TermMode::MOUSE_DRAG;
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            mouse_bytes(
+                MouseReport::Release(MouseButtonCode::Right),
+                2,
+                300,
+                &ctrl,
+                sgr
+            ),
+            Some(b"\x1b[<18;301;3m".to_vec())
+        );
+        assert_eq!(
+            mouse_bytes(MouseReport::Drag(left), 0, 0, &none, sgr),
+            Some(b"\x1b[<32;1;1M".to_vec())
+        );
+        assert_eq!(
+            mouse_bytes(MouseReport::WheelDown, 0, 0, &none, sgr),
+            Some(b"\x1b[<65;1;1M".to_vec())
+        );
+        // X10 can't say column 300.
+        assert_eq!(
+            mouse_bytes(MouseReport::Press(left), 0, 300, &none, click),
+            None
+        );
+    }
+
+    #[test]
+    fn less_and_man_scroll_by_arrow_keys() {
+        let alt = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(
+            alternate_scroll_bytes(2, alt),
+            Some(b"\x1b[A\x1b[A".to_vec())
+        );
+        assert_eq!(
+            alternate_scroll_bytes(-1, alt | TermMode::APP_CURSOR),
+            Some(b"\x1bOB".to_vec())
+        );
+        // The normal screen scrolls its own history instead.
+        assert_eq!(alternate_scroll_bytes(2, TermMode::ALTERNATE_SCROLL), None);
     }
 
     #[test]

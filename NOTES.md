@@ -163,6 +163,17 @@ project.
   says which). Click-through is still unverified: this machine has no
   identity (add an Apple ID in Xcode → Settings → Accounts → Manage
   Certificates, re-run install.sh, allow notifications when asked).
+- Terminal mouse for programs (2026-11-25): when the focused terminal's
+  program turns on mouse reporting (1000/1002/1003, SGR 1006), presses,
+  drags and releases (left, middle, right) and the wheel go to it as xterm
+  sequences (`terminal::mouse_bytes`, SGR or X10; shift-drag still
+  selects); a full-screen program without it (less, man: alt screen +
+  alternate scroll) gets arrow keys for the wheel
+  (`alternate_scroll_bytes`); otherwise the wheel scrolls history as before.
+  Right-clicks elsewhere still do nothing. Verified live (demo): with
+  `printf '\e[?1000h\e[?1006h'; cat -v`, a click printed
+  `^[[<0;34;10M^[[<0;34;10m` and the wheel `^[[<65;34;10M`; `seq 200 |
+  less` scrolled with the wheel.
 - Terminal IME (2026-11-25): text keys (no Ctrl/⌘, a single-character key
   or space: `terminal::types_text`) now go through the platform input
   method instead of `key_bytes`; the workspace is the terminal's

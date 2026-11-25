@@ -225,6 +225,9 @@ pub struct CanvasView {
     terminals: Entity<Terminals>,
     /// The terminal receiving keystrokes, if any (set by the workspace).
     focused_terminal: Option<SessionId>,
+    /// A press reported to the focused terminal's program (it asked for the
+    /// mouse): the button and the last cell, for drags and the release.
+    mouse_report: Option<(SessionId, crate::terminal::MouseButtonCode, (usize, usize))>,
     /// Fractional lines of scrollback from trackpad scrolling.
     scroll_carry: f32,
     layout_config: LayoutConfig,
@@ -304,6 +307,7 @@ impl CanvasView {
             board,
             terminals,
             focused_terminal: None,
+            mouse_report: None,
             scroll_carry: 0.0,
             layout_config: LayoutConfig::default(),
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
@@ -525,8 +529,32 @@ impl CanvasView {
                 let lines = self.scroll_carry.trunc();
                 self.scroll_carry -= lines;
                 if lines != 0.0 {
-                    self.terminals
-                        .update(cx, |t, cx| t.scroll(id, lines as i32, cx));
+                    let lines = lines as i32;
+                    // A program that asked for the mouse gets wheel events;
+                    // a full-screen one (less) gets arrow keys; otherwise the
+                    // terminal scrolls its own history.
+                    let cell = self
+                        .grid_cell(event.position, cx)
+                        .map(|(_, r, c, _)| (r, c));
+                    let sent = self.terminals.read(cx).get(id).is_some_and(|term| {
+                        use crate::terminal::{MouseReport, alternate_scroll_bytes, mouse_bytes};
+                        let mode = term.mode();
+                        let wheel = if lines > 0 {
+                            MouseReport::WheelUp
+                        } else {
+                            MouseReport::WheelDown
+                        };
+                        let report = cell
+                            .and_then(|(r, c)| mouse_bytes(wheel, r, c, &event.modifiers, mode));
+                        let bytes = match report {
+                            Some(one) => Some(one.repeat(lines.unsigned_abs() as usize)),
+                            None => alternate_scroll_bytes(lines, mode),
+                        };
+                        bytes.map(|b| term.write(b)).is_some()
+                    });
+                    if !sent {
+                        self.terminals.update(cx, |t, cx| t.scroll(id, lines, cx));
+                    }
                 }
                 return;
             }
@@ -558,6 +586,39 @@ impl CanvasView {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // Pressing on a terminal's text selects it (click: characters,
         // double: words, triple: lines) instead of panning.
+        // A focused terminal whose program asked for the mouse gets the
+        // press (shift still selects, as in other terminals).
+        if let Some((id, row, col, _)) = self.grid_cell(event.position, cx)
+            && self.focused_terminal == Some(id)
+            && !event.modifiers.shift
+        {
+            use crate::terminal::{MouseButtonCode, MouseReport, mouse_bytes};
+            let button = match event.button {
+                MouseButton::Middle => MouseButtonCode::Middle,
+                MouseButton::Right => MouseButtonCode::Right,
+                _ => MouseButtonCode::Left,
+            };
+            let sent = self.terminals.read(cx).get(id).is_some_and(|term| {
+                mouse_bytes(
+                    MouseReport::Press(button),
+                    row,
+                    col,
+                    &event.modifiers,
+                    term.mode(),
+                )
+                .map(|b| term.write(b))
+                .is_some()
+            });
+            if sent {
+                self.mouse_report = Some((id, button, (row, col)));
+                self.drag_last = None;
+                return;
+            }
+        }
+        // Right-clicks are only for terminal programs (above).
+        if event.button == MouseButton::Right {
+            return;
+        }
         if event.button == MouseButton::Left
             && let Some((id, row, col, right)) = self.grid_cell(event.position, cx)
         {
@@ -592,6 +653,29 @@ impl CanvasView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, button, last)) = self.mouse_report {
+            if event.pressed_button.is_none() {
+                self.mouse_report = None;
+                return;
+            }
+            if let Some((row, col, _)) = self.cell_in(id, event.position, cx)
+                && (row, col) != last
+            {
+                self.mouse_report = Some((id, button, (row, col)));
+                if let Some(term) = self.terminals.read(cx).get(id)
+                    && let Some(bytes) = crate::terminal::mouse_bytes(
+                        crate::terminal::MouseReport::Drag(button),
+                        row,
+                        col,
+                        &event.modifiers,
+                        term.mode(),
+                    )
+                {
+                    term.write(bytes);
+                }
+            }
+            return;
+        }
         if let Some(id) = self.selecting {
             if event.pressed_button.is_none() {
                 self.selecting = None;
@@ -623,9 +707,21 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn end_drag(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn end_drag(&mut self, event: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
         self.selecting = None;
+        if let Some((id, button, (row, col))) = self.mouse_report.take()
+            && let Some(term) = self.terminals.read(cx).get(id)
+            && let Some(bytes) = crate::terminal::mouse_bytes(
+                crate::terminal::MouseReport::Release(button),
+                row,
+                col,
+                &event.modifiers,
+                term.mode(),
+            )
+        {
+            term.write(bytes);
+        }
     }
 
     /// The terminal cell under a window position, if it's on a terminal's
@@ -1183,9 +1279,11 @@ impl Render for CanvasView {
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::end_drag))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::end_drag))
             .child(background)
             .children(cluster_layer)
             .children(card_layer)
