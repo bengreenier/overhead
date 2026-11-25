@@ -310,8 +310,11 @@ project.
   remove; text may be empty when something's attached. The board's user
   entry lists them ("🖼 pasted-1.png · 76 KB"); the bytes aren't stored, so
   resumes/forks don't resend them. Verified live: a pasted card screenshot
-  reached Sonnet, which read its title and "BG DONE". Not verified live:
-  dropping files (unit-tested mapping only). Remaining for #6: slash
+  reached Sonnet, which read its title and "BG DONE". Dropping files verified
+  live (2026-11-25, Sonnet ~$0.06): a .txt dragged onto the composer
+  showed its 📎 chip, went as a `resource_link`, and the agent Read it
+  (asking first, since it was outside the repo) and answered its code
+  word. Remaining for #6: slash
   commands (`available_commands_update`) and @file picking. Thumbnails
   (2026-11-25): sent images are saved as `<data dir>/images/<hash>.<ext>`
   (`store_images_in`, once per content) and listed on the user entry

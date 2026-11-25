@@ -100,6 +100,13 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   frame rates. Launch the app in a subshell (`(… & echo $! > pid)`) if the
   same script later `wait`s on a helper: a bare `wait` also waits for the
   app and hangs the command.
+- **Dropping files:** don't script Finder (it triggers an Automation
+  permission prompt and the osascript hangs). Instead compile a tiny AppKit
+  drag source (a floating window whose `mouseDragged` calls
+  `beginDraggingSession` with `url as NSURL`, logging `endedAt … operation`)
+  and drag from it onto the composer with a slow CGEvent drag (~40
+  `leftMouseDragged` steps, a few repeats at the target before
+  `leftMouseUp`). `operation=1` (copy) means overhead accepted the drop.
 - **Capture without stealing focus:** the user may be using the machine
   mid-test. Find the dev window's id by pid with a small Swift script
   (`CGWindowListCopyWindowInfo([.optionAll], …)`, filter
