@@ -57,6 +57,7 @@ pub struct Block {
 }
 
 impl Block {
+    #[cfg(test)]
     fn plain(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
