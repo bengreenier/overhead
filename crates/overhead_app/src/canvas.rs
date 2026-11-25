@@ -33,7 +33,7 @@ use crate::commands::{
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
-    ClusterFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout,
+    ClusterFrame, EntryFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout,
 };
 use crate::loops::{LoopControl, RunState};
 use crate::model::SwarmId;
@@ -185,6 +185,8 @@ struct Paint<'a> {
     selected: Option<&'a Target>,
     /// The entry to tint (the current find match).
     highlight: Option<&'a (Target, usize)>,
+    /// The world rect on screen: entries outside it aren't built.
+    visible: Rect,
     terms: &'a HashMap<SessionId, TermView>,
 }
 
@@ -864,6 +866,7 @@ impl Render for CanvasView {
             lod: settings.level_of_detail && z < LOD_ZOOM,
             selected: self.selected.as_ref(),
             highlight: self.highlight.as_ref(),
+            visible,
             terms: &terms,
         };
 
@@ -1865,134 +1868,161 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .flex_col()
         .gap(px(config.entry_gap * z))
         .p(px(config.node_padding * z))
-        .children(frame.entries.iter().map(|entry| {
-            // The fold row: one clickable line that shows/folds older turns.
-            if entry.fold.is_some() {
+        .children(cull_entries(
+            frame,
+            a.rect,
+            paint.visible,
+            &config,
+            z,
+            |entry| {
+                // The fold row: one clickable line that shows/folds older turns.
+                if entry.fold.is_some() {
+                    let target = Target {
+                        session,
+                        node: frame.id,
+                    };
+                    return div()
+                        .id(SharedString::from(format!("fold-{session}-{}", frame.id)))
+                        .p(px(config.entry_padding * z))
+                        .rounded(px(5. * z))
+                        .text_size(px(entry.style.size() * z))
+                        .line_height(px(line_h))
+                        .text_color(theme.text_faint)
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(theme.text).bg(theme.surface))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(Box::new(ToggleHistory(target.clone())), cx)
+                        })
+                        .children(entry.lines.iter().cloned())
+                        .into_any_element();
+                }
+                // Lines were broken by layout with gpui's line wrapper; draw them
+                // exactly, without re-wrapping, so heights match layout.
+                let base = div()
+                    .p(px(config.entry_padding * z))
+                    .rounded(px(5. * z))
+                    .font_family(entry.style.family())
+                    .text_size(px(entry.style.size() * z))
+                    .line_height(px(line_h))
+                    .text_color(theme.entry_text(entry.kind))
+                    .when(entry.style == TextStyle::Italic, |d| d.italic())
+                    .when(entry.kind == EntryKind::User, |d| {
+                        d.bg(theme.surface_raised)
+                    })
+                    .when(entry.kind == EntryKind::Tool, |d| d.bg(theme.surface))
+                    // A tool call with output: click to open or fold it.
+                    .when(entry.output_open.is_some(), |d| {
+                        let target = Target {
+                            session,
+                            node: frame.id,
+                        };
+                        let index = entry.index;
+                        d.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.dispatch_action(
+                                    Box::new(crate::commands::ToggleToolOutput(
+                                        target.clone(),
+                                        index,
+                                    )),
+                                    cx,
+                                )
+                            })
+                    })
+                    .when(
+                        paint.highlight.is_some_and(|(t, i)| {
+                            t.session == session && t.node == frame.id && *i == entry.index
+                        }),
+                        |d| d.bg(theme.accent.opacity(0.22)),
+                    );
+                // Hover actions: copy any entry; branch from a user message.
+                let group =
+                    SharedString::from(format!("entry-{session}-{}-{}", frame.id, entry.index));
                 let target = Target {
                     session,
                     node: frame.id,
                 };
-                return div()
-                    .id(SharedString::from(format!("fold-{session}-{}", frame.id)))
-                    .p(px(config.entry_padding * z))
-                    .rounded(px(5. * z))
-                    .text_size(px(entry.style.size() * z))
-                    .line_height(px(line_h))
-                    .text_color(theme.text_faint)
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(theme.text).bg(theme.surface))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        window.dispatch_action(Box::new(ToggleHistory(target.clone())), cx)
-                    })
-                    .children(entry.lines.iter().cloned())
-                    .into_any_element();
-            }
-            // Lines were broken by layout with gpui's line wrapper; draw them
-            // exactly, without re-wrapping, so heights match layout.
-            let base = div()
-                .p(px(config.entry_padding * z))
-                .rounded(px(5. * z))
-                .font_family(entry.style.family())
-                .text_size(px(entry.style.size() * z))
-                .line_height(px(line_h))
-                .text_color(theme.entry_text(entry.kind))
-                .when(entry.style == TextStyle::Italic, |d| d.italic())
-                .when(entry.kind == EntryKind::User, |d| {
-                    d.bg(theme.surface_raised)
-                })
-                .when(entry.kind == EntryKind::Tool, |d| d.bg(theme.surface))
-                .when(
-                    paint.highlight.is_some_and(|(t, i)| {
-                        t.session == session && t.node == frame.id && *i == entry.index
-                    }),
-                    |d| d.bg(theme.accent.opacity(0.22)),
-                );
-            // Hover actions: copy any entry; branch from a user message.
-            let group = SharedString::from(format!("entry-{session}-{}-{}", frame.id, entry.index));
-            let target = Target {
-                session,
-                node: frame.id,
-            };
-            let hover_button = |id: &str, label: &'static str, action: Box<dyn Action>| {
-                div()
-                    .id(SharedString::from(format!("{group}-{id}")))
-                    .px(px(5. * z))
-                    .rounded(px(3. * z))
-                    .bg(theme.background)
-                    .text_size(px(11. * z))
-                    .line_height(px(16. * z))
-                    .text_color(theme.accent)
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        window.dispatch_action(action.boxed_clone(), cx)
-                    })
-                    .child(label)
-            };
-            let base = base.relative().group(group.clone()).child(
-                div()
-                    .absolute()
-                    .top(px(2. * z))
-                    .right(px(2. * z))
-                    .flex()
-                    .gap(px(4. * z))
-                    .opacity(0.)
-                    .group_hover(group.clone(), |s| s.opacity(1.))
-                    .child(hover_button(
-                        "copy",
-                        "⧉ copy",
-                        Box::new(CopyEntry(target.clone(), entry.index)),
-                    ))
-                    .when(entry.branchable, |d| {
-                        d.child(hover_button(
-                            "branch",
-                            "⑂ branch",
-                            Box::new(ComposeBranchAt(target.clone(), entry.index)),
+                let hover_button = |id: &str, label: &'static str, action: Box<dyn Action>| {
+                    div()
+                        .id(SharedString::from(format!("{group}-{id}")))
+                        .px(px(5. * z))
+                        .rounded(px(3. * z))
+                        .bg(theme.background)
+                        .text_size(px(11. * z))
+                        .line_height(px(16. * z))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(action.boxed_clone(), cx)
+                        })
+                        .child(label)
+                };
+                let base = base.relative().group(group.clone()).child(
+                    div()
+                        .absolute()
+                        .top(px(2. * z))
+                        .right(px(2. * z))
+                        .flex()
+                        .gap(px(4. * z))
+                        .opacity(0.)
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .child(hover_button(
+                            "copy",
+                            "⧉ copy",
+                            Box::new(CopyEntry(target.clone(), entry.index)),
                         ))
-                    }),
-            );
-            if let Some(rich) = &entry.rich {
-                let key = format!("md-{session}-{}-{}", frame.id, entry.index);
-                return base
-                    .children(
-                        rich.iter()
-                            .enumerate()
-                            .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
-                    )
-                    .children(thumbnails(&entry.images, &config, z, theme))
-                    .into_any_element();
-            }
-            base.children(
-                entry
-                    .lines
-                    .iter()
-                    .zip(entry.tones.iter())
-                    .map(|(line, tone)| {
-                        use crate::tool_detail::Tone;
-                        let line = div()
-                            .h(px(line_h))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(line.clone());
-                        match tone {
-                            None => line,
-                            // Tool output / diff: small mono, colored by tone.
-                            Some(tone) => line
-                                .font_family(TextStyle::Mono.family())
-                                .text_size(px(TextStyle::Mono.size() * z))
-                                .text_color(match tone {
-                                    Tone::Output => theme.text_muted,
-                                    Tone::Added => theme.status(Status::Done),
-                                    Tone::Removed => theme.status(Status::Failed),
-                                    Tone::Faint => theme.text_faint,
-                                }),
-                        }
-                    }),
-            )
-            .children(thumbnails(&entry.images, &config, z, theme))
-            .into_any_element()
-        }));
+                        .when(entry.branchable, |d| {
+                            d.child(hover_button(
+                                "branch",
+                                "⑂ branch",
+                                Box::new(ComposeBranchAt(target.clone(), entry.index)),
+                            ))
+                        }),
+                );
+                if let Some(rich) = &entry.rich {
+                    let key = format!("md-{session}-{}-{}", frame.id, entry.index);
+                    return base
+                        .children(
+                            rich.iter()
+                                .enumerate()
+                                .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
+                        )
+                        .children(thumbnails(&entry.images, &config, z, theme))
+                        .into_any_element();
+                }
+                base.children(
+                    entry
+                        .lines
+                        .iter()
+                        .zip(entry.tones.iter())
+                        .map(|(line, tone)| {
+                            use crate::tool_detail::Tone;
+                            let line = div()
+                                .h(px(line_h))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(line.clone());
+                            match tone {
+                                None => line,
+                                // Tool output / diff: small mono, colored by tone.
+                                Some(tone) => line
+                                    .font_family(TextStyle::Mono.family())
+                                    .text_size(px(TextStyle::Mono.size() * z))
+                                    .text_color(match tone {
+                                        Tone::Output => theme.text_muted,
+                                        Tone::Added => theme.status(Status::Done),
+                                        Tone::Removed => theme.status(Status::Failed),
+                                        Tone::Faint => theme.text_faint,
+                                    }),
+                            }
+                        }),
+                )
+                .children(thumbnails(&entry.images, &config, z, theme))
+                .into_any_element()
+            },
+        ));
 
     let permission = frame
         .permission
@@ -2619,6 +2649,40 @@ fn thumbnails(
                     .object_fit(gpui::ObjectFit::Contain)
             }))
     })
+}
+
+/// A branch's entries as elements, building only those on screen: each run
+/// of off-screen entries becomes one empty spacer of the same height (so a
+/// 600-entry branch costs what its visible part does).
+fn cull_entries(
+    frame: &NodeFrame,
+    rect: Rect,
+    visible: Rect,
+    config: &LayoutConfig,
+    z: f32,
+    mut build: impl FnMut(&EntryFrame) -> AnyElement,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let mut y = rect.y + config.node_header + config.node_padding;
+    let mut hidden = 0.0;
+    let spacer = |h: f32| div().flex_none().h(px(h * z)).into_any_element();
+    for entry in &frame.entries {
+        let h = entry.height(config);
+        if y + h >= visible.y && y <= visible.y + visible.h {
+            if hidden > 0.0 {
+                out.push(spacer(hidden - config.entry_gap));
+                hidden = 0.0;
+            }
+            out.push(build(entry));
+        } else {
+            hidden += h + config.entry_gap;
+        }
+        y += h + config.entry_gap;
+    }
+    if hidden > 0.0 {
+        out.push(spacer(hidden - config.entry_gap));
+    }
+    out
 }
 
 /// Where entry `index` of a laid-out branch sits (world coordinates).

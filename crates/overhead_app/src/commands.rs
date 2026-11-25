@@ -248,6 +248,11 @@ pub struct FindNext;
 #[action(namespace = overhead, no_json)]
 pub struct FindPrevious;
 
+/// Open or fold a tool entry's output (`.1` is the entry).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ToggleToolOutput(pub Target, pub usize);
+
 /// Show or fold a branch's older turns.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

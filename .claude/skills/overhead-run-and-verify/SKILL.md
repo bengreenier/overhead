@@ -94,6 +94,12 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   scratch bundle via `open -n --env K=V --stderr log -a …/Overhead.app
   --args <repo>` (find its pid with `pgrep -f` on the full scratch path); a
   debug binary copied into it needs `codesign --force --sign -`.
+- **Long branches:** `OVERHEAD_DEMO_TURNS=200 … --demo` adds a 200-turn
+  session ("Long-running branch"; ⌘K → Go to branch…). Turn on the FPS
+  meter (⌘K → "fps meter") and pan with the CGEvent pan helper to compare
+  frame rates. Launch the app in a subshell (`(… & echo $! > pid)`) if the
+  same script later `wait`s on a helper: a bare `wait` also waits for the
+  app and hangs the command.
 - **Capture without stealing focus:** the user may be using the machine
   mid-test. Find the dev window's id by pid with a small Swift script
   (`CGWindowListCopyWindowInfo([.optionAll], …)`, filter

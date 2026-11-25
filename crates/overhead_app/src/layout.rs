@@ -293,6 +293,8 @@ pub struct EntryFrame {
     pub fold: Option<Fold>,
     /// Thumbnails drawn under the text (images sent with a message).
     pub images: Arc<[std::path::PathBuf]>,
+    /// A tool entry with output: whether it's showing (click toggles).
+    pub output_open: Option<bool>,
 }
 
 impl EntryFrame {
@@ -659,6 +661,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             rich: None,
             fold: Some(fold),
             images: Arc::from([]),
+            output_open: None,
         }
     });
     fold_row
@@ -699,17 +702,28 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                             rich: Some(rich),
                             fold: None,
                             images: entry.images.clone().into(),
+                            output_open: None,
                         };
                     }
                     let head = cx.measure.wrap(&text, style, width);
                     let mut lines: Vec<SharedString> = head.to_vec();
                     let mut tones = vec![None; lines.len()];
-                    // A tool call's output or diff, under its title, in small mono.
-                    if let Some(detail) = entry
+                    let detail = entry
                         .detail
                         .as_ref()
-                        .filter(|_| entry.kind == EntryKind::Tool)
-                    {
+                        .filter(|d| entry.kind == EntryKind::Tool && !d.lines.is_empty());
+                    let output_open = detail.map(|_| node.tool_output_open(i));
+                    // Folded output: one faint line saying how much.
+                    if let (Some(detail), Some(false)) = (detail, output_open) {
+                        let n = detail.lines.len() + detail.more;
+                        lines.push(SharedString::from(format!(
+                            "▸ {n} {}",
+                            if n == 1 { "line" } else { "lines" }
+                        )));
+                        tones.push(Some(crate::tool_detail::Tone::Faint));
+                    }
+                    // A tool call's output or diff, under its title, in small mono.
+                    if let Some(detail) = detail.filter(|_| output_open == Some(true)) {
                         use crate::tool_detail::Tone;
                         let more = (detail.more > 0).then(|| crate::tool_detail::DetailLine {
                             tone: Tone::Faint,
@@ -737,6 +751,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                         rich: None,
                         fold: None,
                         images: entry.images.clone().into(),
+                        output_open,
                     }
                 }),
         )
@@ -1212,6 +1227,7 @@ mod tests {
             tones: vec![None].into(),
             rich: None,
             fold: None,
+            output_open: None,
             images: Arc::from([]),
         };
         let plain = frame.height(&config);
@@ -1220,6 +1236,46 @@ mod tests {
             frame.height(&config),
             plain + config.thumbnail + config.entry_padding
         );
+    }
+
+    #[test]
+    fn earlier_tool_output_folds_to_a_line_count() {
+        use crate::model::{AgentUpdate, Board, Placement, Status, ToolStatus};
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "u0", "m");
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "a".into(),
+            title: Some("ls".into()),
+            status: Some(ToolStatus::Done),
+            detail: crate::tool_detail::ToolDetail::from_content(&serde_json::json!([{
+                "type": "content", "content": {"type": "text", "text": "a\nb\nc"}
+            }])),
+        });
+        let tool = |board: &Board| {
+            let s = layout(
+                board,
+                &build_clusters(board, &[]),
+                &LayoutConfig::default(),
+                &mut FixedTextMeasure { advance: 6.5 },
+            );
+            let frame = s.sessions.iter().find(|f| f.id == t.session).unwrap();
+            frame.nodes[0].entries[1].clone()
+        };
+        // Latest turn: title + three output lines.
+        let open = tool(&board);
+        assert_eq!(open.output_open, Some(true));
+        assert_eq!(open.lines.len(), 4);
+        // A turn later: title + "▸ 3 lines".
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        board.send(&t, "u1");
+        let folded = tool(&board);
+        assert_eq!(folded.output_open, Some(false));
+        assert_eq!(folded.lines.len(), 2);
+        assert_eq!(folded.lines[1].as_ref(), "▸ 3 lines");
     }
 
     #[test]
