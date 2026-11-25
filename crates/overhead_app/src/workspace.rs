@@ -23,8 +23,8 @@ use crate::commands::{
     InterruptSelected, MergeWinner, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm,
     NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal,
     ResolvePermission, RespondToForm, RestartSelectedTerminal, SelectPlanStep, SendMessage,
-    StartSession, TerminalPaste, ToggleCommandPalette, TogglePlanning, TogglePlanningSelected,
-    ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
+    SetUpLoop, StartSession, TerminalPaste, ToggleCommandPalette, TogglePlanning,
+    TogglePlanningSelected, ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
@@ -2255,6 +2255,33 @@ impl Workspace {
         );
     }
 
+    /// The guided setup's answers: a swarm with that loop, then its goal
+    /// (and the check command, when that's how it knows it's done).
+    fn set_up_loop(&mut self, a: &SetUpLoop, window: &mut Window, cx: &mut Context<Self>) {
+        let recipe = a.0;
+        let swarm = self.board.update(cx, |board, cx| {
+            let n = board.swarms.len() + 1;
+            let id = board.create_swarm(format!("swarm-{n}"));
+            for change in recipe.changes() {
+                board.update_loop(id, &change);
+            }
+            cx.notify();
+            id
+        });
+        self.with_canvas(cx, |c, cx| c.focus_swarm(swarm, cx));
+        let then = (recipe.done == crate::loops::DoneWhen::Check).then_some(
+            ComposerMode::LoopText(swarm, crate::loops::TextField::Check),
+        );
+        self.composer.update(cx, |c, cx| {
+            c.set_mode(
+                ComposerMode::LoopText(swarm, crate::loops::TextField::Goal),
+                window,
+                cx,
+            );
+            c.then(then);
+        });
+    }
+
     // --- rendering ---------------------------------------------------------
 
     /// Breathing rings over branches that need input, painted above the
@@ -2667,6 +2694,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::move_to_swarm))
             .on_action(cx.listener(Self::move_to_new_swarm))
             .on_action(cx.listener(Self::new_swarm))
+            .on_action(cx.listener(Self::set_up_loop))
             .relative()
             .size_full()
             .flex()

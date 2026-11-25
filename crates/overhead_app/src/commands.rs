@@ -74,6 +74,12 @@ pub struct BranchAt(
     pub Vec<crate::backend::Attachment>,
 );
 
+/// Create a swarm set up from the guided loop setup's answers, then ask
+/// for its goal.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SetUpLoop(pub crate::loops::Recipe);
+
 /// Edit swarm `.0`'s loop (goal, prompt, carry, guards).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -283,6 +289,106 @@ pub struct FocusSession(pub SessionId);
 #[action(namespace = overhead, no_json)]
 pub struct MoveSelectedToSwarm(pub Option<SwarmId>);
 
+/// "Set up a loop": questions as palette pages, each answer with advice;
+/// the last page's rows create the swarm.
+pub fn loop_wizard() -> PaletteItem {
+    use crate::loops::{DoneWhen, Effort, Recipe};
+    let effort_page = |done: DoneWhen, attempts: u8| {
+        Effort::ALL
+            .iter()
+            .map(|&effort| {
+                let recipe = Recipe {
+                    done,
+                    attempts,
+                    effort,
+                };
+                PaletteItem::run("Loop", effort.label(), SetUpLoop(recipe)).note(format!(
+                    "Creates: {}. {}",
+                    recipe.summary(),
+                    recipe.advice()
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let size_q = "How big is the job? (sets rounds, budget and time limits)";
+    let approach_page = |done: DoneWhen| {
+        let several = [2u8, 3, 4]
+            .iter()
+            .map(|&n| {
+                PaletteItem::page(
+                    "Loop",
+                    format!("{n} attempts a round"),
+                    effort_page(done, n),
+                )
+                .asks(size_q)
+                .note(match n {
+                    2 => "Two takes to compare: a cheap way to hedge a risky change.",
+                    3 => "A good default when you're unsure which approach wins.",
+                    _ => "Most coverage; also the most expensive. Each attempt runs a full agent.",
+                })
+            })
+            .collect();
+        vec![
+            PaletteItem::page("Loop", "One approach: keep at it", effort_page(done, 1))
+                .asks(size_q)
+                .note(
+                    "The fix is clear and just needs doing (failing tests, a known bug, \
+                     a migration). One agent works round after round.",
+                ),
+            PaletteItem::page("Loop", "Several: try in parallel, keep the best", several)
+                .asks("How many attempts each round?")
+                .note(
+                    "There are competing designs or you're not sure what will work. \
+                     Attempts run side by side in separate worktrees and a judge picks \
+                     the winner. Costs scale with the number of attempts.",
+                ),
+        ]
+    };
+    let approach_q = "Is there one obvious approach, or several worth trying?";
+    PaletteItem::page(
+        "Loop",
+        "Set up a loop (guided)…",
+        vec![
+            PaletteItem::page(
+                "Loop",
+                "A command passes (tests, build, lint)",
+                approach_page(DoneWhen::Check),
+            )
+            .asks(approach_q)
+            .note(
+                "Most reliable: after each round the loop runs your command and stops \
+                 when it exits 0. Pick this whenever the goal can be checked by a script.",
+            ),
+            PaletteItem::page(
+                "Loop",
+                "Another agent reviews the work",
+                approach_page(DoneWhen::Review),
+            )
+            .asks(approach_q)
+            .note(
+                "A second agent reads the diff, runs things, then approves or sends \
+                 feedback. For goals that take judgment: refactors, docs, UX polish.",
+            ),
+            PaletteItem::page(
+                "Loop",
+                "The agent decides it's done",
+                approach_page(DoneWhen::AgentSays),
+            )
+            .asks(approach_q)
+            .note(
+                "Cheapest and simplest, but agents tend to declare victory early. \
+                 Fine for chores with an obvious finish line.",
+            ),
+        ],
+    )
+    .asks("How will you know the work is done?")
+    .detail("answer a few questions; get a loop")
+    .note(
+        "Not sure which loop fits? Answer three questions and overhead picks a \
+         template and sensible limits, and says why.",
+    )
+}
+
 /// One row in the command palette.
 pub struct PaletteItem {
     pub category: &'static str,
@@ -291,6 +397,10 @@ pub struct PaletteItem {
     pub detail: Option<SharedString>,
     /// Marks the current value inside a choice page.
     pub checked: bool,
+    /// Advice shown below the list while this row is highlighted.
+    pub note: Option<SharedString>,
+    /// For a page: the question its page asks, shown above its rows.
+    pub asks: Option<SharedString>,
     pub kind: PaletteKind,
 }
 
@@ -307,6 +417,8 @@ impl PaletteItem {
             title: title.into(),
             detail: None,
             checked: false,
+            note: None,
+            asks: None,
             kind: PaletteKind::Run(Box::new(action)),
         }
     }
@@ -321,6 +433,8 @@ impl PaletteItem {
             title: title.into(),
             detail: None,
             checked: false,
+            note: None,
+            asks: None,
             kind: PaletteKind::Page(items),
         }
     }
@@ -329,6 +443,16 @@ impl PaletteItem {
     /// its first lines and shortened, so it never spills over other rows.
     fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(one_line(&detail.into(), 60).into());
+        self
+    }
+
+    fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    fn asks(mut self, question: impl Into<SharedString>) -> Self {
+        self.asks = Some(question.into());
         self
     }
 
@@ -727,6 +851,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         );
     }
 
+    items.push(loop_wizard());
     items.push(PaletteItem::run("Loop", "New swarm…", NewSwarm));
     items.push(PaletteItem::run(
         "Loop",
@@ -955,6 +1080,46 @@ mod tests {
         let scattered =
             fuzzy_score("fit", "Settings Toggle simulate live activity").unwrap_or(i32::MIN);
         assert!(fit > scattered);
+    }
+
+    #[test]
+    fn the_loop_wizard_asks_with_advice_and_ends_in_a_recipe() {
+        use crate::loops::{DoneWhen, Effort, LoopTemplate};
+        // Walk every path: each page asks a question, every row has advice,
+        // and every leaf creates a loop.
+        fn walk(item: &PaletteItem, leaves: &mut Vec<crate::loops::Recipe>) {
+            assert!(item.note.is_some(), "{} has no advice", item.title);
+            match &item.kind {
+                PaletteKind::Page(items) => {
+                    assert!(item.asks.is_some(), "{} asks nothing", item.title);
+                    for i in items {
+                        walk(i, leaves);
+                    }
+                }
+                PaletteKind::Run(action) => {
+                    let a = action
+                        .as_any()
+                        .downcast_ref::<SetUpLoop>()
+                        .expect("leaves set up a loop");
+                    leaves.push(a.0);
+                }
+            }
+        }
+        let mut leaves = Vec::new();
+        walk(&loop_wizard(), &mut leaves);
+        // 3 ways to finish × (1 + 3 parallel counts) × 3 sizes.
+        assert_eq!(leaves.len(), 3 * 4 * 3);
+        let review = leaves
+            .iter()
+            .find(|r| r.done == DoneWhen::Review && r.attempts == 1 && r.effort == Effort::Small)
+            .unwrap();
+        assert_eq!(review.template(), LoopTemplate::ImplementReview);
+        assert!(
+            leaves
+                .iter()
+                .filter(|r| r.attempts > 1)
+                .all(|r| r.template() == LoopTemplate::BestOfN)
+        );
     }
 
     #[test]

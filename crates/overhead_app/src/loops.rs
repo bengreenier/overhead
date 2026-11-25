@@ -84,6 +84,135 @@ impl LoopTemplate {
     }
 }
 
+/// The guided loop setup (⌘K → "Set up a loop"): a few plain questions,
+/// turned into a template and guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoneWhen {
+    /// A shell command passes (tests, build, lint).
+    Check,
+    /// Another agent reviews the work.
+    Review,
+    /// The agent says it's done.
+    AgentSays,
+}
+
+/// How big the job is: sets the round, money and time limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Small,
+    Medium,
+    Large,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 3] = [Effort::Small, Effort::Medium, Effort::Large];
+
+    /// (rounds, dollars per attempt, minutes).
+    fn limits(self) -> (u32, f64, u32) {
+        match self {
+            Effort::Small => (3, 2.0, 30),
+            Effort::Medium => (5, 5.0, 60),
+            Effort::Large => (10, 15.0, 180),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Effort::Small => "Small: a focused fix",
+            Effort::Medium => "Medium: a feature or a few files",
+            Effort::Large => "Large: a broad change or migration",
+        }
+    }
+}
+
+/// The answers to the guided setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    pub done: DoneWhen,
+    /// Parallel attempts per round (1: a single line of work).
+    pub attempts: u8,
+    pub effort: Effort,
+}
+
+impl Recipe {
+    pub fn template(&self) -> LoopTemplate {
+        match (self.attempts > 1, self.done) {
+            (true, _) => LoopTemplate::BestOfN,
+            (false, DoneWhen::Review) => LoopTemplate::ImplementReview,
+            (false, _) => LoopTemplate::Ralph,
+        }
+    }
+
+    /// Spending cap: every parallel attempt costs about as much as one.
+    pub fn budget(&self) -> f64 {
+        self.effort.limits().1 * f64::from(self.attempts.max(1))
+    }
+
+    /// The plan edits that set the loop up.
+    pub fn changes(&self) -> Vec<LoopChange> {
+        let (rounds, _, minutes) = self.effort.limits();
+        let mut out = vec![LoopChange::Template(self.template())];
+        if self.attempts > 1 {
+            out.push(LoopChange::Workers(self.attempts));
+        }
+        out.extend([
+            LoopChange::MaxIterations(rounds),
+            LoopChange::Budget(Some(self.budget())),
+            LoopChange::TimeLimit(Some(minutes)),
+        ]);
+        out
+    }
+
+    /// One line: what will be created.
+    pub fn summary(&self) -> String {
+        let (rounds, _, minutes) = self.effort.limits();
+        let shape = match self.template() {
+            LoopTemplate::BestOfN => format!("Best-of-N, {} attempts a round", self.attempts),
+            t => t.label().to_string(),
+        };
+        format!(
+            "{shape} · up to {rounds} rounds · ${:.0} cap · {}",
+            self.budget(),
+            if minutes >= 60 {
+                format!("{}h", minutes / 60)
+            } else {
+                format!("{minutes}m")
+            }
+        )
+    }
+
+    /// Why this loop fits the answers, and what happens next.
+    pub fn advice(&self) -> String {
+        let shape = match self.template() {
+            LoopTemplate::BestOfN => format!(
+                "Best-of-N: {} agents attack each round in separate worktrees and a judge \
+                 keeps the best; the next round builds on the winner. Worth it when there's \
+                 more than one plausible approach; costs about {}× a single agent.",
+                self.attempts, self.attempts
+            ),
+            LoopTemplate::ImplementReview => "Implement ↔ Review: one agent does the work, a \
+                 second reviews the diff and either approves or sends concrete feedback for \
+                 the next pass. Good when \"done\" takes judgment."
+                .to_string(),
+            _ => "Ralph: one agent, restarted fresh each round with the repo as its memory, \
+                  until it's done. The simplest loop and the cheapest."
+                .to_string(),
+        };
+        let done = match self.done {
+            DoneWhen::Check => {
+                " It stops when your check command passes; you'll type it after the goal."
+            }
+            DoneWhen::Review if self.attempts > 1 => " The judge decides when the goal is met.",
+            DoneWhen::Review => "",
+            DoneWhen::AgentSays => {
+                " It stops when the agent replies with the done marker. Agents tend to call it \
+                 early; a check command is more reliable."
+            }
+        };
+        format!("{shape}{done} Next: type the goal, then press Start on the swarm.")
+    }
+}
+
 /// Default prompt for the judge / reviewer.
 pub const DEFAULT_JUDGE_PROMPT: &str = "You are reviewing round {{iteration}} of work toward this goal:\n\
 {{goal}}\n\n\
@@ -2858,6 +2987,44 @@ mod tests {
             .unwrap()
             .state
             .clone()
+    }
+
+    #[test]
+    fn a_recipe_sets_up_the_plan_it_describes() {
+        let (mut board, swarm) = board_with_swarm();
+        let recipe = Recipe {
+            done: DoneWhen::Check,
+            attempts: 3,
+            effort: Effort::Medium,
+        };
+        for change in recipe.changes() {
+            board.update_loop(swarm, &change);
+        }
+        let plan = &board.swarm(swarm).unwrap().plan;
+        assert_eq!(plan.template, LoopTemplate::BestOfN);
+        assert_eq!(plan.workers, 3);
+        assert_eq!(plan.guards.max_iterations, 5);
+        assert_eq!(
+            plan.guards.budget_usd,
+            Some(15.0),
+            "budget scales with attempts"
+        );
+        assert_eq!(plan.guards.max_minutes, Some(60));
+        assert!(recipe.summary().starts_with("Best-of-N, 3 attempts"));
+        assert!(recipe.advice().contains("check command"));
+
+        let solo = Recipe {
+            done: DoneWhen::AgentSays,
+            attempts: 1,
+            effort: Effort::Small,
+        };
+        assert_eq!(solo.template(), LoopTemplate::Ralph);
+        assert!(
+            !solo
+                .changes()
+                .iter()
+                .any(|c| matches!(c, LoopChange::Workers(_)))
+        );
     }
 
     #[test]

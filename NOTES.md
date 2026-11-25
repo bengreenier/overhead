@@ -34,6 +34,17 @@ project.
 
 ## Follow-ups
 
+- [x] [P1] Guided loop setup (2026-11-25, dogfooding: "too uneducated about
+      which loop type to pick… crave a cmd+k wizard"). ⌘K → "Set up a loop
+      (guided)…" asks three questions as palette pages (how you'll know
+      it's done → one approach or several → how many attempts → how big),
+      with advice for the highlighted answer in a pane under the list. The
+      last page's rows create the swarm (`SetUpLoop(Recipe)`:
+      template, workers, rounds, budget × attempts, time), then the
+      composer asks for the goal and, for "a command passes", the check
+      command (`Composer::then`). Palette rows gained `note` (advice) and
+      `asks` (the page's question).
+
 - [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
       We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
       ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The
