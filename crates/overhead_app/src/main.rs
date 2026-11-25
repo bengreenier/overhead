@@ -27,6 +27,7 @@ mod terminal;
 mod text;
 mod theme;
 mod tool_detail;
+mod tooltip;
 mod workspace;
 
 use gpui::{

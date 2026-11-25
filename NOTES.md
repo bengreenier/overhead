@@ -92,6 +92,15 @@ project.
   and count as finished); Markdown plans show their first 20 lines;
   `plan_removed` drops the entry (`AgentUpdate::RemoveEntry`). Unit-tested;
   the adapter (v0.110.0) offered no todo tool over v1 or v2 live.
+- Tooltips (2026-11-25): `tooltip.rs` — `tip(text)` and
+  `tip_with_keys(text, action)` (adds the bound shortcut; gpui's fallback
+  of the action name is treated as none) for `.tooltip(…)` on stateful
+  elements. On: status-bar pills (need input, zoom, Commands) and grouping
+  label, composer mode chips and new-session target, loop rail buttons
+  and ✎ Plan, entry hover buttons (copy, branch, copy code), the context
+  meter and the terminal resize grip. Labels wrap near the window edge;
+  the shortcut never squeezes. Verified live in the demo: need-input,
+  Commands (at the right edge) and an entry's "copy" tooltips.
 - Copy code blocks (2026-11-25): a Markdown code block's first line
   (`RichLine::copy`) carries the whole block; hovering the message shows
   "⧉ copy code" there, which dispatches `CopyText` → the workspace's copy

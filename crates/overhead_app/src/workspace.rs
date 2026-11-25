@@ -2308,7 +2308,7 @@ impl Workspace {
         let palette_keys = window.keystroke_text_for(&ToggleCommandPalette);
         let next_keys = window.keystroke_text_for(&NextNeedsInput);
 
-        let pill = |id: &'static str, label: String, action: Box<dyn Action>| {
+        let pill = |id: &'static str, label: String, tip: &'static str, action: Box<dyn Action>| {
             div()
                 .id(id)
                 .px_2()
@@ -2317,6 +2317,7 @@ impl Workspace {
                 .text_color(theme.text_muted)
                 .cursor_pointer()
                 .hover(|d| d.bg(theme.surface_raised).text_color(theme.text))
+                .tooltip(crate::tooltip::tip_with_keys(tip, action.boxed_clone()))
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                 .child(label)
         };
@@ -2344,6 +2345,7 @@ impl Workspace {
                     pill(
                         "needs-input",
                         format!("● {waiting} need input  {next_keys}"),
+                        "Jump to the next branch waiting on you",
                         Box::new(NextNeedsInput),
                     )
                     .text_color(color),
@@ -2388,17 +2390,23 @@ impl Workspace {
             })
             .child(
                 div()
+                    .id("grouping")
+                    .tooltip(crate::tooltip::tip(
+                        "How sessions are grouped on the canvas (Settings → General)",
+                    ))
                     .text_color(theme.text_faint)
                     .child(settings.grouping_label()),
             )
             .child(pill(
                 "zoom",
                 format!("{:.0}%", zoom * 100.0),
+                "Zoom to fit everything",
                 Box::new(ZoomToFit),
             ))
             .child(pill(
                 "palette",
                 format!("{palette_keys}  Commands"),
+                "Run a command, find a branch or change a setting",
                 Box::new(ToggleCommandPalette),
             ))
     }
