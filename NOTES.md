@@ -44,7 +44,11 @@ project.
         ran without a prompt.
   - [ ] [P0] **Boxes grow without limit**: output got too long too fast.
         Wanted branch boxes capped with their own scroll.
-  - [ ] [P1] **Need-input highlight is taller than the box it marks.**
+  - [x] [P1] **Need-input highlight is taller than the box it marks.**
+        The pulse overlay wasn't clipped, so a ring around a box taller
+        than the view ran over the status bar and composer. Now drawn under
+        a content mask of the canvas bounds. Seen on a copy of the real
+        swarm board.
   - [ ] [P1] **Picking a loop type needs guidance**: a ⌘K wizard that asks
         what you want and recommends a template, with advice.
   - [ ] [P1] **Typing "yes" in the composer while a tool waits for
