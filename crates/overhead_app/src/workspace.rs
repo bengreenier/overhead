@@ -2270,21 +2270,25 @@ impl Workspace {
         gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for ring in rings.borrow().iter() {
-                    let grow = 2.0 + 3.0 * phase;
-                    let r = ring.rect;
-                    window.paint_quad(gpui::quad(
-                        gpui::Bounds::new(
-                            bounds.origin + gpui::point(px(r.x - grow), px(r.y - grow)),
-                            gpui::size(px(r.w + 2.0 * grow), px(r.h + 2.0 * grow)),
-                        ),
-                        px(ring.radius + grow),
-                        gpui::transparent_black(),
-                        px(2.),
-                        ring.color.opacity(0.15 + 0.6 * (1.0 - phase)),
-                        Default::default(),
-                    ));
-                }
+                // Rings around boxes taller than the view must not paint over
+                // the status bar and composer.
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    for ring in rings.borrow().iter() {
+                        let grow = 2.0 + 3.0 * phase;
+                        let r = ring.rect;
+                        window.paint_quad(gpui::quad(
+                            gpui::Bounds::new(
+                                bounds.origin + gpui::point(px(r.x - grow), px(r.y - grow)),
+                                gpui::size(px(r.w + 2.0 * grow), px(r.h + 2.0 * grow)),
+                            ),
+                            px(ring.radius + grow),
+                            gpui::transparent_black(),
+                            px(2.),
+                            ring.color.opacity(0.15 + 0.6 * (1.0 - phase)),
+                            Default::default(),
+                        ));
+                    }
+                });
             },
         )
         .absolute()

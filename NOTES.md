@@ -34,6 +34,12 @@ project.
 
 ## Follow-ups
 
+- [x] [P1] Need-input rings painted outside the canvas (2026-11-25,
+      dogfooding): the pulse overlay wasn't clipped, so a ring around a box
+      taller than the view ran over the status bar and composer. Now drawn
+      under a content mask of the canvas bounds. Seen on a copy of the real
+      swarm board (boxes thousands of px tall).
+
 - [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
       We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
       ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The
