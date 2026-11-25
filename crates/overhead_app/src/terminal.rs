@@ -413,6 +413,19 @@ pub fn key_bytes(keystroke: &Keystroke, mode: KeyMode) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Keys that type text go through the platform's input method (dead keys,
+/// IME composition), not `key_bytes`: no Control or ⌘, and not a named key
+/// like an arrow, Enter or Tab.
+pub fn types_text(keystroke: &Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    if m.control || m.platform || m.function {
+        return false;
+    }
+    // Named keys (enter, tab, backspace, arrows…) carry a key_char too, but
+    // the input method doesn't turn them into text: they stay ours.
+    keystroke.key == "space" || keystroke.key.chars().count() == 1
+}
+
 /// What pasting `text` sends: newlines become carriage returns, and the text
 /// is bracketed when the program asked for it.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -869,6 +882,30 @@ mod tests {
         let s = screen(&term, &Palette::dark());
         assert_eq!(s.rows[0].text.trim_end(), "你好");
         assert_eq!(s.rows[1].text.trim_end(), "abc");
+    }
+
+    #[test]
+    fn text_keys_go_through_the_input_method() {
+        let key = |k: &str| Keystroke::parse(k).unwrap();
+        // Letters (dead keys with ⌥ too) and space: the IME types them.
+        for k in ["a", "alt-e", "shift-a", "space", "1"] {
+            assert!(types_text(&key(k)), "{k}");
+        }
+        // Control, ⌘ and named keys are ours, even when they carry a char.
+        for k in [
+            "ctrl-c",
+            "cmd-v",
+            "enter",
+            "tab",
+            "backspace",
+            "up",
+            "escape",
+        ] {
+            assert!(!types_text(&key(k)), "{k}");
+        }
+        let mut enter = key("enter");
+        enter.key_char = Some("\r".into());
+        assert!(!types_text(&enter));
     }
 
     #[test]

@@ -163,6 +163,19 @@ project.
   says which). Click-through is still unverified: this machine has no
   identity (add an Apple ID in Xcode → Settings → Accounts → Manage
   Certificates, re-run install.sh, allow notifications when asked).
+- Terminal IME (2026-11-25): text keys (no Ctrl/⌘, a single-character key
+  or space: `terminal::types_text`) now go through the platform input
+  method instead of `key_bytes`; the workspace is the terminal's
+  `EntityInputHandler` (registered by an invisible layer over the canvas
+  while a terminal has focus): committed text is written to the PTY,
+  composing text (`terminal_preedit`) is drawn underlined at the cursor and
+  the IME's candidate window opens there (`CanvasView::terminal_cursor_bounds`
+  from the recorded grid origin and cell size). Named keys keep `key_bytes`
+  even though they carry a key_char (an early version sent Enter/Tab to the
+  IME, which dropped them). Verified live (demo): ⌥E E and ⌥N N typed
+  "café naño" with the accent shown while pending; Enter ran it, Tab
+  completed /tm → /tmp, Ctrl-C cleared a line. CJK input not tried (no
+  such input source here).
 - Long branches, finished (2026-11-25): tool output folds per entry. A
   tool call's output shows in its branch's latest turn and folds to
   "▸ N lines" once a newer message arrives (`tool_output_open`); clicking
@@ -309,7 +322,7 @@ project.
   adapter; a dev `--demo` instance was driven and killed by pid with the
   host untouched; a second instance on the host's board showed "Read-only
   … (pid 6443)" and wrote nothing.
-- [ ] Self-hosting gaps (2026-11-24), plans in
+- [x] Self-hosting gaps (2026-11-24, all eight done by 2026-11-25), plans in
   https://claude.ai/artifact/ToovWAdZdfERFUZvP8GLsX. Blockers: (1) dev build
   collides with the app you work in (same process name, data dir, board,
   no lock); (2) no copying from cards or terminals; (3) worktrees read once
@@ -325,9 +338,8 @@ project.
   (input → IME, palette → Command, settings, inspector, toasts), then
   markdown/Kbd/Tooltip/Menu. Canvas, layout, terminal and domain stay ours.
   Open decisions are listed in the doc.
-- [ ] Terminals, next: mouse selection + ⌘C copy, mouse reporting to apps,
-      IME/dead keys (keys go through `on_key_down`, not the IME input handler),
-      cursor blink, drag-to-resize, a terminal font setting, keeping scrollback
+- [ ] Terminals, next (mouse selection + ⌘C and IME/dead keys done): mouse
+      reporting to apps, cursor blink, drag-to-resize, a terminal font setting, keeping scrollback
       across restarts (today a restored terminal starts a fresh shell). Real
       terminals untested on Linux beyond CI's PTY test.
 - [ ] [P2] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)

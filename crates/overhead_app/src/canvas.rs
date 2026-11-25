@@ -378,6 +378,21 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// Where terminal `id`'s cursor is on screen (window coordinates), as
+    /// last drawn: for the IME's composition and candidate window.
+    pub fn terminal_cursor_bounds(&self, id: SessionId, cx: &gpui::App) -> Option<Bounds<Pixels>> {
+        let (origin, cell, line_h) = *self.grids.borrow().get(&id)?;
+        let terminals = self.terminals.read(cx);
+        let cursor = terminals.get(id)?.screen(terminals.palette()).cursor?;
+        Some(Bounds::new(
+            point(
+                origin.x + px(cursor.col as f32 * cell),
+                origin.y + px(cursor.row as f32 * line_h),
+            ),
+            gpui::size(px(cell), px(line_h)),
+        ))
+    }
+
     pub fn set_frame_log(&mut self, log: crate::fps::SharedFrameLog) {
         self.frame_log = Some(log);
     }
