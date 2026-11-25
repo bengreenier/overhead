@@ -81,7 +81,7 @@ pub fn notice_for(board: &Board, events: &[Event]) -> Option<Notice> {
     let live: Vec<&Event> = events
         .iter()
         .filter(|e| match e {
-            Event::NeedsInput(t) => board.node(t).is_some_and(|n| n.status.needs_input()),
+            Event::NeedsInput(t) => board.node(t).is_some_and(|n| n.needs_input()),
             Event::LoopFinished(s) => board.swarm(*s).is_some(),
         })
         .collect();

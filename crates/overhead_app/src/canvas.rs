@@ -1190,7 +1190,7 @@ impl Render for CanvasView {
                 continue;
             }
             for (a, n) in &nodes {
-                if n.status.needs_input() && !n.collapsed && !paint.lod {
+                if n.needs_input() && !paint.lod {
                     rings.push(PulseRing {
                         rect: cam.to_screen(a.rect),
                         radius: 8.0 * z,
@@ -1997,8 +1997,12 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
     let theme = paint.theme;
     let status = frame.status;
     let live = status.is_live();
-    let waiting = status.needs_input() && !frame.collapsed;
-    let status_color = theme.status(status);
+    let waiting = frame.needs_input();
+    let status_color = if frame.in_background() {
+        theme.text_muted
+    } else {
+        theme.status(status)
+    };
     let selected = paint
         .selected
         .is_some_and(|t| t.session == session && t.node == frame.id);
@@ -2106,7 +2110,8 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         ),
                 )
             })
-            .when(frame.background > 0, |d| {
+            // While waiting on them, the status label says it instead.
+            .when(frame.background > 0 && !frame.in_background(), |d| {
                 d.child(
                     div()
                         .text_size(px(10. * z))
@@ -2116,16 +2121,18 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             })
             .child(div().text_size(px(10. * z)).text_color(status_color).child(
                 if frame.collapsed {
-                    "folded"
+                    "folded".into()
+                } else if frame.in_background() {
+                    format!("⧗ {} in background", frame.background)
                 } else if status == Status::Waiting {
-                    "needs input"
+                    "needs input".into()
                 } else if status == Status::Blocked
                     && frame.question.is_some()
                     && frame.permission.is_none()
                 {
-                    "needs answer"
+                    "needs answer".into()
                 } else {
-                    status.label()
+                    status.label().to_string()
                 },
             ));
 

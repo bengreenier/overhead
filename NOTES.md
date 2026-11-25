@@ -328,8 +328,12 @@ project.
   it wakes and back to waiting when that turn ends (unless a prompt of ours
   is in flight). Details in the ACP skill. Verified live: chip shown during
   a 45 s sleep; the agent woke itself, said "woke", chip cleared, branch
-  waiting. Follow-ups: [P2] a
-  waiting branch with tasks out still counts as "needs input".
+  waiting. Done (2026-11-25): a waiting branch with tasks out isn't
+  "needs input" (`ReasoningNode::needs_input`/`waits_on_human`): no ring,
+  badge, ⌘J stop or notification; its header reads "⧗ N in background"
+  in muted text. Approvals/questions still count; the session's own status
+  stays "waiting". Verified live (Sonnet, ~$0.14 for two runs): no
+  "need input" count while a 25 s task ran, badge 1 after "BG DONE".
 - Self-hosting gap #3 done (2026-11-24): worktrees while running. The
   workspace re-reads `git worktree list` every 3 s on a background thread
   (`WORKTREE_RESCAN`) and `Board::sync_worktrees` merges it by path: new

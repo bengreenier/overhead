@@ -100,6 +100,14 @@ impl Status {
     }
 }
 
+/// [`ReasoningNode::needs_input`] from a status and background-task count.
+pub fn waits_on_human(status: Status, background: usize) -> bool {
+    match status {
+        Status::Waiting => background == 0,
+        _ => status.needs_input(),
+    }
+}
+
 /// Something that lives on the canvas. Agents and terminals share placement
 /// (swarm / worktree) and status so they cluster together; only the body
 /// differs.
@@ -224,6 +232,14 @@ impl ReasoningNode {
             history_open: false,
             tools_toggled: Default::default(),
         }
+    }
+
+    /// Waiting on the human, unless the turn only ended while background
+    /// tasks are still out: the agent will wake itself for those, so the
+    /// branch is "in background", not asking for anything. (An approval or a
+    /// question still counts.)
+    pub fn needs_input(&self) -> bool {
+        waits_on_human(self.status, self.background.len())
     }
 
     /// Whether tool entry `index`'s output shows: in the latest turn yes,
@@ -1402,7 +1418,7 @@ impl Board {
                 continue;
             };
             agent.root.walk(&mut Vec::new(), &mut |_, node| {
-                if node.status.needs_input() && !node.collapsed {
+                if node.needs_input() && !node.collapsed {
                     out.push(Target {
                         session: session.id,
                         node: node.id,
@@ -2832,6 +2848,34 @@ mod tests {
         // With nothing out, late output doesn't wake the branch.
         board.apply(chunk(" Really."));
         assert_eq!(board.node(&t).unwrap().status, Status::Waiting);
+    }
+
+    #[test]
+    fn a_branch_waiting_on_background_tasks_does_not_need_input() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Run it", "m");
+        board.apply(AgentUpdate::BackgroundStarted {
+            target: t.clone(),
+            id: "b1".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        assert!(!board.node(&t).unwrap().needs_input());
+        assert!(board.waiting_targets().is_empty());
+        // The session's own status still reads "waiting".
+        assert_eq!(board.session(t.session).unwrap().status, Status::Waiting);
+        // An approval mid-wait still asks the human.
+        board.node_mut(&t).unwrap().status = Status::Blocked;
+        assert_eq!(board.waiting_targets(), vec![t.clone()]);
+        // Once the task is done (v2 empties the list), it needs input again.
+        board.node_mut(&t).unwrap().status = Status::Waiting;
+        board.apply(AgentUpdate::BackgroundSnapshot {
+            target: t.clone(),
+            items: Vec::new(),
+        });
+        assert_eq!(board.waiting_targets(), vec![t]);
     }
 
     #[test]
