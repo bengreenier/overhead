@@ -545,7 +545,10 @@ mod tests {
         let mut m = FixedTextMeasure { advance: 1.0 };
         // Narrow enough that the code lines wrap too.
         let lines = layout(&blocks, &mut m, 14.0);
-        let copies: Vec<&str> = lines.iter().filter_map(|l| l.copy.as_ref().map(|c| c.as_ref())).collect();
+        let copies: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.copy.as_ref().map(|c| c.as_ref()))
+            .collect();
         assert_eq!(copies, vec!["cargo build --release\ncargo test"]);
         let first = lines.iter().position(|l| l.copy.is_some()).unwrap();
         assert_eq!(lines[first].kind, BlockKind::Code);
