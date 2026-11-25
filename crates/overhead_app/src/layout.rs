@@ -121,6 +121,8 @@ pub struct LayoutConfig {
     pub permission_buttons: f32,
     /// Height of one option / text row on a question card.
     pub form_row: f32,
+    /// Turns a node shows before folding older ones (0: show all).
+    pub visible_turns: usize,
 }
 
 impl Default for LayoutConfig {
@@ -146,6 +148,7 @@ impl Default for LayoutConfig {
             terminal_padding: 10.0,
             permission_buttons: 26.0,
             form_row: 22.0,
+            visible_turns: 3,
         }
     }
 }
@@ -283,6 +286,16 @@ pub struct EntryFrame {
     /// An agent message in Markdown: styled lines (same count as `lines`,
     /// which hold their plain text), drawn instead of `lines`.
     pub rich: Option<crate::markdown::RichLines>,
+    /// Not an entry: the row that folds (or shows) this many earlier turns.
+    pub fold: Option<Fold>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    /// "▸ N earlier turns" (click to show them).
+    Hidden(usize),
+    /// "▾ Fold N earlier turns".
+    Shown(usize),
 }
 
 impl EntryKind {
@@ -605,71 +618,109 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
     }
     let width = cx.config.entry_text_width();
     let last = node.entries.len().saturating_sub(1);
-    node.entries
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| {
-            let style = entry.kind.text_style();
-            let mut text = match (entry.kind, entry.tool) {
-                (EntryKind::Tool, Some(status)) => format!("{} {}", status.glyph(), entry.text),
-                (EntryKind::Tool, None) => format!("$ {}", entry.text),
-                _ => entry.text.clone(),
-            };
-            if node.status.is_live() && i == last {
-                text.push(LIVE_CURSOR);
-            }
-            // Agent replies in Markdown: wrapped block by block, styled runs.
-            if entry.kind == EntryKind::Message && crate::markdown::looks_like_markdown(&text) {
-                let blocks = crate::markdown::parse(&text);
-                let rich: crate::markdown::RichLines =
-                    crate::markdown::layout(&blocks, &mut *cx.measure, width).into();
-                let lines: Vec<SharedString> = rich.iter().map(|l| l.text().into()).collect();
-                return EntryFrame {
-                    index: i,
-                    branchable: false,
-                    kind: entry.kind,
-                    style,
-                    tones: vec![None; lines.len()].into(),
-                    lines: lines.into(),
-                    rich: Some(rich),
-                };
-            }
-            let head = cx.measure.wrap(&text, style, width);
-            let mut lines: Vec<SharedString> = head.to_vec();
-            let mut tones = vec![None; lines.len()];
-            // A tool call's output or diff, under its title, in small mono.
-            if let Some(detail) = entry
-                .detail
-                .as_ref()
-                .filter(|_| entry.kind == EntryKind::Tool)
-            {
-                use crate::tool_detail::Tone;
-                let more = (detail.more > 0).then(|| crate::tool_detail::DetailLine {
-                    tone: Tone::Faint,
-                    text: format!("… {} more lines", detail.more),
-                });
-                for line in detail.lines.iter().chain(more.as_ref()) {
-                    let text = if line.text.is_empty() {
-                        " "
-                    } else {
-                        &line.text
+    // Older turns fold away; only what's shown is measured.
+    let (start, earlier) = node.fold_point(cx.config.visible_turns);
+    let (skip, fold) = match (earlier, node.history_open) {
+        (0, _) => (0, None),
+        (n, false) => (start, Some(Fold::Hidden(n))),
+        (n, true) => (0, Some(Fold::Shown(n))),
+    };
+    let fold_row = fold.map(|fold| {
+        let text = match fold {
+            Fold::Hidden(n) => format!("▸ {n} earlier {}", if n == 1 { "turn" } else { "turns" }),
+            Fold::Shown(n) => format!(
+                "▾ Fold {n} earlier {}",
+                if n == 1 { "turn" } else { "turns" }
+            ),
+        };
+        EntryFrame {
+            index: usize::MAX,
+            branchable: false,
+            kind: EntryKind::Notice,
+            style: TextStyle::Body,
+            lines: vec![SharedString::from(text)].into(),
+            tones: vec![None].into(),
+            rich: None,
+            fold: Some(fold),
+        }
+    });
+    fold_row
+        .into_iter()
+        .chain(
+            node.entries
+                .iter()
+                .enumerate()
+                .skip(skip)
+                .map(|(i, entry)| {
+                    let style = entry.kind.text_style();
+                    let mut text = match (entry.kind, entry.tool) {
+                        (EntryKind::Tool, Some(status)) => {
+                            format!("{} {}", status.glyph(), entry.text)
+                        }
+                        (EntryKind::Tool, None) => format!("$ {}", entry.text),
+                        _ => entry.text.clone(),
                     };
-                    for piece in cx.measure.wrap(text, TextStyle::Mono, width).iter() {
-                        lines.push(piece.clone());
-                        tones.push(Some(line.tone));
+                    if node.status.is_live() && i == last {
+                        text.push(LIVE_CURSOR);
                     }
-                }
-            }
-            EntryFrame {
-                index: i,
-                branchable: entry.kind == EntryKind::User && entry.cursor.is_some(),
-                kind: entry.kind,
-                style,
-                lines: lines.into(),
-                tones: tones.into(),
-                rich: None,
-            }
-        })
+                    // Agent replies in Markdown: wrapped block by block, styled runs.
+                    if entry.kind == EntryKind::Message
+                        && crate::markdown::looks_like_markdown(&text)
+                    {
+                        let blocks = crate::markdown::parse(&text);
+                        let rich: crate::markdown::RichLines =
+                            crate::markdown::layout(&blocks, &mut *cx.measure, width).into();
+                        let lines: Vec<SharedString> =
+                            rich.iter().map(|l| l.text().into()).collect();
+                        return EntryFrame {
+                            index: i,
+                            branchable: false,
+                            kind: entry.kind,
+                            style,
+                            tones: vec![None; lines.len()].into(),
+                            lines: lines.into(),
+                            rich: Some(rich),
+                            fold: None,
+                        };
+                    }
+                    let head = cx.measure.wrap(&text, style, width);
+                    let mut lines: Vec<SharedString> = head.to_vec();
+                    let mut tones = vec![None; lines.len()];
+                    // A tool call's output or diff, under its title, in small mono.
+                    if let Some(detail) = entry
+                        .detail
+                        .as_ref()
+                        .filter(|_| entry.kind == EntryKind::Tool)
+                    {
+                        use crate::tool_detail::Tone;
+                        let more = (detail.more > 0).then(|| crate::tool_detail::DetailLine {
+                            tone: Tone::Faint,
+                            text: format!("… {} more lines", detail.more),
+                        });
+                        for line in detail.lines.iter().chain(more.as_ref()) {
+                            let text = if line.text.is_empty() {
+                                " "
+                            } else {
+                                &line.text
+                            };
+                            for piece in cx.measure.wrap(text, TextStyle::Mono, width).iter() {
+                                lines.push(piece.clone());
+                                tones.push(Some(line.tone));
+                            }
+                        }
+                    }
+                    EntryFrame {
+                        index: i,
+                        branchable: entry.kind == EntryKind::User && entry.cursor.is_some(),
+                        kind: entry.kind,
+                        style,
+                        lines: lines.into(),
+                        tones: tones.into(),
+                        rich: None,
+                        fold: None,
+                    }
+                }),
+        )
         .collect()
 }
 
@@ -1131,6 +1182,61 @@ mod tests {
                 .iter()
                 .all(|n| !backfill_children.contains(&n.id))
         );
+    }
+
+    #[test]
+    fn older_turns_fold_into_one_row() {
+        use crate::model::{AgentUpdate, Board, Placement, Status};
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "turn 0", "m");
+        let reply = |board: &mut Board, i: usize| {
+            board.apply(AgentUpdate::Chunk {
+                target: t.clone(),
+                kind: EntryKind::Message,
+                id: Some(format!("m{i}")),
+                text: format!("reply {i}"),
+            });
+            board.apply(AgentUpdate::SetStatus {
+                target: t.clone(),
+                status: Status::Waiting,
+            });
+        };
+        reply(&mut board, 0);
+        for i in 1..6 {
+            board.send(&t, &format!("turn {i}"));
+            reply(&mut board, i);
+        }
+        let entries = |board: &Board, config: &LayoutConfig| {
+            let s = layout(
+                board,
+                &build_clusters(board, &[]),
+                config,
+                &mut FixedTextMeasure { advance: 6.5 },
+            );
+            let frame = s.sessions.iter().find(|f| f.id == t.session).unwrap();
+            frame.nodes[0].entries.clone()
+        };
+        let config = LayoutConfig::default();
+        // Six turns, three shown: a fold row, then turns 3–5.
+        let shown = entries(&board, &config);
+        assert_eq!(shown[0].fold, Some(Fold::Hidden(3)));
+        assert_eq!(shown[0].lines[0].as_ref(), "▸ 3 earlier turns");
+        assert_eq!(shown[1].lines[0].as_ref(), "turn 3");
+        assert_eq!(shown.len(), 1 + 6);
+        // Kept entries keep their real index (copy/branch act on them).
+        assert_eq!(shown[1].index, 6);
+        // Opened: everything, with a row to fold it again.
+        board.toggle_history(&t);
+        let all = entries(&board, &config);
+        assert_eq!(all[0].fold, Some(Fold::Shown(3)));
+        assert_eq!(all.len(), 1 + 12);
+        // "All" never folds.
+        let config = LayoutConfig {
+            visible_turns: 0,
+            ..LayoutConfig::default()
+        };
+        board.toggle_history(&t);
+        assert!(entries(&board, &config).iter().all(|e| e.fold.is_none()));
     }
 
     #[test]

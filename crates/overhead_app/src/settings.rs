@@ -131,6 +131,7 @@ pub enum SettingChange {
     MaxZoom(f32),
     /// Seconds for layout animations to settle; 0 disables them.
     AnimationDuration(f32),
+    VisibleTurns(usize),
     AgentMode(AgentMode),
     AgentModel(&'static str),
     /// The ACP agent to run (`None`: find it automatically).
@@ -167,6 +168,8 @@ pub struct Settings {
     /// OS notifications when a branch needs input or a loop finishes, while
     /// the window isn't active.
     pub notifications: bool,
+    /// Turns a branch shows before folding older ones (0: all).
+    pub visible_turns: usize,
 }
 
 impl Default for Settings {
@@ -187,6 +190,7 @@ impl Default for Settings {
             merge_winner: false,
             agent_command: None,
             notifications: true,
+            visible_turns: 3,
         }
     }
 }
@@ -261,6 +265,7 @@ impl Settings {
                 self.min_zoom = self.min_zoom.min(v);
             }
             SettingChange::AnimationDuration(v) => self.animation_duration = v,
+            SettingChange::VisibleTurns(n) => self.visible_turns = n,
             SettingChange::AgentMode(m) => self.agent_mode = m,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
             SettingChange::AgentCommand(c) => {
@@ -280,6 +285,7 @@ impl Settings {
             SettingChange::MinZoom(v) => eq(self.min_zoom, v),
             SettingChange::MaxZoom(v) => eq(self.max_zoom, v),
             SettingChange::AnimationDuration(v) => eq(self.animation_duration, v),
+            SettingChange::VisibleTurns(n) => self.visible_turns == n,
             SettingChange::AgentMode(m) => self.agent_mode == m,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
@@ -464,6 +470,17 @@ pub fn definitions() -> Vec<SettingDef> {
                 .into_iter()
                 .map(|(label, v)| (label.into(), SettingChange::AnimationDuration(v)))
                 .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Turns shown per branch",
+            description: "Older turns fold into one \"▸ N earlier turns\" row (click to show them), so long branches stay readable. A turn is a message you sent and what followed.",
+            control: Control::Choice(|| {
+                [("2", 2usize), ("3", 3), ("5", 5), ("10", 10), ("All", 0)]
+                    .into_iter()
+                    .map(|(label, n)| (label.into(), SettingChange::VisibleTurns(n)))
+                    .collect()
             }),
         },
     ]

@@ -159,6 +159,18 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- Self-hosting gap #4, part 1 (2026-11-24): long branches fold. A node
+  shows its last N turns (a turn starts at a user message;
+  `ReasoningNode::fold_point`; Settings → Canvas → "Turns shown per branch",
+  2/3/5/10/All, default 3) under one "▸ N earlier turns" row; clicking it
+  (`ToggleHistory`, runtime `history_open`) shows them with a "▾ Fold N
+  earlier turns" row. Layout measures only what's shown; kept entries keep
+  their real index (copy/branch). ⌘K → "Go to branch…": every branch as
+  "Session › branch" with its status. Verified live (demo): a five-turn
+  branch showed "▸ 2 earlier turns" + turns 3–5; clicking expanded it;
+  "Go to branch…" filtered to a branch. Remaining for #4: ⌘F find (unfolds
+  the matching turn), per-entry folding of bulky tool output, and the
+  200-turn frame-rate check.
 - Self-hosting gap #7 done (2026-11-24): context fill. Each branch header
   has a thin meter + percent (`Usage::context_fraction`), faint below 80%,
   the waiting color from 80% and the failed color from 95%

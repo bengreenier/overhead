@@ -196,6 +196,9 @@ pub struct ReasoningNode {
     /// the agent process.
     #[serde(skip)]
     pub background: Vec<String>,
+    /// Showing all its turns, not just the latest few (runtime).
+    #[serde(skip)]
+    pub history_open: bool,
 }
 
 impl ReasoningNode {
@@ -214,7 +217,29 @@ impl ReasoningNode {
             agent_cursor: None,
             subagent: None,
             background: Vec::new(),
+            history_open: false,
         }
+    }
+
+    /// Where the last `keep` turns start (a turn begins at a user message),
+    /// and how many turns come before that. `(0, 0)` when there's nothing
+    /// to fold; `keep == 0` never folds.
+    pub fn fold_point(&self, keep: usize) -> (usize, usize) {
+        if keep == 0 {
+            return (0, 0);
+        }
+        let starts: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == EntryKind::User)
+            .map(|(i, _)| i)
+            .collect();
+        if starts.len() <= keep {
+            return (0, 0);
+        }
+        let first_kept = starts.len() - keep;
+        (starts[first_kept], first_kept)
     }
 
     /// Total reported spend for this branch and everything forked from it.
@@ -1612,6 +1637,7 @@ impl Board {
             subagent: node.subagent.clone(),
             // The live agent session (and its tasks) continue there.
             background: std::mem::take(&mut node.background),
+            history_open: node.history_open,
         };
         let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
             .with_entries([Entry::new(EntryKind::User, prompt)]);
@@ -2103,6 +2129,15 @@ impl Board {
     }
 
     /// An agent session's status summarizes its branches.
+    /// Show or fold a branch's older turns.
+    pub fn toggle_history(&mut self, target: &Target) -> bool {
+        let Some(node) = self.node_mut(target) else {
+            return false;
+        };
+        node.history_open = !node.history_open;
+        true
+    }
+
     /// Slash commands for `session`'s agent (else the latest any agent sent).
     pub fn commands_for(&self, session: Option<SessionId>) -> &[SlashCommand] {
         session
@@ -2706,6 +2741,21 @@ mod tests {
         let node = board.node(&t).unwrap();
         assert_eq!(node.status, Status::Running);
         assert!(node.background.is_empty());
+    }
+
+    #[test]
+    fn turns_start_at_user_messages() {
+        let mut node = ReasoningNode::new("trunk", Status::Waiting);
+        for i in 0..4 {
+            node.entries
+                .push(Entry::new(EntryKind::User, format!("u{i}")));
+            node.entries.push(Entry::new(EntryKind::Tool, "ls"));
+            node.entries.push(Entry::new(EntryKind::Message, "ok"));
+        }
+        // Four turns, keep two: they start at entry 6; two turns fold.
+        assert_eq!(node.fold_point(2), (6, 2));
+        assert_eq!(node.fold_point(4), (0, 0));
+        assert_eq!(node.fold_point(0), (0, 0));
     }
 
     #[test]
