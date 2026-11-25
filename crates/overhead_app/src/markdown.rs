@@ -72,6 +72,8 @@ pub struct RichLine {
     /// The list marker, on an item's first line only.
     pub marker: Option<SharedString>,
     pub runs: Vec<(SharedString, RunStyle)>,
+    /// On a code block's first line: the whole block, for its copy button.
+    pub copy: Option<SharedString>,
 }
 
 impl RichLine {
@@ -85,6 +87,7 @@ impl RichLine {
             indent: 0,
             marker: None,
             runs: Vec::new(),
+            copy: None,
         }
     }
 }
@@ -417,6 +420,14 @@ pub fn layout(blocks: &[Block], measure: &mut dyn TextMeasure, width: f32) -> Ve
                     .then(|| block.marker.clone().map(Into::into))
                     .flatten(),
                 runs: slice_runs(&block.runs, at, end),
+                copy: (n == 0 && block.kind == BlockKind::Code).then(|| {
+                    block
+                        .runs
+                        .iter()
+                        .map(|r| r.text.as_str())
+                        .collect::<String>()
+                        .into()
+                }),
             });
             cursor = end;
         }
@@ -526,6 +537,22 @@ mod tests {
         assert!(item.iter().all(|l| l.indent == 1));
         assert_eq!(item[0].marker.as_ref().map(|m| m.as_ref()), Some("•"));
         assert!(item[1..].iter().all(|l| l.marker.is_none()));
+    }
+
+    #[test]
+    fn a_code_blocks_first_line_carries_the_whole_block_to_copy() {
+        let blocks = parse("Run:\n\n```sh\ncargo build --release\ncargo test\n```\n\nDone.");
+        let mut m = FixedTextMeasure { advance: 1.0 };
+        // Narrow enough that the code lines wrap too.
+        let lines = layout(&blocks, &mut m, 14.0);
+        let copies: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.copy.as_ref().map(|c| c.as_ref()))
+            .collect();
+        assert_eq!(copies, vec!["cargo build --release\ncargo test"]);
+        let first = lines.iter().position(|l| l.copy.is_some()).unwrap();
+        assert_eq!(lines[first].kind, BlockKind::Code);
+        assert!(lines[first - 1].kind != BlockKind::Code);
     }
 
     #[test]

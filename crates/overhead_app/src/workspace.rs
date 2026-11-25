@@ -2551,6 +2551,9 @@ impl Render for Workspace {
                 });
             }))
             .on_action(cx.listener(Self::pick_answer))
+            .on_action(cx.listener(|this, a: &crate::commands::CopyText, _, cx| {
+                this.copy(Some(a.0.to_string()), cx);
+            }))
             .on_action(cx.listener(|this, a: &crate::commands::CopyEntry, _, cx| {
                 let text = this
                     .board

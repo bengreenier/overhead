@@ -92,6 +92,11 @@ project.
   and count as finished); Markdown plans show their first 20 lines;
   `plan_removed` drops the entry (`AgentUpdate::RemoveEntry`). Unit-tested;
   the adapter (v0.110.0) offered no todo tool over v1 or v2 live.
+- Copy code blocks (2026-11-25): a Markdown code block's first line
+  (`RichLine::copy`) carries the whole block; hovering the message shows
+  "⧉ copy code" there, which dispatches `CopyText` → the workspace's copy
+  (flash "Copied N lines"). Verified live in the demo: the wrapped
+  `let token = …` block copied as its original single line.
 - Markdown (2026-11-24): agent messages that look like Markdown
   (`markdown::looks_like_markdown`) are parsed with pulldown-cmark
   (CommonMark + tables, strikethrough, task lists) into blocks of styled
