@@ -109,6 +109,8 @@ pub struct LayoutConfig {
     pub node_width: f32,
     pub node_header: f32,
     pub node_padding: f32,
+    /// Tallest a branch's entries get before they scroll inside the box.
+    pub max_entries_height: f32,
     pub entry_gap: f32,
     pub entry_padding: f32,
     pub line_height: f32,
@@ -144,6 +146,7 @@ impl Default for LayoutConfig {
             node_width: 300.0,
             node_header: 26.0,
             node_padding: 10.0,
+            max_entries_height: 420.0,
             entry_gap: 6.0,
             entry_padding: 6.0,
             line_height: 17.0,
@@ -213,9 +216,18 @@ pub struct NodeFrame {
     pub background: usize,
     /// How full this branch's context window is (0–1).
     pub context: Option<f32>,
+    /// Height of all the entries, and of the part the box shows: past
+    /// `LayoutConfig::max_entries_height` they scroll inside the box.
+    pub entries_h: f32,
+    pub entries_view: f32,
 }
 
 impl NodeFrame {
+    /// How far the entries can scroll (0 when they fit).
+    pub fn scroll_range(&self) -> f32 {
+        (self.entries_h - self.entries_view).max(0.0)
+    }
+
     /// See [`crate::model::ReasoningNode::needs_input`].
     pub fn needs_input(&self) -> bool {
         crate::model::waits_on_human(self.status, self.background) && !self.collapsed
@@ -919,9 +931,14 @@ fn node_height(
         .iter()
         .map(|h| h + CARD_BORDER + config.node_padding)
         .sum();
-    let entries_h: f32 = entries.iter().map(|e| e.height(config)).sum::<f32>()
-        + config.entry_gap * entries.len().saturating_sub(1) as f32;
+    let entries_h = entries_height(config, entries).min(config.max_entries_height);
     config.node_header + entries_h + cards_h + 2.0 * config.node_padding
+}
+
+/// Height of a branch's entries stacked with their gaps (uncapped).
+fn entries_height(config: &LayoutConfig, entries: &[EntryFrame]) -> f32 {
+    entries.iter().map(|e| e.height(config)).sum::<f32>()
+        + config.entry_gap * entries.len().saturating_sub(1) as f32
 }
 
 /// Lays out `node` and its forks with the subtree's top-left at (x, y).
@@ -955,6 +972,11 @@ fn layout_node(
     let subtree_w = config.node_width.max(children_w);
 
     let index = out.len();
+    let entries_h = if node.collapsed {
+        0.0
+    } else {
+        entries_height(config, &entries)
+    };
     out.push(NodeFrame {
         id: node.id,
         rect: Rect::new(
@@ -973,6 +995,8 @@ fn layout_node(
         subagent: node.subagent.clone().map(Into::into),
         background: node.background.len(),
         context: node.usage.and_then(|u| u.context_fraction()),
+        entries_h,
+        entries_view: entries_h.min(config.max_entries_height),
     });
 
     let mut child_x = x + (subtree_w - children_w) / 2.0;
@@ -1014,11 +1038,13 @@ mod tests {
         for session in &s.sessions {
             for node in session.nodes.iter().filter(|n| !n.collapsed) {
                 let lines: usize = node.entries.iter().map(|e| e.lines.len()).sum();
-                let expected = config.node_header
-                    + 2.0 * config.node_padding
-                    + lines as f32 * config.line_height
+                let entries = lines as f32 * config.line_height
                     + node.entries.len() as f32 * 2.0 * config.entry_padding
                     + config.entry_gap * node.entries.len().saturating_sub(1) as f32;
+                assert!((node.entries_h - entries).abs() < 1e-3);
+                let expected = config.node_header
+                    + 2.0 * config.node_padding
+                    + entries.min(config.max_entries_height);
                 assert!((node.rect.h - expected).abs() < 1e-3);
             }
         }
@@ -1347,6 +1373,37 @@ mod tests {
         };
         board.toggle_history(&t);
         assert!(entries(&board, &config).iter().all(|e| e.fold.is_none()));
+    }
+
+    #[test]
+    fn long_output_scrolls_inside_a_capped_box() {
+        use crate::model::{AgentUpdate, Board, Placement};
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "go", "m");
+        let config = LayoutConfig::default();
+        let frame = |board: &Board| {
+            let s = layout(
+                board,
+                &build_clusters(board, &[]),
+                &config,
+                &mut FixedTextMeasure { advance: 6.5 },
+            );
+            let f = s.sessions.iter().find(|f| f.id == t.session).unwrap();
+            f.nodes[0].clone()
+        };
+        let short = frame(&board);
+        assert_eq!(short.scroll_range(), 0.0);
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("m".into()),
+            text: "line\n\n".repeat(200),
+        });
+        let long = frame(&board);
+        assert_eq!(long.entries_view, config.max_entries_height);
+        assert!(long.scroll_range() > 1000.0);
+        let cap = config.node_header + 2.0 * config.node_padding + config.max_entries_height;
+        assert!((long.rect.h - cap).abs() < 1e-3, "the box stops growing");
     }
 
     #[test]

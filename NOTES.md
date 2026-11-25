@@ -34,6 +34,18 @@ project.
 
 ## Follow-ups
 
+- [x] [P0] Branch boxes scroll instead of growing (2026-11-25,
+      dogfooding: "the output got too long too fast"). A branch's entries
+      are capped at `LayoutConfig::max_entries_height` (420 world px); past
+      that they scroll inside the box, which follows the latest output
+      until you scroll up (scroll back to the bottom to follow again). Plain
+      scroll over an overflowing box scrolls it; anywhere else it still
+      zooms. A thumb on the right edge shows where you are; find jumps
+      scroll the box to the match. The real 3-worker swarm board went from
+      boxes thousands of px tall to fitting on one screen at 100%.
+  - [ ] Maybe a setting for the cap, and a "↓ new output" hint while
+        scrolled up on a live branch.
+
 - [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
       We currently run the standalone `claude-agent-acp` binary (Bun-compiled,
       ~88MB, no Node install needed) fetched by `scripts/fetch-claude-acp.sh`. The

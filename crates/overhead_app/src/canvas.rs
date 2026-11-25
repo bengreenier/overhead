@@ -188,6 +188,8 @@ struct Paint<'a> {
     /// The world rect on screen: entries outside it aren't built.
     visible: Rect,
     terms: &'a HashMap<SessionId, TermView>,
+    /// Branches scrolled away from their latest output.
+    scroll: &'a HashMap<Target, f32>,
 }
 
 /// The cell at an offset (px) from a terminal grid's origin: (row, col,
@@ -285,6 +287,9 @@ pub struct CanvasView {
     /// Where cards and branches were drawn last frame (world), for hit testing.
     hit_cards: Vec<(SessionId, Rect)>,
     hit_nodes: Vec<(Target, Rect)>,
+    /// How far each branch's entries are scrolled (world px from the top).
+    /// A branch not listed follows its latest output.
+    node_scroll: HashMap<Target, f32>,
     selected: Option<Target>,
     pending_focus: Option<Target>,
     /// Frame this entry of the focused branch, not the whole branch.
@@ -363,6 +368,7 @@ impl CanvasView {
             ghost_nodes: HashMap::new(),
             hit_cards: Vec::new(),
             hit_nodes: Vec::new(),
+            node_scroll: HashMap::new(),
             selected: None,
             pending_focus: None,
             pending_entry: None,
@@ -626,6 +632,36 @@ impl CanvasView {
             }
         }
         let settings = cx.global::<Settings>();
+
+        // Over a branch whose output overflows its box, plain scroll moves
+        // through that output (zoom from the empty canvas around it).
+        if !(event.modifiers.shift || event.modifiers.platform)
+            && !(settings.level_of_detail && camera.zoom < LOD_ZOOM)
+        {
+            let (ax, ay) = self.local(event.position);
+            let (wx, wy) = camera.to_world(ax, ay);
+            let config = &self.layout_config;
+            let hit = self.hit_nodes.iter().rev().find_map(|(t, r)| {
+                let window = r.y + config.node_header + config.node_padding;
+                (r.contains_point(wx, wy) && wy >= window).then_some(t)
+            });
+            let frame = hit.and_then(|t| {
+                self.scene
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == t.session)?
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == t.node)
+                    .filter(|n| n.scroll_range() > 0.0)
+            });
+            if let (Some(target), Some(frame)) = (hit.cloned(), frame) {
+                let top = scroll_top(frame, self.node_scroll.get(&target).copied());
+                set_scroll(&mut self.node_scroll, target, frame, top - dy / camera.zoom);
+                cx.notify();
+                return;
+            }
+        }
 
         if event.modifiers.shift || event.modifiers.platform {
             // Modified scroll pans (handy on trackpads).
@@ -1039,10 +1075,16 @@ impl Render for CanvasView {
                 // Frame the branch itself (or one of its entries); fall back
                 // to the whole card.
                 let node = frame.nodes.iter().find(|n| n.id == target.node);
-                let entry = self
-                    .pending_entry
-                    .take()
-                    .and_then(|i| node.and_then(|n| entry_rect(&self.layout_config, n, i)));
+                let config = &self.layout_config;
+                let entry = self.pending_entry.take().and_then(|i| {
+                    let n = node?;
+                    // Scroll the branch so the entry sits mid-window.
+                    let at = entry_rect(config, n, 0.0, i)?;
+                    let offset = at.y - (n.rect.y + config.node_header + config.node_padding);
+                    let top = (offset - (n.entries_view - at.h) / 2.0).clamp(0.0, n.scroll_range());
+                    set_scroll(&mut self.node_scroll, target.clone(), n, top);
+                    entry_rect(config, n, top, i)
+                });
                 let rect = entry.or(node.map(|n| n.rect)).unwrap_or(frame.rect);
                 let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(0.9));
                 self.rig.animate_to(x, y, z);
@@ -1112,6 +1154,7 @@ impl Render for CanvasView {
                 })
                 .collect::<HashMap<_, _>>()
         };
+        let node_scroll = self.node_scroll.clone();
         let paint = Paint {
             cam,
             theme: &theme,
@@ -1120,6 +1163,7 @@ impl Render for CanvasView {
             highlight: self.highlight.as_ref(),
             visible,
             terms: &terms,
+            scroll: &node_scroll,
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -2154,14 +2198,20 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             ));
 
     let line_h = config.line_height * z;
+    let target = Target {
+        session,
+        node: frame.id,
+    };
+    let top = scroll_top(frame, paint.scroll.get(&target).copied());
     let entries = div()
         .flex()
         .flex_col()
         .gap(px(config.entry_gap * z))
-        .p(px(config.node_padding * z))
+        .mt(px(-top * z))
         .children(cull_entries(
             frame,
             a.rect,
+            top,
             paint.visible,
             &config,
             z,
@@ -2599,9 +2649,36 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 )
         });
 
+    // The entries' window: past `max_entries_height` they scroll inside it,
+    // with a thumb on the right edge saying where.
+    let pad = config.node_padding * z;
+    let range = frame.scroll_range();
+    let viewport = div()
+        .relative()
+        .mx(px(pad))
+        .my(px(pad))
+        .h(px(frame.entries_view * z))
+        .overflow_hidden()
+        .child(entries)
+        .when(range > 0.0, |d| {
+            let view = frame.entries_view;
+            let thumb = (view * view / frame.entries_h).max(24.0);
+            let at = (view - thumb) * top / range;
+            d.child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top(px(at * z))
+                    .w(px(3. * z))
+                    .h(px(thumb * z))
+                    .rounded(px(2. * z))
+                    .bg(theme.text_faint.opacity(0.5)),
+            )
+        });
+
     panel
         .child(header)
-        .when(!frame.collapsed, |d| d.child(entries))
+        .when(!frame.collapsed, |d| d.child(viewport))
         .children(permission)
         .children(question)
         .into_any_element()
@@ -2979,18 +3056,23 @@ fn thumbnails(
 fn cull_entries(
     frame: &NodeFrame,
     rect: Rect,
+    top: f32,
     visible: Rect,
     config: &LayoutConfig,
     z: f32,
     mut build: impl FnMut(&EntryFrame) -> AnyElement,
 ) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    let mut y = rect.y + config.node_header + config.node_padding;
+    // Only what's both on screen and inside the branch's scroll window.
+    let window = rect.y + config.node_header + config.node_padding;
+    let lo = visible.y.max(window);
+    let hi = (visible.y + visible.h).min(window + frame.entries_view);
+    let mut y = window - top;
     let mut hidden = 0.0;
     let spacer = |h: f32| div().flex_none().h(px(h * z)).into_any_element();
     for entry in &frame.entries {
         let h = entry.height(config);
-        if y + h >= visible.y && y <= visible.y + visible.h {
+        if y + h >= lo && y <= hi {
             if hidden > 0.0 {
                 out.push(spacer(hidden - config.entry_gap));
                 hidden = 0.0;
@@ -3007,13 +3089,31 @@ fn cull_entries(
     out
 }
 
-/// Where entry `index` of a laid-out branch sits (world coordinates).
+/// Remember a branch's scroll; at the bottom it follows new output again.
+fn set_scroll(map: &mut HashMap<Target, f32>, target: Target, frame: &NodeFrame, top: f32) {
+    if top >= frame.scroll_range() - 0.5 {
+        map.remove(&target);
+    } else {
+        map.insert(target, top.max(0.0));
+    }
+}
+
+/// How far a branch's entries are scrolled: `stored`, or the bottom (its
+/// latest output) when it has none.
+fn scroll_top(frame: &NodeFrame, stored: Option<f32>) -> f32 {
+    let range = frame.scroll_range();
+    stored.unwrap_or(range).clamp(0.0, range)
+}
+
+/// Where entry `index` of a laid-out branch sits (world coordinates), when
+/// its entries are scrolled to `top`.
 fn entry_rect(
     config: &LayoutConfig,
     node: &crate::layout::NodeFrame,
+    top: f32,
     index: usize,
 ) -> Option<Rect> {
-    let mut y = node.rect.y + config.node_header + config.node_padding;
+    let mut y = node.rect.y + config.node_header + config.node_padding - top;
     for entry in &node.entries {
         let h = entry.height(config);
         if entry.index == index && entry.fold.is_none() {
