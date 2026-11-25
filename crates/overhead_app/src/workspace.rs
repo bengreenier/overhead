@@ -2293,6 +2293,15 @@ impl Render for Workspace {
                 this.with_canvas(cx, |c, cx| c.focus_session(id, cx))
             }))
             .on_action(
+                cx.listener(|this, a: &crate::commands::ToggleToolOutput, _, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if board.toggle_tool_output(&a.0, a.1) {
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
+            .on_action(
                 cx.listener(|this, _: &crate::commands::Find, window, cx| {
                     this.open_find(window, cx)
                 }),

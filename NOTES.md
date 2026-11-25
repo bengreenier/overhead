@@ -163,6 +163,16 @@ project.
   says which). Click-through is still unverified: this machine has no
   identity (add an Apple ID in Xcode → Settings → Accounts → Manage
   Certificates, re-run install.sh, allow notifications when asked).
+- Long branches, finished (2026-11-25): tool output folds per entry. A
+  tool call's output shows in its branch's latest turn and folds to
+  "▸ N lines" once a newer message arrives (`tool_output_open`); clicking
+  the entry flips it (`ToggleToolOutput`, runtime `tools_toggled`). Measured
+  (debug build, demo, `OVERHEAD_DEMO_TURNS=200` adds a 200-turn session,
+  FPS meter while panning at 100%): folded (default, 3 turns) 30 fps, the
+  same as a normal board (31); "All" turns 8 fps before, 36 fps after
+  culling: `cull_entries` builds only on-screen entries of a branch and
+  collapses each off-screen run into one spacer of the same height (layout
+  was already cached; the cost was building ~600 entry elements per frame).
 - ACP v2 background work (2026-11-24): probed live on the v2 build. The
   adapter lists background work on every `state_update` (`background`:
   `[{"type":"terminal","terminalId":…}]`), exactly as the spec says:
@@ -195,10 +205,8 @@ project.
   (`Paint::highlight`). View menu: Find…, Find Next, Find Previous.
   Verified live (demo): "turn number 2" in folded history → "1 of 2", the
   branch unfolded and the message tinted; ↵ → "2 of 2" on the reply that
-  quotes it; esc cleared it. Not done from the plan: per-entry folding of
-  bulky tool output (details already cap at 10 lines), and a measured
-  200-turn frame-rate check (folded turns aren't laid out at all; covered
-  by the fold layout test, not a benchmark).
+  quotes it; esc cleared it. Tool-output folding and the 200-turn
+  check followed on 2026-11-25 (below).
 - Self-hosting gap #4, part 1 (2026-11-24): long branches fold. A node
   shows its last N turns (a turn starts at a user message;
   `ReasoningNode::fold_point`; Settings → Canvas → "Turns shown per branch",

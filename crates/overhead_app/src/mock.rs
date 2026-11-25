@@ -22,9 +22,50 @@ fn at(board: &Board, session: u64, path: &[usize]) -> Target {
         .expect("mock script points at a real branch")
 }
 
+/// A session with `turns` turns (message, tool call with output, reply).
+fn long_session(board: &mut Board, turns: usize) {
+    let t = board.create_agent_session(Placement::default(), "Long-running branch: turn 0", "mock");
+    for i in 0..turns {
+        if i > 0 {
+            board.send(&t, &format!("Turn {i}: keep going on the parser."));
+        }
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: format!("tool-{i}"),
+            title: Some(format!("cargo test parser::case_{i}")),
+            status: Some(ToolStatus::Done),
+            detail: crate::tool_detail::ToolDetail::from_content(&serde_json::json!([{
+                "type": "content",
+                "content": {"type": "text", "text": "running 4 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\ntest d ... ok\ntest result: ok. 4 passed"}
+            }])),
+        });
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: Message,
+            id: Some(format!("m{i}")),
+            text: format!(
+                "Turn {i} done: **4 passed**. Next I'll look at case {}.",
+                i + 1
+            ),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+    }
+}
+
 /// The demo board plus a backend primed to keep its live branches streaming.
 pub fn seed() -> (Board, MockBackend) {
-    let board = board();
+    let mut board = board();
+    // For measuring long branches: OVERHEAD_DEMO_TURNS=200 adds one.
+    if let Some(turns) = std::env::var("OVERHEAD_DEMO_TURNS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        long_session(&mut board, turns);
+    }
+    let board = board;
     let mut backend = MockBackend::default();
 
     backend.script(

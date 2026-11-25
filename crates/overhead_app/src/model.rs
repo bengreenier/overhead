@@ -199,6 +199,10 @@ pub struct ReasoningNode {
     /// Showing all its turns, not just the latest few (runtime).
     #[serde(skip)]
     pub history_open: bool,
+    /// Tool entries whose output the human opened or closed by hand (flips
+    /// the default: open in the latest turn, folded before it). Runtime.
+    #[serde(skip)]
+    pub tools_toggled: std::collections::HashSet<usize>,
 }
 
 impl ReasoningNode {
@@ -218,7 +222,19 @@ impl ReasoningNode {
             subagent: None,
             background: Vec::new(),
             history_open: false,
+            tools_toggled: Default::default(),
         }
+    }
+
+    /// Whether tool entry `index`'s output shows: in the latest turn yes,
+    /// before it no (its turn is done), unless toggled by hand.
+    pub fn tool_output_open(&self, index: usize) -> bool {
+        let latest = self
+            .entries
+            .iter()
+            .rposition(|e| e.kind == EntryKind::User)
+            .unwrap_or(0);
+        (index >= latest) != self.tools_toggled.contains(&index)
     }
 
     /// Where the last `keep` turns start (a turn begins at a user message),
@@ -1650,6 +1666,8 @@ impl Board {
             // The live agent session (and its tasks) continue there.
             background: std::mem::take(&mut node.background),
             history_open: node.history_open,
+            // Indexes are per node; the split's tail starts over.
+            tools_toggled: Default::default(),
         };
         let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
             .with_entries([Entry::new(EntryKind::User, prompt)]);
@@ -2205,6 +2223,17 @@ impl Board {
             return false;
         };
         entry.images = images;
+        true
+    }
+
+    /// Open or fold one tool entry's output.
+    pub fn toggle_tool_output(&mut self, target: &Target, index: usize) -> bool {
+        let Some(node) = self.node_mut(target) else {
+            return false;
+        };
+        if !node.tools_toggled.remove(&index) {
+            node.tools_toggled.insert(index);
+        }
         true
     }
 
@@ -2860,6 +2889,34 @@ mod tests {
         assert!(board.node(&t).unwrap().history_open);
         // Already open (or not folded): nothing to do.
         assert!(!board.reveal(&t, 0, 3));
+    }
+
+    #[test]
+    fn tool_output_shows_in_the_latest_turn_unless_toggled() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "u0", "m");
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "a".into(),
+            title: Some("ls".into()),
+            status: Some(ToolStatus::Done),
+            detail: None,
+        });
+        let node = board.node(&t).unwrap();
+        assert!(node.tool_output_open(1), "the latest turn's output shows");
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        board.send(&t, "u1");
+        assert!(
+            !board.node(&t).unwrap().tool_output_open(1),
+            "its turn is done"
+        );
+        assert!(board.toggle_tool_output(&t, 1));
+        assert!(board.node(&t).unwrap().tool_output_open(1));
+        board.toggle_tool_output(&t, 1);
+        assert!(!board.node(&t).unwrap().tool_output_open(1));
     }
 
     #[test]
