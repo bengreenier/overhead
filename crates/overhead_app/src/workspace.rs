@@ -108,6 +108,14 @@ pub struct Workspace {
     pulse_until: std::time::Instant,
     /// Branches that were waiting at the last board change.
     known_waiting: Vec<crate::model::Target>,
+    /// OS notifications and the dock badge.
+    notifier: Box<dyn crate::notify::Notifier>,
+    notices: crate::notify::Rules,
+    /// Sends the pending notice once it's due.
+    notice_timer: Option<Task<()>>,
+    window_active: bool,
+    /// The count on the dock badge.
+    badge: usize,
     _poll: Task<()>,
     _rescan: Task<()>,
     _pulse: Task<()>,
@@ -153,12 +161,29 @@ impl Workspace {
             }),
             cx.observe(&board, |this, board, cx| {
                 this.board_dirty = true;
-                // A branch that newly needs input starts the pulse.
+                // A branch that newly needs input starts the pulse (and may
+                // send a notification).
                 let waiting = board.read(cx).waiting_targets();
-                if waiting.iter().any(|t| !this.known_waiting.contains(t)) {
+                let newly: Vec<crate::notify::Event> = waiting
+                    .iter()
+                    .filter(|t| !this.known_waiting.contains(t))
+                    .map(|t| crate::notify::Event::NeedsInput(t.clone()))
+                    .collect();
+                if !newly.is_empty() {
                     this.pulse_until = std::time::Instant::now() + PULSE_DURATION;
+                    this.queue_notice(newly, cx);
                 }
+                this.set_badge(waiting.len());
                 this.known_waiting = waiting;
+                cx.notify()
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.window_active = window.is_window_active();
+                if this.window_active {
+                    // Whatever was about to be announced has been seen.
+                    this.notices.activated();
+                    this.notice_timer = None;
+                }
                 cx.notify()
             }),
             cx.observe_in(&canvas, window, |this, canvas, window, cx| {
@@ -297,6 +322,27 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
+        // A clicked notification lands on its branch, like ⌘J.
+        if let Some(mut clicks) = crate::notify::clicks() {
+            cx.spawn_in(window, async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(target) = clicks.next().await {
+                    let landed = this.update_in(cx, |this, window, cx| {
+                        cx.activate(true);
+                        window.activate_window();
+                        if this.board.read(cx).node(&target).is_some() {
+                            this.with_canvas(cx, |c, cx| c.focus(target, cx));
+                            this.compose(ComposerMode::Reply, window, cx);
+                        }
+                    });
+                    if landed.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         let mut this = Self {
             focus_handle,
             flash: None,
@@ -316,6 +362,11 @@ impl Workspace {
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
+            notifier: crate::notify::system(),
+            notices: Default::default(),
+            notice_timer: None,
+            window_active: window.is_window_active(),
+            badge: 0,
             _poll: poll,
             _rescan: rescan,
             _pulse: pulse,
@@ -534,7 +585,15 @@ impl Workspace {
         let settings = cx.global::<Settings>();
         let (merge, cleanup) = (settings.merge_winner, settings.cleanup_worktrees);
         let still = Self::unfinished_swarms(self.board.read(cx));
-        for swarm in before.into_iter().filter(|s| !still.contains(s)) {
+        let finished: Vec<SwarmId> = before.into_iter().filter(|s| !still.contains(s)).collect();
+        self.queue_notice(
+            finished
+                .iter()
+                .map(|s| crate::notify::Event::LoopFinished(*s))
+                .collect(),
+            cx,
+        );
+        for swarm in finished {
             // Merge first: cleanup keeps the winner's branch either way.
             if merge && crate::loops::merge_plan(self.board.read(cx), swarm, true).is_some() {
                 self.merge_winner(swarm, true, cx);
@@ -1475,7 +1534,59 @@ impl Workspace {
         }
     }
 
-    /// Write synchronously (on quit).
+    // --- notifications -------------------------------------------------------
+
+    /// Hold events for a notification (sent once the burst settles), unless
+    /// they're off, the window is active, or this isn't the board's writer.
+    fn queue_notice(&mut self, events: Vec<crate::notify::Event>, cx: &mut Context<Self>) {
+        let demo = cx
+            .try_global::<crate::settings::AgentInfo>()
+            .is_some_and(|i| i.demo);
+        if events.is_empty()
+            || !cx.global::<Settings>().notifications
+            || demo
+            || self.persistence.is_none()
+            || self.read_only()
+        {
+            return;
+        }
+        self.notices
+            .push(events, self.window_active, std::time::Instant::now());
+        self.schedule_notice(cx);
+    }
+
+    fn schedule_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(due) = self.notices.due_at() else {
+            return;
+        };
+        if self.notice_timer.is_some() {
+            return;
+        }
+        let wait = due.saturating_duration_since(std::time::Instant::now());
+        self.notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice_timer = None;
+                if let Some(events) = this.notices.take_due(std::time::Instant::now())
+                    && let Some(notice) = crate::notify::notice_for(this.board.read(cx), &events)
+                {
+                    if std::env::var_os("OVERHEAD_DEBUG_NOTIFY").is_some() {
+                        eprintln!("[notify] {notice:?}");
+                    }
+                    this.notifier.notify(&notice);
+                }
+                this.schedule_notice(cx);
+            });
+        }));
+    }
+
+    fn set_badge(&mut self, count: usize) {
+        if count != self.badge {
+            self.badge = count;
+            self.notifier.badge(count);
+        }
+    }
+
     /// Another overhead holds this board: nothing here is saved.
     fn read_only(&self) -> bool {
         self.persistence
@@ -1483,6 +1594,7 @@ impl Workspace {
             .is_some_and(|p| p.read_only.is_some())
     }
 
+    /// Write synchronously (on quit).
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.board_dirty = false;
         if self.read_only() {

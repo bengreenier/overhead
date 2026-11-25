@@ -86,6 +86,14 @@ screencapture -x $SCRATCH/shot.png                     # full screen (pixels)
 screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (half the pixel coords on Retina)
 ```
 
+- **Notifications:** hide the dev window by pid (`set visible of (first
+  process whose unix id is $PID) to false`) so it's inactive, run
+  with `OVERHEAD_DEBUG_NOTIFY=1`, wait for the `[notify]` line, then capture
+  just the banner corner (`screencapture -x -R 1100,30,412,140`). Never take
+  full-screen shots while the user is working: their windows show. Run the
+  scratch bundle via `open -n --env K=V --stderr log -a …/Overhead.app
+  --args <repo>` (find its pid with `pgrep -f` on the full scratch path); a
+  debug binary copied into it needs `codesign --force --sign -`.
 - **Capture without stealing focus:** the user may be using the machine
   mid-test. Find the dev window's id by pid with a small Swift script
   (`CGWindowListCopyWindowInfo([.optionAll], …)`, filter

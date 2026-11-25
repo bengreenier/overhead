@@ -117,6 +117,7 @@ pub enum BoolSetting {
     LevelOfDetail,
     CleanupWorktrees,
     MergeWinner,
+    Notifications,
 }
 
 /// A single change to [`Settings`].
@@ -163,6 +164,9 @@ pub struct Settings {
     /// the bundled copy. `$OVERHEAD_AGENT` still wins over this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_command: Option<String>,
+    /// OS notifications when a branch needs input or a loop finishes, while
+    /// the window isn't active.
+    pub notifications: bool,
 }
 
 impl Default for Settings {
@@ -182,6 +186,7 @@ impl Default for Settings {
             cleanup_worktrees: true,
             merge_winner: false,
             agent_command: None,
+            notifications: true,
         }
     }
 }
@@ -222,6 +227,7 @@ impl Settings {
             BoolSetting::LevelOfDetail => self.level_of_detail,
             BoolSetting::CleanupWorktrees => self.cleanup_worktrees,
             BoolSetting::MergeWinner => self.merge_winner,
+            BoolSetting::Notifications => self.notifications,
         }
     }
 
@@ -239,6 +245,7 @@ impl Settings {
                     BoolSetting::LevelOfDetail => &mut self.level_of_detail,
                     BoolSetting::CleanupWorktrees => &mut self.cleanup_worktrees,
                     BoolSetting::MergeWinner => &mut self.merge_winner,
+                    BoolSetting::Notifications => &mut self.notifications,
                 };
                 *value = !*value;
             }
@@ -363,6 +370,12 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Simulate live activity",
             description: "Stream mock reasoning and terminal output.",
             control: Control::Toggle(BoolSetting::SimulateActivity),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Notifications",
+            description: "While overhead isn't the active window, notify when a branch needs input (its turn ended, an approval, a question) or a loop finishes. Click one to land on the branch. The dock badge counts branches needing input either way.",
+            control: Control::Toggle(BoolSetting::Notifications),
         },
         SettingDef {
             section: Section::Agents,

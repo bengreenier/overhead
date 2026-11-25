@@ -141,6 +141,24 @@ project.
   painting (`GridAt`) to map the mouse to cells. Verified live: ⌘C, hover
   copy, transcript, and a dragged terminal selection all pasted exactly.
   Not done: clicking a code block to copy just it (copy the entry instead).
+- Self-hosting gap #5 done (2026-11-24): notifications and a dock badge
+  (`notify.rs`). Dock badge = branches needing input (same as the ⌘J pill;
+  `NSDockTile`). Notifications while the window isn't active, when a branch
+  newly needs input or a loop finishes: `notify::Rules` collects events and
+  sends one notice once a burst has settled (`DEBOUNCE` 1.5 s; "2 agents need
+  you"), dropped if the window comes forward first or the branch was already
+  answered. Off in the demo, in read-only instances and via Settings →
+  Agents → Notifications. macOS: `UNUserNotificationCenter` (click lands on
+  the branch, like ⌘J) only once authorized; otherwise `osascript display
+  notification` (no click-through). Found live: macOS refuses ad-hoc-signed
+  bundles ("Notifications are not allowed for this application", no
+  prompt), and this machine has no signing identity, so the installed app
+  uses the osascript path; click-through is untested. `OVERHEAD_DEBUG_NOTIFY=1`
+  logs notices, authorization and delivery. Verified live: badge counted
+  needs-input in the dock (dev and bundle); with the window hidden, a turn
+  ending showed a banner (dev build and bundle); with it frontmost, none.
+  Follow-ups: sign install.sh's bundle with an Apple Development identity
+  when one exists (then verify click-through); [P2] Linux/Windows notifiers.
 - Self-hosting gap #8 done (2026-11-24): background tasks work over ACP.
   Probe (v1, Sonnet, ~$0.07 per run): Bash `run_in_background` returns a
   `backgroundTaskId` in the tool response, the turn ends, and when the
