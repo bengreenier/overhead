@@ -234,6 +234,20 @@ pub struct StartSession(
 #[action(namespace = overhead, no_json)]
 pub struct ComposeNewSessionIn(pub Placement);
 
+/// ⌘F: find text in every branch.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct Find;
+
+/// ⌘G / ⇧⌘G: the next / previous find match.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FindNext;
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FindPrevious;
+
 /// Show or fold a branch's older turns.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

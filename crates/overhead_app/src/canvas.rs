@@ -183,6 +183,8 @@ struct Paint<'a> {
     theme: &'a Theme,
     lod: bool,
     selected: Option<&'a Target>,
+    /// The entry to tint (the current find match).
+    highlight: Option<&'a (Target, usize)>,
     terms: &'a HashMap<SessionId, TermView>,
 }
 
@@ -240,6 +242,10 @@ pub struct CanvasView {
     hit_nodes: Vec<(Target, Rect)>,
     selected: Option<Target>,
     pending_focus: Option<Target>,
+    /// Frame this entry of the focused branch, not the whole branch.
+    pending_entry: Option<usize>,
+    /// An entry drawn highlighted (the current find match).
+    highlight: Option<(Target, usize)>,
     /// Frame this swarm's cluster on the next frame (e.g. a new, empty one).
     pending_swarm: Option<SwarmId>,
     /// Step selected in planning mode.
@@ -308,6 +314,8 @@ impl CanvasView {
             hit_nodes: Vec::new(),
             selected: None,
             pending_focus: None,
+            pending_entry: None,
+            highlight: None,
             pending_swarm: None,
             last_viewport: (0.0, 0.0),
             plan_step: None,
@@ -352,7 +360,23 @@ impl CanvasView {
     pub fn focus(&mut self, target: Target, cx: &mut Context<Self>) {
         self.selected = Some(target.clone());
         self.pending_focus = Some(target);
+        self.pending_entry = None;
         cx.notify();
+    }
+
+    /// Select a branch, fly to one of its entries and highlight it.
+    pub fn focus_entry(&mut self, target: Target, entry: usize, cx: &mut Context<Self>) {
+        self.selected = Some(target.clone());
+        self.highlight = Some((target.clone(), entry));
+        self.pending_focus = Some(target);
+        self.pending_entry = Some(entry);
+        cx.notify();
+    }
+
+    pub fn clear_highlight(&mut self, cx: &mut Context<Self>) {
+        if self.highlight.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// The swarm in planning mode, if any.
@@ -749,12 +773,14 @@ impl Render for CanvasView {
             if let Some(target) = self.pending_focus.take()
                 && let Some(frame) = self.scene.sessions.iter().find(|s| s.id == target.session)
             {
-                // Frame the branch itself; fall back to the whole card.
-                let rect = frame
-                    .nodes
-                    .iter()
-                    .find(|n| n.id == target.node)
-                    .map_or(frame.rect, |n| n.rect);
+                // Frame the branch itself (or one of its entries); fall back
+                // to the whole card.
+                let node = frame.nodes.iter().find(|n| n.id == target.node);
+                let entry = self
+                    .pending_entry
+                    .take()
+                    .and_then(|i| node.and_then(|n| entry_rect(&self.layout_config, n, i)));
+                let rect = entry.or(node.map(|n| n.rect)).unwrap_or(frame.rect);
                 let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(0.9));
                 self.rig.animate_to(x, y, z);
             }
@@ -825,6 +851,7 @@ impl Render for CanvasView {
             theme: &theme,
             lod: settings.level_of_detail && z < LOD_ZOOM,
             selected: self.selected.as_ref(),
+            highlight: self.highlight.as_ref(),
             terms: &terms,
         };
 
@@ -1030,6 +1057,7 @@ impl Render for CanvasView {
                             &nodes,
                             &Paint {
                                 selected: None,
+                                highlight: None,
                                 ..paint
                             },
                             &mut ghost_layer,
@@ -1861,7 +1889,13 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .when(entry.kind == EntryKind::User, |d| {
                     d.bg(theme.surface_raised)
                 })
-                .when(entry.kind == EntryKind::Tool, |d| d.bg(theme.surface));
+                .when(entry.kind == EntryKind::Tool, |d| d.bg(theme.surface))
+                .when(
+                    paint.highlight.is_some_and(|(t, i)| {
+                        t.session == session && t.node == frame.id && *i == entry.index
+                    }),
+                    |d| d.bg(theme.accent.opacity(0.22)),
+                );
             // Hover actions: copy any entry; branch from a user message.
             let group = SharedString::from(format!("entry-{session}-{}-{}", frame.id, entry.index));
             let target = Target {
@@ -2544,6 +2578,23 @@ fn paint_connector(
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
+}
+
+/// Where entry `index` of a laid-out branch sits (world coordinates).
+fn entry_rect(
+    config: &LayoutConfig,
+    node: &crate::layout::NodeFrame,
+    index: usize,
+) -> Option<Rect> {
+    let mut y = node.rect.y + config.node_header + config.node_padding;
+    for entry in &node.entries {
+        let h = config.entry_height(entry.lines.len());
+        if entry.index == index && entry.fold.is_none() {
+            return Some(Rect::new(node.rect.x, y, node.rect.w, h));
+        }
+        y += h + config.entry_gap;
+    }
+    None
 }
 
 #[cfg(test)]

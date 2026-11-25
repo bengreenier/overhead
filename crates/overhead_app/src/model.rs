@@ -2129,6 +2129,46 @@ impl Board {
     }
 
     /// An agent session's status summarizes its branches.
+    /// Entries whose text contains `query` (any case), in board order.
+    pub fn search(&self, query: &str) -> Vec<(Target, usize)> {
+        let query = query.to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for session in &self.sessions {
+            let SessionBody::Agent(agent) = &session.body else {
+                continue;
+            };
+            agent.root.walk(&mut Vec::new(), &mut |_, node| {
+                for (i, entry) in node.entries.iter().enumerate() {
+                    if entry.text.to_lowercase().contains(&query) {
+                        let target = Target {
+                            session: session.id,
+                            node: node.id,
+                        };
+                        hits.push((target, i));
+                    }
+                }
+            });
+        }
+        hits
+    }
+
+    /// Make entry `entry` of `target` visible: open its folded history if
+    /// the entry is in it (`keep` turns are shown when folded).
+    pub fn reveal(&mut self, target: &Target, entry: usize, keep: usize) -> bool {
+        let Some(node) = self.node_mut(target) else {
+            return false;
+        };
+        let (start, earlier) = node.fold_point(keep);
+        if earlier > 0 && entry < start && !node.history_open {
+            node.history_open = true;
+            return true;
+        }
+        false
+    }
+
     /// Show or fold a branch's older turns.
     pub fn toggle_history(&mut self, target: &Target) -> bool {
         let Some(node) = self.node_mut(target) else {
@@ -2741,6 +2781,28 @@ mod tests {
         let node = board.node(&t).unwrap();
         assert_eq!(node.status, Status::Running);
         assert!(node.background.is_empty());
+    }
+
+    #[test]
+    fn find_searches_every_branch_and_unfolds_old_turns() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Fix the Parser", "m");
+        for i in 1..5 {
+            board.apply(AgentUpdate::SetStatus {
+                target: t.clone(),
+                status: Status::Waiting,
+            });
+            board.send(&t, &format!("turn {i}"));
+        }
+        let other = board.create_agent_session(Placement::default(), "parser docs", "m");
+        // Any case, every session, in board order.
+        assert_eq!(board.search("PARSER"), vec![(t.clone(), 0), (other, 0)]);
+        assert!(board.search("").is_empty());
+        // Entry 0 is in turn 0, folded away when three turns show.
+        assert!(board.reveal(&t, 0, 3));
+        assert!(board.node(&t).unwrap().history_open);
+        // Already open (or not folded): nothing to do.
+        assert!(!board.reveal(&t, 0, 3));
     }
 
     #[test]

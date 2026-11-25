@@ -8,6 +8,7 @@ mod backend;
 mod canvas;
 mod commands;
 mod composer;
+mod find;
 mod forms;
 mod grouping;
 mod input;
@@ -125,6 +126,9 @@ fn main() {
             // Last binding for an action is the one shown in the UI.
             KeyBinding::new("cmd-shift-p", ToggleCommandPalette, None),
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+            KeyBinding::new("cmd-f", commands::Find, None),
+            KeyBinding::new("cmd-g", commands::FindNext, None),
+            KeyBinding::new("cmd-shift-g", commands::FindPrevious, None),
             KeyBinding::new("cmd-,", ToggleSettings, None),
             KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
             // ⌘⎋ never reaches the app on macOS, so ⌘E leaves a terminal.
@@ -182,6 +186,9 @@ fn main() {
                 name: "View".into(),
                 items: vec![
                     MenuItem::action("Command Palette…", ToggleCommandPalette),
+                    MenuItem::action("Find…", commands::Find),
+                    MenuItem::action("Find Next", commands::FindNext),
+                    MenuItem::action("Find Previous", commands::FindPrevious),
                     MenuItem::action("Settings…", ToggleSettings),
                     MenuItem::separator(),
                     MenuItem::action("Zoom In", ZoomIn),
