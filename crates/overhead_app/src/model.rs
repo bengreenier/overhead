@@ -825,6 +825,13 @@ pub enum AgentUpdate {
         /// Its kind, e.g. "general-purpose".
         description: Option<String>,
     },
+    /// The agent moved itself into a worktree (Claude Code's EnterWorktree):
+    /// regroup its session there.
+    EnteredWorktree {
+        target: Target,
+        path: String,
+        branch: String,
+    },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
         target: Target,
@@ -869,6 +876,10 @@ pub struct Board {
     /// workspace tells the backend so the child's traffic lands there.
     #[serde(skip)]
     subagent_binds: Vec<(Target, String)>,
+    /// Worktrees git no longer lists (removed outside the app). Kept so
+    /// their sessions stay grouped; shown as gone.
+    #[serde(skip)]
+    missing_worktrees: std::collections::HashSet<WorktreeId>,
 }
 
 impl Board {
@@ -879,6 +890,7 @@ impl Board {
             sessions,
             next_node: 0,
             subagent_binds: Vec::new(),
+            missing_worktrees: Default::default(),
         };
         board.assign_ids();
         board
@@ -1074,6 +1086,66 @@ impl Board {
         let id = WorktreeId(self.worktrees.iter().map(|w| w.id.0).max().unwrap_or(0) + 1);
         self.worktrees.push(Worktree { id, branch, path });
         id
+    }
+
+    /// Bring the board's worktrees up to date with what git lists now
+    /// (matched by path, so ids stay stable): add new ones, follow branch
+    /// changes, and mark ones git no longer lists as missing (their sessions
+    /// stay grouped). Returns whether anything changed.
+    pub fn sync_worktrees(&mut self, current: &[Worktree]) -> bool {
+        let mut changed = false;
+        for wt in &mut self.worktrees {
+            match current.iter().find(|c| c.path == wt.path) {
+                Some(now) => {
+                    if wt.branch != now.branch {
+                        wt.branch = now.branch.clone();
+                        changed = true;
+                    }
+                    changed |= self.missing_worktrees.remove(&wt.id);
+                }
+                None => changed |= self.missing_worktrees.insert(wt.id),
+            }
+        }
+        for now in current {
+            if !self.worktrees.iter().any(|w| w.path == now.path) {
+                self.add_worktree(now.path.clone(), now.branch.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Whether git no longer lists this worktree.
+    pub fn worktree_missing(&self, id: WorktreeId) -> bool {
+        self.missing_worktrees.contains(&id)
+    }
+
+    /// Drop a worktree from the board (after removing it from git). Its
+    /// sessions, if any, keep running ungrouped.
+    pub fn forget_worktree(&mut self, id: WorktreeId) -> bool {
+        let before = self.worktrees.len();
+        self.worktrees.retain(|w| w.id != id);
+        self.missing_worktrees.remove(&id);
+        for session in &mut self.sessions {
+            if session.worktree == Some(id) {
+                session.worktree = None;
+            }
+        }
+        self.worktrees.len() != before
+    }
+
+    /// Move a session under another worktree (the agent moved there).
+    pub fn move_session_to_worktree(&mut self, session: SessionId, worktree: WorktreeId) -> bool {
+        if self.worktree(worktree).is_none() {
+            return false;
+        }
+        match self.session_mut(session) {
+            Some(s) if s.worktree != Some(worktree) => {
+                s.worktree = Some(worktree);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn worktree(&self, id: WorktreeId) -> Option<&Worktree> {
@@ -1750,6 +1822,15 @@ impl Board {
                 self.refresh_status(parent.session);
                 true
             }
+            AgentUpdate::EnteredWorktree {
+                target,
+                path,
+                branch,
+            } => {
+                // Ahead of the rescan, if need be.
+                let id = self.add_worktree(path, branch);
+                self.move_session_to_worktree(target.session, id)
+            }
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
                 let Some(run) = self
@@ -2343,6 +2424,82 @@ mod tests {
             transcript,
             "**You:** List files\n\n```\n$ ls\na.rs\nb.rs\n```\n\nTwo **files**.\n\n**You:** Only .rs?"
         );
+    }
+
+    #[test]
+    fn worktrees_sync_with_git_by_path() {
+        let wt = |id: u64, branch: &str, path: &str| Worktree {
+            id: WorktreeId(id),
+            branch: branch.into(),
+            path: path.into(),
+        };
+        let mut board = Board::new(
+            Vec::new(),
+            vec![
+                wt(1, "main", "/r"),
+                wt(2, "feature", "/r/.claude/worktrees/feature"),
+            ],
+            Vec::new(),
+        );
+        let s = board.create_agent_session(
+            Placement {
+                swarm: None,
+                worktree: Some(WorktreeId(2)),
+            },
+            "hi",
+            "m",
+        );
+        // Unchanged: nothing to do.
+        let now = board.worktrees.clone();
+        assert!(!board.sync_worktrees(&now));
+        // A new one (ids from git don't matter; paths do), a renamed branch,
+        // and one removed outside the app.
+        let listed = vec![
+            wt(1, "main-renamed", "/r"),
+            wt(9, "spike", "/r/.claude/worktrees/spike"),
+        ];
+        assert!(board.sync_worktrees(&listed));
+        assert_eq!(
+            board.worktree(WorktreeId(1)).unwrap().branch,
+            "main-renamed"
+        );
+        let spike = board
+            .worktrees
+            .iter()
+            .find(|w| w.branch == "spike")
+            .unwrap()
+            .id;
+        assert_eq!(spike, WorktreeId(3), "a fresh id, not git's");
+        assert!(board.worktree_missing(WorktreeId(2)));
+        // Its session stays grouped under it.
+        assert_eq!(
+            board.session(s.session).unwrap().worktree,
+            Some(WorktreeId(2))
+        );
+        // It comes back.
+        let mut back = listed.clone();
+        back.push(wt(2, "feature", "/r/.claude/worktrees/feature"));
+        assert!(board.sync_worktrees(&back));
+        assert!(!board.worktree_missing(WorktreeId(2)));
+
+        // Moving a session regroups it; forgetting a worktree ungroups its sessions.
+        assert!(board.move_session_to_worktree(s.session, spike));
+        assert!(
+            !board.move_session_to_worktree(s.session, spike),
+            "already there"
+        );
+        assert!(!board.move_session_to_worktree(s.session, WorktreeId(99)));
+        assert!(board.forget_worktree(spike));
+        assert_eq!(board.session(s.session).unwrap().worktree, None);
+        // An agent entering a worktree (EnterWorktree) regroups its session,
+        // adding the worktree if the rescan hasn't yet.
+        assert!(board.apply(AgentUpdate::EnteredWorktree {
+            target: s.clone(),
+            path: "/r/.claude/worktrees/probe".into(),
+            branch: "worktree-probe".into(),
+        }));
+        let probe = board.session(s.session).unwrap().worktree.unwrap();
+        assert_eq!(board.worktree(probe).unwrap().branch, "worktree-probe");
     }
 
     #[test]

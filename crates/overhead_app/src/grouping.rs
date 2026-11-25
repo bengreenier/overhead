@@ -61,9 +61,16 @@ impl ClusterKey {
                 .swarm(id)
                 .map_or_else(|| id.to_string(), |s| s.name.clone()),
             ClusterKey::Swarm(None) => "No swarm".into(),
-            ClusterKey::Worktree(Some(id)) => board
-                .worktree(id)
-                .map_or_else(|| id.to_string(), |w| w.branch.clone()),
+            ClusterKey::Worktree(Some(id)) => board.worktree(id).map_or_else(
+                || id.to_string(),
+                |w| {
+                    if board.worktree_missing(id) {
+                        format!("{} (gone)", w.branch)
+                    } else {
+                        w.branch.clone()
+                    }
+                },
+            ),
             ClusterKey::Worktree(None) => "No worktree".into(),
             ClusterKey::Kind(kind) => kind.label().into(),
             ClusterKey::Status(status) => status.label().into(),

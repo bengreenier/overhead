@@ -555,13 +555,22 @@ impl Shared {
                 title: Some(call.title),
                 status: Some(tool_status(call.status)),
             }),
-            SessionUpdate::ToolCallUpdate(update) => self.send(AgentUpdate::ToolCall {
-                target,
-                id: update.tool_call_id.to_string(),
-                detail: tool_detail(&update),
-                title: update.fields.title,
-                status: update.fields.status.map(tool_status),
-            }),
+            SessionUpdate::ToolCallUpdate(update) => {
+                if let Some((path, branch)) = entered_worktree(&update) {
+                    self.send(AgentUpdate::EnteredWorktree {
+                        target: target.clone(),
+                        path,
+                        branch,
+                    });
+                }
+                self.send(AgentUpdate::ToolCall {
+                    target,
+                    id: update.tool_call_id.to_string(),
+                    detail: tool_detail(&update),
+                    title: update.fields.title,
+                    status: update.fields.status.map(tool_status),
+                })
+            }
             SessionUpdate::Plan(plan) => {
                 use agent_client_protocol::v1::schema::PlanEntryStatus as S;
                 let steps = plan
@@ -733,6 +742,23 @@ impl Shared {
             request: PermissionRequest { title, options },
         });
     }
+}
+
+/// Claude Code's EnterWorktree finishing: (worktree path, branch), from the
+/// update's `_meta.claudeCode.toolResponse`.
+fn entered_worktree(update: &impl serde::Serialize) -> Option<(String, String)> {
+    let json = serde_json::to_value(update).ok()?;
+    let claude = &json["_meta"]["claudeCode"];
+    if claude["toolName"].as_str() != Some("EnterWorktree") {
+        return None;
+    }
+    let response = &claude["toolResponse"];
+    let path = response["worktreePath"].as_str()?.to_string();
+    let branch = response["worktreeBranch"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_string());
+    Some((path, branch))
 }
 
 /// A tool call's output/diff (`content`, the same JSON in v1 and v2).
@@ -1422,6 +1448,28 @@ mod v2 {
                     });
                 }
             }
+            U::ToolCallUpdate(call) if super::entered_worktree(&call).is_some() => {
+                if let Some((path, branch)) = super::entered_worktree(&call) {
+                    shared.send(AgentUpdate::EnteredWorktree {
+                        target: target.clone(),
+                        path,
+                        branch,
+                    });
+                }
+                shared.send(AgentUpdate::ToolCall {
+                    target,
+                    detail: super::tool_detail(&call),
+                    id: call.tool_call_id.0.to_string(),
+                    title: match call.title {
+                        MaybeUndefined::Value(t) => Some(t),
+                        _ => None,
+                    },
+                    status: match call.status {
+                        MaybeUndefined::Value(s) => Some(tool_status(s)),
+                        _ => None,
+                    },
+                })
+            }
             U::ToolCallUpdate(call) => shared.send(AgentUpdate::ToolCall {
                 target,
                 detail: super::tool_detail(&call),
@@ -2046,6 +2094,38 @@ mod tool_tests {
             session_message_text(&json!([{"type": "text", "text": " plain "}])),
             "plain"
         );
+    }
+
+    #[test]
+    fn enter_worktree_is_recognized_from_claude_meta() {
+        // As logged from the adapter (v0.110.0).
+        let update: agent_client_protocol::v1::schema::ToolCallUpdate =
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": "toolu_1",
+                "_meta": {"claudeCode": {
+                    "toolName": "EnterWorktree",
+                    "toolResponse": {
+                        "worktreePath": "/r/.claude/worktrees/probe-wt",
+                        "worktreeBranch": "worktree-probe-wt"
+                    }
+                }}
+            }))
+            .unwrap();
+        assert_eq!(
+            entered_worktree(&update),
+            Some((
+                "/r/.claude/worktrees/probe-wt".to_string(),
+                "worktree-probe-wt".to_string()
+            ))
+        );
+        // Other tools, or EnterWorktree before it has a response, aren't.
+        let other: agent_client_protocol::v1::schema::ToolCallUpdate =
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": "toolu_2",
+                "_meta": {"claudeCode": {"toolName": "EnterWorktree"}}
+            }))
+            .unwrap();
+        assert_eq!(entered_worktree(&other), None);
     }
 
     #[test]

@@ -63,6 +63,21 @@ pub struct Persistence {
 
 /// Save at most this often while the board changes (streaming changes it a lot).
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// A worktree name usable in paths and branch names.
+fn worktree_name(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// How often the worktree list is re-read from git.
+const WORKTREE_RESCAN: Duration = Duration::from_secs(3);
 /// How long a status-bar message stays.
 const FLASH_FOR: Duration = Duration::from_secs(5);
 
@@ -94,6 +109,7 @@ pub struct Workspace {
     /// Branches that were waiting at the last board change.
     known_waiting: Vec<crate::model::Target>,
     _poll: Task<()>,
+    _rescan: Task<()>,
     _pulse: Task<()>,
     _save: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -192,6 +208,30 @@ impl Workspace {
             ),
         ];
 
+        // Pick up worktrees made or removed while we run (by you in a shell,
+        // or by an agent), on a background thread every few seconds.
+        let repo = persistence.as_ref().map(|p| p.repo.clone());
+        let rescan = cx.spawn(async move |this, cx| {
+            let Some(repo) = repo else { return };
+            loop {
+                cx.background_executor().timer(WORKTREE_RESCAN).await;
+                let dir = repo.clone();
+                let current = cx
+                    .background_executor()
+                    .spawn(async move { crate::repo::worktrees(&dir) })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if board.sync_worktrees(&current) {
+                            cx.notify();
+                        }
+                    });
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         // Drain backend output into the board.
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -277,6 +317,7 @@ impl Workspace {
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
             _poll: poll,
+            _rescan: rescan,
             _pulse: pulse,
             _save: save,
             _subscriptions: subscriptions,
@@ -1098,6 +1139,70 @@ impl Workspace {
             CopyWhat::Transcript => Some(board.branch_transcript(target)),
         };
         self.copy(text, cx);
+    }
+
+    /// "New worktree…": `git worktree add` at `.claude/worktrees/<name>` on
+    /// branch `overhead/<name>` (from the repo's HEAD), then start an agent
+    /// there.
+    fn create_worktree(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.persistence.as_ref().map(|p| p.repo.clone()) else {
+            return;
+        };
+        let name = worktree_name(name);
+        if name.is_empty() {
+            self.flash("Name the worktree (letters, digits, - and _).", cx);
+            return;
+        }
+        match crate::repo::add_worktree(&repo, &name, None) {
+            Ok((path, branch)) => {
+                let id = self.board.update(cx, |board, cx| {
+                    let id = board.add_worktree(path, branch.clone());
+                    cx.notify();
+                    id
+                });
+                self.flash(
+                    format!("Created {branch}: what should an agent do there?"),
+                    cx,
+                );
+                self.compose(
+                    ComposerMode::NewSession(crate::model::Placement {
+                        swarm: None,
+                        worktree: Some(id),
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            Err(e) => self.flash(format!("Couldn't create the worktree: {e}"), cx),
+        }
+    }
+
+    /// "Remove worktree…": `git worktree remove` (never forced, so one with
+    /// uncommitted changes is refused). Sessions that were there stay on the
+    /// board, under the worktree marked gone.
+    fn remove_worktree(&mut self, id: crate::model::WorktreeId, cx: &mut Context<Self>) {
+        let Some(repo) = self.persistence.as_ref().map(|p| p.repo.clone()) else {
+            return;
+        };
+        let Some(wt) = self.board.read(cx).worktree(id).cloned() else {
+            return;
+        };
+        match crate::repo::remove_worktree(&repo, &wt.path) {
+            Ok(()) => {
+                self.board.update(cx, |board, cx| {
+                    let used = board.sessions.iter().any(|s| s.worktree == Some(id));
+                    if !used {
+                        board.forget_worktree(id);
+                    }
+                    cx.notify();
+                });
+                self.flash(
+                    format!("Removed worktree {} (its branch stays)", wt.branch),
+                    cx,
+                );
+            }
+            Err(e) => self.flash(format!("Couldn't remove {}: {e}", wt.branch), cx),
+        }
     }
 
     fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -2065,6 +2170,46 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(
+                |this, _: &crate::commands::ComposeNewWorktree, window, cx| {
+                    if this.persistence.is_none() {
+                        this.flash("Worktrees need a real repository (not the demo).", cx);
+                        return;
+                    }
+                    this.compose(ComposerMode::NewWorktree, window, cx);
+                },
+            ))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::CreateWorktree, window, cx| {
+                    this.create_worktree(&a.0, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::RemoveWorktree, _, cx| {
+                    this.remove_worktree(a.0, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::MoveSessionToWorktree, _, cx| {
+                    let crate::commands::MoveSessionToWorktree(session, worktree) = *a;
+                    let moved = this.board.update(cx, |board, cx| {
+                        let moved = board.move_session_to_worktree(session, worktree);
+                        if moved {
+                            cx.notify();
+                        }
+                        moved
+                    });
+                    if moved {
+                        let name = this
+                            .board
+                            .read(cx)
+                            .worktree(worktree)
+                            .map(|w| w.branch.clone())
+                            .unwrap_or_default();
+                        this.flash(format!("Grouped under {name}"), cx);
+                    }
+                }),
+            )
             .on_action(
                 cx.listener(|this, a: &crate::commands::FocusFormField, window, cx| {
                     let crate::commands::FocusFormField(target, key) = a;
@@ -2201,5 +2346,18 @@ impl ChipStyle {
             .hover(move |d| d.border_color(accent))
             .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
             .child(label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_names_are_path_and_branch_safe() {
+        assert_eq!(worktree_name("  Fix Login Bug "), "fix-login-bug");
+        assert_eq!(worktree_name("feat/copy++"), "feat-copy");
+        assert_eq!(worktree_name("ok_name-2"), "ok_name-2");
+        assert_eq!(worktree_name(" // "), "");
     }
 }

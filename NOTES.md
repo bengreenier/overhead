@@ -141,6 +141,25 @@ project.
   painting (`GridAt`) to map the mouse to cells. Verified live: ⌘C, hover
   copy, transcript, and a dragged terminal selection all pasted exactly.
   Not done: clicking a code block to copy just it (copy the entry instead).
+- Self-hosting gap #3 done (2026-11-24): worktrees while running. The
+  workspace re-reads `git worktree list` every 3 s on a background thread
+  (`WORKTREE_RESCAN`) and `Board::sync_worktrees` merges it by path: new
+  ones added (fresh ids), branch renames followed, ones git dropped marked
+  missing (runtime set; cluster title "… (gone)", sessions stay grouped).
+  ⌘K: "New worktree…" (composer names it; `repo::add_worktree` at
+  `.claude/worktrees/<name>` on `overhead/<name>`, then a new-session prompt
+  there), "Remove worktree…" (never forced; branch kept; forgotten if no
+  session uses it), "Move session to worktree…" (grouping only). Claude
+  Code's EnterWorktree is followed: its tool-call update carries
+  `_meta.claudeCode.toolResponse.worktreePath/worktreeBranch`
+  (`acp::entered_worktree`) → `AgentUpdate::EnteredWorktree` regroups the
+  session (adding the worktree ahead of the rescan). Empty worktrees show
+  in "New session in…" lists, not as clusters (clusters come from
+  sessions). ExitWorktree isn't followed yet (move it back by hand).
+  Verified live: a shell-made worktree listed within 5 s; New worktree
+  created `overhead/ui-made` and opened a prompt there; Remove worktree
+  removed `shellmade` and kept its branch; an agent's EnterWorktree moved
+  its session into a `worktree-follow-me` cluster.
 - Self-hosting gap #1 done (2026-11-24): `scripts/install.sh` builds a
   release `Overhead.app` (bundle id `dev.overhead.app`, executable/process
   `Overhead`, adapter in `Contents/Resources/agents/`, ad-hoc signed) plus
