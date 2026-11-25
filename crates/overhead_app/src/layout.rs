@@ -125,6 +125,8 @@ pub struct LayoutConfig {
     pub visible_turns: usize,
     /// Height of image thumbnails under a message.
     pub thumbnail: f32,
+    /// Terminal text size (canvas units).
+    pub terminal_font: f32,
 }
 
 impl Default for LayoutConfig {
@@ -152,6 +154,7 @@ impl Default for LayoutConfig {
             form_row: 22.0,
             visible_turns: 3,
             thumbnail: 72.0,
+            terminal_font: crate::terminal::FONT_SIZE,
         }
     }
 }
@@ -614,10 +617,11 @@ fn layout_session(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
         SessionBody::Terminal(term) => {
             // Exact: the grid is cols × rows cells, plus padding and the
             // card's 1px border on each side.
-            let cell_width = cx.measure.cell_width();
+            let cell_width = cx.measure.cell_width(config.terminal_font);
             let inset = 2.0 * (config.terminal_padding + 1.0);
             let w = f32::from(term.cols) * cell_width + inset;
-            let h = f32::from(term.rows) * crate::terminal::LINE_HEIGHT + inset;
+            let h =
+                f32::from(term.rows) * crate::terminal::line_height(config.terminal_font) + inset;
             SessionFrame {
                 id,
                 rect: Rect::new(0.0, 0.0, w, config.card_header + h),

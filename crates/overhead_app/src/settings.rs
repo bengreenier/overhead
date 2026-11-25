@@ -133,6 +133,7 @@ pub enum SettingChange {
     /// Seconds for layout animations to settle; 0 disables them.
     AnimationDuration(f32),
     VisibleTurns(usize),
+    TerminalFontSize(f32),
     AgentMode(AgentMode),
     AgentModel(&'static str),
     /// The ACP agent to run (`None`: find it automatically).
@@ -173,6 +174,8 @@ pub struct Settings {
     pub visible_turns: usize,
     /// The FPS meter over the canvas.
     pub show_fps: bool,
+    /// Terminal text size (points at 100% zoom).
+    pub terminal_font_size: f32,
 }
 
 impl Default for Settings {
@@ -195,6 +198,7 @@ impl Default for Settings {
             notifications: true,
             visible_turns: 3,
             show_fps: false,
+            terminal_font_size: crate::terminal::FONT_SIZE,
         }
     }
 }
@@ -272,6 +276,7 @@ impl Settings {
             }
             SettingChange::AnimationDuration(v) => self.animation_duration = v,
             SettingChange::VisibleTurns(n) => self.visible_turns = n,
+            SettingChange::TerminalFontSize(v) => self.terminal_font_size = v,
             SettingChange::AgentMode(m) => self.agent_mode = m,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
             SettingChange::AgentCommand(c) => {
@@ -292,6 +297,7 @@ impl Settings {
             SettingChange::MaxZoom(v) => eq(self.max_zoom, v),
             SettingChange::AnimationDuration(v) => eq(self.animation_duration, v),
             SettingChange::VisibleTurns(n) => self.visible_turns == n,
+            SettingChange::TerminalFontSize(v) => eq(self.terminal_font_size, v),
             SettingChange::AgentMode(m) => self.agent_mode == m,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
@@ -482,6 +488,17 @@ pub fn definitions() -> Vec<SettingDef> {
                 .into_iter()
                 .map(|(label, v)| (label.into(), SettingChange::AnimationDuration(v)))
                 .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Terminals,
+            title: "Font size",
+            description: "Terminal text size at 100% zoom. Cards keep their columns and rows, so they grow or shrink with the text.",
+            control: Control::Choice(|| {
+                [11.0f32, 12.0, 13.0, 14.0, 16.0]
+                    .into_iter()
+                    .map(|v| (format!("{v:.0}").into(), SettingChange::TerminalFontSize(v)))
+                    .collect()
             }),
         },
         SettingDef {

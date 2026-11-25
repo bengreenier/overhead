@@ -62,9 +62,8 @@ impl TextStyle {
 /// Breaks text into lines that fit a width.
 pub trait TextMeasure {
     fn wrap(&mut self, text: &str, style: TextStyle, width: f32) -> Arc<[SharedString]>;
-    /// Width of one terminal cell: the monospace advance at
-    /// [`crate::terminal::FONT_SIZE`].
-    fn cell_width(&mut self) -> f32;
+    /// Width of one terminal cell: the monospace advance at `font_size`.
+    fn cell_width(&mut self, font_size: f32) -> f32;
 }
 
 /// [`TextMeasure`] backed by gpui's text system, with a cache so unchanged
@@ -86,11 +85,11 @@ impl GpuiTextMeasure {
 }
 
 impl TextMeasure for GpuiTextMeasure {
-    fn cell_width(&mut self) -> f32 {
+    fn cell_width(&mut self, font_size: f32) -> f32 {
         let font_id = self.text_system.resolve_font(&gpui::font(MONO_FONT));
         self.text_system
-            .em_advance(font_id, px(crate::terminal::FONT_SIZE))
-            .map_or(7.0, f32::from)
+            .em_advance(font_id, px(font_size))
+            .map_or(font_size * 0.6, f32::from)
     }
 
     fn wrap(&mut self, text: &str, style: TextStyle, width: f32) -> Arc<[SharedString]> {
@@ -134,8 +133,8 @@ pub struct FixedTextMeasure {
 
 #[cfg(test)]
 impl TextMeasure for FixedTextMeasure {
-    fn cell_width(&mut self) -> f32 {
-        self.advance
+    fn cell_width(&mut self, font_size: f32) -> f32 {
+        self.advance * font_size / crate::terminal::FONT_SIZE
     }
 
     fn wrap(&mut self, text: &str, _style: TextStyle, width: f32) -> Arc<[SharedString]> {

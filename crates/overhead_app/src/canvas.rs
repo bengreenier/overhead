@@ -199,6 +199,34 @@ fn cell_at(dx: f32, dy: f32, cell: f32, line_h: f32) -> (usize, usize, bool) {
     (row as usize, col as usize, right)
 }
 
+/// A terminal resize in progress (dragging its grip).
+#[derive(Clone, Copy)]
+struct TerminalResize {
+    id: SessionId,
+    start: Point<Pixels>,
+    from: (u16, u16),
+    asked: (u16, u16),
+}
+
+/// Grip size, in screen pixels, at a terminal card's bottom-right corner.
+const GRIP: f32 = 16.0;
+
+/// The terminal size a grip drag of (`dx`, `dy`) screen pixels asks for,
+/// from `from` (cols, rows), given a cell of `cell` × `line_h` on screen.
+fn resized_grid(from: (u16, u16), dx: f32, dy: f32, cell: f32, line_h: f32) -> (u16, u16) {
+    let cols = (f32::from(from.0) + dx / cell).round().clamp(20.0, 400.0) as u16;
+    let rows = (f32::from(from.1) + dy / line_h).round().clamp(4.0, 200.0) as u16;
+    (cols, rows)
+}
+
+/// Cursor blink half-period (on, then off).
+const BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+/// Whether a cursor that started blinking `elapsed` ago is showing.
+fn cursor_phase_on(elapsed: std::time::Duration) -> bool {
+    (elapsed.as_millis() / BLINK.as_millis()).is_multiple_of(2)
+}
+
 /// What a terminal card draws this frame.
 struct TermView {
     /// `None` if no shell is running (e.g. it failed to start).
@@ -207,8 +235,13 @@ struct TermView {
     /// selection): origin, cell width, line height.
     grid_at: GridAt,
     cell_width: f32,
+    /// Text size and line height (canvas units; Settings → Terminals).
+    font_size: f32,
+    line_height: f32,
     title: Option<String>,
     focused: bool,
+    /// The focused cursor's blink phase (always on when unfocused).
+    cursor_on: bool,
     cursor: u32,
 }
 
@@ -228,6 +261,13 @@ pub struct CanvasView {
     /// A press reported to the focused terminal's program (it asked for the
     /// mouse): the button and the last cell, for drags and the release.
     mouse_report: Option<(SessionId, crate::terminal::MouseButtonCode, (usize, usize))>,
+    /// Dragging a terminal's resize grip: where the drag started and the
+    /// size then, and the size last asked for.
+    resizing: Option<TerminalResize>,
+    /// The focused terminal's cursor blinks from here (reset by typing),
+    /// redrawn by `_blink` while a terminal has focus.
+    blink_since: std::time::Instant,
+    _blink: Option<gpui::Task<()>>,
     /// Fractional lines of scrollback from trackpad scrolling.
     scroll_carry: f32,
     layout_config: LayoutConfig,
@@ -308,6 +348,9 @@ impl CanvasView {
             terminals,
             focused_terminal: None,
             mouse_report: None,
+            resizing: None,
+            blink_since: std::time::Instant::now(),
+            _blink: None,
             scroll_carry: 0.0,
             layout_config: LayoutConfig::default(),
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
@@ -505,8 +548,30 @@ impl CanvasView {
         if self.focused_terminal != id {
             self.focused_terminal = id;
             self.scroll_carry = 0.0;
+            self.blink_since = std::time::Instant::now();
+            // Redraw on each blink, only while a terminal has the keyboard.
+            self._blink = id.map(|_| {
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(BLINK).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
             cx.notify();
         }
+    }
+
+    /// Typing shows the cursor (and restarts its blink).
+    pub fn reset_blink(&mut self, cx: &mut Context<Self>) {
+        self.blink_since = std::time::Instant::now();
+        cx.notify();
+    }
+
+    fn cursor_on(&self) -> bool {
+        cursor_phase_on(self.blink_since.elapsed())
     }
 
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -525,7 +590,8 @@ impl CanvasView {
                 .iter()
                 .any(|(s, r)| *s == id && r.contains_point(wx, wy))
             {
-                self.scroll_carry += dy / (crate::terminal::LINE_HEIGHT * camera.zoom);
+                let line_h = crate::terminal::line_height(self.layout_config.terminal_font);
+                self.scroll_carry += dy / (line_h * camera.zoom);
                 let lines = self.scroll_carry.trunc();
                 self.scroll_carry -= lines;
                 if lines != 0.0 {
@@ -584,6 +650,19 @@ impl CanvasView {
     /// Clicking a branch targets it; clicking elsewhere on a card targets the
     /// session's active branch; clicking empty canvas clears the target.
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A terminal's corner grip: drag to change its columns and rows.
+        if event.button == MouseButton::Left
+            && let Some((id, size)) = self.grip_at(event.position, cx)
+        {
+            self.resizing = Some(TerminalResize {
+                id,
+                start: event.position,
+                from: size,
+                asked: size,
+            });
+            self.drag_last = None;
+            return;
+        }
         // Pressing on a terminal's text selects it (click: characters,
         // double: words, triple: lines) instead of panning.
         // A focused terminal whose program asked for the mouse gets the
@@ -652,7 +731,48 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(resize) = self.resizing {
+            if event.pressed_button.is_none() {
+                self.resizing = None;
+                return;
+            }
+            let Some(cell_width) = self
+                .scene
+                .sessions
+                .iter()
+                .find(|f| f.id == resize.id)
+                .map(|f| f.cell_width)
+            else {
+                return;
+            };
+            let z = self.current_camera().zoom;
+            let line_h = crate::terminal::line_height(self.layout_config.terminal_font);
+            let delta = event.position - resize.start;
+            let size = resized_grid(
+                resize.from,
+                f32::from(delta.x),
+                f32::from(delta.y),
+                cell_width * z,
+                line_h * z,
+            );
+            if size != resize.asked {
+                self.resizing = Some(TerminalResize {
+                    asked: size,
+                    ..resize
+                });
+                window.dispatch_action(
+                    Box::new(crate::commands::ResizeTerminal(resize.id, size.0, size.1)),
+                    cx,
+                );
+            }
+            return;
+        }
         if let Some((id, button, last)) = self.mouse_report {
             if event.pressed_button.is_none() {
                 self.mouse_report = None;
@@ -710,6 +830,7 @@ impl CanvasView {
     fn end_drag(&mut self, event: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
         self.selecting = None;
+        self.resizing = None;
         if let Some((id, button, (row, col))) = self.mouse_report.take()
             && let Some(term) = self.terminals.read(cx).get(id)
             && let Some(bytes) = crate::terminal::mouse_bytes(
@@ -722,6 +843,22 @@ impl CanvasView {
         {
             term.write(bytes);
         }
+    }
+
+    /// A terminal whose resize grip is under `position`, with its size.
+    fn grip_at(&self, position: Point<Pixels>, cx: &gpui::App) -> Option<(SessionId, (u16, u16))> {
+        let camera = self.current_camera();
+        let (x, y) = self.local(position);
+        let board = self.board.read(cx);
+        self.hit_cards.iter().rev().find_map(|(id, r)| {
+            let SessionBody::Terminal(t) = &board.session(*id)?.body else {
+                return None;
+            };
+            let s = camera.to_screen(*r);
+            let (right, bottom) = (s.x + s.w, s.y + s.h);
+            (x <= right && x >= right - GRIP && y <= bottom && y >= bottom - GRIP)
+                .then_some((*id, (t.cols, t.rows)))
+        })
     }
 
     /// The terminal cell under a window position, if it's on a terminal's
@@ -773,6 +910,7 @@ impl CanvasView {
     fn relayout(&mut self, settings: &Settings, cx: &mut Context<Self>) {
         self.layout_config.axes = settings.flow.axes();
         self.layout_config.visible_turns = settings.visible_turns;
+        self.layout_config.terminal_font = settings.terminal_font_size;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
         let scene = layout(board, &clusters, &self.layout_config, &mut self.measure);
@@ -963,8 +1101,11 @@ impl Render for CanvasView {
                         grid_at: self.grids.clone(),
                         screen: live.map(|t| t.screen(palette)),
                         cell_width: f.cell_width,
+                        font_size: self.layout_config.terminal_font,
+                        line_height: crate::terminal::line_height(self.layout_config.terminal_font),
                         title: live.and_then(|t| t.title.clone()),
                         focused: self.focused_terminal == Some(f.id),
+                        cursor_on: self.cursor_on(),
                         cursor: palette.cursor,
                     };
                     (f.id, view)
@@ -1735,15 +1876,16 @@ fn render_terminal(
     let Some(screen) = view.screen.clone() else {
         return body
             .font_family(MONO_FONT)
-            .text_size(px(crate::terminal::FONT_SIZE * z))
+            .text_size(px(view.font_size * z))
             .text_color(theme.text_muted)
             .child("No shell running. ⌘K → Restart terminal")
             .into_any_element();
     };
     let cell = view.cell_width * z;
-    let line_h = crate::terminal::LINE_HEIGHT * z;
-    let size = crate::terminal::FONT_SIZE * z;
+    let line_h = view.line_height * z;
+    let size = view.font_size * z;
     let focused = view.focused;
+    let cursor_on = view.cursor_on;
     let cursor_color = view.cursor;
     let grid_at = view.grid_at.clone();
     let grid = canvas(
@@ -1775,7 +1917,10 @@ fn render_terminal(
                 )
             });
             // A focused block cursor sits behind its character.
-            if focused && let Some((b, CursorKind::Block)) = cursor_bounds {
+            if focused
+                && cursor_on
+                && let Some((b, CursorKind::Block)) = cursor_bounds
+            {
                 window.paint_quad(gpui::fill(b, color(cursor_color)));
             }
             for (i, row) in screen.rows.iter().enumerate() {
@@ -1827,7 +1972,7 @@ fn render_terminal(
                     color(cursor_color),
                     gpui::BorderStyle::Solid,
                 )),
-                Some((b, CursorKind::Beam | CursorKind::Underline)) => {
+                Some((b, CursorKind::Beam | CursorKind::Underline)) if !focused || cursor_on => {
                     window.paint_quad(gpui::fill(b, color(cursor_color)))
                 }
                 _ => {}
@@ -1835,7 +1980,16 @@ fn render_terminal(
         },
     )
     .size_full();
-    body.child(grid).into_any_element()
+    // The resize grip (dragged via the canvas: `grip_at`).
+    let grip = div()
+        .absolute()
+        .right(px(1.))
+        .bottom(px(1.))
+        .text_size(px(10. * z))
+        .line_height(px(10. * z))
+        .text_color(theme.text_faint)
+        .child("◢");
+    body.relative().child(grid).child(grip).into_any_element()
 }
 
 fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint) -> AnyElement {
@@ -2818,6 +2972,25 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grip_drags_resize_by_whole_cells_within_bounds() {
+        // 7 × 16 px cells: +70 px wide, +32 px tall → +10 cols, +2 rows.
+        assert_eq!(resized_grid((80, 24), 70.0, 32.0, 7.0, 16.0), (90, 26));
+        // Small moves round to the nearest cell.
+        assert_eq!(resized_grid((80, 24), 3.0, -9.0, 7.0, 16.0), (80, 23));
+        // Never smaller than 20 × 4 or larger than 400 × 200.
+        assert_eq!(resized_grid((80, 24), -9999.0, -9999.0, 7.0, 16.0), (20, 4));
+        assert_eq!(resized_grid((80, 24), 9e6, 9e6, 7.0, 16.0), (400, 200));
+    }
+
+    #[test]
+    fn cursors_blink_every_half_period() {
+        let ms = std::time::Duration::from_millis;
+        assert!(cursor_phase_on(ms(0)));
+        assert!(!cursor_phase_on(ms(600)));
+        assert!(cursor_phase_on(ms(1100)));
+    }
 
     #[test]
     fn pixels_map_to_terminal_cells() {

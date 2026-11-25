@@ -29,9 +29,15 @@ use gpui::{ClipboardItem, Context, EventEmitter, Keystroke};
 
 use crate::model::SessionId;
 
-/// Terminal text metrics in canvas units (scaled by zoom when drawn).
+/// Terminal text metrics in canvas units (scaled by zoom when drawn): the
+/// default size (Settings → Terminals → Font size), and the line height
+/// that goes with a size.
 pub const FONT_SIZE: f32 = 12.0;
 pub const LINE_HEIGHT: f32 = 16.0;
+
+pub fn line_height(font_size: f32) -> f32 {
+    (font_size * LINE_HEIGHT / FONT_SIZE).round()
+}
 /// The terminal font: Menlo sets the cell metrics; Nerd Font families (when
 /// installed) supply the icon glyphs prompt themes use.
 pub fn font() -> gpui::Font {
