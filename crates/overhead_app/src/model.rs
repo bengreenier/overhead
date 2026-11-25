@@ -191,6 +191,11 @@ pub struct ReasoningNode {
     /// replies, but it can be stopped or forked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
+    /// Background tasks the agent started on this branch and hasn't been
+    /// woken for yet (task ids, oldest first). Not persisted: they die with
+    /// the agent process.
+    #[serde(skip)]
+    pub background: Vec<String>,
 }
 
 impl ReasoningNode {
@@ -208,6 +213,7 @@ impl ReasoningNode {
             agent_session: None,
             agent_cursor: None,
             subagent: None,
+            background: Vec::new(),
         }
     }
 
@@ -824,6 +830,18 @@ pub enum AgentUpdate {
         title: String,
         /// Its kind, e.g. "general-purpose".
         description: Option<String>,
+    },
+    /// The agent sent command `id` to the background; it will wake itself
+    /// (a turn we didn't prompt) when the command finishes.
+    BackgroundStarted {
+        target: Target,
+        id: String,
+    },
+    /// A turn the agent started for a finished background task ended. `idle`:
+    /// no prompt of ours is in flight, so the branch waits again.
+    BackgroundTurnEnded {
+        target: Target,
+        idle: bool,
     },
     /// The agent moved itself into a worktree (Claude Code's EnterWorktree):
     /// regroup its session there.
@@ -1522,6 +1540,8 @@ impl Board {
             agent_session: node.agent_session.clone(),
             agent_cursor: node.agent_cursor.clone(),
             subagent: node.subagent.clone(),
+            // The live agent session (and its tasks) continue there.
+            background: std::mem::take(&mut node.background),
         };
         let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
             .with_entries([Entry::new(EntryKind::User, prompt)]);
@@ -1665,6 +1685,7 @@ impl Board {
                 id,
                 text,
             } => {
+                self.wake_for_background(&target);
                 let Some(node) = self.node_mut(&target) else {
                     return false;
                 };
@@ -1690,6 +1711,7 @@ impl Board {
                 status,
                 detail,
             } => {
+                self.wake_for_background(&target);
                 let Some(node) = self.node_mut(&target) else {
                     return false;
                 };
@@ -1820,6 +1842,30 @@ impl Board {
                 };
                 self.subagent_binds.push((target, child));
                 self.refresh_status(parent.session);
+                true
+            }
+            AgentUpdate::BackgroundStarted { target, id } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                if node.background.contains(&id) {
+                    return false;
+                }
+                node.background.push(id);
+                true
+            }
+            AgentUpdate::BackgroundTurnEnded { target, idle } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                // The wake-up doesn't name its task: retire the oldest.
+                if !node.background.is_empty() {
+                    node.background.remove(0);
+                }
+                if idle && node.status == Status::Running {
+                    node.status = Status::Waiting;
+                    self.refresh_status(target.session);
+                }
                 true
             }
             AgentUpdate::EnteredWorktree {
@@ -1969,6 +2015,19 @@ impl Board {
     }
 
     /// An agent session's status summarizes its branches.
+    /// Output on a waiting branch with background tasks out is the agent
+    /// waking itself for one (Claude Code's task notification): it's running
+    /// again, though we sent nothing.
+    fn wake_for_background(&mut self, target: &Target) {
+        let Some(node) = self.node_mut(target) else {
+            return;
+        };
+        if node.status == Status::Waiting && !node.background.is_empty() {
+            node.status = Status::Running;
+            self.refresh_status(target.session);
+        }
+    }
+
     fn refresh_status(&mut self, session: SessionId) {
         let Some(s) = self.session_mut(session) else {
             return;
@@ -2500,6 +2559,58 @@ mod tests {
         }));
         let probe = board.session(s.session).unwrap().worktree.unwrap();
         assert_eq!(board.worktree(probe).unwrap().branch, "worktree-probe");
+    }
+
+    #[test]
+    fn background_tasks_wake_a_waiting_branch() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Run it", "m");
+        let started = AgentUpdate::BackgroundStarted {
+            target: t.clone(),
+            id: "b1".into(),
+        };
+        assert!(board.apply(started.clone()));
+        assert!(!board.apply(started), "the same task counts once");
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        let chunk = |text: &str| AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("m2".into()),
+            text: text.into(),
+        };
+        // The agent wakes itself: running, though we sent nothing.
+        board.apply(chunk("It finished."));
+        assert_eq!(board.node(&t).unwrap().status, Status::Running);
+        board.apply(AgentUpdate::BackgroundTurnEnded {
+            target: t.clone(),
+            idle: true,
+        });
+        let node = board.node(&t).unwrap();
+        assert_eq!(node.status, Status::Waiting);
+        assert!(node.background.is_empty());
+        // With nothing out, late output doesn't wake the branch.
+        board.apply(chunk(" Really."));
+        assert_eq!(board.node(&t).unwrap().status, Status::Waiting);
+    }
+
+    #[test]
+    fn a_wake_up_during_our_prompt_leaves_it_running() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Run it", "m");
+        board.apply(AgentUpdate::BackgroundStarted {
+            target: t.clone(),
+            id: "b1".into(),
+        });
+        board.apply(AgentUpdate::BackgroundTurnEnded {
+            target: t.clone(),
+            idle: false,
+        });
+        let node = board.node(&t).unwrap();
+        assert_eq!(node.status, Status::Running);
+        assert!(node.background.is_empty());
     }
 
     #[test]

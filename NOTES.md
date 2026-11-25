@@ -141,6 +141,20 @@ project.
   painting (`GridAt`) to map the mouse to cells. Verified live: ⌘C, hover
   copy, transcript, and a dragged terminal selection all pasted exactly.
   Not done: clicking a code block to copy just it (copy the entry instead).
+- Self-hosting gap #8 done (2026-11-24): background tasks work over ACP.
+  Probe (v1, Sonnet, ~$0.07 per run): Bash `run_in_background` returns a
+  `backgroundTaskId` in the tool response, the turn ends, and when the
+  command finishes the adapter runs an unprompted turn closed by a usage
+  update with `_claude/origin.kind = "task-notification"` — so an agent in
+  overhead can wait on CI like we do. Board: "⧗ N background" chip on the
+  branch while tasks are out (runtime only), the branch goes running when
+  it wakes and back to waiting when that turn ends (unless a prompt of ours
+  is in flight). Details in the ACP skill. Verified live: chip shown during
+  a 45 s sleep; the agent woke itself, said "woke", chip cleared, branch
+  waiting. Follow-ups: [P2] v2 not probed live (it counts but its run
+  states drive status); [P2] the adapter's v2 background list
+  (`host.background.changed`) would give exact per-task state; [P2] a
+  waiting branch with tasks out still counts as "needs input".
 - Self-hosting gap #3 done (2026-11-24): worktrees while running. The
   workspace re-reads `git worktree list` every 3 s on a background thread
   (`WORKTREE_RESCAN`) and `Board::sync_worktrees` merges it by path: new
