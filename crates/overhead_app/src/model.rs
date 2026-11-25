@@ -377,6 +377,10 @@ pub struct Entry {
     /// For tool calls: what it produced (output tail or diff), capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<crate::tool_detail::ToolDetail>,
+    /// For user messages: images sent with it (files in the data dir),
+    /// drawn as thumbnails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<std::path::PathBuf>,
 }
 
 impl Entry {
@@ -408,6 +412,7 @@ impl Entry {
             tool: None,
             cursor: None,
             detail: None,
+            images: Vec::new(),
         }
     }
 }
@@ -1803,6 +1808,7 @@ impl Board {
                         tool: None,
                         cursor: None,
                         detail: None,
+                        images: Vec::new(),
                     }),
                 }
                 true
@@ -1842,6 +1848,7 @@ impl Board {
                         tool: Some(status.unwrap_or(ToolStatus::Pending)),
                         cursor: None,
                         detail,
+                        images: Vec::new(),
                     }),
                 }
                 true
@@ -2128,6 +2135,7 @@ impl Board {
                         tool: None,
                         cursor: None,
                         detail: None,
+                        images: Vec::new(),
                     }),
                 }
                 true
@@ -2184,6 +2192,20 @@ impl Board {
             return true;
         }
         false
+    }
+
+    /// Images sent with the newest user message on `target`.
+    pub fn attach_images(&mut self, target: &Target, images: Vec<std::path::PathBuf>) -> bool {
+        let Some(entry) = self.node_mut(target).and_then(|n| {
+            n.entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.kind == EntryKind::User)
+        }) else {
+            return false;
+        };
+        entry.images = images;
+        true
     }
 
     /// Show or fold a branch's older turns.
@@ -2798,6 +2820,24 @@ mod tests {
         let node = board.node(&t).unwrap();
         assert_eq!(node.status, Status::Running);
         assert!(node.background.is_empty());
+    }
+
+    #[test]
+    fn images_attach_to_the_newest_message() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "look", "m");
+        assert!(board.attach_images(&t, vec!["/d/images/a.png".into()]));
+        let entry = &board.node(&t).unwrap().entries[0];
+        assert_eq!(
+            entry.images,
+            vec![std::path::PathBuf::from("/d/images/a.png")]
+        );
+        // Saved with the board, and old boards (no field) still load.
+        let json = serde_json::to_value(entry).unwrap();
+        assert_eq!(json["images"][0], "/d/images/a.png");
+        let old: Entry =
+            serde_json::from_value(serde_json::json!({"kind": "User", "text": "x"})).unwrap();
+        assert!(old.images.is_empty());
     }
 
     #[test]

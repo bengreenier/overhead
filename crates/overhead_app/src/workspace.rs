@@ -1548,6 +1548,34 @@ impl Workspace {
         }
     }
 
+    // --- attachments -----------------------------------------------------
+
+    /// Save sent images under the data dir (`images/<hash>.<ext>`) so the
+    /// card can show them, and they survive a restart.
+    fn store_images(attachments: &[Attachment]) -> Vec<std::path::PathBuf> {
+        let dir = crate::persist::data_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("images");
+        store_images_in(&dir, attachments)
+    }
+
+    /// Put sent images on the user message just added to `target`.
+    fn attach_images(
+        &mut self,
+        target: &Target,
+        attachments: &[Attachment],
+        cx: &mut Context<Self>,
+    ) {
+        let images = Self::store_images(attachments);
+        if !images.is_empty() {
+            self.board.update(cx, |board, cx| {
+                if board.attach_images(target, images) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     // --- find --------------------------------------------------------------
 
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1701,6 +1729,7 @@ impl Workspace {
         }) else {
             return;
         };
+        self.attach_images(&reply_on, attachments, cx);
         if &reply_on == target {
             self.backend.submit(AgentCommand::Send {
                 target: reply_on,
@@ -1740,6 +1769,7 @@ impl Workspace {
         }) else {
             return;
         };
+        self.attach_images(&fork, attachments, cx);
         self.backend.submit(AgentCommand::Fork {
             source: self.board.read(cx).fork_source(target),
             parent: target.clone(),
@@ -1762,6 +1792,7 @@ impl Workspace {
             cx.notify();
             t
         });
+        self.attach_images(&trunk, attachments, cx);
         self.backend.submit(AgentCommand::Start {
             target: trunk.clone(),
             prompt: prompt.clone(),
@@ -1824,6 +1855,7 @@ impl Workspace {
         }) else {
             return;
         };
+        self.attach_images(&split.fork, attachments, cx);
         self.backend.submit(AgentCommand::Fork {
             parent: split.prefix.clone(),
             target: split.fork.clone(),
@@ -2577,8 +2609,57 @@ impl ChipStyle {
     }
 }
 
+/// Write each image (once: named by a hash of its bytes) into `dir`.
+fn store_images_in(dir: &std::path::Path, attachments: &[Attachment]) -> Vec<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut out = Vec::new();
+    for a in attachments {
+        let Attachment::Image { mime, data, .. } = a else {
+            continue;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut hasher);
+        let ext = match mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        let path = dir.join(format!("{:016x}.{ext}", hasher.finish()));
+        if !path.exists()
+            && (std::fs::create_dir_all(dir).is_err() || std::fs::write(&path, data).is_err())
+        {
+            continue;
+        }
+        out.push(path);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sent_images_are_stored_once_by_content() {
+        let dir = std::env::temp_dir().join(format!("overhead-images-{}", std::process::id()));
+        let image = |data: &[u8]| Attachment::Image {
+            name: "pasted-1.png".into(),
+            mime: "image/png".into(),
+            data: data.to_vec().into(),
+        };
+        let file = Attachment::File {
+            path: "/r/a.rs".into(),
+        };
+        let first = store_images_in(&dir, &[image(b"one"), file, image(b"two")]);
+        assert_eq!(first.len(), 2, "files aren't images");
+        assert_eq!(std::fs::read(&first[0]).unwrap(), b"one");
+        // The same bytes land on the same file.
+        assert_eq!(
+            store_images_in(&dir, &[image(b"one")]),
+            vec![first[0].clone()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
