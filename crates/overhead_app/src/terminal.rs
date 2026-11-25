@@ -15,6 +15,8 @@ use std::sync::Arc;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
@@ -114,6 +116,8 @@ pub struct Palette {
     pub foreground: u32,
     pub background: u32,
     pub cursor: u32,
+    /// Behind selected text.
+    pub selection: u32,
 }
 
 impl Palette {
@@ -126,6 +130,7 @@ impl Palette {
             foreground: 0xc8d3c5,
             background: 0x0a0c0f,
             cursor: 0x7aa2ff,
+            selection: 0x2c4a7a,
         }
     }
 }
@@ -239,6 +244,7 @@ pub fn screen<T: EventListener>(term: &Term<T>, palette: &Palette) -> Screen {
     let offset = content.display_offset;
     let lines = term.screen_lines();
     let colors = content.colors;
+    let selection = content.selection;
     let mut rows = vec![ScreenRow::default(); lines];
     for cell in content.display_iter {
         let Some(point) = term::point_to_viewport(offset, cell.point) else {
@@ -261,6 +267,9 @@ pub fn screen<T: EventListener>(term: &Term<T>, palette: &Palette) -> Screen {
         }
         if cell.flags.contains(Flags::HIDDEN) {
             fg = bg;
+        }
+        if selection.is_some_and(|s| s.contains(cell.point)) {
+            bg = palette.selection;
         }
         let style = CellStyle {
             fg,
@@ -429,6 +438,37 @@ impl EventListener for Listener {
     }
 }
 
+/// A visible cell as a grid point (accounting for scrollback).
+fn viewport_point<T>(term: &Term<T>, row: usize, col: usize) -> GridPoint {
+    let offset = term.grid().display_offset();
+    let row = row.min(term.screen_lines().saturating_sub(1));
+    let col = col.min(term.columns().saturating_sub(1));
+    term::viewport_to_point(offset, GridPoint::new(row, Column(col)))
+}
+
+fn side(right: bool) -> Side {
+    if right { Side::Right } else { Side::Left }
+}
+
+/// Start a selection at a visible cell: one click selects characters, two
+/// words, three lines.
+fn select_start<T>(term: &mut Term<T>, row: usize, col: usize, right: bool, clicks: usize) {
+    let point = viewport_point(term, row, col);
+    let kind = match clicks {
+        2 => SelectionType::Semantic,
+        n if n >= 3 => SelectionType::Lines,
+        _ => SelectionType::Simple,
+    };
+    term.selection = Some(Selection::new(kind, point, side(right)));
+}
+
+fn select_to<T>(term: &mut Term<T>, row: usize, col: usize, right: bool) {
+    let point = viewport_point(term, row, col);
+    if let Some(selection) = term.selection.as_mut() {
+        selection.update(point, side(right));
+    }
+}
+
 /// One live shell.
 pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
@@ -496,8 +536,12 @@ impl Terminal {
         if self.exit.is_some() {
             return;
         }
-        // Typing returns to the live screen, like every terminal.
-        self.term.lock().scroll_display(Scroll::Bottom);
+        // Typing returns to the live screen and drops the selection, like
+        // every terminal.
+        let mut term = self.term.lock();
+        term.scroll_display(Scroll::Bottom);
+        term.selection = None;
+        drop(term);
         let _ = self.tx.send(Msg::Input(bytes.into()));
     }
 
@@ -511,6 +555,31 @@ impl Terminal {
 
     pub fn scroll(&self, lines: i32) {
         self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Start selecting at visible cell (`row`, `col`); `right` = the right
+    /// half of the cell. One click selects characters, two words, three
+    /// lines.
+    pub fn select_start(&self, row: usize, col: usize, right: bool, clicks: usize) {
+        select_start(&mut self.term.lock(), row, col, right, clicks);
+    }
+
+    /// Drag the selection's end to visible cell (`row`, `col`).
+    pub fn select_to(&self, row: usize, col: usize, right: bool) {
+        select_to(&mut self.term.lock(), row, col, right);
+    }
+
+    /// The selected text, if any (and not empty).
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .selection_to_string()
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Columns × rows.
+    pub fn size(&self) -> GridSize {
+        self.size
     }
 
     pub fn resize(&mut self, size: GridSize) {
@@ -720,6 +789,39 @@ mod tests {
         let mut parser: Processor<StdSyncHandler> = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn selecting_characters_words_and_lines() {
+        let size = GridSize { cols: 20, rows: 3 };
+        let mut term = term_with(b"hello world\r\nsecond line", size);
+        // Drag from the left of "h" to the right of "o".
+        select_start(&mut term, 0, 0, false, 1);
+        select_to(&mut term, 0, 4, true);
+        assert_eq!(term.selection_to_string().as_deref(), Some("hello"));
+        // The screen paints selected cells on the selection color.
+        let palette = Palette::dark();
+        let s = screen(&term, &palette);
+        assert_eq!(s.rows[0].runs[0].style.bg, Some(palette.selection));
+        assert_eq!(s.rows[0].runs[0].len, 5);
+        assert_ne!(s.rows[0].runs[1].style.bg, Some(palette.selection));
+        // Double-click: the word; triple-click: the line.
+        select_start(&mut term, 0, 7, false, 2);
+        assert_eq!(term.selection_to_string().as_deref(), Some("world"));
+        select_start(&mut term, 1, 2, false, 3);
+        assert_eq!(term.selection_to_string().as_deref(), Some("second line\n"));
+        // Across lines.
+        select_start(&mut term, 0, 6, false, 1);
+        select_to(&mut term, 1, 5, true);
+        assert_eq!(term.selection_to_string().as_deref(), Some("world\nsecond"));
+        // A point off the grid clamps to it.
+        select_start(&mut term, 0, 0, false, 1);
+        select_to(&mut term, 9, 99, true);
+        let all = term.selection_to_string().unwrap();
+        assert!(
+            all.starts_with("hello world\n") && all.contains("second line"),
+            "{all:?}"
+        );
     }
 
     #[test]

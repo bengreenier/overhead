@@ -349,6 +349,26 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// What "copy" puts on the clipboard: the text as written (Markdown for
+    /// replies); a tool call's command plus the output or diff it showed.
+    pub fn copy_text(&self) -> String {
+        match (self.kind, &self.detail) {
+            (EntryKind::Tool, Some(detail)) => {
+                let mut out = format!("$ {}", self.text);
+                for line in &detail.lines {
+                    out.push('\n');
+                    out.push_str(&line.text);
+                }
+                if detail.more > 0 {
+                    out.push_str(&format!("\n… {} more lines", detail.more));
+                }
+                out
+            }
+            (EntryKind::Tool, None) => format!("$ {}", self.text),
+            _ => self.text.clone(),
+        }
+    }
+
     pub fn new(kind: EntryKind, text: impl Into<String>) -> Self {
         Self {
             kind,
@@ -1080,6 +1100,54 @@ impl Board {
             SessionBody::Agent(agent) => agent.root.find_mut(target.node),
             SessionBody::Terminal(_) => None,
         }
+    }
+
+    /// Every entry a branch has seen, oldest first: its ancestors' entries,
+    /// then its own.
+    pub fn branch_entries(&self, target: &Target) -> Vec<&Entry> {
+        let mut chain = vec![target.clone()];
+        while let Some(parent) = chain.last().and_then(|t| self.parent_target(t)) {
+            chain.push(parent);
+        }
+        chain
+            .iter()
+            .rev()
+            .filter_map(|t| self.node(t))
+            .flat_map(|n| n.entries.iter())
+            .collect()
+    }
+
+    /// The branch's latest agent reply, as written.
+    pub fn latest_reply(&self, target: &Target) -> Option<String> {
+        self.branch_entries(target)
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == EntryKind::Message)
+            .map(|e| e.text.clone())
+    }
+
+    /// The branch's latest tool call, with its output.
+    pub fn latest_output(&self, target: &Target) -> Option<String> {
+        self.branch_entries(target)
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == EntryKind::Tool)
+            .map(Entry::copy_text)
+    }
+
+    /// The whole branch as Markdown: who said what, tool calls fenced.
+    pub fn branch_transcript(&self, target: &Target) -> String {
+        let mut out = Vec::new();
+        for entry in self.branch_entries(target) {
+            out.push(match entry.kind {
+                EntryKind::User => format!("**You:** {}", entry.text),
+                EntryKind::Message => entry.text.clone(),
+                EntryKind::Thought => format!("_{}_", entry.text.trim()),
+                EntryKind::Tool => format!("```\n{}\n```", entry.copy_text()),
+                EntryKind::Notice => format!("> {}", entry.text),
+            });
+        }
+        out.join("\n\n")
     }
 
     /// The branch `target` forked from.
@@ -2241,6 +2309,40 @@ mod tests {
             vec![(sub.clone(), "child-1".into())]
         );
         assert_eq!(board.node(&t).unwrap().forks.len(), 1);
+    }
+
+    #[test]
+    fn copying_entries_replies_output_and_transcripts() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "List files", "m");
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "c1".into(),
+            title: Some("ls".into()),
+            status: Some(ToolStatus::Done),
+            detail: crate::tool_detail::ToolDetail::from_content(&serde_json::json!([{
+                "type": "content", "content": {"type": "text", "text": "a.rs\nb.rs"}
+            }])),
+        });
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("m1".into()),
+            text: "Two **files**.".into(),
+        });
+        let tool = board.node(&t).unwrap().entries[1].copy_text();
+        assert_eq!(tool, "$ ls\na.rs\nb.rs");
+        assert_eq!(board.latest_reply(&t).as_deref(), Some("Two **files**."));
+        assert_eq!(board.latest_output(&t).as_deref(), Some("$ ls\na.rs\nb.rs"));
+
+        // A fork sees its parent's history first, then its own.
+        let fork = board.fork_with_prompt(&t, "Only .rs?").unwrap();
+        assert_eq!(board.latest_reply(&fork).as_deref(), Some("Two **files**."));
+        let transcript = board.branch_transcript(&fork);
+        assert_eq!(
+            transcript,
+            "**You:** List files\n\n```\n$ ls\na.rs\nb.rs\n```\n\nTwo **files**.\n\n**You:** Only .rs?"
+        );
     }
 
     #[test]

@@ -128,6 +128,19 @@ project.
   otherwise the focus moves to the next one. Fixed: number fields couldn't
   be answered by typing at all. The demo's "ask me…" question has a
   required TTL field to show this.
+- Self-hosting gap #2 done (2026-11-24): copying out. Cards: a hover
+  "⧉ copy" on every entry (`CopyEntry`; `Entry::copy_text`: text as
+  written, tool calls as `$ cmd` + output/diff), ⌘C on the canvas copies the
+  selected branch's latest reply (`CopySelected`), ⌘K "Copy latest reply /
+  latest command output / branch transcript (Markdown)" (`CopyFromBranch`;
+  `Board::branch_entries` walks ancestors). Terminals: mouse selection on
+  the grid via alacritty's `Selection` (drag; double-click words,
+  triple-click lines), painted in `Palette::selection`; ⌘C in the Terminal
+  context copies it (`TerminalCopy`, else falls through); typing clears it.
+  The canvas records each grid's on-screen origin and cell size while
+  painting (`GridAt`) to map the mouse to cells. Verified live: ⌘C, hover
+  copy, transcript, and a dragged terminal selection all pasted exactly.
+  Not done: clicking a code block to copy just it (copy the entry instead).
 - Self-hosting gap #1 done (2026-11-24): `scripts/install.sh` builds a
   release `Overhead.app` (bundle id `dev.overhead.app`, executable/process
   `Overhead`, adapter in `Contents/Resources/agents/`, ad-hoc signed) plus
