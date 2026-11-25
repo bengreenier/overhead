@@ -1780,6 +1780,9 @@ impl Workspace {
 
     fn set_badge(&mut self, count: usize) {
         if count != self.badge {
+            if std::env::var_os("OVERHEAD_DEBUG_NOTIFY").is_some() {
+                eprintln!("[notify] badge {count}");
+            }
             self.badge = count;
             self.notifier.badge(count);
         }
