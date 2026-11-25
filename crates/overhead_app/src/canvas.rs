@@ -2251,11 +2251,9 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 if let Some(rich) = &entry.rich {
                     let key = format!("md-{session}-{}-{}", frame.id, entry.index);
                     return base
-                        .children(
-                            rich.iter()
-                                .enumerate()
-                                .map(|(n, line)| render_rich_line(&key, n, line, line_h, z, theme)),
-                        )
+                        .children(rich.iter().enumerate().map(|(n, line)| {
+                            render_rich_line(&key, &group, n, line, line_h, z, theme)
+                        }))
                         .children(thumbnails(&entry.images, &config, z, theme))
                         .into_any_element();
                 }
@@ -2585,6 +2583,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
 /// styled runs (bold, italic, `code`, links), drawn without re-wrapping.
 fn render_rich_line(
     key: &str,
+    group: &SharedString,
     n: usize,
     line: &crate::markdown::RichLine,
     line_h: f32,
@@ -2630,6 +2629,31 @@ fn render_rich_line(
             .text_size(px(crate::markdown::heading_size(level) * z)),
         _ => row,
     };
+    // A code block's first line carries a copy button for the whole block,
+    // shown while the entry is hovered (like the entry's own copy).
+    let copy = line.copy.clone().map(|text| {
+        div()
+            .id(SharedString::from(format!("{key}-{n}-copy")))
+            .absolute()
+            .top_0()
+            .right(px(2. * z))
+            .px(px(5. * z))
+            .rounded(px(3. * z))
+            .bg(theme.background)
+            .font_family(TextStyle::Body.family())
+            .text_size(px(11. * z))
+            .line_height(px(16. * z))
+            .text_color(theme.accent)
+            .cursor_pointer()
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                window.dispatch_action(Box::new(crate::commands::CopyText(text.clone())), cx)
+            })
+            .child("⧉ copy code")
+    });
+    let row = row.when(copy.is_some(), |d| d.relative());
     row.children(line.runs.iter().enumerate().map(|(r, (text, style))| {
         let run = div().flex_none().child(text.clone());
         let run = if style.bold {
@@ -2669,6 +2693,8 @@ fn render_rich_line(
             None => run.into_any_element(),
         }
     }))
+    // After the text, so it paints on top.
+    .children(copy)
 }
 
 fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Window) {

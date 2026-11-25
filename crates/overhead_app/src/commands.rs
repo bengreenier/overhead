@@ -136,6 +136,11 @@ pub struct StepFormNumber(pub Target, pub String, pub i8);
 #[action(namespace = overhead, no_json)]
 pub struct CopyEntry(pub Target, pub usize);
 
+/// Copy this text (a code block's hover button).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CopyText(pub SharedString);
+
 /// What to copy from a branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyWhat {
