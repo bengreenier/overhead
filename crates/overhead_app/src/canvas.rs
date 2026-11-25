@@ -1529,6 +1529,13 @@ struct Rail {
 fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
     let button = |label: &'static str, control: LoopControl, color: Hsla| {
         let action = ControlLoop(rail.swarm, control);
+        let tip = match control {
+            LoopControl::Start => "Start the loop: run the plan until its check passes",
+            LoopControl::Pause => "Pause after the current step",
+            LoopControl::Resume => "Resume the loop",
+            LoopControl::Stop => "Stop the loop",
+            LoopControl::Approve => "Let the loop run this check command",
+        };
         div()
             .id(SharedString::from(format!("loop-{}-{label}", rail.swarm)))
             .flex_none()
@@ -1540,6 +1547,7 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
             .cursor_pointer()
             .hover(|d| d.bg(color.opacity(0.15)))
             .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .tooltip(crate::tooltip::tip(tip))
             .child(label)
     };
     let accent = theme.accent;
@@ -1567,6 +1575,9 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
                 .cursor_pointer()
                 .hover(|d| d.bg(muted.opacity(0.15)))
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .tooltip(crate::tooltip::tip(
+                    "Edit the loop's plan: steps, check command, limits",
+                ))
                 .child("✎ Plan")
         })
         .when_some(rail.approval.clone(), |d, command| {
@@ -1982,6 +1993,8 @@ fn render_terminal(
     .size_full();
     // The resize grip (dragged via the canvas: `grip_at`).
     let grip = div()
+        .id(SharedString::from(format!("grip-{session}")))
+        .tooltip(crate::tooltip::tip("Drag to resize the terminal"))
         .absolute()
         .right(px(1.))
         .bottom(px(1.))
@@ -2081,6 +2094,10 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 let pct = (fraction * 100.0).round() as u32;
                 d.child(
                     div()
+                        .id(SharedString::from(format!("ctx-{session}-{}", frame.id)))
+                        .tooltip(crate::tooltip::tip(format!(
+                            "Context window {pct}% full; the agent compacts it when it fills"
+                        )))
                         .flex()
                         .items_center()
                         .gap(px(3. * z))
@@ -2210,22 +2227,24 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     session,
                     node: frame.id,
                 };
-                let hover_button = |id: &str, label: &'static str, action: Box<dyn Action>| {
-                    div()
-                        .id(SharedString::from(format!("{group}-{id}")))
-                        .px(px(5. * z))
-                        .rounded(px(3. * z))
-                        .bg(theme.background)
-                        .text_size(px(11. * z))
-                        .line_height(px(16. * z))
-                        .text_color(theme.accent)
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.dispatch_action(action.boxed_clone(), cx)
-                        })
-                        .child(label)
-                };
+                let hover_button =
+                    |id: &str, label: &'static str, tip: &'static str, action: Box<dyn Action>| {
+                        div()
+                            .id(SharedString::from(format!("{group}-{id}")))
+                            .px(px(5. * z))
+                            .rounded(px(3. * z))
+                            .bg(theme.background)
+                            .text_size(px(11. * z))
+                            .line_height(px(16. * z))
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.dispatch_action(action.boxed_clone(), cx)
+                            })
+                            .tooltip(crate::tooltip::tip(tip))
+                            .child(label)
+                    };
                 let base = base.relative().group(group.clone()).child(
                     div()
                         .absolute()
@@ -2238,12 +2257,14 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         .child(hover_button(
                             "copy",
                             "⧉ copy",
+                            "Copy this entry",
                             Box::new(CopyEntry(target.clone(), entry.index)),
                         ))
                         .when(entry.branchable, |d| {
                             d.child(hover_button(
                                 "branch",
                                 "⑂ branch",
+                                "Branch from here: edit this message and continue on a new branch",
                                 Box::new(ComposeBranchAt(target.clone(), entry.index)),
                             ))
                         }),
@@ -2651,6 +2672,7 @@ fn render_rich_line(
                 cx.stop_propagation();
                 window.dispatch_action(Box::new(crate::commands::CopyText(text.clone())), cx)
             })
+            .tooltip(crate::tooltip::tip("Copy the whole code block"))
             .child("⧉ copy code")
     });
     let row = row.when(copy.is_some(), |d| d.relative());

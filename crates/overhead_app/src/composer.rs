@@ -608,20 +608,24 @@ impl Render for Composer {
                 .unwrap_or_default()
         };
 
-        let mode_chip =
-            |id: &'static str, label: &'static str, active: bool, action: Box<dyn Action>| {
-                div()
-                    .id(id)
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(if active { theme.text } else { theme.text_faint })
-                    .when(active, |d| d.bg(theme.surface_raised))
-                    .hover(|d| d.text_color(theme.text))
-                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                    .child(label)
-            };
+        let mode_chip = |id: &'static str,
+                         label: &'static str,
+                         tip: &'static str,
+                         active: bool,
+                         action: Box<dyn Action>| {
+            div()
+                .id(id)
+                .tooltip(crate::tooltip::tip_with_keys(tip, action.boxed_clone()))
+                .px_2()
+                .py(px(2.))
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(if active { theme.text } else { theme.text_faint })
+                .when(active, |d| d.bg(theme.surface_raised))
+                .hover(|d| d.text_color(theme.text))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child(label)
+        };
 
         let header = div()
             .flex()
@@ -631,18 +635,21 @@ impl Render for Composer {
             .child(mode_chip(
                 "mode-reply",
                 "Reply",
+                "Reply on the selected branch",
                 self.mode == ComposerMode::Reply,
                 Box::new(ComposeReply),
             ))
             .child(mode_chip(
                 "mode-fork",
                 "Fork",
+                "Start a new branch from the selected one with this message",
                 self.mode == ComposerMode::Fork,
                 Box::new(ComposeFork),
             ))
             .child(mode_chip(
                 "mode-new",
                 "New session",
+                "Start a new agent session",
                 matches!(self.mode, ComposerMode::NewSession(_)),
                 Box::new(ComposeNewSession),
             ))
@@ -660,6 +667,9 @@ impl Render for Composer {
                     .when(matches!(self.mode, ComposerMode::NewSession(_)), |d| {
                         // Click to cycle where the new session goes.
                         d.cursor_pointer()
+                            .tooltip(crate::tooltip::tip(
+                                "Click to change where the new session goes",
+                            ))
                             .hover(|d| d.text_color(theme.text))
                             .on_click(move |_, window, cx| {
                                 window.dispatch_action(
