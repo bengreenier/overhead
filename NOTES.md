@@ -324,8 +324,11 @@ project.
   remove; text may be empty when something's attached. The board's user
   entry lists them ("🖼 pasted-1.png · 76 KB"); the bytes aren't stored, so
   resumes/forks don't resend them. Verified live: a pasted card screenshot
-  reached Sonnet, which read its title and "BG DONE". Not verified live:
-  dropping files (unit-tested mapping only). Remaining for #6: slash
+  reached Sonnet, which read its title and "BG DONE". Dropping files verified
+  live (2026-11-25, Sonnet ~$0.06): a .txt dragged onto the composer
+  showed its 📎 chip, went as a `resource_link`, and the agent Read it
+  (asking first, since it was outside the repo) and answered its code
+  word. Remaining for #6: slash
   commands (`available_commands_update`) and @file picking. Thumbnails
   (2026-11-25): sent images are saved as `<data dir>/images/<hash>.<ext>`
   (`store_images_in`, once per content) and listed on the user entry
@@ -342,8 +345,12 @@ project.
   it wakes and back to waiting when that turn ends (unless a prompt of ours
   is in flight). Details in the ACP skill. Verified live: chip shown during
   a 45 s sleep; the agent woke itself, said "woke", chip cleared, branch
-  waiting. Follow-ups: [P2] a
-  waiting branch with tasks out still counts as "needs input".
+  waiting. Done (2026-11-25): a waiting branch with tasks out isn't
+  "needs input" (`ReasoningNode::needs_input`/`waits_on_human`): no ring,
+  badge, ⌘J stop or notification; its header reads "⧗ N in background"
+  in muted text. Approvals/questions still count; the session's own status
+  stays "waiting". Verified live (Sonnet, ~$0.14 for two runs): no
+  "need input" count while a 25 s task ran, badge 1 after "BG DONE".
 - Self-hosting gap #3 done (2026-11-24): worktrees while running. The
   workspace re-reads `git worktree list` every 3 s on a background thread
   (`WORKTREE_RESCAN`) and `Board::sync_worktrees` merges it by path: new
@@ -358,7 +365,14 @@ project.
   (`acp::entered_worktree`) → `AgentUpdate::EnteredWorktree` regroups the
   session (adding the worktree ahead of the rescan). Empty worktrees show
   in "New session in…" lists, not as clusters (clusters come from
-  sessions). ExitWorktree isn't followed yet (move it back by hand).
+  sessions). ExitWorktree is followed too (2026-11-25): its response has
+  `action`, `originalCwd`, `worktreePath`, optional `restoredCwd` (where
+  the cwd ended up when the original was gone); `acp::exited_worktree` →
+  `AgentUpdate::ExitedWorktree` moves the session to the deepest board
+  worktree holding that directory (`Board::worktree_containing`). A
+  removed worktree is then marked missing by the rescan as usual. Verified
+  live (Sonnet, ~$0.08): Enter "exitprobe" then Exit keep → the session
+  sat in the main cluster at the end.
   Verified live: a shell-made worktree listed within 5 s; New worktree
   created `overhead/ui-made` and opened a prompt there; Remove worktree
   removed `shellmade` and kept its branch; an agent's EnterWorktree moved

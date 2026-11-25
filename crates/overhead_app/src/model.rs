@@ -100,6 +100,14 @@ impl Status {
     }
 }
 
+/// [`ReasoningNode::needs_input`] from a status and background-task count.
+pub fn waits_on_human(status: Status, background: usize) -> bool {
+    match status {
+        Status::Waiting => background == 0,
+        _ => status.needs_input(),
+    }
+}
+
 /// Something that lives on the canvas. Agents and terminals share placement
 /// (swarm / worktree) and status so they cluster together; only the body
 /// differs.
@@ -224,6 +232,14 @@ impl ReasoningNode {
             history_open: false,
             tools_toggled: Default::default(),
         }
+    }
+
+    /// Waiting on the human, unless the turn only ended while background
+    /// tasks are still out: the agent will wake itself for those, so the
+    /// branch is "in background", not asking for anything. (An approval or a
+    /// question still counts.)
+    pub fn needs_input(&self) -> bool {
+        waits_on_human(self.status, self.background.len())
     }
 
     /// Whether tool entry `index`'s output shows: in the latest turn yes,
@@ -956,6 +972,12 @@ pub enum AgentUpdate {
         path: String,
         branch: String,
     },
+    /// The agent left its worktree (Claude Code's ExitWorktree) for `path`:
+    /// regroup its session under the worktree holding that directory.
+    ExitedWorktree {
+        target: Target,
+        path: String,
+    },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
         target: Target,
@@ -1289,6 +1311,17 @@ impl Board {
         }
     }
 
+    /// The worktree whose directory holds `path` (the deepest, since linked
+    /// worktrees can live inside the main checkout).
+    pub fn worktree_containing(&self, path: &str) -> Option<WorktreeId> {
+        let path = std::path::Path::new(path);
+        self.worktrees
+            .iter()
+            .filter(|w| path.starts_with(&w.path))
+            .max_by_key(|w| w.path.len())
+            .map(|w| w.id)
+    }
+
     pub fn worktree(&self, id: WorktreeId) -> Option<&Worktree> {
         self.worktrees.iter().find(|w| w.id == id)
     }
@@ -1402,7 +1435,7 @@ impl Board {
                 continue;
             };
             agent.root.walk(&mut Vec::new(), &mut |_, node| {
-                if node.status.needs_input() && !node.collapsed {
+                if node.needs_input() && !node.collapsed {
                     out.push(Target {
                         session: session.id,
                         node: node.id,
@@ -2020,6 +2053,10 @@ impl Board {
                 let id = self.add_worktree(path, branch);
                 self.move_session_to_worktree(target.session, id)
             }
+            AgentUpdate::ExitedWorktree { target, path } => match self.worktree_containing(&path) {
+                Some(id) => self.move_session_to_worktree(target.session, id),
+                None => false,
+            },
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
                 let Some(run) = self
@@ -2797,6 +2834,23 @@ mod tests {
         }));
         let probe = board.session(s.session).unwrap().worktree.unwrap();
         assert_eq!(board.worktree(probe).unwrap().branch, "worktree-probe");
+        // ExitWorktree moves it to the worktree holding the directory it went
+        // back to: the main checkout, not the linked one inside it.
+        let main = board.add_worktree("/r".into(), "main".into());
+        assert!(board.apply(AgentUpdate::ExitedWorktree {
+            target: s.clone(),
+            path: "/r/sub".into(),
+        }));
+        assert_eq!(board.session(s.session).unwrap().worktree, Some(main));
+        assert_eq!(
+            board.worktree_containing("/r/.claude/worktrees/probe/x"),
+            Some(probe)
+        );
+        assert_eq!(board.worktree_containing("/rr"), None);
+        assert!(!board.apply(AgentUpdate::ExitedWorktree {
+            target: s.clone(),
+            path: "/elsewhere".into(),
+        }));
     }
 
     #[test]
@@ -2832,6 +2886,34 @@ mod tests {
         // With nothing out, late output doesn't wake the branch.
         board.apply(chunk(" Really."));
         assert_eq!(board.node(&t).unwrap().status, Status::Waiting);
+    }
+
+    #[test]
+    fn a_branch_waiting_on_background_tasks_does_not_need_input() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Run it", "m");
+        board.apply(AgentUpdate::BackgroundStarted {
+            target: t.clone(),
+            id: "b1".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        assert!(!board.node(&t).unwrap().needs_input());
+        assert!(board.waiting_targets().is_empty());
+        // The session's own status still reads "waiting".
+        assert_eq!(board.session(t.session).unwrap().status, Status::Waiting);
+        // An approval mid-wait still asks the human.
+        board.node_mut(&t).unwrap().status = Status::Blocked;
+        assert_eq!(board.waiting_targets(), vec![t.clone()]);
+        // Once the task is done (v2 empties the list), it needs input again.
+        board.node_mut(&t).unwrap().status = Status::Waiting;
+        board.apply(AgentUpdate::BackgroundSnapshot {
+            target: t.clone(),
+            items: Vec::new(),
+        });
+        assert_eq!(board.waiting_targets(), vec![t]);
     }
 
     #[test]

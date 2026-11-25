@@ -215,6 +215,18 @@ pub struct NodeFrame {
     pub context: Option<f32>,
 }
 
+impl NodeFrame {
+    /// See [`crate::model::ReasoningNode::needs_input`].
+    pub fn needs_input(&self) -> bool {
+        crate::model::waits_on_human(self.status, self.background) && !self.collapsed
+    }
+
+    /// The turn ended but the agent is still waiting on background tasks.
+    pub fn in_background(&self) -> bool {
+        self.status == Status::Waiting && self.background > 0
+    }
+}
+
 /// The question card: wrapped message, fields as rows, and buttons.
 #[derive(Clone, Debug)]
 pub struct QuestionFrame {
