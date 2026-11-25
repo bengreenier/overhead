@@ -177,6 +177,28 @@ fn sessions_dir(board_path: &Path) -> PathBuf {
     board_path.with_extension("sessions")
 }
 
+/// A terminal session's saved history: `<board>.sessions/<id>.scrollback`.
+pub fn scrollback_path(board_path: &Path, session: u64) -> PathBuf {
+    sessions_dir(board_path).join(format!("{session}.scrollback"))
+}
+
+/// Write a terminal's history (atomically, like the board files).
+pub fn save_scrollback(board_path: &Path, session: u64, text: &str) -> std::io::Result<()> {
+    let path = scrollback_path(board_path, session);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("scrollback.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
+pub fn load_scrollback(board_path: &Path, session: u64) -> Option<String> {
+    std::fs::read_to_string(scrollback_path(board_path, session))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+}
+
 /// Serialize a board for `repo` (cheap enough for the UI thread; the
 /// writing happens in [`save_board`]).
 pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml::ser::Error> {
@@ -219,9 +241,13 @@ pub fn save_board(path: &Path, snapshot: &BoardSnapshot, written: &mut Written) 
     written.retain(|id, _| live.contains(id));
     for entry in std::fs::read_dir(&dir)?.flatten() {
         let name = entry.file_name();
+        // A removed session's file, and its terminal history.
         let stale = name
             .to_str()
-            .and_then(|n| n.strip_suffix(".toml"))
+            .and_then(|n| {
+                n.strip_suffix(".toml")
+                    .or_else(|| n.strip_suffix(".scrollback"))
+            })
             .and_then(|n| n.parse::<u64>().ok())
             .is_some_and(|id| !live.contains(&id));
         if stale {
@@ -327,6 +353,20 @@ pub fn save_settings(data_dir: &Path, settings: &Settings) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_history_round_trips_next_to_the_board() {
+        let dir = std::env::temp_dir().join(format!("overhead-scrollback-{}", std::process::id()));
+        let board = dir.join("boards/r-1.toml");
+        assert_eq!(load_scrollback(&board, 7), None);
+        save_scrollback(&board, 7, "$ ls\na.rs").unwrap();
+        assert!(dir.join("boards/r-1.sessions/7.scrollback").exists());
+        assert_eq!(load_scrollback(&board, 7).as_deref(), Some("$ ls\na.rs"));
+        // Blank history counts as none.
+        save_scrollback(&board, 7, "  \n").unwrap();
+        assert_eq!(load_scrollback(&board, 7), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::model::{AgentUpdate, Placement, Status};
 
@@ -506,10 +546,15 @@ mod tests {
         assert_eq!(mtime(a), before.0, "unchanged session not rewritten");
         assert_ne!(mtime(b), before.1);
 
-        // A deleted session's file goes away; a corrupt file skips just it.
+        // A deleted session's file (and terminal history) goes away; a
+        // corrupt file skips just it.
+        save_scrollback(&path, board.sessions[0].id.0, "$ ls").unwrap();
+        save_scrollback(&path, b, "$ pwd").unwrap();
         let gone = board.sessions.remove(0).id.0;
         save_board(&path, &snapshot_board(&board, repo).unwrap(), &mut written).unwrap();
         assert!(!files.join(format!("{gone}.toml")).exists());
+        assert!(!files.join(format!("{gone}.scrollback")).exists());
+        assert_eq!(load_scrollback(&path, b).as_deref(), Some("$ pwd"));
         std::fs::write(files.join(format!("{b}.toml")), "not toml [").unwrap();
         let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
         assert_eq!(loaded.sessions.len(), board.sessions.len() - 1);

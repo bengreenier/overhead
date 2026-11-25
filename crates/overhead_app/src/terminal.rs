@@ -426,6 +426,28 @@ pub fn types_text(keystroke: &Keystroke) -> bool {
     keystroke.key == "space" || keystroke.key.chars().count() == 1
 }
 
+/// A terminal's scrollback and screen as text (oldest first): the last
+/// `max_lines` lines, trailing blank lines dropped.
+fn history_of<T>(term: &Term<T>, max_lines: usize) -> String {
+    let start = GridPoint::new(term.topmost_line(), Column(0));
+    let end = GridPoint::new(term.bottommost_line(), term.last_column());
+    let text = term.bounds_to_string(start, end);
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let used = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |i| i + 1);
+    lines[used.saturating_sub(max_lines)..used].join("\n")
+}
+
+/// Saved history as terminal input: lines (CRLF) and a faint divider, so
+/// the new shell's prompt starts below it.
+fn restored_bytes(history: &str) -> Vec<u8> {
+    let mut out = history.replace('\n', "\r\n");
+    out.push_str("\r\n\x1b[2m── restored from the last session · new shell below ──\x1b[0m\r\n");
+    out.into_bytes()
+}
+
 /// What pasting `text` sends: newlines become carriage returns, and the text
 /// is bracketed when the program asked for it.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -500,6 +522,7 @@ impl Terminal {
         cwd: &Path,
         size: GridSize,
         generation: u64,
+        history: Option<&str>,
     ) -> std::io::Result<(Terminal, UnboundedReceiver<Event>)> {
         // Run the shell directly as a login shell. (Leaving `shell` unset
         // makes alacritty go through macOS `login`, which always exits 0 and
@@ -529,6 +552,13 @@ impl Terminal {
             ..Default::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+        // A previous run's history first, then the new shell's output.
+        if let Some(history) = history {
+            let mut parser = alacritty_terminal::vte::ansi::Processor::<
+                alacritty_terminal::vte::ansi::StdSyncHandler,
+            >::new();
+            parser.advance(&mut *term.lock(), &restored_bytes(history));
+        }
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let tx = event_loop.channel();
         event_loop.spawn();
@@ -556,6 +586,13 @@ impl Terminal {
         term.selection = None;
         drop(term);
         let _ = self.tx.send(Msg::Input(bytes.into()));
+    }
+
+    /// The text of the scrollback and screen (oldest first), the last
+    /// `max_lines` lines with trailing blank lines dropped: what's kept
+    /// across restarts.
+    pub fn history_text(&self, max_lines: usize) -> String {
+        history_of(&self.term.lock(), max_lines)
     }
 
     pub fn mode(&self) -> TermMode {
@@ -651,6 +688,7 @@ impl Terminals {
         shell: Option<&str>,
         cwd: &str,
         size: GridSize,
+        history: Option<&str>,
         cx: &mut Context<Self>,
     ) -> std::io::Result<()> {
         let expanded = expand_home(cwd);
@@ -661,7 +699,7 @@ impl Terminals {
         };
         let generation = self.next_generation;
         self.next_generation += 1;
-        let (terminal, mut events) = Terminal::spawn(shell, &cwd, size, generation)?;
+        let (terminal, mut events) = Terminal::spawn(shell, &cwd, size, generation, history)?;
         self.live.insert(id, terminal);
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -674,6 +712,11 @@ impl Terminals {
         .detach();
         cx.notify();
         Ok(())
+    }
+
+    /// The sessions with a terminal open.
+    pub fn ids(&self) -> Vec<SessionId> {
+        self.live.keys().copied().collect()
     }
 
     pub fn close(&mut self, id: SessionId, cx: &mut Context<Self>) {
@@ -909,6 +952,21 @@ mod tests {
     }
 
     #[test]
+    fn history_is_kept_and_replayed_above_a_divider() {
+        let size = GridSize { cols: 60, rows: 4 };
+        // Six lines through a four-row screen: two go to scrollback.
+        let term = term_with(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix", size);
+        assert_eq!(history_of(&term, 100), "one\ntwo\nthree\nfour\nfive\nsix");
+        assert_eq!(history_of(&term, 2), "five\nsix");
+        // Replayed into a new terminal: the lines, then the divider.
+        let restored = term_with(&restored_bytes("five\nsix"), size);
+        let s = screen(&restored, &Palette::dark());
+        assert_eq!(s.rows[0].text.trim_end(), "five");
+        assert_eq!(s.rows[1].text.trim_end(), "six");
+        assert!(s.rows[2].text.contains("restored from the last session"));
+    }
+
+    #[test]
     fn hidden_cursor_is_none() {
         let term = term_with(b"\x1b[?25l", GridSize { cols: 4, rows: 1 });
         assert_eq!(screen(&term, &Palette::dark()).cursor, None);
@@ -918,8 +976,14 @@ mod tests {
     #[test]
     fn exit_code_comes_through_the_pty() {
         let dir = std::env::temp_dir();
-        let (term, mut events) =
-            Terminal::spawn(Some("/bin/sh"), &dir, GridSize { cols: 20, rows: 4 }, 1).unwrap();
+        let (term, mut events) = Terminal::spawn(
+            Some("/bin/sh"),
+            &dir,
+            GridSize { cols: 20, rows: 4 },
+            1,
+            None,
+        )
+        .unwrap();
         term.write(b"exit 3\r".as_slice());
         let code = futures::executor::block_on(async {
             while let Some(event) = events.next().await {

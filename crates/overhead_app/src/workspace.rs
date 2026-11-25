@@ -62,6 +62,10 @@ pub struct Persistence {
 }
 
 /// Save at most this often while the board changes (streaming changes it a lot).
+/// Lines of each terminal's history kept across restarts.
+const SCROLLBACK_KEPT: usize = 5_000;
+/// How often terminal histories are checked for saving.
+const SCROLLBACK_EVERY: Duration = Duration::from_secs(5);
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// A worktree name usable in paths and branch names.
 fn worktree_name(text: &str) -> String {
@@ -93,6 +97,10 @@ pub struct Workspace {
     /// Text the input method is composing for the active terminal (dead
     /// key, IME), drawn at its cursor until committed.
     terminal_preedit: Option<String>,
+    /// Hash of each terminal history last written (only changes are saved).
+    scrollback_written: std::collections::HashMap<SessionId, u64>,
+    /// When histories were last checked (the save timer does it every 5 s).
+    scrollback_checked: std::time::Instant,
     terminals: Entity<Terminals>,
     board: Entity<Board>,
     canvas: Entity<CanvasView>,
@@ -326,7 +334,13 @@ impl Workspace {
         let save = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(SAVE_INTERVAL).await;
-                if this.update(cx, |this, cx| this.save_if_dirty(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        this.save_if_dirty(cx);
+                        this.save_scrollbacks(false, cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -362,6 +376,8 @@ impl Workspace {
             announced_approvals: Default::default(),
             terminal_focus,
             terminal_preedit: None,
+            scrollback_written: Default::default(),
+            scrollback_checked: std::time::Instant::now(),
             active_terminal: None,
             terminals,
             board,
@@ -1308,9 +1324,22 @@ impl Workspace {
         }) else {
             return;
         };
-        let started = self
+        // A restart keeps what the old shell showed; a relaunch what was
+        // saved last time.
+        let history = self
             .terminals
-            .update(cx, |t, cx| t.open(id, None, &cwd, size, cx));
+            .read(cx)
+            .get(id)
+            .map(|t| t.history_text(SCROLLBACK_KEPT))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                self.persistence
+                    .as_ref()
+                    .and_then(|p| crate::persist::load_scrollback(&p.path, id.0))
+            });
+        let started = self.terminals.update(cx, |t, cx| {
+            t.open(id, None, &cwd, size, history.as_deref(), cx)
+        });
         self.board.update(cx, |board, cx| {
             let changed = match started {
                 Ok(()) => board.terminal_started(id),
@@ -1763,11 +1792,66 @@ impl Workspace {
     }
 
     /// Write synchronously (on quit).
+    /// Write each terminal's history when it changed (on the save timer and
+    /// on quit), so a relaunch shows it again.
+    fn save_scrollbacks(&mut self, sync: bool, cx: &mut Context<Self>) {
+        if !sync && self.scrollback_checked.elapsed() < SCROLLBACK_EVERY {
+            return;
+        }
+        self.scrollback_checked = std::time::Instant::now();
+        let Some(path) = self
+            .persistence
+            .as_ref()
+            .filter(|p| p.read_only.is_none())
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        let mut writes = Vec::new();
+        for id in self.terminals.read(cx).ids() {
+            let Some(text) = self
+                .terminals
+                .read(cx)
+                .get(id)
+                .map(|t| t.history_text(SCROLLBACK_KEPT))
+            else {
+                continue;
+            };
+            let hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut h);
+                h.finish()
+            };
+            if self.scrollback_written.insert(id, hash) != Some(hash) {
+                writes.push((id.0, text));
+            }
+        }
+        if writes.is_empty() {
+            return;
+        }
+        let write = move || {
+            for (id, text) in writes {
+                if let Err(e) = crate::persist::save_scrollback(&path, id, &text) {
+                    eprintln!("overhead: couldn't save terminal {id}'s history: {e}");
+                }
+            }
+        };
+        if sync {
+            write();
+        } else {
+            cx.background_executor()
+                .spawn(async move { write() })
+                .detach();
+        }
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.board_dirty = false;
         if self.read_only() {
             return;
         }
+        self.save_scrollbacks(true, cx);
         if let Some((path, snapshot)) = self.board_snapshot(cx) {
             let mut written = self.written.lock().unwrap();
             if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
