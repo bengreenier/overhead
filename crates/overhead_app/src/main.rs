@@ -16,6 +16,7 @@ mod loops;
 mod markdown;
 mod mock;
 mod model;
+mod notify;
 mod palette;
 mod persist;
 mod repo;
