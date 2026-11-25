@@ -61,6 +61,7 @@ impl CommandPalette {
             InputEvent::Submit => this.confirm(this.selected, cx),
             InputEvent::Cancel => cx.emit(PaletteEvent::Dismiss),
             InputEvent::BackspaceAtStart => this.back(cx),
+            InputEvent::PastedImage(_) => {}
         });
         let mut this = Self {
             input,

@@ -159,6 +159,22 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- Self-hosting gap #6, part 1 (2026-11-24): images and files in prompts.
+  `backend::Attachment` (Image bytes + mime, or File path) rides on
+  `AgentCommand::Start/Send/Fork` and the four prompt actions; acp.rs maps
+  them to `ContentBlock::Image` (base64) and `ResourceLink` (`file://`,
+  escaped) after the text, on v1 and v2 (`attachment_parts`). Images go only
+  to agents advertising `prompt_capabilities.image`; otherwise a notice says
+  they were left out. Composer: ⌘V with an image on the clipboard (no text)
+  attaches it (`InputEvent::PastedImage`); dropping files attaches images
+  as images and anything else as a file link; chips above the input, ✕ to
+  remove; text may be empty when something's attached. The board's user
+  entry lists them ("🖼 pasted-1.png · 76 KB"); the bytes aren't stored, so
+  resumes/forks don't resend them. Verified live: a pasted card screenshot
+  reached Sonnet, which read its title and "BG DONE". Not verified live:
+  dropping files (unit-tested mapping only). Remaining for #6: slash
+  commands (`available_commands_update`) and @file picking; [P2] thumbnails
+  on the card.
 - Self-hosting gap #8 done (2026-11-24): background tasks work over ACP.
   Probe (v1, Sonnet, ~$0.07 per run): Bash `run_in_background` returns a
   `backgroundTaskId` in the tool response, the turn ends, and when the

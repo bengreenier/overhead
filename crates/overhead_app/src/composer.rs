@@ -6,9 +6,11 @@
 //! dispatches it; the composer never touches the board itself.
 
 use gpui::{
-    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
-    Window, div, prelude::*, px,
+    Action, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Render,
+    Subscription, Window, div, prelude::*, px,
 };
+
+use crate::backend::Attachment;
 
 use crate::canvas::CanvasView;
 use crate::commands::{
@@ -46,6 +48,8 @@ pub struct Composer {
     mode: ComposerMode,
     board: Entity<Board>,
     canvas: Entity<CanvasView>,
+    /// Images and files to send with the next prompt (chips above the input).
+    attachments: Vec<Attachment>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +82,9 @@ impl Composer {
                     match event {
                         InputEvent::Submit => this.submit(window, cx),
                         InputEvent::Cancel => cx.emit(ComposerEvent::Blur),
+                        InputEvent::PastedImage(image) => {
+                            this.attach_image(image, cx);
+                        }
                         InputEvent::Changed | InputEvent::BackspaceAtStart => {}
                     }
                 }),
@@ -90,8 +97,63 @@ impl Composer {
             mode: ComposerMode::Reply,
             board,
             canvas,
+            attachments: Vec::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    fn attach_image(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
+        let n = 1 + self
+            .attachments
+            .iter()
+            .filter(|a| matches!(a, Attachment::Image { .. }))
+            .count();
+        let ext = image
+            .format
+            .mime_type()
+            .rsplit('/')
+            .next()
+            .unwrap_or("png")
+            .replace("jpeg", "jpg")
+            .replace("svg+xml", "svg");
+        self.attachments.push(Attachment::Image {
+            name: format!("pasted-{n}.{ext}"),
+            mime: image.format.mime_type().into(),
+            data: image.bytes.clone().into(),
+        });
+        cx.notify();
+    }
+
+    /// Files dropped on the composer: images go as images, anything else as
+    /// a link the agent reads.
+    fn attach_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        for path in paths.paths() {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let mime = match ext.as_str() {
+                "png" => Some("image/png"),
+                "jpg" | "jpeg" => Some("image/jpeg"),
+                "gif" => Some("image/gif"),
+                "webp" => Some("image/webp"),
+                _ => None,
+            };
+            let attachment = match mime.and_then(|m| std::fs::read(path).ok().map(|d| (m, d))) {
+                Some((mime, data)) => Attachment::Image {
+                    name: path
+                        .file_name()
+                        .map_or_else(|| "image".into(), |n| n.to_string_lossy().into()),
+                    mime: mime.into(),
+                    data: data.into(),
+                },
+                None => Attachment::File { path: path.clone() },
+            };
+            if !self.attachments.contains(&attachment) {
+                self.attachments.push(attachment);
+            }
+        }
+        cx.notify();
     }
 
     pub fn set_mode(&mut self, mode: ComposerMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -137,7 +199,8 @@ impl Composer {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        let attachments = self.attachments.clone();
+        if text.is_empty() && attachments.is_empty() {
             return;
         }
         // An answer the form will reject (e.g. "15.5" for a whole number)
@@ -151,6 +214,9 @@ impl Composer {
                 .is_some_and(|mut form| form.type_text(&text).is_err()),
             _ => false,
         };
+        // A form's answer is text only: attachments wait for the next prompt.
+        let answering_form = matches!(self.mode, ComposerMode::Reply)
+            && self.target(cx).is_some_and(|t| self.has_question(&t, cx));
         let action: Box<dyn Action> = match self.mode.clone() {
             ComposerMode::Reply => match self.target(cx) {
                 // A branch waiting on a question takes typed text as its answer.
@@ -159,16 +225,20 @@ impl Composer {
                 }
                 // Subagents only take instructions from their agent.
                 Some(target) if self.board.read(cx).is_subagent(&target) => return,
-                Some(target) => Box::new(SendMessage(target, text)),
+                Some(target) => Box::new(SendMessage(target, text, attachments)),
                 None => return,
             },
             ComposerMode::Fork => match self.target(cx) {
                 Some(target) if self.board.read(cx).is_subagent(&target) => return,
-                Some(target) => Box::new(ForkWithPrompt(target, text)),
+                Some(target) => Box::new(ForkWithPrompt(target, text, attachments)),
                 None => return,
             },
-            ComposerMode::NewSession(placement) => Box::new(StartSession(placement, text)),
-            ComposerMode::BranchAt(target, entry) => Box::new(BranchAt(target, entry, text)),
+            ComposerMode::NewSession(placement) => {
+                Box::new(StartSession(placement, text, attachments))
+            }
+            ComposerMode::BranchAt(target, entry) => {
+                Box::new(BranchAt(target, entry, text, attachments))
+            }
             ComposerMode::LoopText(id, field) => {
                 Box::new(crate::commands::UpdateLoop(id, field.change(text)))
             }
@@ -176,6 +246,16 @@ impl Composer {
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
+        }
+        if matches!(
+            self.mode,
+            ComposerMode::Reply
+                | ComposerMode::Fork
+                | ComposerMode::NewSession(_)
+                | ComposerMode::BranchAt(..)
+        ) && !answering_form
+        {
+            self.attachments.clear();
         }
         // After starting or forking, the natural next step is replying.
         self.mode = ComposerMode::Reply;
@@ -403,7 +483,44 @@ impl Render for Composer {
             })
             .bg(theme.surface)
             .font_family(UI_FONT)
+            // Drop images or files on the composer to attach them.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths, cx)))
             .child(header)
+            .when(!self.attachments.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap_2().text_xs().children(
+                    self.attachments.iter().enumerate().map(|(i, a)| {
+                        let icon = match a {
+                            Attachment::Image { .. } => "🖼",
+                            Attachment::File { .. } => "📎",
+                        };
+                        div()
+                            .id(("attachment", i))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_md()
+                            .bg(theme.surface_raised)
+                            .text_color(theme.text_muted)
+                            .child(format!("{icon} {}", a.label()))
+                            .child(
+                                div()
+                                    .id(("remove-attachment", i))
+                                    .cursor_pointer()
+                                    .text_color(theme.text_faint)
+                                    .hover(|d| d.text_color(theme.text))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if i < this.attachments.len() {
+                                            this.attachments.remove(i);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            )
+                    }),
+                ))
+            })
             .child(
                 div()
                     .px_3()

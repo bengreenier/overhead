@@ -57,6 +57,8 @@ pub enum InputEvent {
     Cancel,
     /// Backspace pressed with nothing to delete (e.g. palette "go back").
     BackspaceAtStart,
+    /// ⌘V with an image on the clipboard (no text to insert).
+    PastedImage(gpui::Image),
 }
 
 pub struct TextInput {
@@ -311,7 +313,20 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // A screenshot or copied image: hand it to the owner (the composer
+        // attaches it). Text still wins when there's both.
+        if item.text().is_none() {
+            for entry in item.entries() {
+                if let gpui::ClipboardEntry::Image(image) = entry {
+                    cx.emit(InputEvent::PastedImage(image.clone()));
+                }
+            }
+            return;
+        }
+        if let Some(text) = item.text() {
             let text = if self.multiline {
                 text
             } else {

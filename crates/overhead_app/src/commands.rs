@@ -67,7 +67,12 @@ pub struct ComposeBranchAt(pub Target, pub usize);
 /// Branch from just before user message `.1` of `.0`, with a new prompt.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
-pub struct BranchAt(pub Target, pub usize, pub String);
+pub struct BranchAt(
+    pub Target,
+    pub usize,
+    pub String,
+    pub Vec<crate::backend::Attachment>,
+);
 
 /// Edit swarm `.0`'s loop (goal, prompt, carry, guards).
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -208,17 +213,21 @@ pub struct ResolvePermission(pub Target, pub String);
 /// Add a user message to a branch.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
-pub struct SendMessage(pub Target, pub String);
+pub struct SendMessage(pub Target, pub String, pub Vec<crate::backend::Attachment>);
 
 /// Start a new branch off `Target` beginning with the given prompt.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
-pub struct ForkWithPrompt(pub Target, pub String);
+pub struct ForkWithPrompt(pub Target, pub String, pub Vec<crate::backend::Attachment>);
 
 /// Create an agent session with a first prompt.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
-pub struct StartSession(pub Placement, pub String);
+pub struct StartSession(
+    pub Placement,
+    pub String,
+    pub Vec<crate::backend::Attachment>,
+);
 
 /// Open the composer in "new session" mode for a specific placement.
 #[derive(Clone, Debug, PartialEq, Action)]
