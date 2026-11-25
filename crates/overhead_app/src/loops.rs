@@ -2040,16 +2040,46 @@ fn valid_placement(board: &Board, swarm: SwarmId, placement: Placement) -> Place
     }
 }
 
-/// Agent defaults and card label with this loop's model / permission
-/// overrides applied.
-fn overrides(plan: &LoopPlan, env: &LoopEnv) -> (AgentDefaults, String) {
-    let mut defaults = env.defaults.clone();
+/// `base` with a loop plan's model and mode overrides applied.
+fn with_plan(plan: &LoopPlan, base: &AgentDefaults) -> AgentDefaults {
+    let mut defaults = base.clone();
     if let Some(model) = &plan.model {
         defaults.model = model.clone();
     }
     if let Some(mode) = plan.mode {
         defaults.mode = mode.acp_id().into();
     }
+    defaults
+}
+
+/// The app's mode or model changed: reconfigure every agent session, except
+/// that a running loop's own agents keep the loop's overrides.
+pub fn reconfigure(board: &Board, base: &AgentDefaults) -> Vec<AgentCommand> {
+    board
+        .sessions
+        .iter()
+        .filter(|s| matches!(s.body, crate::model::SessionBody::Agent(_)))
+        .map(|s| {
+            let plan = s.swarm.and_then(|id| {
+                let swarm = board.swarms.iter().find(|w| w.id == id)?;
+                let run = swarm.run.as_ref()?;
+                run.active
+                    .iter()
+                    .any(|a| a.target.session == s.id)
+                    .then_some(&swarm.plan)
+            });
+            AgentCommand::Reconfigure {
+                session: s.id,
+                defaults: plan.map_or_else(|| base.clone(), |p| with_plan(p, base)),
+            }
+        })
+        .collect()
+}
+
+/// Agent defaults and card label with this loop's model / permission
+/// overrides applied.
+fn overrides(plan: &LoopPlan, env: &LoopEnv) -> (AgentDefaults, String) {
+    let defaults = with_plan(plan, env.defaults);
     let label = match &plan.model {
         Some(m) if m != "default" => format!("claude · {m}"),
         Some(_) => "claude".to_string(),
@@ -3025,6 +3055,39 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, LoopChange::Workers(_)))
         );
+    }
+
+    #[test]
+    fn a_settings_change_reconfigures_agents_but_loops_keep_their_overrides() {
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan.mode = Some(crate::settings::AgentMode::Plan);
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let looped = active(&board, swarm).unwrap().session;
+        let plain = board
+            .create_agent_session(Placement::default(), "hi", "claude")
+            .session;
+
+        let auto = AgentDefaults {
+            mode: "auto".into(),
+            ..defaults.clone()
+        };
+        let modes: Vec<_> = reconfigure(&board, &auto)
+            .into_iter()
+            .map(|c| match c {
+                AgentCommand::Reconfigure { session, defaults } => (session, defaults.mode),
+                other => panic!("expected reconfigure, got {other:?}"),
+            })
+            .collect();
+        assert!(modes.contains(&(plain, "auto".to_string())));
+        assert!(modes.contains(&(looped, "plan".to_string())));
     }
 
     #[test]

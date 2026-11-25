@@ -132,7 +132,12 @@ pub enum AgentCommand {
         cwd: PathBuf,
         defaults: AgentDefaults,
     },
-    /// A terminal session was opened.
+    /// The permission mode or model changed in Settings: apply it to the
+    /// session's live (and dormant) agent sessions.
+    Reconfigure {
+        session: SessionId,
+        defaults: AgentDefaults,
+    },
     /// The session was deleted; drop any in-flight work.
     Close { session: SessionId },
 }
@@ -459,6 +464,7 @@ impl AgentBackend for MockBackend {
             }
             AgentCommand::Cancel { target } => self.scripts.retain(|s| s.target != target),
             AgentCommand::Resolve { .. }
+            | AgentCommand::Reconfigure { .. }
             | AgentCommand::Attach { .. }
             | AgentCommand::BindSubagent { .. } => {}
             AgentCommand::Answer { target, response } => {

@@ -190,7 +190,7 @@ impl Default for Settings {
             min_zoom: 0.1,
             max_zoom: 2.0,
             animation_duration: 0.35,
-            agent_mode: AgentMode::Manual,
+            agent_mode: AgentMode::Auto,
             agent_model: "default".into(),
             cleanup_worktrees: true,
             merge_winner: false,
@@ -410,7 +410,7 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Permissions",
-            description: "What new agent sessions may do without asking you.",
+            description: "What agents may do without asking you. Applies to running sessions too; a loop with its own setting keeps it.",
             control: Control::Choice(|| {
                 AgentMode::ALL
                     .into_iter()
@@ -421,7 +421,7 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Model",
-            description: "Model for new agent sessions.",
+            description: "Model for agent sessions. Applies to running sessions too; a loop with its own setting keeps it.",
             control: Control::Choice(|| {
                 AGENT_MODELS
                     .iter()
