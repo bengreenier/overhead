@@ -159,6 +159,22 @@ project.
   ending showed a banner (dev build and bundle); with it frontmost, none.
   Follow-ups: sign install.sh's bundle with an Apple Development identity
   when one exists (then verify click-through); [P2] Linux/Windows notifiers.
+- Self-hosting gap #6, part 2 (2026-11-24): slash commands and @files.
+  Each session's `available_commands_update` (v1 and v2, read as JSON by
+  `acp::slash_commands`) lands on the board (`Board::commands_for`, runtime;
+  new sessions use the latest list any agent sent). Composer: text that is
+  `/word` lists matching commands (prefix first; description · input hint);
+  a last word `@…` lists matching files from `git ls-files --cached --others
+  --exclude-standard` in the prompt's worktree (cached 15 s). ↑/↓ choose
+  (`TextInput::set_completing` turns up/down/tab into `Navigate`/`Complete`),
+  Tab or ↵ inserts, ↵ on a fully typed command sends it. A picked file stays
+  as `@path` in the text and is also attached (file link). Commands are sent
+  as plain text, which Claude Code runs. Verified live: `/comp` listed
+  /compact, /computer-use, /autocompact; ↵↵ ran /compact ("Compact
+  conversation" tool; rawOutput preTokens 25942 → postTokens 8315, useful
+  for gap #7); `@gree` + Tab gave `@greeting.txt` and a chip, and the agent
+  Read that file directly (no search) and quoted it. The list includes the
+  user's own skills (the adapter reports them as commands).
 - Self-hosting gap #6, part 1 (2026-11-24): images and files in prompts.
   `backend::Attachment` (Image bytes + mime, or File path) rides on
   `AgentCommand::Start/Send/Fork` and the four prompt actions; acp.rs maps

@@ -45,6 +45,8 @@ actions!(
         Copy,
         Cut,
         ShowCharacterPalette,
+        /// Tab: accept the owner's suggestion (while completing).
+        Complete,
     ]
 );
 
@@ -59,6 +61,10 @@ pub enum InputEvent {
     BackspaceAtStart,
     /// ⌘V with an image on the clipboard (no text to insert).
     PastedImage(gpui::Image),
+    /// Up (-1) / down (+1) while the owner shows suggestions.
+    Navigate(i32),
+    /// Tab while the owner shows suggestions.
+    Complete,
 }
 
 pub struct TextInput {
@@ -79,6 +85,7 @@ pub struct TextInput {
     placeholder_color: Hsla,
     selection_color: Hsla,
     cursor_color: Hsla,
+    completing: bool,
 }
 
 /// Geometry from the last paint, used for hit testing and IME.
@@ -121,7 +128,14 @@ impl TextInput {
             placeholder_color: gpui::opaque_grey(0.5, 1.0),
             selection_color: gpui::hsla(0.62, 0.8, 0.6, 0.35),
             cursor_color: gpui::hsla(0.62, 0.8, 0.7, 1.0),
+            completing: false,
         }
+    }
+
+    /// While on, up/down and tab go to the owner's suggestion list
+    /// (`Navigate`, `Complete`) instead of moving the caret.
+    pub fn set_completing(&mut self, on: bool) {
+        self.completing = on;
     }
 
     pub fn multiline(mut self, max_lines: usize) -> Self {
@@ -195,12 +209,20 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completing {
+            cx.emit(InputEvent::Navigate(-1));
+            return;
+        }
         if let Some(offset) = self.vertical_target(-1) {
             self.move_to_keeping_x(offset, cx);
         }
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completing {
+            cx.emit(InputEvent::Navigate(1));
+            return;
+        }
         if let Some(offset) = self.vertical_target(1) {
             self.move_to_keeping_x(offset, cx);
         }
@@ -297,6 +319,14 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submit);
+    }
+
+    fn complete(&mut self, _: &Complete, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completing {
+            cx.emit(InputEvent::Complete);
+        } else {
+            cx.propagate();
+        }
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -956,6 +986,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::complete))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
@@ -1003,6 +1034,7 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("cmd-left", Home, c),
         KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("enter", Submit, c),
+        KeyBinding::new("tab", Complete, c),
         KeyBinding::new("shift-enter", Newline, c),
         KeyBinding::new("escape", Cancel, c),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),

@@ -50,7 +50,110 @@ pub struct Composer {
     canvas: Entity<CanvasView>,
     /// Images and files to send with the next prompt (chips above the input).
     attachments: Vec<Attachment>,
+    /// What `/…` or `@…` at the end of the text could become, and the one
+    /// ↑/↓ has picked.
+    suggestions: Vec<Suggestion>,
+    suggested: usize,
+    /// `git ls-files` for a worktree, re-read when stale.
+    files: Option<(
+        std::path::PathBuf,
+        std::time::Instant,
+        std::sync::Arc<Vec<String>>,
+    )>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A completion for the end of the composer's text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Suggestion {
+    Command(crate::model::SlashCommand),
+    /// A path relative to the worktree.
+    File(String),
+}
+
+const MAX_SUGGESTIONS: usize = 8;
+
+/// `/name` being typed: the whole text is a slash and a word.
+fn slash_query(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('/')?;
+    (!rest.contains(char::is_whitespace)).then_some(rest)
+}
+
+/// `@path` being typed: the last word starts with `@`.
+fn mention_query(text: &str) -> Option<&str> {
+    if text.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let word = text.rsplit(char::is_whitespace).next()?;
+    word.strip_prefix('@')
+}
+
+/// Commands whose name starts with the query, then ones containing it.
+fn match_commands(commands: &[crate::model::SlashCommand], query: &str) -> Vec<Suggestion> {
+    let q = query.to_lowercase();
+    let (mut starts, mut contains): (Vec<_>, Vec<_>) = commands
+        .iter()
+        .filter(|c| c.name.to_lowercase().contains(&q))
+        .partition(|c| c.name.to_lowercase().starts_with(&q));
+    starts.append(&mut contains);
+    starts
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|c| Suggestion::Command(c.clone()))
+        .collect()
+}
+
+/// Files whose name starts with the query, then paths containing it.
+fn match_files(files: &[String], query: &str) -> Vec<Suggestion> {
+    let q = query.to_lowercase();
+    let name = |f: &String| f.rsplit('/').next().unwrap_or(f).to_lowercase();
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for f in files {
+        if name(f).starts_with(&q) {
+            starts.push(f);
+        } else if f.to_lowercase().contains(&q) {
+            contains.push(f);
+        }
+        if starts.len() >= MAX_SUGGESTIONS {
+            break;
+        }
+    }
+    starts
+        .into_iter()
+        .chain(contains)
+        .take(MAX_SUGGESTIONS)
+        .map(|f| Suggestion::File(f.clone()))
+        .collect()
+}
+
+/// The text with its last word replaced by the suggestion.
+fn accept(text: &str, suggestion: &Suggestion) -> String {
+    match suggestion {
+        Suggestion::Command(c) => format!("/{} ", c.name),
+        Suggestion::File(path) => {
+            let keep = text.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+            format!("{}@{path} ", &text[..keep])
+        }
+    }
+}
+
+/// Tracked and untracked (not ignored) files in a worktree.
+fn list_files(dir: &std::path::Path) -> Vec<String> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -80,12 +183,22 @@ impl Composer {
             vec![
                 cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
+                        InputEvent::Submit if !this.suggestions.is_empty() => {
+                            this.take_suggestion(true, window, cx)
+                        }
                         InputEvent::Submit => this.submit(window, cx),
+                        InputEvent::Complete => this.take_suggestion(false, window, cx),
+                        InputEvent::Navigate(step) => {
+                            let n = this.suggestions.len().max(1) as i32;
+                            this.suggested = (this.suggested as i32 + step).rem_euclid(n) as usize;
+                            cx.notify();
+                        }
+                        InputEvent::Changed => this.refresh_suggestions(cx),
                         InputEvent::Cancel => cx.emit(ComposerEvent::Blur),
                         InputEvent::PastedImage(image) => {
                             this.attach_image(image, cx);
                         }
-                        InputEvent::Changed | InputEvent::BackspaceAtStart => {}
+                        InputEvent::BackspaceAtStart => {}
                     }
                 }),
                 // Re-render when the target (selection) or its label changes.
@@ -98,8 +211,103 @@ impl Composer {
             board,
             canvas,
             attachments: Vec::new(),
+            suggestions: Vec::new(),
+            suggested: 0,
+            files: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The worktree the composer's prompt would run in.
+    fn cwd(&self, cx: &App) -> std::path::PathBuf {
+        let board = self.board.read(cx);
+        match &self.mode {
+            ComposerMode::NewSession(p) => crate::acp::cwd_for(
+                p.worktree
+                    .and_then(|w| board.worktree(w))
+                    .map(|w| w.path.as_str()),
+            ),
+            _ => match self.canvas.read(cx).selected() {
+                Some(t) => crate::workspace::cwd_for(board, t.session),
+                None => crate::acp::cwd_for(None),
+            },
+        }
+    }
+
+    /// Prompts (not loop fields, worktree names or form answers) complete.
+    fn completes(&self, cx: &App) -> bool {
+        match self.mode {
+            ComposerMode::Reply => self.target(cx).is_some_and(|t| !self.has_question(&t, cx)),
+            ComposerMode::Fork | ComposerMode::NewSession(_) | ComposerMode::BranchAt(..) => true,
+            _ => false,
+        }
+    }
+
+    fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).text().to_string();
+        let suggestions = if !self.completes(cx) {
+            Vec::new()
+        } else if let Some(q) = slash_query(&text) {
+            let session = match self.mode {
+                ComposerMode::NewSession(_) => None,
+                _ => self.target(cx).map(|t| t.session),
+            };
+            match_commands(self.board.read(cx).commands_for(session), q)
+        } else if let Some(q) = mention_query(&text) {
+            let dir = self.cwd(cx);
+            let fresh = self.files.as_ref().is_some_and(|(d, at, _)| {
+                *d == dir && at.elapsed() < std::time::Duration::from_secs(15)
+            });
+            if !fresh {
+                let files = list_files(&dir);
+                self.files = Some((dir, std::time::Instant::now(), files.into()));
+            }
+            let files = self
+                .files
+                .as_ref()
+                .map(|(_, _, f)| f.clone())
+                .unwrap_or_default();
+            match_files(&files, q)
+        } else {
+            Vec::new()
+        };
+        if suggestions != self.suggestions {
+            self.suggested = 0;
+        }
+        self.suggestions = suggestions;
+        let on = !self.suggestions.is_empty();
+        self.input.update(cx, |input, _| input.set_completing(on));
+        cx.notify();
+    }
+
+    /// Put the picked suggestion into the text. With `send`, a command typed
+    /// out in full goes straight away (Enter on `/compact`).
+    fn take_suggestion(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pick) = self.suggestions.get(self.suggested).cloned() else {
+            return;
+        };
+        let text = self.input.read(cx).text().to_string();
+        if let Suggestion::Command(c) = &pick
+            && send
+            && text.trim() == format!("/{}", c.name)
+        {
+            self.suggestions.clear();
+            self.input
+                .update(cx, |input, _| input.set_completing(false));
+            self.submit(window, cx);
+            return;
+        }
+        if let Suggestion::File(rel) = &pick {
+            let file = Attachment::File {
+                path: self.cwd(cx).join(rel),
+            };
+            if !self.attachments.contains(&file) {
+                self.attachments.push(file);
+            }
+        }
+        let next = accept(&text, &pick);
+        self.input.update(cx, |input, cx| input.set_text(next, cx));
+        self.refresh_suggestions(cx);
     }
 
     fn attach_image(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
@@ -169,7 +377,7 @@ impl Composer {
         }
         self.mode = mode;
         self.input.focus_handle(cx).focus(window);
-        cx.notify();
+        self.refresh_suggestions(cx);
     }
 
     fn selected_terminal(&self, cx: &App) -> Option<crate::model::SessionId> {
@@ -260,7 +468,7 @@ impl Composer {
         // After starting or forking, the natural next step is replying.
         self.mode = ComposerMode::Reply;
         window.dispatch_action(action, cx);
-        cx.notify();
+        self.refresh_suggestions(cx);
     }
 }
 
@@ -486,6 +694,56 @@ impl Render for Composer {
             // Drop images or files on the composer to attach them.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths, cx)))
             .child(header)
+            .when(!self.suggestions.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .text_xs()
+                        .children(self.suggestions.iter().enumerate().map(|(i, s)| {
+                            let (main, detail) = match s {
+                                Suggestion::Command(c) => (
+                                    format!("/{}", c.name),
+                                    match &c.hint {
+                                        Some(h) => format!("{} · {h}", c.description),
+                                        None => c.description.clone(),
+                                    },
+                                ),
+                                Suggestion::File(f) => (format!("@{f}"), String::new()),
+                            };
+                            div()
+                                .id(("suggestion", i))
+                                .flex()
+                                .gap_3()
+                                .px_3()
+                                .py(px(3.))
+                                .cursor_pointer()
+                                .when(i == self.suggested, |d| d.bg(theme.surface_raised))
+                                .hover(|d| d.bg(theme.surface_raised))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.suggested = i;
+                                    this.take_suggestion(false, window, cx);
+                                    this.input.focus_handle(cx).focus(window);
+                                }))
+                                .child(div().flex_none().text_color(theme.text).child(main))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(theme.text_faint)
+                                        .child(detail),
+                                )
+                        }))
+                        .child(div().px_3().pt_1().text_color(theme.text_faint).child(
+                            "↑↓ choose · tab insert · ↵ insert (or run a typed-out command)",
+                        )),
+                )
+            })
             .when(!self.attachments.is_empty(), |d| {
                 d.child(div().flex().flex_wrap().gap_2().text_xs().children(
                     self.attachments.iter().enumerate().map(|(i, a)| {
@@ -535,5 +793,93 @@ impl Render for Composer {
                     .when(!ready, |d| d.opacity(0.6))
                     .child(self.input.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SlashCommand;
+
+    fn cmd(name: &str) -> SlashCommand {
+        SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn slash_and_mention_queries() {
+        assert_eq!(slash_query("/comp"), Some("comp"));
+        assert_eq!(slash_query("/"), Some(""));
+        assert_eq!(slash_query("/compact now"), None);
+        assert_eq!(slash_query("say /x"), None);
+        assert_eq!(mention_query("look at @src/ma"), Some("src/ma"));
+        assert_eq!(mention_query("@"), Some(""));
+        assert_eq!(mention_query("look at @src/main.rs "), None);
+        assert_eq!(mention_query("email me@"), None);
+    }
+
+    #[test]
+    fn commands_match_by_prefix_first() {
+        let cmds = [
+            cmd("review"),
+            cmd("compact"),
+            cmd("context"),
+            cmd("pr-comments"),
+        ];
+        let names = |q| -> Vec<String> {
+            match_commands(&cmds, q)
+                .into_iter()
+                .map(|s| match s {
+                    Suggestion::Command(c) => c.name,
+                    Suggestion::File(f) => f,
+                })
+                .collect()
+        };
+        assert_eq!(names("co"), ["compact", "context", "pr-comments"]);
+        assert_eq!(names("REV"), ["review"]);
+        assert_eq!(names("").len(), 4);
+    }
+
+    #[test]
+    fn files_match_by_name_then_path() {
+        let files: Vec<String> = [
+            "src/main.rs",
+            "docs/maintainers.md",
+            "src/model/main_view.rs",
+            "README.md",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            match_files(&files, "main"),
+            [
+                Suggestion::File("src/main.rs".into()),
+                Suggestion::File("docs/maintainers.md".into()),
+                Suggestion::File("src/model/main_view.rs".into()),
+            ]
+        );
+        assert_eq!(
+            match_files(&files, "model/"),
+            [Suggestion::File("src/model/main_view.rs".into())]
+        );
+    }
+
+    #[test]
+    fn accepting_replaces_the_word_being_typed() {
+        assert_eq!(
+            accept("/comp", &Suggestion::Command(cmd("compact"))),
+            "/compact "
+        );
+        assert_eq!(
+            accept("look at @ma", &Suggestion::File("src/main.rs".into())),
+            "look at @src/main.rs "
+        );
+        assert_eq!(
+            accept("@ma", &Suggestion::File("src/main.rs".into())),
+            "@src/main.rs "
+        );
     }
 }

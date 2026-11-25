@@ -684,6 +684,12 @@ impl Shared {
                     self.send(AgentUpdate::Title { target, title });
                 }
             }
+            SessionUpdate::AvailableCommandsUpdate(update) => {
+                self.send(AgentUpdate::Commands {
+                    target,
+                    commands: slash_commands(&update),
+                });
+            }
             _ => {}
         }
     }
@@ -764,6 +770,28 @@ impl Shared {
 
 /// Claude Code's EnterWorktree finishing: (worktree path, branch), from the
 /// update's `_meta.claudeCode.toolResponse`.
+/// The agent's slash commands, from an `available_commands_update` (read as
+/// JSON so v1 and v2 share it).
+fn slash_commands(update: &impl serde::Serialize) -> Vec<crate::model::SlashCommand> {
+    let json = serde_json::to_value(update).unwrap_or_default();
+    let list = json["availableCommands"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|c| {
+            Some(crate::model::SlashCommand {
+                name: c["name"].as_str()?.to_string(),
+                description: c["description"].as_str().unwrap_or("").to_string(),
+                hint: c["input"]["hint"]
+                    .as_str()
+                    .filter(|h| !h.is_empty())
+                    .map(String::from),
+            })
+        })
+        .collect()
+}
+
 /// A command the agent sent to the background (Claude Code's Bash with
 /// `run_in_background`): its tool response carries the task's id.
 fn background_task(update: &impl serde::Serialize) -> Option<String> {
@@ -1665,6 +1693,10 @@ mod v2 {
                     shared.active.lock().unwrap().insert(target);
                 }
             },
+            U::AvailableCommandsUpdate(update) => shared.send(AgentUpdate::Commands {
+                target,
+                commands: super::slash_commands(&update),
+            }),
             U::UsageUpdate(usage) => {
                 let woken = super::ends_woken_turn(&usage);
                 shared.send(AgentUpdate::Usage {
@@ -2271,6 +2303,24 @@ mod tool_tests {
             session_message_text(&json!([{"type": "text", "text": " plain "}])),
             "plain"
         );
+    }
+
+    #[test]
+    fn slash_commands_come_from_available_commands_updates() {
+        let update: agent_client_protocol::v1::schema::AvailableCommandsUpdate =
+            serde_json::from_value(serde_json::json!({
+                "availableCommands": [
+                    {"name": "compact", "description": "Clear history but keep a summary",
+                     "input": {"hint": "<optional instructions>"}},
+                    {"name": "review", "description": "Review a pull request"}
+                ]
+            }))
+            .unwrap();
+        let commands = slash_commands(&update);
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].name, "compact");
+        assert_eq!(commands[0].hint.as_deref(), Some("<optional instructions>"));
+        assert_eq!(commands[1].hint, None);
     }
 
     #[test]
