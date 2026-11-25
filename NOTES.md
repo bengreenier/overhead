@@ -57,8 +57,14 @@ project.
         than the view ran over the status bar and composer. Now drawn under
         a content mask of the canvas bounds. Seen on a copy of the real
         swarm board.
-  - [ ] [P1] **Picking a loop type needs guidance**: a ⌘K wizard that asks
-        what you want and recommends a template, with advice.
+  - [x] [P1] **Picking a loop type needs guidance**: ⌘K → "Set up a loop
+        (guided)…" asks how you'll know it's done → one approach or several
+        → how many attempts → how big, with advice for the highlighted
+        answer in a pane under the list. The last page's rows create the
+        swarm (`SetUpLoop(Recipe)`: template, workers, rounds, budget ×
+        attempts, time), then the composer asks for the goal and, for "a
+        command passes", the check command (`Composer::then`). Palette rows
+        gained `note` (advice) and `asks` (the page's question).
   - [ ] [P1] **Typing "yes" in the composer while a tool waits for
         approval just queues a prompt**: the approval stayed pending. Make
         the pending approval obvious, or treat a bare yes/no as the answer.

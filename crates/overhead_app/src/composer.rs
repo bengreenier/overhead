@@ -44,6 +44,9 @@ pub enum ComposerEvent {
 }
 
 pub struct Composer {
+    /// Where the composer goes after this submit (guided loop setup:
+    /// goal, then check command); `None` returns to replying.
+    then: Option<ComposerMode>,
     input: Entity<TextInput>,
     mode: ComposerMode,
     board: Entity<Board>,
@@ -179,33 +182,37 @@ impl Composer {
                 theme.accent,
             )
         });
-        let subscriptions =
-            vec![
-                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                    match event {
-                        InputEvent::Submit if !this.suggestions.is_empty() => {
-                            this.take_suggestion(true, window, cx)
-                        }
-                        InputEvent::Submit => this.submit(window, cx),
-                        InputEvent::Complete => this.take_suggestion(false, window, cx),
-                        InputEvent::Navigate(step) => {
-                            let n = this.suggestions.len().max(1) as i32;
-                            this.suggested = (this.suggested as i32 + step).rem_euclid(n) as usize;
-                            cx.notify();
-                        }
-                        InputEvent::Changed => this.refresh_suggestions(cx),
-                        InputEvent::Cancel => cx.emit(ComposerEvent::Blur),
-                        InputEvent::PastedImage(image) => {
-                            this.attach_image(image, cx);
-                        }
-                        InputEvent::BackspaceAtStart => {}
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Submit if !this.suggestions.is_empty() => {
+                        this.take_suggestion(true, window, cx)
                     }
-                }),
-                // Re-render when the target (selection) or its label changes.
-                cx.observe(&canvas, |_, _, cx| cx.notify()),
-                cx.observe(&board, |_, _, cx| cx.notify()),
-            ];
+                    InputEvent::Submit => this.submit(window, cx),
+                    InputEvent::Complete => this.take_suggestion(false, window, cx),
+                    InputEvent::Navigate(step) => {
+                        let n = this.suggestions.len().max(1) as i32;
+                        this.suggested = (this.suggested as i32 + step).rem_euclid(n) as usize;
+                        cx.notify();
+                    }
+                    InputEvent::Changed => this.refresh_suggestions(cx),
+                    InputEvent::Cancel => {
+                        // Leaving drops a guided follow-up (the check).
+                        this.then = None;
+                        cx.emit(ComposerEvent::Blur)
+                    }
+                    InputEvent::PastedImage(image) => {
+                        this.attach_image(image, cx);
+                    }
+                    InputEvent::BackspaceAtStart => {}
+                }
+            }),
+            // Re-render when the target (selection) or its label changes.
+            cx.observe(&canvas, |_, _, cx| cx.notify()),
+            cx.observe(&board, |_, _, cx| cx.notify()),
+        ];
         Self {
+            then: None,
             input,
             mode: ComposerMode::Reply,
             board,
@@ -364,6 +371,11 @@ impl Composer {
         cx.notify();
     }
 
+    /// After the next submit, switch to `next` instead of replying.
+    pub fn then(&mut self, next: Option<ComposerMode>) {
+        self.then = next;
+    }
+
     pub fn set_mode(&mut self, mode: ComposerMode, window: &mut Window, cx: &mut Context<Self>) {
         // Editing a loop starts from what's there now.
         let prefill = match &mode {
@@ -376,6 +388,7 @@ impl Composer {
             self.input.update(cx, |input, cx| input.set_text(text, cx));
         }
         self.mode = mode;
+        self.then = None;
         self.input.focus_handle(cx).focus(window);
         self.refresh_suggestions(cx);
     }
@@ -467,7 +480,11 @@ impl Composer {
         }
         // After starting or forking, the natural next step is replying.
         self.mode = ComposerMode::Reply;
+        let next = self.then.take();
         window.dispatch_action(action, cx);
+        if let Some(next) = next {
+            self.set_mode(next, window, cx);
+        }
         self.refresh_suggestions(cx);
     }
 }

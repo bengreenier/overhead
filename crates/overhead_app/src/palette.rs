@@ -20,6 +20,8 @@ pub enum PaletteEvent {
 
 struct Page {
     title: Option<SharedString>,
+    /// A question the page asks (guided setups).
+    question: Option<SharedString>,
     items: Vec<PaletteItem>,
     /// Index of the parent item this page was opened from.
     origin: Option<usize>,
@@ -67,6 +69,7 @@ impl CommandPalette {
             input,
             stack: vec![Page {
                 title: None,
+                question: None,
                 items,
                 origin: None,
             }],
@@ -128,8 +131,10 @@ impl CommandPalette {
             PaletteKind::Page(items) => {
                 let items = std::mem::take(items);
                 let title = page.items[item_ix].title.clone();
+                let question = page.items[item_ix].asks.clone();
                 self.stack.push(Page {
                     title: Some(title),
+                    question,
                     items,
                     origin: Some(item_ix),
                 });
@@ -174,6 +179,10 @@ impl Render for CommandPalette {
         let page = self.page();
 
         let breadcrumb = page.title.clone();
+        let note = self
+            .matches
+            .get(self.selected)
+            .and_then(|&i| page.items[i].note.clone());
         let input = div()
             .flex()
             .items_center()
@@ -334,7 +343,28 @@ impl Render for CommandPalette {
                     .text_sm()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(input)
-                    .child(list),
+                    .children(page.question.clone().map(|q| {
+                        div()
+                            .px_4()
+                            .pt_3()
+                            .pb_1()
+                            .text_size(px(15.))
+                            .text_color(theme.text)
+                            .child(q)
+                    }))
+                    .child(list)
+                    .children(note.map(|note| {
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .text_xs()
+                            .line_height(px(17.))
+                            .text_color(theme.text_muted)
+                            .child(note)
+                    })),
             )
     }
 }
