@@ -128,6 +128,27 @@ project.
   otherwise the focus moves to the next one. Fixed: number fields couldn't
   be answered by typing at all. The demo's "ask me…" question has a
   required TTL field to show this.
+- Self-hosting gap #1 done (2026-11-24): `scripts/install.sh` builds a
+  release `Overhead.app` (bundle id `dev.overhead.app`, executable/process
+  `Overhead`, adapter in `Contents/Resources/agents/`, ad-hoc signed) plus
+  an `overhead` shim; `acp::dev_adapter` also looks in the bundle. Debug
+  builds default to `…/overhead-dev` (`persist::data_dir`). Boards take an
+  advisory lock (`<board>.lock` with the holder's pid, `persist::lock_board`
+  via std `File::try_lock`); a second instance shows a read-only notice and
+  never saves. run-and-verify drives dev instances by pid only. Verified
+  live (scratch install + data): host ran as `Overhead` with the bundled
+  adapter; a dev `--demo` instance was driven and killed by pid with the
+  host untouched; a second instance on the host's board showed "Read-only
+  … (pid 6443)" and wrote nothing.
+- [ ] Self-hosting gaps (2026-11-24), plans in
+  https://claude.ai/artifact/ToovWAdZdfERFUZvP8GLsX. Blockers: (1) dev build
+  collides with the app you work in (same process name, data dir, board,
+  no lock); (2) no copying from cards or terminals; (3) worktrees read once
+  at launch, none created from the app. Friction: (4) long sessions don't
+  fold, no search; (5) no OS notifications or dock badge; (6) composer is
+  text-only (images, slash commands, @files); (7) context fill not shown;
+  (8) background tasks over ACP untested. Suggested order: 1, 2, 3, 8, 5,
+  6, 7, 4.
 - [ ] gpui-kit upgrade (planned 2026-11-24, not started): plan doc
   https://claude.ai/artifact/W5qRTY31LCAVFNQ2KPVJwS. Key fact: gpui-kit 0.11
   pins `gpui-pre` 0.3.14 (not crates.io gpui 0.2.2), so phase 1 is a spike

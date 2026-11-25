@@ -143,22 +143,30 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `target/agents/claude-agent-acp/<newest version>/claude-agent-acp`, found
-/// relative to our own executable (`target/<profile>/overhead_app`).
+/// The adapter shipped next to us: `target/agents/claude-agent-acp/<newest
+/// version>/claude-agent-acp` for a dev build (`target/<profile>/overhead_app`),
+/// or `Contents/Resources/agents/…` inside the installed `Overhead.app`
+/// (`scripts/install.sh`).
 fn dev_adapter() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let target = exe.parent()?.parent()?;
-    let root = target.join("agents/claude-agent-acp");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    versions.sort();
-    versions
-        .into_iter()
-        .rev()
-        .map(|v| v.join("claude-agent-acp"))
-        .find(|p| p.is_file())
+    let up = exe.parent()?.parent()?;
+    [
+        up.join("agents/claude-agent-acp"),
+        up.join("Resources/agents/claude-agent-acp"),
+    ]
+    .into_iter()
+    .find_map(|root| {
+        let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        versions.sort();
+        versions
+            .into_iter()
+            .rev()
+            .map(|v| v.join("claude-agent-acp"))
+            .find(|p| p.is_file())
+    })
 }
 
 /// Callback that answers one pending form with response JSON (the shape of

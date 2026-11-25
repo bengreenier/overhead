@@ -215,9 +215,19 @@ fn main() {
                     }
                     Launch::Repo(dir) => {
                         let worktrees = repo::worktrees(dir);
-                        let persistence = data_dir.as_deref().map(|data| workspace::Persistence {
-                            path: persist::board_path(data, dir),
-                            repo: dir.clone(),
+                        let persistence = data_dir.as_deref().map(|data| {
+                            let path = persist::board_path(data, dir);
+                            // One overhead per board: a second one is read-only.
+                            let (lock, read_only) = match persist::lock_board(&path) {
+                                Ok(lock) => (Some(lock), None),
+                                Err(pid) => (None, Some(pid)),
+                            };
+                            workspace::Persistence {
+                                path,
+                                repo: dir.clone(),
+                                _lock: lock,
+                                read_only,
+                            }
                         });
                         let board = persistence
                             .as_ref()
