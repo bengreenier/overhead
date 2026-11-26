@@ -51,6 +51,8 @@ const LOD_ZOOM: f32 = 0.45;
 const LOD_TEXT: f32 = 11.0;
 /// Below this zoom the sky is stars only: no labels under the branches.
 const FAR_ZOOM: f32 = 0.22;
+/// How long a spark takes to run down a connection.
+const SPARK_SECS: f32 = 0.7;
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
@@ -322,6 +324,9 @@ pub struct CanvasView {
     layout_dirty: bool,
     /// Canvas bounds in window coordinates, captured during prepaint.
     viewport: Rc<Cell<Bounds<Pixels>>>,
+    /// Per branch: a fingerprint of its output and when it last changed,
+    /// for the spark that runs down its connection when it does.
+    output_marks: HashMap<Target, (u64, Option<Instant>)>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -390,6 +395,7 @@ impl CanvasView {
             rings: Rc::default(),
             layout_dirty: true,
             viewport: Rc::default(),
+            output_marks: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -1177,6 +1183,12 @@ impl Render for CanvasView {
         let mut hit_nodes = Vec::new();
         let mut card_rects: HashMap<SessionId, Animated> = HashMap::new();
         let mut rings = Vec::new();
+        // Sparks running down connections into branches that just produced
+        // output (from, to, progress 0–1, colour).
+        let mut sparks: Vec<(Point<Pixels>, Point<Pixels>, f32, Hsla)> = Vec::new();
+        // Branches needing the human that are off screen: pinned to the edge.
+        let mut beacons: Vec<(Target, SharedString, f32, f32, Hsla)> = Vec::new();
+        let now = Instant::now();
 
         self.tracks.begin();
 
@@ -1233,6 +1245,56 @@ impl Render for CanvasView {
                     },
                     a.rect,
                 ));
+            }
+            for (a, n) in &nodes {
+                let target = Target {
+                    session: frame.id,
+                    node: n.id,
+                };
+                let print = output_print(n);
+                let mark = self
+                    .output_marks
+                    .entry(target.clone())
+                    .or_insert((print, None));
+                if mark.0 != print {
+                    *mark = (print, Some(now));
+                }
+                let progress = mark
+                    .1
+                    .map(|t| now.duration_since(t).as_secs_f32() / SPARK_SECS)
+                    .filter(|p| *p < 1.0);
+                if let (Some(t), Some(parent)) = (progress, n.parent)
+                    && let Some((pa, _)) = nodes.get(parent)
+                    && a.rect.intersects(&visible)
+                {
+                    let (from, to) = (cam.to_screen(pa.rect), cam.to_screen(a.rect));
+                    let (start, end) = if paint.lod {
+                        let (fx, fy) = star_point(from);
+                        let (tx, ty) = star_point(to);
+                        (point(px(fx), px(fy)), point(px(tx), px(ty)))
+                    } else {
+                        (
+                            point(px(from.x + from.w / 2.0), px(from.bottom())),
+                            point(px(to.x + to.w / 2.0), px(to.y)),
+                        )
+                    };
+                    let color = if n.status.is_live() {
+                        theme.status(n.status)
+                    } else {
+                        theme.text
+                    };
+                    sparks.push((start, end, t, color));
+                }
+                if n.needs_input() && !a.rect.intersects(&visible) {
+                    let r = cam.to_screen(a.rect);
+                    beacons.push((
+                        target,
+                        session.title.clone().into(),
+                        r.x + r.w / 2.,
+                        r.y + r.h / 2.,
+                        theme.status(n.status),
+                    ));
+                }
             }
             if !card.rect.intersects(&visible) {
                 continue;
@@ -1419,7 +1481,7 @@ impl Render for CanvasView {
             cx.emit(CanvasEvent::RingsMoved);
         }
 
-        if !measured || self.tracks.is_animating() || !self.rig.is_settled() {
+        if !measured || self.tracks.is_animating() || !self.rig.is_settled() || !sparks.is_empty() {
             window.request_animation_frame();
         }
 
@@ -1462,6 +1524,9 @@ impl Render for CanvasView {
                 for (from, to, color) in connectors {
                     paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
                 }
+                for (from, to, t, color) in sparks {
+                    paint_spark(bounds.origin + from, bounds.origin + to, t, color, window);
+                }
             },
         )
         .absolute()
@@ -1486,6 +1551,7 @@ impl Render for CanvasView {
             .children(card_layer)
             .child(connector_layer)
             .child(plan_edge_layer)
+            .children(render_beacons(beacons, self.viewport.get(), &theme))
     }
 }
 
@@ -3340,6 +3406,134 @@ fn paint_plan_edge(
     if let Ok(path) = head.build() {
         window.paint_path(path, color);
     }
+}
+
+/// A cheap fingerprint of what a branch has produced: changes whenever it
+/// gains an entry or its last entry grows.
+fn output_print(n: &NodeFrame) -> u64 {
+    let lines: usize = n.entries.iter().map(|e| e.lines.len()).sum();
+    let tail = n
+        .entries
+        .last()
+        .and_then(|e| e.lines.last())
+        .map_or(0, |l| l.len());
+    (n.entries.len() as u64) << 40 ^ (lines as u64) << 20 ^ tail as u64
+}
+
+/// One spark, `t` of the way down a connector's curve (same curve as
+/// `paint_connector`): a bright core in a soft halo, fading at the end.
+fn paint_spark(from: Point<Pixels>, to: Point<Pixels>, t: f32, color: Hsla, window: &mut Window) {
+    let (x0, y0) = (f32::from(from.x), f32::from(from.y));
+    let (x3, y3) = (f32::from(to.x), f32::from(to.y));
+    let mid = (y3 - y0) / 2.0;
+    let (x1, y1, x2, y2) = (x0, y0 + mid, x3, y3 - mid);
+    // Ease out: fast from the parent, settling into the branch.
+    let t = 1.0 - (1.0 - t).powi(2);
+    let u = 1.0 - t;
+    let x = u * u * u * x0 + 3. * u * u * t * x1 + 3. * u * t * t * x2 + t * t * t * x3;
+    let y = u * u * u * y0 + 3. * u * u * t * y1 + 3. * u * t * t * y2 + t * t * t * y3;
+    let fade = if t > 0.85 { (1.0 - t) / 0.15 } else { 1.0 };
+    for (r, alpha) in [(7.0f32, 0.18f32), (4.0, 0.35), (2.0, 1.0)] {
+        let mut c = color;
+        c.a = alpha * fade;
+        window.paint_quad(quad(
+            Bounds::new(
+                point(px(x - r), px(y - r)),
+                gpui::size(px(r * 2.), px(r * 2.)),
+            ),
+            px(r),
+            c,
+            px(0.),
+            gpui::transparent_black(),
+            Default::default(),
+        ));
+    }
+}
+
+/// Branches that need the human but are off screen: an amber star pinned
+/// to the edge in their direction, with the session's name. Click to fly
+/// there (the same as ⌘J, but to that one).
+fn render_beacons(
+    beacons: Vec<(Target, SharedString, f32, f32, Hsla)>,
+    viewport: Bounds<Pixels>,
+    theme: &Theme,
+) -> Vec<AnyElement> {
+    let w = f32::from(viewport.size.width);
+    let h = f32::from(viewport.size.height);
+    if w <= 0. || h <= 0. {
+        return Vec::new();
+    }
+    const MARGIN: f32 = 26.;
+    let (cx, cy) = (w / 2., h / 2.);
+    beacons
+        .into_iter()
+        .take(6)
+        .map(|(target, title, x, y, color)| {
+            let (dx, dy) = (x - cx, y - cy);
+            let sx = if dx.abs() > 0.01 {
+                (cx - MARGIN) / dx.abs()
+            } else {
+                f32::MAX
+            };
+            let sy = if dy.abs() > 0.01 {
+                (cy - MARGIN) / dy.abs()
+            } else {
+                f32::MAX
+            };
+            let k = sx.min(sy).min(1.0);
+            let (bx, by) = (cx + dx * k, cy + dy * k);
+            // The label sits on the inner side of the star.
+            let label_left = bx > cx;
+            let mut halo = color;
+            halo.a = 0.7;
+            let label = div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(color.opacity(0.35))
+                .text_size(px(11.))
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(format!("{title} needs you"));
+            let star = div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(color)
+                .shadow(vec![gpui::BoxShadow {
+                    color: halo,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(2.),
+                }]);
+            let row = div()
+                .id(SharedString::from(format!(
+                    "beacon-{}-{}",
+                    target.session, target.node
+                )))
+                .absolute()
+                .top(px(by - 9.))
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .font_family(UI_FONT)
+                .cursor_pointer()
+                .tooltip(crate::tooltip::tip("Go to the branch that needs you"))
+                .on_click(move |_, window, cx| {
+                    window
+                        .dispatch_action(Box::new(crate::commands::FocusTarget(target.clone())), cx)
+                });
+            let row = if label_left {
+                row.right(px(w - bx - 4.)).child(label).child(star)
+            } else {
+                row.left(px(bx - 4.)).child(star).child(label)
+            };
+            row.into_any_element()
+        })
+        .collect()
 }
 
 fn paint_connector(
