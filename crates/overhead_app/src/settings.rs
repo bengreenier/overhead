@@ -119,6 +119,7 @@ pub enum BoolSetting {
     MergeWinner,
     Notifications,
     ShowFps,
+    HoverTitles,
 }
 
 /// A single change to [`Settings`].
@@ -174,6 +175,9 @@ pub struct Settings {
     pub visible_turns: usize,
     /// The FPS meter over the canvas.
     pub show_fps: bool,
+    /// Zoomed out, names that don't fit hide and show on hover (instead of
+    /// being cut short with "…").
+    pub hover_titles: bool,
     /// Terminal text size (points at 100% zoom).
     pub terminal_font_size: f32,
 }
@@ -198,6 +202,7 @@ impl Default for Settings {
             notifications: true,
             visible_turns: 3,
             show_fps: false,
+            hover_titles: true,
             terminal_font_size: crate::terminal::FONT_SIZE,
         }
     }
@@ -241,6 +246,7 @@ impl Settings {
             BoolSetting::MergeWinner => self.merge_winner,
             BoolSetting::Notifications => self.notifications,
             BoolSetting::ShowFps => self.show_fps,
+            BoolSetting::HoverTitles => self.hover_titles,
         }
     }
 
@@ -260,6 +266,7 @@ impl Settings {
                     BoolSetting::MergeWinner => &mut self.merge_winner,
                     BoolSetting::Notifications => &mut self.notifications,
                     BoolSetting::ShowFps => &mut self.show_fps,
+                    BoolSetting::HoverTitles => &mut self.hover_titles,
                 };
                 *value = !*value;
             }
@@ -444,8 +451,14 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Canvas,
             title: "Level of detail",
-            description: "Collapse cards to outlines when zoomed out.",
+            description: "Zoomed out, branches become stars (with their name, state and latest line in the middle range) instead of shrinking cards.",
             control: Control::Toggle(BoolSetting::LevelOfDetail),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Titles on hover",
+            description: "Zoomed out, a swarm, session or branch name that doesn't fit is hidden and shown whole when you hover it. Off: names are cut short with \"…\".",
+            control: Control::Toggle(BoolSetting::HoverTitles),
         },
         SettingDef {
             section: Section::Canvas,

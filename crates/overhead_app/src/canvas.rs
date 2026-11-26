@@ -199,6 +199,8 @@ struct Paint<'a> {
     /// When each branch last produced output (as of the previous frame;
     /// only known since the app started).
     changed: &'a HashMap<Target, (u64, Option<Instant>)>,
+    /// Zoomed-out names that don't fit: hide and show on hover (else "…").
+    hover_titles: bool,
 }
 
 /// The cell at an offset (px) from a terminal grid's origin: (row, col,
@@ -1192,6 +1194,7 @@ impl Render for CanvasView {
             terms: &terms,
             scroll: &node_scroll,
             changed: &output_marks,
+            hover_titles: settings.hover_titles,
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -1225,7 +1228,15 @@ impl Render for CanvasView {
                 planning.is_none_or(|p| frame.path.first() == Some(&ClusterKey::Swarm(Some(p)))),
             );
             if a.rect.intersects(&visible) {
-                cluster_layer.push(render_cluster(frame, a, &cam, &theme, &rails, paint.lod));
+                cluster_layer.push(render_cluster(
+                    frame,
+                    a,
+                    &cam,
+                    &theme,
+                    &rails,
+                    paint.lod,
+                    paint.hover_titles,
+                ));
             }
         }
 
@@ -1429,8 +1440,18 @@ impl Render for CanvasView {
                 Key::PlanStep(..) => {}
                 Key::Cluster(path) => {
                     if let Some(frame) = self.ghost_clusters.get(&path) {
-                        cluster_layer
-                            .insert(0, render_cluster(frame, a, &cam, &theme, &rails, paint.lod));
+                        cluster_layer.insert(
+                            0,
+                            render_cluster(
+                                frame,
+                                a,
+                                &cam,
+                                &theme,
+                                &rails,
+                                paint.lod,
+                                paint.hover_titles,
+                            ),
+                        );
                     }
                 }
                 Key::Session(id) => {
@@ -1641,7 +1662,7 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let size = LOD_TEXT + 2.;
     let text_left = 8. + 7. + 6.;
     // Too narrow for the whole title: just its star, and the title on hover.
-    let whole = text_fits(&session.title, size, r.w - text_left - 8.);
+    let whole = !paint.hover_titles || text_fits(&session.title, size, r.w - text_left - 8.);
     let group = SharedString::from(format!("session-title-{}", session.id));
     div()
         .absolute()
@@ -1834,6 +1855,7 @@ fn render_cluster(
     theme: &Theme,
     rails: &HashMap<SwarmId, Rail>,
     lod: bool,
+    hover_titles: bool,
 ) -> AnyElement {
     let z = cam.zoom;
     let rail = match frame.key {
@@ -1853,7 +1875,7 @@ fn render_cluster(
         let pad = (16. * z).max(6.);
         // A name cut down to "Pr…" says nothing: when it won't fit across
         // the cluster, hide it and show it whole on hover instead.
-        let whole = text_fits(&frame.title, size, r_w(a, cam) - 2. * pad);
+        let whole = !hover_titles || text_fits(&frame.title, size, r_w(a, cam) - 2. * pad);
         let group = SharedString::from(format!("cluster-{:?}", frame.path));
         return placed(a, cam)
             .rounded(px(14. * z))
@@ -1875,7 +1897,7 @@ fn render_cluster(
                         .child(frame.title.clone()),
                 )
             })
-            .when(!whole || !(fits || outermost), |d| {
+            .when(hover_titles && (!whole || !(fits || outermost)), |d| {
                 d.child(hover_label(frame.title.clone(), size, pad, group, theme))
             })
             .into_any_element();
@@ -2421,6 +2443,7 @@ fn render_star(
         let line_h = LOD_TEXT + 4.;
         let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
         let width = r.w.max(60.);
+        let whole = !paint.hover_titles || text_fits(&frame.label, LOD_TEXT, width);
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -2432,15 +2455,17 @@ fn render_star(
             .text_size(px(LOD_TEXT))
             .line_height(px(line_h))
             .font_family(UI_FONT)
-            .child(
-                div()
-                    .w(px(width))
-                    .text_center()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .text_color(theme.text)
-                    .child(frame.label.clone()),
-            )
+            .when(whole, |d| {
+                d.child(
+                    div()
+                        .w(px(width))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_color(theme.text)
+                        .child(frame.label.clone()),
+                )
+            })
             .child(
                 div()
                     .w(px(width))
@@ -2461,6 +2486,32 @@ fn render_star(
             }))
     });
 
+    // A name that didn't fit under its star: shown whole, just above the
+    // star, while the branch's area is hovered.
+    let hidden_name = (paint.hover_titles
+        && paint.cam.zoom >= FAR_ZOOM
+        && r.w >= 48.
+        && !text_fits(&frame.label, LOD_TEXT, r.w.max(60.)))
+    .then(|| {
+        let group = SharedString::from(format!("branch-name-{}-{}", frame.id, r.x as i32));
+        let est = frame.label.chars().count() as f32 * LOD_TEXT * 0.55 + 16.;
+        div()
+            .absolute()
+            .left(px(r.x))
+            .top(px(r.y))
+            .w(px(r.w))
+            .h(px(r.h))
+            .group(group.clone())
+            .font_family(UI_FONT)
+            .child(hover_label(
+                frame.label.clone(),
+                LOD_TEXT,
+                r.w / 2. - est / 2.,
+                group,
+                theme,
+            ))
+    });
+
     div()
         .absolute()
         .left_0()
@@ -2470,6 +2521,7 @@ fn render_star(
         .child(star)
         .children(ring)
         .children(label)
+        .children(hidden_name)
         .into_any_element()
 }
 
