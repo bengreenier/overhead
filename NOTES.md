@@ -34,6 +34,17 @@ project.
 
 ## Follow-ups
 
+- [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
+      very developer designed"). Installed two design skills with
+      `npx skills add … -a claude-code` (project-level, pinned in
+      `skills-lock.json`; `npx skills install` restores them):
+      `impeccable` (pbakaus/impeccable: critique / audit / polish / typeset
+      / layout / colorize playbooks, native references; its launcher fetches
+      a checksum-verified engine binary, no Node) and `frontend-design`
+      (anthropics/skills: aesthetic direction, AI-default tells). The user
+      prefers npx installs over hand-vendoring (an earlier Markdown-only
+      copy, #52, was closed). Next: PRODUCT.md (impeccable `init`), then
+      `critique` on screenshots of the real board, fix in priority order.
 - Dogfooding feedback, round 1 (2026-11-25). Tried a 3-worker Best-of-N
   swarm on overhead itself and quit after ~5 minutes. What hurt:
   - [x] [P0] **Permission mode didn't reach running agents**, and the
