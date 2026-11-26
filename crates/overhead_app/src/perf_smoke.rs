@@ -72,22 +72,58 @@ fn perf_smoke_save_on_the_ui_thread() {
     );
 }
 
+const ALL_JOBS: crate::meta::Jobs = crate::meta::Jobs {
+    names: true,
+    labels: true,
+    summary: true,
+};
+
 #[test]
 #[ignore]
-fn perf_smoke_metadata_scan() {
+fn perf_smoke_metadata_next_jobs() {
+    // Every session has work: take the two the app has room for. Was 63 ms
+    // (every job's transcript built, then all but two thrown away).
     let board = big_board(20);
-    let jobs = crate::meta::Jobs {
-        names: true,
-        labels: true,
-        summary: true,
-    };
-    let took = time(3, || {
-        let _ = crate::meta::meta_jobs(&board, &board.meta, jobs);
+    let took = time(10, || {
+        let jobs = crate::meta::next_jobs(&board, &board.meta, ALL_JOBS, 2, &|_| false);
+        assert_eq!(jobs.len(), 2);
     });
     report(
-        "metadata scan, 1,024 sessions x 20 turns",
+        "metadata: next 2 jobs, 1,024 sessions x 20 turns",
         took,
-        Duration::from_millis(200),
+        Duration::from_millis(5),
+    );
+}
+
+#[test]
+#[ignore]
+fn perf_smoke_metadata_nothing_to_do() {
+    // Everything's named, labeled and summarized: the scan finds nothing,
+    // every 2 s, forever.
+    use crate::meta::Job;
+    let mut board = big_board(20);
+    let mut state = board.meta.clone();
+    for job in crate::meta::meta_jobs(&board, &state.clone(), ALL_JOBS) {
+        match job {
+            Job::Title { session, turns, .. } => state.titled.push((session, turns)),
+            Job::BranchName { branch, .. } => state.named_branches.push(branch),
+            Job::SwarmName { swarm, .. } => state.named_swarms.push(swarm),
+            Job::Labels { session, print, .. } => state.labeled_at.push((session, print)),
+            Job::Summary { session, print, .. } => {
+                state.summarized.push(session);
+                state.summarized_at.push((session, print));
+            }
+        }
+    }
+    board.meta = state;
+    let took = time(10, || {
+        let jobs = crate::meta::next_jobs(&board, &board.meta, ALL_JOBS, 2, &|_| false);
+        assert!(jobs.is_empty());
+    });
+    report(
+        "metadata: nothing to do, 1,024 sessions x 20 turns",
+        took,
+        Duration::from_millis(5),
     );
 }
 

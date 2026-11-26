@@ -2343,13 +2343,21 @@ impl Workspace {
             labels: settings.meta_labels && !settings.label_vocabulary.is_empty(),
             summary: settings.meta_summary,
         };
+        const AT_ONCE: usize = 2;
+        let room = AT_ONCE.saturating_sub(self.meta_in_flight.len());
+        if room == 0 {
+            return;
+        }
         let board = self.board.read(cx);
         let todo = {
             let _timed = crate::perf::Timed::start(crate::perf::Work::Meta);
-            meta::meta_jobs(board, &board.meta, jobs)
+            let in_flight = &self.meta_in_flight;
+            meta::next_jobs(board, &board.meta, jobs, room, &|key| {
+                in_flight.contains(&key)
+            })
         };
         for job in todo {
-            if self.meta_in_flight.len() >= 2 {
+            if self.meta_in_flight.len() >= AT_ONCE {
                 break;
             }
             if !self.meta_in_flight.insert(job.key()) {

@@ -34,6 +34,15 @@ project.
 
 ## Follow-ups
 
+- [x] Lazy metadata jobs (2026-11-26, plan item 3, `perf/lazy-meta-jobs`):
+      `meta::next_jobs(board, state, jobs, room, busy)` returns only the jobs
+      the app has room for (2 at once), skipping subjects in flight. Finding
+      work only counts and hashes; transcripts are built for the returned
+      jobs, and `MetaState`'s lists are indexed once per scan (they were
+      searched linearly per session, O(n²)). 1,024 sessions × 20 turns:
+      63 ms → 0.03 ms with work waiting, 2.1 → 0.5 ms with nothing to do.
+      `meta_jobs` (all jobs) is test-only. Verified live: Ollama retitled a
+      session.
 - [x] Idle agents sleep (2026-11-26, plan item 2, `perf/reap-idle-agents`):
       after `agent_sleep_after_min` (settings.toml, default 10, 0 = never)
       of no change to a session (its `Board::revision`), and when
