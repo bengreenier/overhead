@@ -65,9 +65,16 @@ project.
         attempts, time), then the composer asks for the goal and, for "a
         command passes", the check command (`Composer::then`). Palette rows
         gained `note` (advice) and `asks` (the page's question).
-  - [ ] [P1] **Typing "yes" in the composer while a tool waits for
-        approval just queues a prompt**: the approval stayed pending. Make
-        the pending approval obvious, or treat a bare yes/no as the answer.
+  - [x] [P1] **Typing "yes" in the composer while a tool waits for
+        approval just queues a prompt**: the approval stayed pending. Now a
+        reply to a branch waiting on approval is read by
+        `PermissionRequest::option_for_reply`: yes/ok/go ahead allow once,
+        "always…" picks the always option, no/deny/stop reject; anything
+        said beyond that ("no, keep the file") goes on as a message. Other
+        text is still sent as a message. The composer placeholder says an
+        approval is waiting. Verified live in Ask-first mode: "yes" ran the
+        command with no stray message; "no, keep the file…" rejected `rm`
+        and the agent got the reason.
   - [ ] [P2] Settings → General "Simulate live activity" also pauses *real*
         agent output (it gates backend polling). Rename it or ungate the
         real backend. (Cost a verify run: the agent answered and nothing
