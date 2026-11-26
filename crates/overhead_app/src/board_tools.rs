@@ -212,6 +212,13 @@ pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
                     _ => return Err("`template` is ralph, best_of_n or implement_review.".into()),
                 },
             ),
+            "judge_with" => {
+                LoopChange::JudgeWith(match text(v, k)?.to_ascii_lowercase().as_str() {
+                    "agent" => crate::loops::JudgeWith::Agent,
+                    "jev" => crate::loops::JudgeWith::Jev,
+                    _ => return Err("`judge_with` is agent or jev.".into()),
+                })
+            }
             "carry" => LoopChange::Carry(
                 match text(v, k)?
                     .to_ascii_lowercase()
@@ -261,8 +268,13 @@ fn loop_line(swarm: &crate::model::Swarm) -> String {
     let plan = &swarm.plan;
     let g = &plan.guards;
     let mut line = format!(
-        "loop: {}, {} worker(s), max {} iterations, budget {}, time limit {}",
+        "loop: {}{}, {} worker(s), max {} iterations, budget {}, time limit {}",
         plan.template.label(),
+        if plan.template.judged() && plan.judge_with == crate::loops::JudgeWith::Jev {
+            " (judged by Jev)"
+        } else {
+            ""
+        },
         plan.workers,
         g.max_iterations,
         g.budget_usd
@@ -667,6 +679,7 @@ mod tests {
             "max_minutes": null,
             "carry": "fork_previous",
             "model": "default",
+            "judge_with": "jev",
         }))
         .unwrap();
         assert!(changes.contains(&LoopChange::Goal("tests pass".into())));
@@ -676,6 +689,7 @@ mod tests {
         assert!(changes.contains(&LoopChange::TimeLimit(None)));
         assert!(changes.contains(&LoopChange::Carry(Carry::ForkPrevious)));
         assert!(changes.contains(&LoopChange::Model(None)));
+        assert!(changes.contains(&LoopChange::JudgeWith(crate::loops::JudgeWith::Jev)));
         assert!(
             loop_changes(&json!({"swarm": 1})).is_err(),
             "nothing to change"

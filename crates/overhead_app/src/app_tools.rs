@@ -209,6 +209,7 @@ fn board_tools() -> Vec<Value> {
                 "prompt": {"type": "string", "description": "Each iteration's prompt ({{goal}}, {{previous}} expand)."},
                 "workers": {"type": "integer", "minimum": 1, "maximum": 8},
                 "judge_prompt": {"type": "string"},
+                "judge_with": {"type": "string", "enum": ["agent", "jev"], "description": "Who judges: an agent session, or Jev (a fast decision model; needs a key in overhead's environment)."},
                 "check": {"type": "string", "description": "A shell command that passes when the goal is met (empty: none)."},
                 "carry": {"type": "string", "enum": ["fresh", "same_branch", "fork_previous"]},
                 "max_iterations": {"type": "integer", "minimum": 1},
