@@ -49,6 +49,8 @@ use crate::theme::Theme;
 const LOD_ZOOM: f32 = 0.45;
 /// Screen-size text used when zoomed out, so labels stay legible.
 const LOD_TEXT: f32 = 11.0;
+/// Below this zoom the sky is stars only: no labels under the branches.
+const FAR_ZOOM: f32 = 0.22;
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
@@ -1236,10 +1238,17 @@ impl Render for CanvasView {
                 continue;
             }
             for (a, n) in &nodes {
-                if n.needs_input() && !paint.lod {
+                if n.needs_input() {
+                    // Zoomed out the branch is a star: the ring pulses round it.
+                    let (rect, radius) = if paint.lod {
+                        let (x, y) = star_point(cam.to_screen(a.rect));
+                        (Rect::new(x - 9., y - 9., 18., 18.), 9.)
+                    } else {
+                        (cam.to_screen(a.rect), 8.0 * z)
+                    };
                     rings.push(PulseRing {
-                        rect: cam.to_screen(a.rect),
-                        radius: 8.0 * z,
+                        rect,
+                        radius,
                         color: theme.status(n.status),
                     });
                 }
@@ -1513,37 +1522,47 @@ fn push_session(
             } else {
                 paint.theme.text_muted.opacity(0.35)
             };
-            connectors.push((
-                point(px(from.x + from.w / 2.0), px(from.bottom())),
-                point(px(to.x + to.w / 2.0), px(to.y)),
-                color.opacity(fade * a.opacity),
-            ));
+            let (start, end) = if paint.lod {
+                // Zoomed out: constellation lines, star to star.
+                let (fx, fy) = star_point(from);
+                let (tx, ty) = star_point(to);
+                (point(px(fx), px(fy)), point(px(tx), px(ty)))
+            } else {
+                (
+                    point(px(from.x + from.w / 2.0), px(from.bottom())),
+                    point(px(to.x + to.w / 2.0), px(to.y)),
+                )
+            };
+            connectors.push((start, end, color.opacity(fade * a.opacity)));
         }
         out.push(render_node(session.id, frame, *a, paint));
     }
-    if paint.lod {
+    // Far out it's points of light under their swarm's name; session titles
+    // join in the middle band.
+    if paint.lod && paint.cam.zoom >= FAR_ZOOM {
         out.push(lod_title(session, card, paint));
     }
 }
 
-/// Zoomed out: the card's header as a band of readable, zoom-independent
-/// text across its top, truncated to the card's width.
+/// Zoomed out: the session's title floating over its constellation, in
+/// readable, zoom-independent text truncated to its width.
 fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let theme = paint.theme;
     let r = paint.cam.to_screen(card.rect);
-    let band = (LayoutConfig::default().card_header * paint.cam.zoom).max(LOD_TEXT + 9.);
+    let header = LayoutConfig::default().card_header * paint.cam.zoom;
+    let band = header.max(LOD_TEXT + 9.);
     if r.w < 40. {
         return div().into_any_element();
     }
     div()
         .absolute()
         .left(px(r.x))
-        .top(px(r.y))
+        // Bottom-aligned with the header area, so when the header is shorter
+        // than the text it rises above the card instead of covering stars.
+        .top(px(r.y + header - band))
         .w(px(r.w))
         .h(px(band.min(r.h)))
         .opacity(card.opacity)
-        .rounded_t(px(10. * paint.cam.zoom))
-        .bg(theme.surface_raised)
         .overflow_hidden()
         .font_family(UI_FONT)
         .text_size(px(LOD_TEXT + 2.))
@@ -1555,7 +1574,7 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
                 .absolute()
                 .left(px(8.))
                 .top(px((band.min(r.h) - 7.) / 2.))
-                .child(status_dot(session.status, 7., theme)),
+                .child(star_dot(session.status, 7., theme)),
         )
         .child(
             div()
@@ -1890,14 +1909,6 @@ fn card_glow(color: Hsla, z: f32) -> Vec<gpui::BoxShadow> {
     }]
 }
 
-fn status_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex_none()
-        .size(px(size))
-        .rounded_full()
-        .bg(theme.status(status))
-}
-
 fn render_card(
     session: &Session,
     a: Animated,
@@ -1964,8 +1975,38 @@ fn render_card(
         .font_family(UI_FONT);
 
     if lod {
-        // Its title is a label painted above the branches (`lod_title`).
-        return card.into_any_element();
+        // In the middle band the title (`lod_title`) and its glowing dot
+        // stand for the session; agents also show their branches as stars.
+        if agent || cam.zoom >= FAR_ZOOM {
+            return card.into_any_element();
+        }
+        // Far out, a terminal is one star: lit while its shell runs.
+        let alive = matches!(&session.body, SessionBody::Terminal(t) if t.exit.is_none());
+        let color = if alive {
+            theme.status(Status::Running)
+        } else {
+            theme.text_faint
+        };
+        let r = cam.to_screen(a.rect);
+        let (sx, sy) = (r.x + r.w / 2., r.y + r.h / 2.);
+        let core = 3.;
+        let mut halo = color;
+        halo.a = if alive { 0.7 } else { 0.35 };
+        return div()
+            .absolute()
+            .left(px(sx - core))
+            .top(px(sy - core))
+            .size(px(core * 2.))
+            .rounded_full()
+            .opacity(a.opacity)
+            .bg(color)
+            .shadow(vec![gpui::BoxShadow {
+                color: halo,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(core * 5.),
+                spread_radius: px(core * 0.6),
+            }])
+            .into_any_element();
     }
 
     let header = div()
@@ -2168,6 +2209,122 @@ fn render_terminal(
     body.relative().child(grid).child(grip).into_any_element()
 }
 
+/// Where a zoomed-out branch's star sits in its (screen) rect: centred,
+/// near the top, so a label fits beneath it.
+fn star_point(r: Rect) -> (f32, f32) {
+    (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
+}
+
+/// A branch seen from far away: a star whose size is how much it has
+/// produced and whose colour is its state, with (in the middle band) its
+/// name, state and latest line beneath it. No box.
+fn render_star(
+    frame: &NodeFrame,
+    a: Animated,
+    selected: bool,
+    waiting: bool,
+    color: Hsla,
+    paint: &Paint,
+) -> AnyElement {
+    let theme = paint.theme;
+    let r = paint.cam.to_screen(a.rect);
+    let (sx, sy) = star_point(r);
+    let lines: usize = frame.entries.iter().map(|e| e.lines.len()).sum();
+    // 2.2px for an empty branch, up to ~5px for a long one.
+    let core = 2.2 + (lines as f32).sqrt().min(12.) * 0.24;
+    let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
+    let mut halo = color;
+    halo.a = if bright { 0.8 } else { 0.4 };
+    let opacity = a.opacity * if frame.collapsed { 0.4 } else { 1.0 };
+
+    let star = div()
+        .absolute()
+        .left(px(sx - core))
+        .top(px(sy - core))
+        .size(px(core * 2.))
+        .rounded_full()
+        .bg(color)
+        .shadow(vec![gpui::BoxShadow {
+            color: halo,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(core * if bright { 6. } else { 3.5 }),
+            spread_radius: px(core * if bright { 0.8 } else { 0.4 }),
+        }]);
+    let ring = selected.then(|| {
+        div()
+            .absolute()
+            .left(px(sx - core - 5.))
+            .top(px(sy - core - 5.))
+            .size(px(core * 2. + 10.))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.selection.opacity(0.8))
+    });
+
+    // Middle band: name, state and the latest line, centred under the star.
+    let label = (paint.cam.zoom >= FAR_ZOOM && r.w >= 48.).then(|| {
+        let word = if waiting {
+            "needs input"
+        } else if frame.in_background() {
+            "background"
+        } else {
+            frame.status.label()
+        };
+        let line_h = LOD_TEXT + 4.;
+        let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
+        let width = r.w.max(60.);
+        div()
+            .absolute()
+            .left(px(sx - width / 2.))
+            .top(px(sy + core + 6.))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .items_center()
+            .text_size(px(LOD_TEXT))
+            .line_height(px(line_h))
+            .font_family(UI_FONT)
+            .child(
+                div()
+                    .w(px(width))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(theme.text)
+                    .child(frame.label.clone()),
+            )
+            .child(
+                div()
+                    .w(px(width))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(color)
+                    .child(word),
+            )
+            .children(lod_preview(frame, room).into_iter().map(|line| {
+                div()
+                    .w(px(width))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(theme.text_faint)
+                    .child(line)
+            }))
+    });
+
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full()
+        .opacity(opacity)
+        .child(star)
+        .children(ring)
+        .children(label)
+        .into_any_element()
+}
+
 /// The last `max` non-blank lines a branch shows, oldest first: its
 /// zoomed-out preview.
 fn lod_preview(frame: &NodeFrame, max: usize) -> Vec<SharedString> {
@@ -2240,78 +2397,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
     .font_family(UI_FONT);
 
     if paint.lod {
-        // Zoomed out: what state it's in and what it last said, in text that
-        // stays readable however far out you are.
-        let r = paint.cam.to_screen(a.rect);
-        let word = if waiting {
-            "needs input"
-        } else if frame.in_background() {
-            "background"
-        } else {
-            status.label()
-        };
-        // Roughly the status word's width at LOD_TEXT (UI sans ≈0.52em).
-        let word_w = word.len() as f32 * LOD_TEXT * 0.52;
-        let line_h = LOD_TEXT + 4.;
-        let room = ((r.h - 8. - line_h) / line_h).floor().max(0.) as usize;
-        let preview = lod_preview(frame, room);
-        let readable = r.h >= line_h + 4. && r.w >= 48.;
-        return panel
-            .border_t(px(3. * z))
-            // Colour only what deserves a look (needs you, working, failed);
-            // finished and idle branches stay quiet. The status word says it.
-            .border_color(if selected {
-                theme.selection
-            } else if waiting || live || status == Status::Failed {
-                status_color
-            } else {
-                theme.border_strong
-            })
-            // Too small for words: the status is the box's colour.
-            .when(!readable, |d| d.bg(status_color.opacity(0.45)))
-            .when(readable && waiting, |d| d.bg(status_color.opacity(0.2)))
-            .when(readable, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .px(px(6.))
-                        .pt(px(2.))
-                        .text_size(px(LOD_TEXT))
-                        .line_height(px(line_h))
-                        // Not a flex row: gpui only ellipsizes text laid
-                        // out in a block.
-                        .child(
-                            div()
-                                .relative()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .whitespace_nowrap()
-                                        .text_color(status_color)
-                                        .child(word),
-                                )
-                                .child(
-                                    div()
-                                        .ml(px(word_w + 6.))
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_color(theme.text)
-                                        .child(frame.label.clone()),
-                                ),
-                        )
-                        .children(preview.into_iter().map(|line| {
-                            div()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .text_color(theme.text_muted)
-                                .child(line)
-                        })),
-                )
-            })
-            .into_any_element();
+        return render_star(frame, a, selected, waiting, status_color, paint);
     }
 
     let header = div()
