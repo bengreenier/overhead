@@ -20,6 +20,7 @@ mod mock;
 mod model;
 mod notify;
 mod palette;
+mod perf;
 mod persist;
 mod repo;
 mod settings;

@@ -141,6 +141,16 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
 
 ## Performance checks
 
+- **Stress harness** (docs/perf/ has the reports): `cargo build --release -p
+  overhead_app`, then `scripts/perf/run.sh LABEL "swarms=16,worktrees=3,
+  sessions=3,branches=3,turns=3[,live=0.1]"`. It launches `--demo` with
+  `OVERHEAD_STRESS` (a synthetic board of any size; `live` = fraction of
+  branches streaming) and `OVERHEAD_PERF=1` (per-second `[perf]` lines on
+  stderr: frames, avg/max canvas build ms, max gap), drives 120 Hz pan /
+  zoom with a CGEvent helper, and prints fps, build time, CPU and RSS per
+  phase. It takes over the mouse for ~15 s. Compare against the latest
+  report before and after perf work.
+
 - Idle CPU: `top -l 3 -pid $PID -stats pid,cpu | tail -1`.
   Expect ~0–2% idle once animations/pulse settle. Debug builds are ~3–4×
   slower than release.
