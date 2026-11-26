@@ -68,7 +68,13 @@ project.
         border, a tinted header and its status as a filled pill; zoomed
         out its box is tinted. Only waiting / running / failed branches get
         a coloured outline now; done and idle are quiet.
-  - [ ] Fewer frames (P1, quieter).
+  - [x] Fewer frames (P1, quieter). Swarms and worktrees are areas, not
+        boxes: no outline, a faint neutral lift per level (was blue /
+        purple / green tints), the all-caps kind label is gone, and padding
+        is tighter (cluster padding 20→14, header 46→38, card padding
+        12→10). Session cards keep their border but drop the shadow (one
+        elevation). Zoomed out, the outermost group's name leads (a step
+        larger, medium weight).
   - [ ] Type scale, drop eyebrows/badges, `text_faint` contrast (P2).
   - [ ] First-run empty state (P2, onboard).
 - Dogfooding feedback, round 1 (2026-11-25). Tried a 3-worker Best-of-N
