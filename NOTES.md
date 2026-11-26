@@ -34,6 +34,48 @@ project.
 
 ## Follow-ups
 
+- [x] Agent board tools, phase 1 (2026-11-25, `feat/agent-board-tools`):
+      agents act on the board through the app's MCP-over-ACP server
+      ("overhead", which already carried `submit_verdict`). Tools: `board`,
+      `read_branch`, `spawn_agent` (new session in the caller's swarm and
+      worktree), `message`, `wait`. Calls are forwarded as
+      `AgentUpdate::BoardRequest` and answered with
+      `AgentCommand::BoardReply`; the transport keeps the responder, so a
+      `wait` holds only its own reply (up to 30 min), never the connection.
+      Settings → Agents: "Agent board tools" (Off / Read only / Own swarm
+      (default) / Everywhere) and "Ask before risky agent actions" (default
+      on; off = headless). Caps in settings.toml (`agent_max_spawns` 4,
+      `agent_max_depth` 2, `agent_max_live` 12) hold even headless: each
+      agent is a ~320 MB process. Our own tools skip the agent's MCP
+      permission prompt; policy lives in the workspace. Verified on Ollama:
+      the lead spawned "Pong", its first `wait` used a wrong argument, it
+      read the error and retried, `wait` returned "latest reply: pong".
+      Decided: `fork` of the caller is left out (forking a branch mid-turn
+      ends its turn; needs "fork when the turn ends").
+- [x] Board tools phase 2 + saved lineage (2026-11-26, same PR #66):
+      `create_worktree`, `create_swarm`, `configure_loop` (every loop field
+      by name; unknown keys are errors), `loop` (start/pause/resume/stop),
+      `approve_check`, `merge_loop`, `remove_worktree`, `delete_session`.
+      Lineage (`Board::lineage`: helper → spawning branch, swarm → creating
+      session) is saved in the board index; helpers count toward the cap
+      only while on the board. Own swarm = the caller's swarm + swarms it
+      created. Risky (approval card with approvals on, else run):
+      approve_check, merge_loop, remove_worktree, delete_session, and
+      starting a loop with no budget or no time limit. The card is a
+      PermissionRequest on the caller's branch with our own option ids;
+      `Workspace::resolve` routes every card answer (click, ⌘Y, typed
+      yes/no) and handles ours locally; interrupting the branch declines it.
+      UI handlers were split into `try_*` (merge, loop control, remove
+      worktree, delete session) so agents and people share one path.
+      Verified on Ollama: create_swarm → configure_loop(budget null) → loop
+      start showed the card; typed "no" returned "The human declined this
+      action." Headless (approvals off): create_worktree, then
+      remove_worktree "tmp-wt" removed it with no card, after a restart.
+      Found: agents name worktrees by the name they created them with, so
+      that resolves too.
+- [ ] Board tools phase 3: lineage lines on the canvas (data is saved
+      now), `fork` of the caller once a turn can end first, optional
+      socket bridge for agents outside overhead.
 - [x] Test runs on a local model (2026-11-25): `scripts/with-ollama.sh CMD…`
       points Claude Code (and so overhead's agents via claude-agent-acp) at
       Ollama's Anthropic-compatible API (Ollama ≥0.14; here 0.40.14), maps

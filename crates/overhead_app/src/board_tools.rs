@@ -1,0 +1,671 @@
+//! What the board tools do (agents acting on the board; see `app_tools.rs`
+//! for the MCP side). Pure: the workspace calls these to check and describe
+//! a call, then makes the change with its own handlers, the same ones the
+//! UI uses.
+//!
+//! Scope ("Agent board tools" setting): Own swarm means the caller's swarm
+//! plus swarms its agent created; Everywhere is the whole board.
+//! Who-made-what lives on the board (`Board::lineage`) and is saved with it.
+
+use serde_json::Value;
+
+use crate::loops::{Carry, LoopChange, LoopTemplate, RunState};
+use crate::model::{
+    Board, EntryKind, ReasoningNode, SessionBody, SessionId, SwarmId, Target, WorktreeId,
+};
+use crate::settings::{AgentTools, Settings};
+
+/// A branch id as agents see it: "session:branch".
+pub fn branch_id(t: &Target) -> String {
+    format!("{}:{}", t.session.0, t.node.0)
+}
+
+/// Parse a branch id ("12:3"); a bare session id means its active branch.
+pub fn parse_branch(board: &Board, id: &str) -> Option<Target> {
+    let id = id.trim();
+    match id.split_once(':') {
+        Some((s, n)) => {
+            let target = Target {
+                session: SessionId(s.trim().parse().ok()?),
+                node: crate::model::NodeId(n.trim().parse().ok()?),
+            };
+            board.node(&target).map(|_| target)
+        }
+        None => board.active_target(SessionId(id.parse().ok()?)),
+    }
+}
+
+/// A swarm argument: its id (number or "3") or exact name.
+pub fn parse_swarm(board: &Board, arg: Option<&Value>) -> Result<SwarmId, String> {
+    let found = match arg {
+        Some(Value::Number(n)) => n.as_u64().and_then(|n| board.swarm(SwarmId(n))),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s.parse()
+                .ok()
+                .and_then(|n| board.swarm(SwarmId(n)))
+                .or_else(|| board.swarms.iter().find(|w| w.name == s))
+        }
+        _ => return Err("`swarm` is required (an id or name from board).".into()),
+    };
+    found
+        .map(|s| s.id)
+        .ok_or_else(|| "No such swarm. Use board to list swarm ids.".into())
+}
+
+/// A worktree argument: its id, or its branch.
+pub fn parse_worktree(board: &Board, arg: Option<&Value>) -> Result<WorktreeId, String> {
+    let found = match arg {
+        Some(Value::Number(n)) => n.as_u64().and_then(|n| board.worktree(WorktreeId(n))),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s.parse()
+                .ok()
+                .and_then(|n| board.worktree(WorktreeId(n)))
+                .or_else(|| {
+                    board
+                        .worktrees
+                        .iter()
+                        .find(|w| w.branch == s || w.path == s)
+                })
+                // The name it was created with (`overhead/<name>`, `…/<name>`).
+                .or_else(|| {
+                    let last = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+                    let named: Vec<_> = board
+                        .worktrees
+                        .iter()
+                        .filter(|w| last(&w.branch) == s || last(&w.path) == s)
+                        .collect();
+                    (named.len() == 1).then(|| named[0])
+                })
+        }
+        _ => return Err("`worktree` is required (an id or branch from board).".into()),
+    };
+    found
+        .map(|w| w.id)
+        .ok_or_else(|| "No such worktree. Use board to list worktrees.".into())
+}
+
+/// Is `swarm` (`None`: no swarm) the caller's own under the scope?
+pub fn owns_swarm(
+    board: &Board,
+    caller: &Target,
+    swarm: Option<SwarmId>,
+    scope: AgentTools,
+) -> bool {
+    match scope {
+        AgentTools::Off => false,
+        AgentTools::Everywhere => true,
+        AgentTools::ReadOnly | AgentTools::OwnSwarm => {
+            let Some(mine) = board.session(caller.session) else {
+                return false;
+            };
+            mine.swarm == swarm || swarm.is_some_and(|s| board.created_swarm(caller.session, s))
+        }
+    }
+}
+
+/// May `caller` see `target` under `scope`?
+pub fn can_see(board: &Board, caller: &Target, target: &Target, scope: AgentTools) -> bool {
+    board
+        .session(target.session)
+        .is_some_and(|s| owns_swarm(board, caller, s.swarm, scope))
+}
+
+/// May the scope change things at all?
+pub fn can_act(scope: AgentTools) -> Result<(), String> {
+    match scope {
+        AgentTools::OwnSwarm | AgentTools::Everywhere => Ok(()),
+        AgentTools::ReadOnly => Err("Board tools are read-only (Settings → Agents).".into()),
+        AgentTools::Off => Err("Board tools are off (Settings → Agents).".into()),
+    }
+}
+
+/// Agent sessions working right now (any branch running).
+pub fn working_agents(board: &Board) -> usize {
+    board
+        .sessions
+        .iter()
+        .filter(|s| match &s.body {
+            SessionBody::Agent(agent) => any_running(&agent.root),
+            SessionBody::Terminal(_) => false,
+        })
+        .count()
+}
+
+fn any_running(node: &ReasoningNode) -> bool {
+    node.status.is_live() || node.forks.iter().any(any_running)
+}
+
+/// Room for `adding` more working agents? The caps protect the machine
+/// (each agent is a ~320 MB process), so they hold even with approvals off.
+pub fn check_live(board: &Board, settings: &Settings, adding: usize) -> Result<(), String> {
+    let working = working_agents(board);
+    if working + adding > settings.agent_max_live {
+        return Err(format!(
+            "{working} agents are already working (the limit is {}). Wait for some to finish.",
+            settings.agent_max_live
+        ));
+    }
+    Ok(())
+}
+
+/// May `caller` start another helper?
+pub fn check_spawn(board: &Board, caller: &Target, settings: &Settings) -> Result<(), String> {
+    can_act(settings.agent_tools)?;
+    let started = board.helpers_of(caller.session);
+    if started >= settings.agent_max_spawns {
+        return Err(format!(
+            "You have {started} helpers on the board, the limit per agent. Wait for them, or work on it yourself."
+        ));
+    }
+    let depth = board.spawn_depth(caller.session) + 1;
+    if depth > settings.agent_max_depth {
+        return Err(format!(
+            "Helpers can nest {} deep; a helper of yours would be {depth}. Do this part yourself.",
+            settings.agent_max_depth
+        ));
+    }
+    check_live(board, settings, 1)
+}
+
+/// Starting swarm `swarm`'s loop asks first (with approvals on) when it has
+/// no spending or time limit.
+pub fn loop_start_is_risky(board: &Board, swarm: SwarmId) -> bool {
+    board
+        .swarm(swarm)
+        .is_some_and(|s| s.plan.guards.budget_usd.is_none() || s.plan.guards.max_minutes.is_none())
+}
+
+/// `configure_loop`'s arguments as loop changes (everything but `swarm`).
+pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
+    let Some(map) = args.as_object() else {
+        return Err("Arguments must be an object.".into());
+    };
+    let text = |v: &Value, k: &str| {
+        v.as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("`{k}` must be a string."))
+    };
+    let count = |v: &Value, k: &str| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("`{k}` must be a whole number."))
+    };
+    let mut changes = Vec::new();
+    for (k, v) in map {
+        let change = match k.as_str() {
+            "swarm" => continue,
+            "goal" => LoopChange::Goal(text(v, k)?),
+            "prompt" => LoopChange::Prompt(text(v, k)?),
+            "judge_prompt" => LoopChange::JudgePrompt(text(v, k)?),
+            "check" => LoopChange::Check(text(v, k)?),
+            "template" => LoopChange::Template(
+                match text(v, k)?
+                    .to_ascii_lowercase()
+                    .replace(['-', ' '], "_")
+                    .as_str()
+                {
+                    "ralph" => LoopTemplate::Ralph,
+                    "best_of_n" => LoopTemplate::BestOfN,
+                    "implement_review" => LoopTemplate::ImplementReview,
+                    _ => return Err("`template` is ralph, best_of_n or implement_review.".into()),
+                },
+            ),
+            "carry" => LoopChange::Carry(
+                match text(v, k)?
+                    .to_ascii_lowercase()
+                    .replace(['-', ' '], "_")
+                    .as_str()
+                {
+                    "fresh" => Carry::Fresh,
+                    "same_branch" => Carry::SameBranch,
+                    "fork_previous" => Carry::ForkPrevious,
+                    _ => return Err("`carry` is fresh, same_branch or fork_previous.".into()),
+                },
+            ),
+            "workers" => LoopChange::Workers(count(v, k)?.clamp(1, 8) as u8),
+            "max_iterations" => LoopChange::MaxIterations(count(v, k)?.max(1)),
+            "stall_after" => LoopChange::StallAfter(count(v, k)?),
+            "budget_usd" => LoopChange::Budget(match v {
+                Value::Null => None,
+                v => Some(
+                    v.as_f64()
+                        .filter(|n| *n > 0.0)
+                        .ok_or("`budget_usd` must be a positive number or null.")?,
+                ),
+            }),
+            "max_minutes" => LoopChange::TimeLimit(match v {
+                Value::Null => None,
+                v => Some(count(v, k)?.max(1)),
+            }),
+            "check_timeout_minutes" => LoopChange::CheckTimeout(match v {
+                Value::Null => None,
+                v => Some(count(v, k)?.max(1)),
+            }),
+            "model" => LoopChange::Model(match v {
+                Value::Null => None,
+                v => Some(text(v, k)?).filter(|m| m != "default"),
+            }),
+            other => return Err(format!("Unknown loop setting `{other}`.")),
+        };
+        changes.push(change);
+    }
+    if changes.is_empty() {
+        return Err("Nothing to change: pass at least one loop setting.".into());
+    }
+    Ok(changes)
+}
+
+fn loop_line(swarm: &crate::model::Swarm) -> String {
+    let plan = &swarm.plan;
+    let g = &plan.guards;
+    let mut line = format!(
+        "loop: {}, {} worker(s), max {} iterations, budget {}, time limit {}",
+        plan.template.label(),
+        plan.workers,
+        g.max_iterations,
+        g.budget_usd
+            .map(|b| format!("${b:.2}"))
+            .unwrap_or("none".into()),
+        g.max_minutes
+            .map(|m| format!("{m} min"))
+            .unwrap_or("none".into()),
+    );
+    if !plan.check.is_empty() {
+        let approved = plan.approved.contains(&plan.check);
+        line.push_str(&format!(
+            ", check `{}`{}",
+            plan.check,
+            if approved { "" } else { " (not approved yet)" }
+        ));
+    }
+    match swarm.run.as_ref().map(|r| (&r.state, r.iteration)) {
+        None => line.push_str(" — not started"),
+        Some((RunState::Running, i)) => line.push_str(&format!(" — running, iteration {i}")),
+        Some((RunState::Paused, i)) => line.push_str(&format!(" — paused at iteration {i}")),
+        Some((RunState::Finished(why), i)) => {
+            line.push_str(&format!(" — finished after {i}: {}", why.label()))
+        }
+    }
+    line
+}
+
+/// The board as text for `board`: swarms (with loops), sessions and their
+/// branches with status and latest line, and worktrees; the caller marked.
+pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
+    let mut out = String::new();
+    let mut groups: Vec<Option<&crate::model::Swarm>> = board.swarms.iter().map(Some).collect();
+    groups.push(None);
+    for swarm in groups {
+        let id = swarm.map(|s| s.id);
+        if !owns_swarm(board, caller, id, scope) {
+            continue;
+        }
+        let sessions: Vec<_> = board.sessions.iter().filter(|s| s.swarm == id).collect();
+        match swarm {
+            Some(s) => {
+                out.push_str(&format!("swarm {} \"{}\"", s.id.0, s.name));
+                if !s.goal.is_empty() {
+                    out.push_str(&format!(" — goal: {}", s.goal));
+                }
+                out.push_str(&format!("\n  {}\n", loop_line(s)));
+            }
+            None if sessions.is_empty() => continue,
+            None => out.push_str("no swarm\n"),
+        }
+        for session in sessions {
+            let you = if session.id == caller.session {
+                " (you)"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  session {} \"{}\"{you}",
+                session.id.0, session.title
+            ));
+            if let Some(wt) = session.worktree.and_then(|w| board.worktree(w)) {
+                out.push_str(&format!(" [worktree {} {}]", wt.id.0, wt.branch));
+            }
+            if let Some(by) = board.spawned_by(session.id) {
+                out.push_str(&format!(" (started by {})", branch_id(by)));
+            }
+            out.push('\n');
+            if let SessionBody::Agent(agent) = &session.body {
+                agent.root.walk(&mut Vec::new(), &mut |_, node| {
+                    if node.collapsed {
+                        return;
+                    }
+                    let t = Target {
+                        session: session.id,
+                        node: node.id,
+                    };
+                    let you = if t == *caller { " (you)" } else { "" };
+                    out.push_str(&format!(
+                        "    branch {} \"{}\" {}{you}: {}\n",
+                        branch_id(&t),
+                        node.label,
+                        status_word(node),
+                        clip(&last_text(node), 100)
+                    ));
+                });
+            }
+        }
+    }
+    if !board.worktrees.is_empty() {
+        out.push_str("worktrees:\n");
+        for wt in &board.worktrees {
+            out.push_str(&format!("  {} {} ({})\n", wt.id.0, wt.branch, wt.path));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Nothing on the board you can see.");
+    }
+    out
+}
+
+fn status_word(node: &ReasoningNode) -> &'static str {
+    if node.needs_input() {
+        "needs input"
+    } else {
+        node.status.label()
+    }
+}
+
+/// A branch's recent conversation, newest last, within `max_chars`.
+pub fn read_branch(board: &Board, target: &Target, max_chars: usize) -> Option<String> {
+    let node = board.node(target)?;
+    let mut lines: Vec<String> = node
+        .entries
+        .iter()
+        .map(|e| {
+            let who = match e.kind {
+                EntryKind::User => "user",
+                EntryKind::Message => "agent",
+                EntryKind::Thought => "thinking",
+                EntryKind::Tool => "tool",
+                EntryKind::Notice => "notice",
+            };
+            format!("[{who}] {}", e.text.trim())
+        })
+        .collect();
+    // Keep the newest that fit.
+    let mut total = 0;
+    let mut keep = 0;
+    for line in lines.iter().rev() {
+        if total + line.len() > max_chars && keep > 0 {
+            break;
+        }
+        total += line.len() + 1;
+        keep += 1;
+    }
+    let skipped = lines.len() - keep;
+    let mut out = lines.split_off(skipped).join("\n");
+    if skipped > 0 {
+        out = format!("[{skipped} earlier entries not shown]\n{out}");
+    }
+    Some(format!(
+        "branch {} \"{}\" — {}\n{}",
+        branch_id(target),
+        node.label,
+        status_word(node),
+        clip(&out, max_chars + 200)
+    ))
+}
+
+/// Has every branch stopped working (or turned to the human)?
+pub fn settled(board: &Board, targets: &[Target]) -> bool {
+    targets.iter().all(|t| {
+        board
+            .node(t)
+            .is_none_or(|n| !n.status.is_live() && n.background.is_empty())
+    })
+}
+
+/// `wait`'s answer: each branch's status and latest reply.
+pub fn wait_report(board: &Board, targets: &[Target], timed_out: bool) -> String {
+    let mut out = String::new();
+    if timed_out {
+        out.push_str("Timed out; some branches are still working.\n");
+    }
+    for t in targets {
+        match board.node(t) {
+            Some(node) => out.push_str(&format!(
+                "branch {} \"{}\" — {}\n  latest reply: {}\n",
+                branch_id(t),
+                node.label,
+                status_word(node),
+                clip(&last_reply(node), 1500)
+            )),
+            None => out.push_str(&format!("branch {} — gone\n", branch_id(t))),
+        }
+    }
+    out
+}
+
+/// The latest agent message (else any latest text).
+fn last_reply(node: &ReasoningNode) -> String {
+    node.entries
+        .iter()
+        .rev()
+        .find(|e| e.kind == EntryKind::Message && !e.text.trim().is_empty())
+        .map(|e| e.text.trim().to_string())
+        .unwrap_or_else(|| last_text(node))
+}
+
+fn last_text(node: &ReasoningNode) -> String {
+    node.entries
+        .iter()
+        .rev()
+        .find(|e| !e.text.trim().is_empty())
+        .map(|e| e.text.trim().replace('\n', " "))
+        .unwrap_or_default()
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+/// Seconds `wait` may block (default 300, at most 1800).
+pub fn wait_timeout(args: &Value) -> u64 {
+    args.get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(300)
+        .clamp(1, 1800)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentUpdate, Placement, Status};
+    use serde_json::json;
+
+    fn in_swarm(swarm: SwarmId) -> Placement {
+        Placement {
+            swarm: Some(swarm),
+            worktree: None,
+        }
+    }
+
+    #[test]
+    fn branch_ids_round_trip_and_bare_sessions_mean_their_active_branch() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        assert_eq!(parse_branch(&board, &branch_id(&t)), Some(t.clone()));
+        assert_eq!(
+            parse_branch(&board, &t.session.0.to_string()),
+            Some(t.clone())
+        );
+        assert_eq!(parse_branch(&board, "999:1"), None);
+        assert_eq!(parse_branch(&board, "nonsense"), None);
+    }
+
+    #[test]
+    fn swarms_and_worktrees_resolve_by_id_or_name() {
+        let mut board = Board::default();
+        let s = board.create_swarm("alpha");
+        assert_eq!(parse_swarm(&board, Some(&json!(s.0))), Ok(s));
+        assert_eq!(parse_swarm(&board, Some(&json!(s.0.to_string()))), Ok(s));
+        assert_eq!(parse_swarm(&board, Some(&json!("alpha"))), Ok(s));
+        assert!(parse_swarm(&board, Some(&json!("beta"))).is_err());
+        assert!(parse_swarm(&board, None).is_err());
+        let w = board.add_worktree("/r/.wt/x".into(), "overhead/x".into());
+        assert_eq!(parse_worktree(&board, Some(&json!("overhead/x"))), Ok(w));
+        assert_eq!(parse_worktree(&board, Some(&json!(w.0))), Ok(w));
+        assert_eq!(parse_worktree(&board, Some(&json!("x"))), Ok(w), "its name");
+        assert!(parse_worktree(&board, Some(&json!("nope"))).is_err());
+    }
+
+    #[test]
+    fn spawning_respects_scope_and_every_cap() {
+        let mut board = Board::default();
+        let caller = board.create_agent_session(Placement::default(), "lead", "m");
+        let mut s = Settings::default();
+        assert!(check_spawn(&board, &caller, &s).is_ok());
+
+        s.agent_tools = AgentTools::ReadOnly;
+        assert!(check_spawn(&board, &caller, &s).is_err(), "read-only");
+        s.agent_tools = AgentTools::OwnSwarm;
+
+        // Per-agent cap: helpers still on the board count.
+        let mut helpers = Vec::new();
+        for _ in 0..s.agent_max_spawns {
+            let h = board.create_agent_session(Placement::default(), "helper", "m");
+            board.record_spawn(&caller, h.session);
+            helpers.push(h);
+        }
+        let err = check_spawn(&board, &caller, &s).unwrap_err();
+        assert!(err.contains("limit per agent"), "{err}");
+        // Deleting one frees a slot.
+        board.remove_session(helpers[0].session);
+        assert!(check_spawn(&board, &caller, &s).is_ok());
+
+        // Depth: at the default 2, a helper's helper may not start another.
+        let a = helpers[1].clone();
+        let b = board.create_agent_session(Placement::default(), "b", "m");
+        board.record_spawn(&a, b.session);
+        assert_eq!(board.spawn_depth(b.session), 2);
+        assert!(check_spawn(&board, &a, &s).is_ok(), "a's helper is depth 2");
+        let err = check_spawn(&board, &b, &s).unwrap_err();
+        assert!(err.contains("deep"), "{err}");
+
+        // Machine cap: working agents.
+        for t in [&caller, &a] {
+            board.apply(AgentUpdate::SetStatus {
+                target: t.clone(),
+                status: Status::Running,
+            });
+        }
+        s.agent_max_live = 2;
+        let err = check_spawn(&board, &a, &s).unwrap_err();
+        assert!(err.contains("already working"), "{err}");
+        // Exactly at the cap: nothing more may start.
+        s.agent_max_live = working_agents(&board);
+        assert!(check_live(&board, &s, 0).is_ok());
+        assert!(check_live(&board, &s, 1).is_err());
+    }
+
+    #[test]
+    fn own_swarm_is_the_callers_plus_the_ones_it_made() {
+        let mut board = Board::default();
+        let s1 = board.create_swarm("one");
+        let s2 = board.create_swarm("two");
+        let s3 = board.create_swarm("three");
+        let a = board.create_agent_session(in_swarm(s1), "in one", "m");
+        let b = board.create_agent_session(in_swarm(s2), "in two", "m");
+        board.record_swarm(a.session, s3);
+        let own = AgentTools::OwnSwarm;
+        assert!(can_see(&board, &a, &a, own));
+        assert!(!can_see(&board, &a, &b, own));
+        assert!(can_see(&board, &a, &b, AgentTools::Everywhere));
+        assert!(owns_swarm(&board, &a, Some(s3), own), "made it");
+        assert!(!owns_swarm(&board, &b, Some(s3), own));
+        let text = summary(&board, &a, own);
+        assert!(text.contains("\"one\"") && text.contains("(you)"), "{text}");
+        assert!(
+            text.contains("\"three\"") && text.contains("not started"),
+            "{text}"
+        );
+        assert!(!text.contains("\"two\""), "{text}");
+        assert!(summary(&board, &a, AgentTools::Everywhere).contains("\"two\""));
+    }
+
+    #[test]
+    fn loop_settings_parse_into_changes() {
+        let changes = loop_changes(&json!({
+            "swarm": 1,
+            "goal": "tests pass",
+            "template": "best-of-n",
+            "workers": 3,
+            "budget_usd": 2.5,
+            "max_minutes": null,
+            "carry": "fork_previous",
+            "model": "default",
+        }))
+        .unwrap();
+        assert!(changes.contains(&LoopChange::Goal("tests pass".into())));
+        assert!(changes.contains(&LoopChange::Template(LoopTemplate::BestOfN)));
+        assert!(changes.contains(&LoopChange::Workers(3)));
+        assert!(changes.contains(&LoopChange::Budget(Some(2.5))));
+        assert!(changes.contains(&LoopChange::TimeLimit(None)));
+        assert!(changes.contains(&LoopChange::Carry(Carry::ForkPrevious)));
+        assert!(changes.contains(&LoopChange::Model(None)));
+        assert!(
+            loop_changes(&json!({"swarm": 1})).is_err(),
+            "nothing to change"
+        );
+        assert!(
+            loop_changes(&json!({"bogus": 1}))
+                .unwrap_err()
+                .contains("bogus")
+        );
+        assert!(loop_changes(&json!({"budget_usd": -1})).is_err());
+        assert!(loop_changes(&json!({"template": "spiral"})).is_err());
+    }
+
+    #[test]
+    fn unbounded_loops_are_risky_to_start() {
+        let mut board = Board::default();
+        let s = board.create_swarm("x");
+        assert!(
+            !loop_start_is_risky(&board, s),
+            "defaults have a budget and time limit"
+        );
+        board.update_loop(s, &LoopChange::Budget(None));
+        assert!(loop_start_is_risky(&board, s));
+    }
+
+    #[test]
+    fn wait_reports_when_helpers_settle() {
+        let mut board = Board::default();
+        let h = board.create_agent_session(Placement::default(), "helper", "m");
+        board.apply(AgentUpdate::SetStatus {
+            target: h.clone(),
+            status: Status::Running,
+        });
+        assert!(!settled(&board, std::slice::from_ref(&h)));
+        board.apply(AgentUpdate::Chunk {
+            target: h.clone(),
+            kind: EntryKind::Message,
+            id: Some("m1".into()),
+            text: "pong".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: h.clone(),
+            status: Status::Waiting,
+        });
+        assert!(settled(&board, std::slice::from_ref(&h)));
+        let report = wait_report(&board, std::slice::from_ref(&h), false);
+        assert!(report.contains("latest reply: pong"), "{report}");
+        let read = read_branch(&board, &h, 4000).unwrap();
+        assert!(
+            read.contains("[user] helper") && read.contains("[agent] pong"),
+            "{read}"
+        );
+    }
+}
