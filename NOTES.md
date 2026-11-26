@@ -43,8 +43,29 @@ project.
       a checksum-verified engine binary, no Node) and `frontend-design`
       (anthropics/skills: aesthetic direction, AI-default tells). The user
       prefers npx installs over hand-vendoring (an earlier Markdown-only
-      copy, #52, was closed). Next: PRODUCT.md (impeccable `init`), then
-      `critique` on screenshots of the real board, fix in priority order.
+      copy, #52, was closed). PRODUCT.md written (init: author-first then
+      developers; job = glance and steer many; position = spatial thinking).
+      First critique (demo board, 2026-11-25): 25/40. P1s: overview zoom
+      unreadable (blank boxes, ~5px headers, clipped titles); needs-input
+      shares selection blue; four nested bordered containers. P2s: template
+      chrome (eyebrows, AGENT/TERM badges, dot strings, stock palette, flat
+      type) and a blank first run. text_faint is 3.1:1 on surface.
+      Snapshot in `.impeccable/critique/`.
+      User picked: all five, overview first, refine-and-keep-dark identity.
+  - [x] Readable overview (P1, `$impeccable layout`). Below `LOD_ZOOM`
+        everything uses screen-size text (`LOD_TEXT` = 11px): swarm and
+        worktree names stay readable (inner ones drop when their header
+        band can't fit them), each session gets a header band with its
+        title ellipsized, and each branch shows its status word, label and
+        as many latest output lines as fit (`lod_preview`). Boxes too small
+        for words are filled with their status colour, so state still
+        reads at 12%. gpui gotcha: text only ellipsizes when laid out as a
+        block with a definite width — a flex-row child is measured at its
+        natural width and just clips.
+  - [ ] Needs-input signal (P1, colorize).
+  - [ ] Fewer frames (P1, quieter).
+  - [ ] Type scale, drop eyebrows/badges, `text_faint` contrast (P2).
+  - [ ] First-run empty state (P2, onboard).
 - Dogfooding feedback, round 1 (2026-11-25). Tried a 3-worker Best-of-N
   swarm on overhead itself and quit after ~5 minutes. What hurt:
   - [x] [P0] **Permission mode didn't reach running agents**, and the

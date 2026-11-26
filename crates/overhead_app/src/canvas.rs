@@ -47,6 +47,8 @@ use crate::theme::Theme;
 
 /// Below this zoom (with level of detail on) cards render as outlines.
 const LOD_ZOOM: f32 = 0.45;
+/// Screen-size text used when zoomed out, so labels stay legible.
+const LOD_TEXT: f32 = 11.0;
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
@@ -1191,7 +1193,7 @@ impl Render for CanvasView {
                 planning.is_none_or(|p| frame.path.first() == Some(&ClusterKey::Swarm(Some(p)))),
             );
             if a.rect.intersects(&visible) {
-                cluster_layer.push(render_cluster(frame, a, &cam, &theme, &rails));
+                cluster_layer.push(render_cluster(frame, a, &cam, &theme, &rails, paint.lod));
             }
         }
 
@@ -1338,7 +1340,8 @@ impl Render for CanvasView {
                 Key::PlanStep(..) => {}
                 Key::Cluster(path) => {
                     if let Some(frame) = self.ghost_clusters.get(&path) {
-                        cluster_layer.insert(0, render_cluster(frame, a, &cam, &theme, &rails));
+                        cluster_layer
+                            .insert(0, render_cluster(frame, a, &cam, &theme, &rails, paint.lod));
                     }
                 }
                 Key::Session(id) => {
@@ -1517,34 +1520,45 @@ fn push_session(
     }
 }
 
-/// Zoomed out: a big, zoom-independent title over the card's branches, so
-/// the overview stays legible.
+/// Zoomed out: the card's header as a band of readable, zoom-independent
+/// text across its top, truncated to the card's width.
 fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let theme = paint.theme;
     let r = paint.cam.to_screen(card.rect);
+    let band = (LayoutConfig::default().card_header * paint.cam.zoom).max(LOD_TEXT + 9.);
+    if r.w < 40. {
+        return div().into_any_element();
+    }
     div()
         .absolute()
-        .left(px(r.x + 6.))
-        .top(px(r.y + 6.))
-        .max_w(px((r.w - 12.).max(0.)))
+        .left(px(r.x))
+        .top(px(r.y))
+        .w(px(r.w))
+        .h(px(band.min(r.h)))
         .opacity(card.opacity)
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py(px(2.))
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border)
+        .rounded_t(px(10. * paint.cam.zoom))
         .bg(theme.surface_raised)
-        .shadow_sm()
         .overflow_hidden()
-        .whitespace_nowrap()
         .font_family(UI_FONT)
-        .text_size(px(13.))
+        .text_size(px(LOD_TEXT + 2.))
+        .line_height(px(band.min(r.h)))
         .text_color(theme.text)
-        .child(status_dot(session.status, 8., theme))
-        .child(session.title.clone())
+        // Not a flex row: gpui only ellipsizes text laid out in a block.
+        .child(
+            div()
+                .absolute()
+                .left(px(8.))
+                .top(px((band.min(r.h) - 7.) / 2.))
+                .child(status_dot(session.status, 7., theme)),
+        )
+        .child(
+            div()
+                .ml(px(8. + 7. + 6.))
+                .mr(px(8.))
+                .whitespace_nowrap()
+                .truncate()
+                .child(session.title.clone()),
+        )
         .into_any_element()
 }
 
@@ -1655,6 +1669,7 @@ fn render_cluster(
     cam: &Camera,
     theme: &Theme,
     rails: &HashMap<SwarmId, Rail>,
+    lod: bool,
 ) -> AnyElement {
     let z = cam.zoom;
     let rail = match frame.key {
@@ -1662,6 +1677,36 @@ fn render_cluster(
         _ => None,
     };
     let kind = frame.key.group().label().to_uppercase();
+
+    if lod {
+        // Zoomed out: just the name, at a size that stays readable. Where
+        // the header band is too short for it, inner clusters drop their
+        // name (the outermost keeps it, overhanging slightly).
+        let size = (15. * z).max(LOD_TEXT + 1.);
+        let band = LayoutConfig::default().cluster_header * z;
+        let fits = band >= size * 1.15 + 3.;
+        return placed(a, cam)
+            .rounded(px(14. * z))
+            .border_1()
+            .border_color(theme.cluster_border(frame.depth))
+            .bg(theme.cluster_fill(frame.depth))
+            .overflow_hidden()
+            .font_family(UI_FONT)
+            .when(fits || frame.depth == 0, |d| {
+                d.child(
+                    div()
+                        .px(px((16. * z).max(6.)))
+                        .pt(px(((band - size * 1.15) / 2.).max(2.)))
+                        .text_size(px(size))
+                        .line_height(px(size * 1.15))
+                        .text_color(theme.text)
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(frame.title.clone()),
+                )
+            })
+            .into_any_element();
+    }
 
     placed(a, cam)
         .rounded(px(14. * z))
@@ -2049,6 +2094,27 @@ fn render_terminal(
     body.relative().child(grid).child(grip).into_any_element()
 }
 
+/// The last `max` non-blank lines a branch shows, oldest first: its
+/// zoomed-out preview.
+fn lod_preview(frame: &NodeFrame, max: usize) -> Vec<SharedString> {
+    let mut out = Vec::new();
+    'entries: for entry in frame.entries.iter().rev() {
+        if entry.fold.is_some() {
+            continue;
+        }
+        for line in entry.lines.iter().rev() {
+            if out.len() >= max {
+                break 'entries;
+            }
+            if !line.trim().is_empty() {
+                out.push(line.clone());
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
 fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint) -> AnyElement {
     let z = paint.cam.zoom;
     let theme = paint.theme;
@@ -2095,9 +2161,68 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
     .font_family(UI_FONT);
 
     if paint.lod {
+        // Zoomed out: what state it's in and what it last said, in text that
+        // stays readable however far out you are.
+        let r = paint.cam.to_screen(a.rect);
+        let word = if waiting {
+            "needs input"
+        } else if frame.in_background() {
+            "background"
+        } else {
+            status.label()
+        };
+        // Roughly the status word's width at LOD_TEXT (UI sans ≈0.52em).
+        let word_w = word.len() as f32 * LOD_TEXT * 0.52;
+        let line_h = LOD_TEXT + 4.;
+        let room = ((r.h - 8. - line_h) / line_h).floor().max(0.) as usize;
+        let preview = lod_preview(frame, room);
+        let readable = r.h >= line_h + 4. && r.w >= 48.;
         return panel
             .border_t(px(3. * z))
             .border_color(if selected { theme.accent } else { status_color })
+            // Too small for words: the status is the box's colour.
+            .when(!readable, |d| d.bg(status_color.opacity(0.45)))
+            .when(readable, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px(px(6.))
+                        .pt(px(2.))
+                        .text_size(px(LOD_TEXT))
+                        .line_height(px(line_h))
+                        // Not a flex row: gpui only ellipsizes text laid
+                        // out in a block.
+                        .child(
+                            div()
+                                .relative()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .whitespace_nowrap()
+                                        .text_color(status_color)
+                                        .child(word),
+                                )
+                                .child(
+                                    div()
+                                        .ml(px(word_w + 6.))
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_color(theme.text)
+                                        .child(frame.label.clone()),
+                                ),
+                        )
+                        .children(preview.into_iter().map(|line| {
+                            div()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_color(theme.text_muted)
+                                .child(line)
+                        })),
+                )
+            })
             .into_any_element();
     }
 
@@ -3127,6 +3252,42 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoomed_out_branches_preview_their_latest_lines() {
+        use crate::{
+            grouping::{GroupKey, build_clusters},
+            layout::layout,
+        };
+        let board = crate::mock::board();
+        let scene = layout(
+            &board,
+            &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
+            &LayoutConfig::default(),
+            &mut crate::text::FixedTextMeasure { advance: 6.5 },
+        );
+        let frame = scene
+            .sessions
+            .iter()
+            .flat_map(|s| &s.nodes)
+            .find(|n| n.entries.iter().map(|e| e.lines.len()).sum::<usize>() > 3)
+            .expect("a branch with some output");
+        let last: Vec<_> = frame
+            .entries
+            .iter()
+            .filter(|e| e.fold.is_none())
+            .flat_map(|e| e.lines.iter())
+            .filter(|l| !l.trim().is_empty())
+            .cloned()
+            .collect();
+        let preview = lod_preview(frame, 3);
+        assert_eq!(
+            preview,
+            last[last.len() - 3..],
+            "the newest three, oldest first"
+        );
+        assert!(lod_preview(frame, 0).is_empty());
+    }
 
     #[test]
     fn grip_drags_resize_by_whole_cells_within_bounds() {
