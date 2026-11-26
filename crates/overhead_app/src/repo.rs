@@ -198,6 +198,69 @@ fn format_duration(d: Duration) -> String {
 }
 
 /// Delete a branch, merged or not.
+/// What changed in a worktree, for a judge that can't look (Jev): status,
+/// the uncommitted diff, and the latest commits with their diffs, each cut
+/// to fit.
+pub fn changes(dir: &Path) -> String {
+    let run = |args: &[&str], max: usize| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout).to_string();
+                if text.len() > max {
+                    let mut end = max;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}\n…[cut]", &text[..end])
+                } else {
+                    text
+                }
+            }
+            _ => String::new(),
+        }
+    };
+    let mut out = String::new();
+    for (title, args, max) in [
+        ("git status", &["status", "--short"][..], 4_000),
+        ("uncommitted diff", &["diff", "HEAD"][..], 30_000),
+        (
+            "recent commits",
+            &["log", "-3", "-p", "--stat", "--format=%h %s"][..],
+            30_000,
+        ),
+    ] {
+        let text = run(args, max);
+        if !text.trim().is_empty() {
+            out.push_str(&format!("--- {title} ---\n{}\n", text.trim_end()));
+        }
+    }
+    // New files aren't in any diff: show the small ones.
+    let untracked = run(&["ls-files", "--others", "--exclude-standard"], 20_000);
+    for name in untracked.lines().filter(|l| !l.is_empty()).take(10) {
+        let path = dir.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() <= 8_000 && !bytes.contains(&0) => {
+                out.push_str(&format!(
+                    "--- new file {name} ---\n{}\n",
+                    String::from_utf8_lossy(&bytes).trim_end()
+                ));
+            }
+            Ok(bytes) => out.push_str(&format!(
+                "--- new file {name} ({} bytes, not shown) ---\n",
+                bytes.len()
+            )),
+            Err(_) => {}
+        }
+    }
+    out
+}
+
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
     git(repo, &["branch", "-D", branch])
 }
@@ -303,6 +366,36 @@ mod tests {
                 ("(detached)", "/src/overhead/.wt/scratch"),
             ]
         );
+    }
+
+    #[test]
+    fn changes_show_diffs_commits_and_new_files() {
+        let dir = std::env::temp_dir().join(format!("overhead-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "add a"]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+        let text = changes(&dir);
+        assert!(text.contains("-one") && text.contains("+two"), "{text}");
+        assert!(text.contains("add a"), "{text}");
+        assert!(text.contains("--- new file hello.txt ---\nhi"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -187,6 +187,8 @@ pub struct Workspace {
     bridge: Option<crate::bridge::Bridge>,
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
+    /// Jev judge requests not yet answered: (swarm, iteration, step).
+    jev_in_flight: std::collections::HashSet<(SwarmId, u32, crate::loops::StepId)>,
     /// Board tool `wait` calls not yet answered.
     board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
@@ -514,6 +516,7 @@ impl Workspace {
             board_approvals: Default::default(),
             bridge: None,
             board_waits: Vec::new(),
+            jev_in_flight: Default::default(),
             notifier: crate::notify::system(),
             notices: Default::default(),
             notice_timer: None,
@@ -601,6 +604,17 @@ impl Workspace {
             commands
         });
         self.apply_loop_effects(commands, cx);
+        // A Jev judge step with no request in flight (the app quit before
+        // Jev answered): ask again.
+        let lost: Vec<_> = crate::loops::jev_waiting(self.board.read(cx))
+            .into_iter()
+            .filter(|w| !self.jev_in_flight.contains(w))
+            .collect();
+        let resumed: Vec<_> = lost
+            .into_iter()
+            .filter_map(|(swarm, ..)| crate::loops::resume_jev(self.board.read(cx), swarm, &env))
+            .collect();
+        self.apply_loop_effects(resumed, cx);
         self.after_runs_finish(before, cx);
         self.announce_approvals(cx);
     }
@@ -638,6 +652,52 @@ impl Workspace {
         for effect in effects {
             match effect {
                 LoopEffect::Agent(command) => self.backend.submit(command),
+                LoopEffect::Jev {
+                    swarm,
+                    iteration,
+                    step,
+                    goal,
+                    candidates,
+                    pass_at,
+                } => {
+                    self.jev_in_flight.insert((swarm, iteration, step));
+                    let settings = cx.global::<Settings>();
+                    let config =
+                        crate::jev::JevConfig::resolve(&settings.jev_endpoint, &settings.jev_model);
+                    let demo = self.persistence.is_none();
+                    let job = cx.background_executor().spawn(async move {
+                        let many = candidates.len() > 1;
+                        if demo {
+                            // The demo has no repo or key: pretend, quickly.
+                            std::thread::sleep(Duration::from_millis(800));
+                            let pass = candidates
+                                .iter()
+                                .all(|(c, _)| !c.final_message.contains("fail"));
+                            return Ok(crate::loops::Verdict {
+                                pass,
+                                winner: many.then_some(1),
+                                feedback: "(demo) Jev judged it.".into(),
+                            });
+                        }
+                        let evidence: Vec<_> = candidates
+                            .into_iter()
+                            .map(|(mut c, dir)| {
+                                c.changes = crate::repo::changes(&dir);
+                                c
+                            })
+                            .collect();
+                        let body = crate::jev::request(&goal, &config.model, &evidence);
+                        let response = crate::jev::ask(&config, &body)?;
+                        crate::jev::verdict(&response, many, pass_at)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let result = job.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.on_jev_done(swarm, iteration, step, result, cx)
+                        });
+                    })
+                    .detach();
+                }
                 LoopEffect::RunCheck {
                     swarm,
                     iteration,
@@ -673,6 +733,38 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    fn on_jev_done(
+        &mut self,
+        swarm: SwarmId,
+        iteration: u32,
+        step: crate::loops::StepId,
+        result: Result<crate::loops::Verdict, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.jev_in_flight.remove(&(swarm, iteration, step));
+        if let Err(e) = &result {
+            eprintln!("overhead: Jev judge: {e}");
+        }
+        let defaults = Self::agent_defaults(cx);
+        let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
+        let env = crate::loops::LoopEnv {
+            defaults: &defaults,
+            model_label: &label,
+            now: Self::now_unix(),
+            cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
+        };
+        let before = Self::unfinished_swarms(self.board.read(cx));
+        let effects = self.board.update(cx, |board, cx| {
+            let effects = crate::loops::jev_done(board, swarm, iteration, step, result, &env);
+            cx.notify();
+            effects
+        });
+        self.apply_loop_effects(effects, cx);
+        self.after_runs_finish(before, cx);
     }
 
     #[allow(clippy::too_many_arguments)]

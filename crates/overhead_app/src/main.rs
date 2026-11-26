@@ -15,6 +15,7 @@ mod forms;
 mod fps;
 mod grouping;
 mod input;
+mod jev;
 mod layout;
 mod loops;
 mod markdown;

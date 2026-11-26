@@ -228,6 +228,11 @@ pub struct Settings {
     /// Claude Code's own subagents (its Agent tool); off leaves helpers to
     /// the board tools.
     pub claude_subagents: bool,
+    /// Jev judges (`jev.rs`): a Jev-compatible endpoint and model. The key
+    /// comes from the environment only (`TYPESAFE_API_KEY`/`JEV_API_KEY`);
+    /// `JEV_ENDPOINT` / `JEV_MODEL` override these.
+    pub jev_endpoint: String,
+    pub jev_model: String,
     /// Helpers one agent session may start (spawns and forks).
     pub agent_max_spawns: usize,
     /// How deep helpers may nest (a helper's helper is depth 2).
@@ -264,6 +269,8 @@ impl Default for Settings {
             agent_tool_approvals: true,
             agent_bridge: false,
             claude_subagents: false,
+            jev_endpoint: crate::jev::DEFAULT_ENDPOINT.into(),
+            jev_model: crate::jev::DEFAULT_MODEL.into(),
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
