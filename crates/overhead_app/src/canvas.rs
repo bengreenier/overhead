@@ -1724,7 +1724,8 @@ fn render_cluster(
                 .overflow_hidden()
                 .child(
                     div()
-                        .text_size(px(15. * z))
+                        .text_size(px(16. * z))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(frame.title.clone()),
                 )
@@ -1739,7 +1740,7 @@ fn render_cluster(
                         div()
                             .min_w_0()
                             .flex_shrink()
-                            .text_size(px(11. * z))
+                            .text_size(px(12. * z))
                             .text_color(theme.text_muted)
                             .truncate()
                             .child(sub),
@@ -1828,7 +1829,7 @@ fn render_card(
     term_view: Option<&TermView>,
 ) -> AnyElement {
     let z = cam.zoom;
-    let (badge, detail, cost) = match &session.body {
+    let (detail, cost) = match &session.body {
         SessionBody::Agent(agent) => {
             let live = agent.root.count_live();
             let mut detail = agent.model.clone();
@@ -1847,7 +1848,7 @@ fn render_card(
                 (Some(c), Some(x)) => Some(format!("{c} · {x}")),
                 (c, x) => c.or(x),
             };
-            ("AGENT", detail, cost)
+            (detail, cost)
         }
         SessionBody::Terminal(term) => {
             let mut detail = match term_view.and_then(|v| v.title.clone()) {
@@ -1859,7 +1860,7 @@ fn render_card(
                 Some(None) => detail.push_str(" · ended"),
                 None => {}
             }
-            ("TERM", detail, None)
+            (detail, None)
         }
     };
 
@@ -1900,20 +1901,12 @@ fn render_card(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(13. * z))
+                .text_size(px(14. * z))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text)
                 .child(session.title.clone()),
         )
-        .child(
-            div()
-                .flex_none()
-                .px(px(5. * z))
-                .rounded(px(3. * z))
-                .bg(theme.background)
-                .text_size(px(9. * z))
-                .text_color(theme.text_muted)
-                .child(badge),
-        )
+        // No kind badge: the body (branches or a terminal) says what it is.
         .child(
             div()
                 .flex_1()
@@ -2246,15 +2239,19 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .px(px(4. * z))
                 .rounded(px(3. * z))
                 .bg(theme.background)
-                .text_size(px(9. * z))
+                .text_size(px(10. * z))
                 .text_color(theme.text_muted)
-                .child(format!("SUBAGENT · {kind}"))
+                .child(format!("subagent: {kind}"))
         }))
         .child(
             div()
                 .flex_1()
-                .text_size(px(11. * z))
-                .text_color(theme.text_muted)
+                .text_size(px(12. * z))
+                .text_color(if frame.collapsed {
+                    theme.text_muted
+                } else {
+                    theme.text
+                })
                 .truncate()
                 .when(frame.collapsed, |d| d.line_through())
                 .child(frame.label.clone()),
@@ -2291,7 +2288,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     )
                     .child(
                         div()
-                            .text_size(px(9. * z))
+                            .text_size(px(10. * z))
                             .text_color(color)
                             .child(format!("{pct}%")),
                     ),
@@ -2301,7 +2298,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .when(frame.background > 0 && !frame.in_background(), |d| {
             d.child(
                 div()
-                    .text_size(px(10. * z))
+                    .text_size(px(11. * z))
                     .text_color(theme.text_muted)
                     .child(format!("⧗ {} background", frame.background)),
             )
@@ -2311,7 +2308,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .when(waiting, |d| d.bg(status_color.opacity(0.14)))
         .child(
             div()
-                .text_size(px(10. * z))
+                .text_size(px(11. * z))
                 .text_color(status_color)
                 .when(waiting, |d| {
                     d.px(px(6. * z))
@@ -2987,11 +2984,11 @@ fn render_plan_step(
     let z = cam.zoom;
     let config = LayoutConfig::default();
     let (accent, label) = match step.kind {
-        StepKind::Start => (theme.text_muted, "START"),
-        StepKind::Agent => (theme.accent, "AGENT"),
-        StepKind::Judge => (theme.status(Status::Waiting), "JUDGE"),
-        StepKind::Check => (theme.status(Status::Done), "CHECK"),
-        StepKind::Done => (theme.status(Status::Done), "END"),
+        StepKind::Start => (theme.text_muted, "Start"),
+        StepKind::Agent => (theme.accent, "Agent"),
+        StepKind::Judge => (theme.status(Status::Waiting), "Judge"),
+        StepKind::Check => (theme.status(Status::Done), "Check"),
+        StepKind::Done => (theme.status(Status::Done), "End"),
     };
     // Goal and Done aren't steps you can edit.
     let editable = !matches!(step.kind, StepKind::Start | StepKind::Done);
