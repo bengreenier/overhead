@@ -44,6 +44,11 @@ project.
       more than 16 frames behind. Harness (1,024 × 10%): untouched 33→36 fps,
       47→42% CPU, max frame 29→22 ms; pan@fit 79→91 fps, max 28→17 ms;
       pan@100% 79→87 fps, relayout 26→5.7 ms.
+- [x] Each branch measured once (2026-11-26, `perf/relayout`): layout
+      measured every fork's subtree, then laid it out (measuring again), so
+      a branch was measured once per level above it. `layout_node` now lays
+      children out from x = 0 and shifts them under the parent. Full layout
+      91 → 55 ms; pan@fit max frame 14.9 ms (< 16 target), 93 fps.
 - [ ] Plan item 4 part 2: per-branch relayout. At zoom-to-fit everything
       is on screen, so the budget can't help (relayout still 11–14 ms
       there); the plan's targets (pan ≥ 110 fps, max < 16 ms, untouched ≤
