@@ -144,3 +144,101 @@ fn perf_smoke_full_layout() {
         Duration::from_millis(500),
     );
 }
+
+#[test]
+#[ignore]
+fn perf_smoke_relayout_while_streaming() {
+    // 10% of branches stream (410 of them, in ~350 sessions); about 100
+    // sessions are on screen. Laying out every changed session took 33 ms
+    // a frame; now off-screen ones share a 2 ms budget and catch up over
+    // the next frames.
+    use crate::model::{AgentUpdate, EntryKind};
+    let (mut board, streaming) = stress_board(StressSpec {
+        swarms: 32,
+        worktrees: 4,
+        sessions: 8,
+        branches: 4,
+        turns: 3,
+        live: 0.1,
+    });
+    let settings = crate::settings::Settings::default();
+    let config = crate::layout::LayoutConfig::default();
+    let mut measure = crate::text::FixedTextMeasure { advance: 7.0 };
+    let mut cache = crate::layout::SessionCache::default();
+    let clusters = crate::grouping::build_clusters(&board, settings.grouping_levels());
+    let _ = crate::layout::layout_with(&board, &clusters, &config, &mut measure, Some(&mut cache));
+    let on_screen: std::collections::HashSet<_> =
+        board.sessions.iter().take(100).map(|s| s.id).collect();
+    let (mut worst, mut total, mut frames) = (Duration::ZERO, Duration::ZERO, 0u32);
+    for _ in 0..40 {
+        for t in &streaming {
+            board.apply(AgentUpdate::Chunk {
+                target: t.clone(),
+                kind: EntryKind::Message,
+                id: Some("s".into()),
+                text: " more words".into(),
+            });
+        }
+        let start = Instant::now();
+        let budget = crate::layout::Budget {
+            until: start + Duration::from_millis(2),
+            urgent: on_screen.clone(),
+        };
+        let _ = crate::layout::layout_budgeted(
+            &board,
+            &clusters,
+            &config,
+            &mut measure,
+            &mut cache,
+            &budget,
+        );
+        let took = start.elapsed();
+        worst = worst.max(took);
+        total += took;
+        frames += 1;
+    }
+    // Fair while it streams: every streaming session was laid out recently
+    // (stalest first), not just the ones that come first on the board.
+    let stalest = streaming
+        .iter()
+        .filter_map(|t| cache.staleness(t.session))
+        .max()
+        .unwrap();
+    println!("perf_smoke: stalest streaming session: {stalest} frames behind");
+    assert!(
+        stalest <= 30,
+        "a streaming session starved: {stalest} frames"
+    );
+    // Once streaming stops, the deferred sessions catch up in a few frames.
+    let mut catch_up = 0;
+    loop {
+        let budget = crate::layout::Budget {
+            until: Instant::now() + Duration::from_millis(2),
+            urgent: on_screen.clone(),
+        };
+        let (_, more) = crate::layout::layout_budgeted(
+            &board,
+            &clusters,
+            &config,
+            &mut measure,
+            &mut cache,
+            &budget,
+        );
+        catch_up += 1;
+        if !more {
+            break;
+        }
+        assert!(catch_up < 100, "never caught up");
+    }
+    println!("perf_smoke: relayout caught up in {catch_up} frames after streaming stopped");
+    report(
+        "relayout while 10% streams (avg), 1,024 sessions",
+        total / frames,
+        Duration::from_millis(16),
+    );
+    report(
+        "relayout while 10% streams (worst), 1,024 sessions",
+        worst,
+        Duration::from_millis(25),
+    );
+}

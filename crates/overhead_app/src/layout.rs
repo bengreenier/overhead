@@ -600,7 +600,7 @@ impl Scene {
     }
 }
 
-/// A full layout with no cache (tests; the canvas uses `layout_with`).
+/// A full layout with no cache (tests; the canvas uses `layout_budgeted`).
 #[cfg(test)]
 pub fn layout(
     board: &Board,
@@ -618,15 +618,72 @@ pub fn layout(
 pub struct SessionCache {
     config: Option<LayoutConfig>,
     frames: std::collections::HashMap<SessionId, ((u64, u64), SessionFrame)>,
+    /// Budgeted layouts so far, and the one each session was last laid out
+    /// fresh in (the stalest go first when time is short).
+    calls: u64,
+    fresh_at: std::collections::HashMap<SessionId, u64>,
 }
 
-/// `layout`, reusing unchanged sessions' frames from `cache`.
+impl SessionCache {
+    /// How many budgeted layouts ago session `id` was last laid out fresh.
+    #[cfg(test)]
+    pub fn staleness(&self, id: SessionId) -> Option<u64> {
+        Some(self.calls - self.fresh_at.get(&id)?)
+    }
+}
+
+/// How much relayout one frame may do: changed sessions in `urgent` (on
+/// screen) are always laid out; others only until `until`, after which they
+/// keep their previous frame and wait for the next call.
+pub struct Budget {
+    pub until: std::time::Instant,
+    pub urgent: std::collections::HashSet<SessionId>,
+}
+
+/// [`layout_with`] within `budget`; also returns whether changed sessions
+/// were left for later (call again next frame).
+pub fn layout_budgeted(
+    board: &Board,
+    root: &Cluster,
+    config: &LayoutConfig,
+    measure: &mut dyn TextMeasure,
+    cache: &mut SessionCache,
+    budget: &Budget,
+) -> (Scene, bool) {
+    let mut deferred = false;
+    let scene = layout_inner(
+        board,
+        root,
+        config,
+        measure,
+        Some(cache),
+        Some(budget),
+        &mut deferred,
+    );
+    (scene, deferred)
+}
+
+/// `layout`, reusing unchanged sessions' frames from `cache` (the app uses
+/// [`layout_budgeted`]).
+#[cfg(test)]
 pub fn layout_with(
     board: &Board,
     root: &Cluster,
     config: &LayoutConfig,
     measure: &mut dyn TextMeasure,
+    cache: Option<&mut SessionCache>,
+) -> Scene {
+    layout_inner(board, root, config, measure, cache, None, &mut false)
+}
+
+fn layout_inner(
+    board: &Board,
+    root: &Cluster,
+    config: &LayoutConfig,
+    measure: &mut dyn TextMeasure,
     mut cache: Option<&mut SessionCache>,
+    budget: Option<&Budget>,
+    deferred: &mut bool,
 ) -> Scene {
     if let Some(cache) = cache.as_deref_mut() {
         if cache.config.as_ref() != Some(config) {
@@ -636,14 +693,43 @@ pub fn layout_with(
         let live: std::collections::HashSet<SessionId> =
             board.sessions.iter().map(|s| s.id).collect();
         cache.frames.retain(|id, _| live.contains(id));
+        cache.fresh_at.retain(|id, _| live.contains(id));
     }
     let mut cx = LayoutCx {
         board,
         config,
         measure,
         cache,
+        budget,
+        deferred: false,
     };
-    layout_cluster(&mut cx, root, 0, &mut Vec::new())
+    if let (Some(b), Some(cache)) = (budget, cx.cache.as_deref_mut()) {
+        cache.calls += 1;
+        // Off-screen sessions that changed, stalest first, while time
+        // lasts; the layout pass below reuses the rest's old frames.
+        let mut stale: Vec<(u64, SessionId)> = board
+            .sessions
+            .iter()
+            .filter(|s| !b.urgent.contains(&s.id))
+            .filter(|s| {
+                cache
+                    .frames
+                    .get(&s.id)
+                    .is_some_and(|(k, _)| *k != board.revision(s.id))
+            })
+            .map(|s| (cache.fresh_at.get(&s.id).copied().unwrap_or(0), s.id))
+            .collect();
+        stale.sort_unstable();
+        for (_, id) in stale {
+            if std::time::Instant::now() >= b.until {
+                break;
+            }
+            refresh_session(&mut cx, id);
+        }
+    }
+    let scene = layout_cluster(&mut cx, root, 0, &mut Vec::new());
+    *deferred = cx.deferred;
+    scene
 }
 
 struct LayoutCx<'a> {
@@ -651,6 +737,9 @@ struct LayoutCx<'a> {
     config: &'a LayoutConfig,
     measure: &'a mut dyn TextMeasure,
     cache: Option<&'a mut SessionCache>,
+    budget: Option<&'a Budget>,
+    /// A changed session kept its old frame (over budget).
+    deferred: bool,
 }
 
 /// Lay out `cluster` with its top-left at the origin.
@@ -770,16 +859,38 @@ fn layout_cluster(
 
 fn layout_session(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
     let key = cx.board.revision(id);
-    if let Some((k, frame)) = cx.cache.as_deref().and_then(|c| c.frames.get(&id))
-        && *k == key
-    {
-        return Some(frame.clone());
+    if let Some((k, frame)) = cx.cache.as_deref().and_then(|c| c.frames.get(&id)) {
+        if *k == key {
+            return Some(frame.clone());
+        }
+        // Changed and off screen, and the time went to staler sessions:
+        // its old frame for now (its key stays stale, so a later call
+        // redoes it).
+        if let Some(b) = cx.budget
+            && !b.urgent.contains(&id)
+        {
+            cx.deferred = true;
+            return Some(frame.clone());
+        }
     }
     let frame = layout_session_fresh(cx, id)?;
+    remember(cx, id, key, &frame);
+    Some(frame)
+}
+
+/// Lay out session `id` now and cache it (the budget's pre-pass).
+fn refresh_session(cx: &mut LayoutCx, id: SessionId) {
+    let key = cx.board.revision(id);
+    if let Some(frame) = layout_session_fresh(cx, id) {
+        remember(cx, id, key, &frame);
+    }
+}
+
+fn remember(cx: &mut LayoutCx, id: SessionId, key: (u64, u64), frame: &SessionFrame) {
     if let Some(cache) = cx.cache.as_deref_mut() {
         cache.frames.insert(id, (key, frame.clone()));
+        cache.fresh_at.insert(id, cache.calls);
     }
-    Some(frame)
 }
 
 fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
