@@ -42,7 +42,11 @@ project.
       thread and scale with the board. Order: fix the harness (its summary
       disagrees with its own log) → incremental, off-thread saves → reap idle
       `claude` processes (~320 MB each) → lazy/incremental metadata jobs →
-      a per-frame relayout budget → zoom floor / grouped counts / startup.
+      a per-frame relayout budget → animations (the 100 ms zoom-transition
+      stall, cheaper paths zoomed out, one GPU trace) → zoom floor / grouped
+      counts / startup. Shaders: gpui 0.2.2 has none (fixed Metal
+      primitives); a fork would buy effects (lensing, bloom), not speed, since
+      frame time is CPU-side.
 - [x] Jev judges (requested 2026-11-26, `feat/jev-judges`): a loop's judge or
       review step can be answered by Jev, TypeSafe's "System One" decision
       model (typed questions → typed answers with probabilities), instead
