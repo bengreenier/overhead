@@ -185,9 +185,6 @@ pub struct Workspace {
     /// Listening for outside agents (Settings → "Let outside agents use the
     /// board"); see `bridge.rs`.
     bridge: Option<crate::bridge::Bridge>,
-    /// `branch_self` calls waiting for their branch's turn to end: (branch,
-    /// prompt).
-    pending_forks: Vec<(crate::model::Target, String)>,
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
     /// Board tool `wait` calls not yet answered.
@@ -403,6 +400,13 @@ impl Workspace {
                             this.board_request(id, &caller, &tool, &args, cx);
                         }
                     }
+                    // Finished helpers report to their agent (also ones loaded
+                    // from a saved board).
+                    this.board.update(cx, |board, cx| {
+                        if board.settle_helpers() {
+                            cx.notify();
+                        }
+                    });
                     this.sync_bridge(cx);
                     let outside = this.bridge.as_ref().map(|b| b.poll()).unwrap_or_default();
                     for call in outside {
@@ -415,7 +419,6 @@ impl Workspace {
                         );
                     }
                     this.check_board_waits(cx);
-                    this.start_pending_forks(cx);
                     this.run_loops(cx);
                 });
                 if alive.is_err() {
@@ -509,7 +512,6 @@ impl Workspace {
             find_hits: Vec::new(),
             find_at: 0,
             board_approvals: Default::default(),
-            pending_forks: Vec::new(),
             bridge: None,
             board_waits: Vec::new(),
             notifier: crate::notify::system(),
@@ -2259,6 +2261,33 @@ impl Workspace {
                     return Err("`prompt` is required.".into());
                 }
                 bt::check_spawn(self.board.read(cx), caller, &settings)?;
+                let defaults = Self::agent_defaults(cx);
+                // By default a helper is a branch under the caller's, like a
+                // subagent (with its own fresh conversation). Naming a swarm
+                // or worktree, or calling from outside, makes it a session.
+                if !outside && args.get("swarm").is_none() && args.get("worktree").is_none() {
+                    let helper = self
+                        .board
+                        .update(cx, |board, cx| {
+                            let t = board.add_child_branch(caller, &prompt)?;
+                            board.record_spawn(caller, &t, true);
+                            cx.notify();
+                            Some(t)
+                        })
+                        .ok_or("Your branch is gone.")?;
+                    self.backend.submit(AgentCommand::Start {
+                        target: helper.clone(),
+                        prompt,
+                        attachments: Vec::new(),
+                        cwd: self.cwd_for(helper.session, cx),
+                        defaults,
+                    });
+                    return Ok(Some(format!(
+                        "Started a helper on branch {} (under yours, a fresh conversation). Call \
+                         wait with it to get the result.",
+                        bt::branch_id(&helper)
+                    )));
+                }
                 let board = self.board.read(cx);
                 let mine = board.session(caller.session);
                 let swarm = match args.get("swarm") {
@@ -2271,12 +2300,11 @@ impl Workspace {
                     None if outside => board.worktrees.first().map(|w| w.id),
                     None => mine.and_then(|s| s.worktree),
                 };
-                let defaults = Self::agent_defaults(cx);
                 let model = Self::model_label(&defaults);
                 let helper = self.board.update(cx, |board, cx| {
                     let t =
                         board.create_agent_session(Placement { swarm, worktree }, &prompt, &model);
-                    board.record_spawn(caller, t.session);
+                    board.record_spawn(caller, &t, false);
                     cx.notify();
                     t
                 });
@@ -2304,7 +2332,7 @@ impl Workspace {
                 let board = self.board.read(cx);
                 let mine = t.session == caller.session
                     || board
-                        .spawned_by(t.session)
+                        .spawned_by(&t)
                         .is_some_and(|by| by.session == caller.session);
                 if scope != crate::settings::AgentTools::Everywhere && !mine {
                     return Err("You can only message helpers you started (Settings → Agents → Everywhere allows any branch).".into());
@@ -2326,16 +2354,45 @@ impl Workspace {
                 if self.board.read(cx).is_subagent(caller) {
                     return Err("Subagent branches can't fork.".into());
                 }
-                if self.pending_forks.iter().any(|(t, _)| t == caller) {
-                    return Err("A branch of yours is already waiting for this turn to end.".into());
-                }
-                bt::check_live(self.board.read(cx), &settings, 1)?;
-                self.pending_forks.push((caller.clone(), prompt));
-                Ok(Some(
-                    "Queued: when this turn ends, your conversation forks into a new branch that \
-                     continues with that prompt (the human sees it). End your turn to let it start."
-                        .into(),
-                ))
+                bt::check_spawn(self.board.read(cx), caller, &settings)?;
+                let Some(source) = self.board.read(cx).fork_source(caller) else {
+                    return Err("Your branch has no agent session to fork yet.".into());
+                };
+                // Forked now, with the conversation so far, as a branch under
+                // the caller's; the call answers with its result (like a
+                // forked subagent).
+                let fork = self
+                    .board
+                    .update(cx, |board, cx| {
+                        let t = board.add_child_branch(caller, &prompt)?;
+                        board.record_spawn(caller, &t, true);
+                        cx.notify();
+                        Some(t)
+                    })
+                    .ok_or("Your branch is gone.")?;
+                // The copy's history ends inside the caller's branch_self
+                // call: tell it it's the branch, not the caller.
+                let framed = format!(
+                    "You are a branch forked from the conversation above at its \
+                     mcp__overhead__branch_self call. That call was your parent's: don't repeat \
+                     it or wait for it. Your task:\n\n{prompt}\n\nDo it and end with your \
+                     result; your parent receives your final reply."
+                );
+                self.backend.submit(AgentCommand::Fork {
+                    source: Some(source),
+                    parent: caller.clone(),
+                    target: fork.clone(),
+                    prompt: Some(framed),
+                    attachments: Vec::new(),
+                    cwd: self.cwd_for(caller.session, cx),
+                    defaults: Self::agent_defaults(cx),
+                });
+                self.board_waits.push(BoardWait {
+                    id,
+                    targets: vec![fork],
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(1800),
+                });
+                Ok(None)
             }
             "create_worktree" => {
                 let name = worktree_name(&str_arg("name"));
@@ -2477,7 +2534,7 @@ impl Workspace {
                 let started = self
                     .board
                     .read(cx)
-                    .spawned_by(t.session)
+                    .session_spawned_by(t.session)
                     .is_some_and(|by| by.session == caller.session);
                 if scope != crate::settings::AgentTools::Everywhere && !started {
                     return Err("You can only delete helpers you started.".into());
@@ -2585,27 +2642,6 @@ impl Workspace {
             }
         } else {
             self.board_reply(id, "The human declined this action.", true);
-        }
-    }
-
-    /// Fork the branches whose turn ended since they asked (`branch_self`).
-    fn start_pending_forks(&mut self, cx: &mut Context<Self>) {
-        if self.pending_forks.is_empty() {
-            return;
-        }
-        let board = self.board.read(cx);
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_forks)
-            .into_iter()
-            .partition(|(t, _)| match board.node(t) {
-                // Gone: dropped below.
-                None => true,
-                Some(n) => !n.status.is_live() && n.permission.is_none(),
-            });
-        self.pending_forks = waiting;
-        for (target, prompt) in ready {
-            if self.board.read(cx).node(&target).is_some() {
-                self.fork_text(&target, &prompt, &[], cx);
-            }
         }
     }
 

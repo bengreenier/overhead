@@ -1879,7 +1879,9 @@ impl Render for CanvasView {
         let board = self.board.read(cx);
         if intro.is_none() && !board.lineage.helpers.is_empty() {
             let at: HashMap<&Target, Rect> = hit_nodes.iter().map(|(t, r)| (t, *r)).collect();
-            for spawned in &board.lineage.helpers {
+            // Helper branches hang under their agent's branch already; only
+            // helper sessions get an arc.
+            for spawned in board.lineage.helpers.iter().filter(|h| h.node.is_none()) {
                 let Some(session) = board.session(spawned.session) else {
                     continue;
                 };

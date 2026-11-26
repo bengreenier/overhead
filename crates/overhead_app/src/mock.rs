@@ -480,7 +480,9 @@ pub fn board() -> Board {
             session: SessionId(1),
             node: agent.root.id,
         };
-        board.record_spawn(&by, SessionId(3));
+        if let Some(reviewer) = board.active_target(SessionId(3)) {
+            board.record_spawn(&by, &reviewer, false);
+        }
     }
     board
 }

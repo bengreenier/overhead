@@ -104,6 +104,13 @@ pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource)
     if let Some(claude) = claude {
         env.push(("CLAUDE_CODE_EXECUTABLE".into(), claude));
     }
+    // Claude Code ends any MCP tool call after a fixed wall-clock limit
+    // (progress doesn't extend it). The board tools' `wait` and
+    // `branch_self` may take up to 30 minutes: leave them room, unless the
+    // user set their own.
+    if std::env::var_os("MCP_TOOL_TIMEOUT").is_none() {
+        env.push(("MCP_TOOL_TIMEOUT".into(), MCP_TOOL_TIMEOUT_MS.to_string()));
+    }
     Ok((AgentConfig { command, env }, source))
 }
 
@@ -236,6 +243,10 @@ struct Shared {
 
 /// How to answer one inner MCP request (wraps the transport's responder).
 type Respond = Box<dyn FnOnce(crate::app_tools::Reply) + Send>;
+
+/// Claude Code's MCP tool-call limit for our agents: past the board tools'
+/// longest wait (30 minutes).
+const MCP_TOOL_TIMEOUT_MS: u64 = 31 * 60 * 1000;
 
 /// `_meta` for a new, forked or resumed session: Claude Code options from
 /// the app (claude-agent-acp hands `_meta.claudeCode.options` to Claude

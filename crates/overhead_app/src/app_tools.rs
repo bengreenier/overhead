@@ -31,9 +31,8 @@ pub struct Offer {
 }
 
 /// The board tools' names (answered by the workspace).
-/// (`branch_self` is queued until the caller's turn ends: forking a
-/// branch mid-turn would end that turn. Not "fork": Claude Code's Agent tool
-/// has a fork of its own, and models mixed the two up.)
+/// (Not "fork" for `branch_self`: Claude Code's Agent tool has a fork of
+/// its own, and models mixed the two up.)
 pub const BOARD_TOOLS: [&str; 14] = [
     "board",
     "branch_self",
@@ -155,7 +154,7 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "spawn_agent",
-            "description": "Start a new helper agent session working on `prompt` (by default in your swarm and worktree). Returns its branch id right away; use wait to collect the result. The human sees and can steer it.",
+            "description": "Start a helper agent on `prompt` (a fresh conversation, no copy of yours). By default it's a branch under yours; with `swarm` or `worktree` it's a session of its own there. Returns its branch id right away, so several can run at once; use wait to collect results. The human sees and can steer them.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "The helper's task, self-contained."},
                 "swarm": swarm.clone(),
@@ -180,7 +179,7 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "branch_self",
-            "description": "Branch your own conversation on the overhead board to try an alternative (not a subagent): when your current turn ends, a new branch of this conversation continues from here with `prompt`, alongside this one. Returns at once; end your turn to let it start.",
+            "description": "Branch your own conversation: a copy of it so far continues with `prompt` as a new branch under yours on the overhead board (the human can see and steer it), and this call returns that branch's final answer. Use it to try an alternative or hand off a part that needs your context.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "What the new branch should do differently."}
             }, "required": ["prompt"]}

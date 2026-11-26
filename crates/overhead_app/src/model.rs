@@ -1126,10 +1126,14 @@ impl Lineage {
     }
 }
 
-/// A helper session and the branch whose agent started it.
+/// A helper and the branch whose agent started it. The helper is a
+/// branch under that agent's (`node`: spawn_agent's default, branch_self)
+/// or a session of its own (`node` none).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spawned {
     pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeId>,
     pub by: Target,
 }
 
@@ -1188,31 +1192,55 @@ impl Board {
 
     // --- lineage (board tools) ---------------------------------------------
 
-    /// The branch that started helper session `session`, if an agent did.
-    pub fn spawned_by(&self, session: SessionId) -> Option<&Target> {
-        self.lineage
-            .helpers
+    /// The branch whose agent started `t`: as a helper branch itself, else
+    /// as (part of) a helper session.
+    pub fn spawned_by(&self, t: &Target) -> Option<&Target> {
+        let helpers = &self.lineage.helpers;
+        helpers
             .iter()
-            .find(|h| h.session == session)
+            .find(|h| h.session == t.session && h.node == Some(t.node))
+            .or_else(|| {
+                helpers
+                    .iter()
+                    .find(|h| h.session == t.session && h.node.is_none())
+            })
             .map(|h| &h.by)
     }
 
-    /// Helpers `session` started that are still on the board.
+    /// Who started session `session` as a whole (a helper session).
+    pub fn session_spawned_by(&self, session: SessionId) -> Option<&Target> {
+        self.lineage
+            .helpers
+            .iter()
+            .find(|h| h.session == session && h.node.is_none())
+            .map(|h| &h.by)
+    }
+
+    /// Helpers `session`'s agent started that are still on the board.
     pub fn helpers_of(&self, session: SessionId) -> usize {
         self.lineage
             .helpers
             .iter()
-            .filter(|h| h.by.session == session && self.session(h.session).is_some())
+            .filter(|h| h.by.session == session)
+            .filter(|h| match h.node {
+                Some(node) => self
+                    .node(&Target {
+                        session: h.session,
+                        node,
+                    })
+                    .is_some(),
+                None => self.session(h.session).is_some(),
+            })
             .count()
     }
 
-    /// 0 for a session a person started, 1 for its helpers, 2 for theirs…
-    pub fn spawn_depth(&self, session: SessionId) -> usize {
+    /// 0 for a branch a person started, 1 for a helper, 2 for its helpers…
+    pub fn spawn_depth(&self, t: &Target) -> usize {
         let mut depth = 0;
-        let mut at = session;
-        while let Some(by) = self.spawned_by(at) {
+        let mut at = t.clone();
+        while let Some(by) = self.spawned_by(&at) {
             depth += 1;
-            at = by.session;
+            at = by.clone();
             if depth > 64 {
                 break;
             }
@@ -1220,11 +1248,71 @@ impl Board {
         depth
     }
 
-    pub fn record_spawn(&mut self, by: &Target, helper: SessionId) {
+    /// `by`'s agent started `helper`: a branch under it (`branch`), or a
+    /// session of its own.
+    pub fn record_spawn(&mut self, by: &Target, helper: &Target, branch: bool) {
         self.lineage.helpers.push(Spawned {
-            session: helper,
+            session: helper.session,
+            node: branch.then_some(helper.node),
             by: by.clone(),
         });
+    }
+
+    /// Helpers an agent started report to it, not the human: when one
+    /// finishes its turn it's done, not waiting on anyone (like Claude's own
+    /// subagents). One that asks for an approval still needs the human.
+    /// Returns whether anything changed.
+    pub fn settle_helpers(&mut self) -> bool {
+        let targets: Vec<Target> = self
+            .lineage
+            .helpers
+            .iter()
+            .filter_map(|h| {
+                let node = match h.node {
+                    Some(node) => node,
+                    None => match &self.session(h.session)?.body {
+                        SessionBody::Agent(agent) => agent.root.id,
+                        SessionBody::Terminal(_) => return None,
+                    },
+                };
+                Some(Target {
+                    session: h.session,
+                    node,
+                })
+            })
+            .collect();
+        let mut changed = false;
+        for t in targets {
+            let Some(node) = self.node_mut(&t) else {
+                continue;
+            };
+            if node.status == Status::Waiting
+                && node.background.is_empty()
+                && node.question.is_none()
+            {
+                node.status = Status::Done;
+                changed = true;
+                self.refresh_status(t.session);
+            }
+        }
+        changed
+    }
+
+    /// A new branch under `target` that starts with `prompt`, leaving
+    /// `target` as it is (an agent's helper or self-branch while it works;
+    /// unlike [`Board::fork_with_prompt`], the parent isn't paused).
+    pub fn add_child_branch(&mut self, target: &Target, prompt: &str) -> Option<Target> {
+        self.node(target)?;
+        let id = self.alloc_node();
+        let mut child = ReasoningNode::new(title_from(prompt), Status::Running)
+            .with_entries([Entry::new(EntryKind::User, prompt)]);
+        child.id = id;
+        self.node_mut(target)?.forks.push(child);
+        self.refresh_status(target.session);
+        Some(Target {
+            session: target.session,
+            node: id,
+        })
     }
 
     pub fn record_swarm(&mut self, by: SessionId, swarm: SwarmId) {

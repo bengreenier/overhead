@@ -80,9 +80,24 @@ project.
         helper works). Drawn in the connector layer from `hit_nodes`; both
         ends off the same side of the view are skipped. The demo board has
         one (token refresh → reviewer).
-      - `fork`: queued until the caller's turn ends (not live, no card),
-        then the same path as the Fork button (`Workspace::fork_text`). One
-        pending per branch; counts against the live cap.
+      - Helpers look and act like Claude's own subagents (decided with the
+        user 2026-11-26): `spawn_agent` makes a branch under the caller's
+        (`Board::add_child_branch`, which doesn't pause the working
+        parent) with a fresh conversation (`AgentCommand::Start` on that
+        branch), still async (wait). Naming a swarm/worktree, or calling
+        from outside, makes a session (arc). `branch_self` forks the
+        caller right now (session/fork mid-turn works) as a child branch
+        and answers with the fork's final reply. The fork's history ends
+        inside the caller's call, so its prompt is framed ("you are the
+        branch… don't repeat that call"); unframed, gemma re-called it.
+        Finished helpers are settled to done (`Board::settle_helpers`):
+        they report to their agent, not to the human; an approval still
+        needs the human. Lineage entries can name a branch
+        (`Spawned::node`).
+      - Claude Code kills an MCP tool call after `MCP_TOOL_TIMEOUT` (hard
+        wall clock; progress doesn't extend it): a long branch_self came
+        back "The operation timed out." We now set it to 31 min for our
+        agents unless the user set one.
       - Bridge for outside agents: Settings → Agents → "Let outside agents
         use the board" (default off) listens on a Unix socket in the temp
         dir named by a hash of the data dir (socket paths max ~104 bytes);
@@ -101,8 +116,8 @@ project.
       "Reply with just the word forked" was created from it and ran. Found: asked
       for "your fork tool", gemma used Claude Code's built-in Agent tool.
       Fixed two ways: the tool is now `branch_self` ("not a subagent"),
-      and Settings → Agents → "Claude's own subagents" (default on) can
-      take the Agent tool away. There's no env var for that: the adapter
+      and Settings → Agents → "Claude's own subagents" (default off, per
+      the user: our helpers replace them) takes the Agent tool away. There's no env var for that: the adapter
       passes `_meta.claudeCode.options` on session/new|fork|resume to
       Claude Code, so we send `disallowedTools: ["Agent", "Task"]`
       (`acp::session_meta`). New sessions only (live ones keep their

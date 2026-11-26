@@ -263,7 +263,7 @@ impl Default for Settings {
             agent_tools: AgentTools::OwnSwarm,
             agent_tool_approvals: true,
             agent_bridge: false,
-            claude_subagents: true,
+            claude_subagents: false,
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
@@ -536,7 +536,7 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Claude's own subagents",
-            description: "Claude Code's Agent tool: subagents that run inside one conversation (shown as branches). Off: agents start helpers as real sessions with the board tools instead, and don't confuse the two. Applies to sessions started after the change.",
+            description: "Claude Code's own Agent tool (subagents run inside one conversation, shown as branches you can't reply to). Off (default): agents start helpers with the board tools instead (spawn_agent, branch_self), as branches you can see, reply to and fork, and don't confuse the two. Applies to sessions started after the change.",
             control: Control::Toggle(BoolSetting::ClaudeSubagents),
         },
         SettingDef {
