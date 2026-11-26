@@ -21,9 +21,8 @@ pub struct Theme {
     pub selection: Hsla,
     pub backdrop: Hsla,
     pub terminal_bg: Hsla,
-    /// Cluster tints, cycled by nesting depth.
+    /// Cluster fills, cycled by nesting depth.
     pub cluster_fills: Vec<Hsla>,
-    pub cluster_borders: Vec<Hsla>,
 }
 
 impl Global for Theme {}
@@ -49,17 +48,14 @@ impl Theme {
             selection: rgb(0xe6e9ef).into(),
             backdrop: a(0x000000, 0.55),
             terminal_bg: rgb(0x0a0c0f).into(),
-            cluster_fills: vec![a(0x7aa2ff, 0.05), a(0xb48ead, 0.06), a(0xa3be8c, 0.06)],
-            cluster_borders: vec![a(0x7aa2ff, 0.28), a(0xb48ead, 0.30), a(0xa3be8c, 0.30)],
+            // Areas, not boxes: a faint neutral lift per nesting level (they
+            // stack), no outline. Labels and spacing do the grouping.
+            cluster_fills: vec![a(0xffffff, 0.022), a(0xffffff, 0.022)],
         }
     }
 
     pub fn cluster_fill(&self, depth: usize) -> Hsla {
         self.cluster_fills[depth % self.cluster_fills.len()]
-    }
-
-    pub fn cluster_border(&self, depth: usize) -> Hsla {
-        self.cluster_borders[depth % self.cluster_borders.len()]
     }
 
     pub fn status(&self, status: Status) -> Hsla {

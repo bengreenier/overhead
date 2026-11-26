@@ -16,17 +16,6 @@ pub enum GroupKey {
     Status,
 }
 
-impl GroupKey {
-    pub fn label(self) -> &'static str {
-        match self {
-            GroupKey::Swarm => "Swarm",
-            GroupKey::Worktree => "Worktree",
-            GroupKey::Kind => "Kind",
-            GroupKey::Status => "Status",
-        }
-    }
-}
-
 /// The concrete value a session has for a given [`GroupKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ClusterKey {
@@ -43,15 +32,6 @@ impl ClusterKey {
             GroupKey::Worktree => ClusterKey::Worktree(session.worktree),
             GroupKey::Kind => ClusterKey::Kind(session.kind()),
             GroupKey::Status => ClusterKey::Status(session.status),
-        }
-    }
-
-    pub fn group(self) -> GroupKey {
-        match self {
-            ClusterKey::Swarm(_) => GroupKey::Swarm,
-            ClusterKey::Worktree(_) => GroupKey::Worktree,
-            ClusterKey::Kind(_) => GroupKey::Kind,
-            ClusterKey::Status(_) => GroupKey::Status,
         }
     }
 
@@ -191,10 +171,10 @@ mod tests {
         assert!(root.sessions.is_empty());
         assert_eq!(root.session_count(), board.sessions.len());
         for swarm in &root.children {
-            assert_eq!(swarm.key.unwrap().group(), GroupKey::Swarm);
+            assert!(matches!(swarm.key, Some(ClusterKey::Swarm(_))));
             assert!(swarm.sessions.is_empty());
             for wt in &swarm.children {
-                assert_eq!(wt.key.unwrap().group(), GroupKey::Worktree);
+                assert!(matches!(wt.key, Some(ClusterKey::Worktree(_))));
                 assert!(wt.children.is_empty());
                 assert!(!wt.sessions.is_empty());
             }

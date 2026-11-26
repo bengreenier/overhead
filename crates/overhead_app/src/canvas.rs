@@ -1676,29 +1676,29 @@ fn render_cluster(
         ClusterKey::Swarm(Some(id)) => rails.get(&id),
         _ => None,
     };
-    let kind = frame.key.group().label().to_uppercase();
 
     if lod {
         // Zoomed out: just the name, at a size that stays readable. Where
         // the header band is too short for it, inner clusters drop their
         // name (the outermost keeps it, overhanging slightly).
-        let size = (15. * z).max(LOD_TEXT + 1.);
+        let outermost = frame.path.len() == 1;
+        // The outermost group leads: a step larger and heavier.
+        let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
         let band = LayoutConfig::default().cluster_header * z;
-        let fits = band >= size * 1.15 + 3.;
+        let fits = band >= size * 1.15 + 2.;
         return placed(a, cam)
             .rounded(px(14. * z))
-            .border_1()
-            .border_color(theme.cluster_border(frame.depth))
             .bg(theme.cluster_fill(frame.depth))
             .overflow_hidden()
             .font_family(UI_FONT)
-            .when(fits || frame.depth == 0, |d| {
+            .when(fits || outermost, |d| {
                 d.child(
                     div()
                         .px(px((16. * z).max(6.)))
                         .pt(px(((band - size * 1.15) / 2.).max(2.)))
                         .text_size(px(size))
                         .line_height(px(size * 1.15))
+                        .when(outermost, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                         .text_color(theme.text)
                         .whitespace_nowrap()
                         .truncate()
@@ -1710,8 +1710,6 @@ fn render_cluster(
 
     placed(a, cam)
         .rounded(px(14. * z))
-        .border_1()
-        .border_color(theme.cluster_border(frame.depth))
         .bg(theme.cluster_fill(frame.depth))
         .overflow_hidden()
         .font_family(UI_FONT)
@@ -1724,12 +1722,6 @@ fn render_cluster(
                 .pt(px(10. * z))
                 .whitespace_nowrap()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(10. * z))
-                        .text_color(theme.cluster_border(frame.depth))
-                        .child(kind),
-                )
                 .child(
                     div()
                         .text_size(px(15. * z))
@@ -1883,7 +1875,6 @@ fn render_card(
         .border(px(if selected { 2. } else { 1. }))
         .border_color(border)
         .bg(theme.surface)
-        .shadow_md()
         .overflow_hidden()
         .font_family(UI_FONT);
 
