@@ -1708,6 +1708,36 @@ fn render_cluster(
             .into_any_element();
     }
 
+    if lod {
+        // Zoomed out: just the name, at a size that stays readable. Where
+        // the header band is too short for it, inner clusters drop their
+        // name (the outermost keeps it, overhanging slightly).
+        let size = (15. * z).max(LOD_TEXT + 1.);
+        let band = LayoutConfig::default().cluster_header * z;
+        let fits = band >= size * 1.15 + 3.;
+        return placed(a, cam)
+            .rounded(px(14. * z))
+            .border_1()
+            .border_color(theme.cluster_border(frame.depth))
+            .bg(theme.cluster_fill(frame.depth))
+            .overflow_hidden()
+            .font_family(UI_FONT)
+            .when(fits || frame.depth == 0, |d| {
+                d.child(
+                    div()
+                        .px(px((16. * z).max(6.)))
+                        .pt(px(((band - size * 1.15) / 2.).max(2.)))
+                        .text_size(px(size))
+                        .line_height(px(size * 1.15))
+                        .text_color(theme.text)
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(frame.title.clone()),
+                )
+            })
+            .into_any_element();
+    }
+
     placed(a, cam)
         .rounded(px(14. * z))
         .bg(theme.cluster_fill(frame.depth))
