@@ -2163,6 +2163,7 @@ impl Render for CanvasView {
 
         if !measured || self.tracks.is_animating() || !self.rig.is_settled() || intro.is_some() {
             window.request_animation_frame();
+            crate::perf::wants_next();
         } else if !sparks.is_empty() && self.spark_tick.is_none() {
             // Only sparks are moving: 30 fps is plenty for a small dot, and
             // with many agents streaming there's always one in flight, so
@@ -2213,16 +2214,12 @@ impl Render for CanvasView {
         // Connectors run between nodes, over the card background, so they
         // paint above the card layer.
         let edge_alpha = intro.map_or(1., |i| i.edges());
+        let straight = settings.level_of_detail && z < LOD_ZOOM;
         let connector_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let _timed = crate::perf::Timed::start(crate::perf::Work::Paths);
-                for (from, to, color) in connectors {
-                    let color = color.opacity(edge_alpha);
-                    if color.a > 0.002 {
-                        paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
-                    }
-                }
+                paint_connectors(&connectors, edge_alpha, straight, bounds, z, window);
                 for (from, to, color) in lineage {
                     paint_lineage(bounds.origin + from, bounds.origin + to, color, z, window);
                 }
@@ -2268,6 +2265,12 @@ impl Render for CanvasView {
             .child(plan_edge_layer)
             .children(popovers)
             .children(render_beacons(beacons, self.viewport.get(), &theme))
+            // Last painted: when the whole frame is done (OVERHEAD_PERF).
+            .child(
+                canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted())
+                    .absolute()
+                    .size_0(),
+            )
     }
 }
 
@@ -4963,8 +4966,9 @@ fn paint_lineage(
         )
     };
     let length = ((x3 - x0).powi(2) + (y3 - y0).powi(2)).sqrt() + pull;
-    let dash = (7. * zoom).max(4.);
-    let pieces = ((length / dash).ceil() as usize).clamp(2, 600);
+    // At most ~48 pieces: a long arc zoomed out isn't worth 600 dashes.
+    let dash = (7. * zoom).max(4.).max(length / 48.);
+    let pieces = ((length / dash).ceil() as usize).clamp(2, 48);
     let mut builder = PathBuilder::stroke(px((1.5 * zoom).clamp(1., 2.5)));
     for i in (0..pieces).step_by(2) {
         builder.move_to(at(i as f32 / pieces as f32));
@@ -4975,23 +4979,52 @@ fn paint_lineage(
     }
 }
 
-fn paint_connector(
-    from: Point<Pixels>,
-    to: Point<Pixels>,
-    color: Hsla,
+/// Parent-to-fork lines: one path per color (thousands of separate paths
+/// at zoom-to-fit cost ~1 ms a frame), skipping lines entirely off screen;
+/// `straight` when zoomed out (star to star), curves up close.
+fn paint_connectors(
+    connectors: &[(Point<Pixels>, Point<Pixels>, Hsla)],
+    alpha: f32,
+    straight: bool,
+    bounds: Bounds<Pixels>,
     zoom: f32,
     window: &mut Window,
 ) {
-    let mid = (f32::from(to.y) - f32::from(from.y)) / 2.0;
-    let mut builder = PathBuilder::stroke(px((1.5 * zoom).max(1.0)));
-    builder.move_to(from);
-    builder.cubic_bezier_to(
-        to,
-        point(from.x, from.y + px(mid)),
-        point(to.x, to.y - px(mid)),
-    );
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let mut paths: HashMap<[u32; 4], (Hsla, PathBuilder)> = HashMap::new();
+    for &(from, to, color) in connectors {
+        let color = color.opacity(alpha);
+        if color.a <= 0.002 {
+            continue;
+        }
+        let (x0, y0, x1, y1) = (
+            f32::from(from.x),
+            f32::from(from.y),
+            f32::from(to.x),
+            f32::from(to.y),
+        );
+        // The curve stays inside its ends' bounding box.
+        if x0.max(x1) < -2. || x0.min(x1) > w + 2. || y0.max(y1) < -2. || y0.min(y1) > h + 2. {
+            continue;
+        }
+        let key = [color.h, color.s, color.l, color.a].map(f32::to_bits);
+        let builder = &mut paths
+            .entry(key)
+            .or_insert_with(|| (color, PathBuilder::stroke(px((1.5 * zoom).max(1.0)))))
+            .1;
+        let (from, to) = (bounds.origin + from, bounds.origin + to);
+        builder.move_to(from);
+        if straight {
+            builder.line_to(to);
+        } else {
+            let mid = px((y1 - y0) / 2.0);
+            builder.cubic_bezier_to(to, point(from.x, from.y + mid), point(to.x, to.y - mid));
+        }
+    }
+    for (color, builder) in paths.into_values() {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
     }
 }
 

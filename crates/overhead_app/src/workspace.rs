@@ -407,6 +407,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(BACKEND_POLL).await;
                 let alive = this.update(cx, |this, cx| {
+                    let _timed = crate::perf::Timed::start(crate::perf::Work::Poll);
                     this.publish_agent_status(cx);
                     // The board is up and the agent answered (or gave up):
                     // the opening black hole lets the galaxy go.

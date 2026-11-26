@@ -34,6 +34,22 @@ project.
 
 ## Follow-ups
 
+- [x] Animations (2026-11-26, plan item 8, `perf/animations`):
+      8.2 connectors are batched into one path per color, skipped when
+      entirely off screen, and straight when zoomed out; lineage arcs use
+      at most 48 dashes (was 600). Paths at fit: 92 → 7 ms/s; CPU untouched
+      42 → 34-38%, pan@fit 68 → 53%. 8.1: the harness now measures whole
+      frames (`frame_*`: render through paint) and dropped frames
+      mid-animation (`anim_gap`), and has a ⌘1 phase. The ⌘1 zoom from fit:
+      worst frame 19 ms, worst gap mid-animation 20 ms (target: no frame
+      > 25 ms). Earlier "55-100 ms gaps" were quiet stretches, not stalls
+      (the harness counted each phase's idle tail). 8.3: Metal System Trace
+      (pan at fit, 1,024 sessions): GPU busy 32%, 4.3 ms/frame avg, p95
+      9.6 ms (over 120 Hz's 8.3 ms), mostly fragment work.
+- [ ] GPU at fit: p95 9.6 ms a frame. Suspect blurred glows (stars, card
+      shadows) and the nebula; cut blur/shadow counts when zoomed out and
+      re-trace (`xcrun xctrace record --template 'Metal System Trace'
+      --attach PID`; export `metal-gpu-intervals`).
 - [x] Relayout budget (2026-11-26, plan item 4 part 1, `perf/relayout`):
       `layout::layout_budgeted` always lays out changed sessions on or near
       screen (2× the view), then gives off-screen changed sessions 2 ms,
