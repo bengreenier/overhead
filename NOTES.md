@@ -47,8 +47,10 @@ project.
       click, ages advancing).
   - [x] Zoomed-out titles that don't fit (swarm, worktree, session) are
         hidden instead of truncated to "Pr…", and shown whole in a small
-        label while hovered (gpui `group_hover`). Branch labels under stars
-        still truncate. (2026-11-25, user feedback.)
+        label while hovered (gpui `group_hover`), branch names under stars
+        too. Behind Settings → Canvas → "Titles on hover" (`hover_titles`,
+        default on; off restores "…" truncation). (2026-11-25, user
+        feedback.)
   - [ ] Trail length as elapsed running time (not built: needs a
         running-since timestamp).
   - [ ] Ages are known only since app start (no per-entry timestamps).

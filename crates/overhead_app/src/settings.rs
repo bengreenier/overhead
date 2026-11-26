@@ -993,6 +993,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn titles_on_hover_default_on_and_toggle() {
+        // Older settings files have no hover_titles: it defaults on.
+        let s: Settings = toml::from_str("show_grid = false").unwrap();
+        assert!(s.hover_titles);
+        let mut s = Settings::default();
+        s.apply(&SettingChange::Toggle(BoolSetting::HoverTitles));
+        assert!(!s.hover_titles);
+        assert!(!s.get_bool(BoolSetting::HoverTitles));
+    }
+
+    #[test]
     fn agent_command_is_optional_and_blank_means_default() {
         // Older settings files have no agent_command.
         let s: Settings = toml::from_str("show_grid = false").unwrap();
