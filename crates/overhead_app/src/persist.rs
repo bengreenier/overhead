@@ -437,7 +437,9 @@ mod tests {
         let mut board = Board::default();
         let lead = board.create_agent_session(Placement::default(), "lead", "m");
         let helper = board.create_agent_session(Placement::default(), "helper", "m");
-        board.record_spawn(&lead, helper.session);
+        board.record_spawn(&lead, &helper, false);
+        let branch = board.add_child_branch(&lead, "a helper branch").unwrap();
+        board.record_spawn(&lead, &branch, true);
         let swarm = board.create_swarm("made by lead");
         board.record_swarm(lead.session, swarm);
         let repo = Path::new("/src/demo");
@@ -446,9 +448,11 @@ mod tests {
         save(&path, &board, repo);
 
         let loaded = load_board(&path, Vec::new()).unwrap().unwrap();
-        assert_eq!(loaded.spawned_by(helper.session), Some(&lead));
-        assert_eq!(loaded.helpers_of(lead.session), 1);
-        assert_eq!(loaded.spawn_depth(helper.session), 1);
+        assert_eq!(loaded.spawned_by(&helper), Some(&lead));
+        assert_eq!(loaded.spawned_by(&branch), Some(&lead));
+        assert_eq!(loaded.spawned_by(&lead), None);
+        assert_eq!(loaded.helpers_of(lead.session), 2);
+        assert_eq!(loaded.spawn_depth(&branch), 1);
         assert!(loaded.created_swarm(lead.session, swarm));
         let _ = std::fs::remove_dir_all(dir);
     }

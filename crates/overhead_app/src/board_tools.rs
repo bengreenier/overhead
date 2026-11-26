@@ -159,7 +159,7 @@ pub fn check_spawn(board: &Board, caller: &Target, settings: &Settings) -> Resul
             "You have {started} helpers on the board, the limit per agent. Wait for them, or work on it yourself."
         ));
     }
-    let depth = board.spawn_depth(caller.session) + 1;
+    let depth = board.spawn_depth(caller) + 1;
     if depth > settings.agent_max_depth {
         return Err(format!(
             "Helpers can nest {} deep; a helper of yours would be {depth}. Do this part yourself.",
@@ -327,8 +327,12 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
             if let Some(wt) = session.worktree.and_then(|w| board.worktree(w)) {
                 out.push_str(&format!(" [worktree {} {}]", wt.id.0, wt.branch));
             }
-            if let Some(by) = board.spawned_by(session.id) {
-                out.push_str(&format!(" (started by {})", branch_id(by)));
+            match board.session_spawned_by(session.id) {
+                Some(by) if *by == crate::bridge::OUTSIDE => {
+                    out.push_str(" (started by an outside agent)")
+                }
+                Some(by) => out.push_str(&format!(" (started by {})", branch_id(by))),
+                None => {}
             }
             out.push('\n');
             if let SessionBody::Agent(agent) = &session.body {
@@ -341,8 +345,16 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
                         node: node.id,
                     };
                     let you = if t == *caller { " (you)" } else { "" };
+                    // A helper branch: who started it.
+                    let by = board
+                        .lineage
+                        .helpers
+                        .iter()
+                        .find(|h| h.session == t.session && h.node == Some(t.node))
+                        .map(|h| format!(" (started by {})", branch_id(&h.by)))
+                        .unwrap_or_default();
                     out.push_str(&format!(
-                        "    branch {} \"{}\" {}{you}: {}\n",
+                        "    branch {} \"{}\" {}{you}{by}: {}\n",
                         branch_id(&t),
                         node.label,
                         status_word(node),
@@ -506,6 +518,55 @@ mod tests {
     }
 
     #[test]
+    fn helper_branches_hang_under_a_working_caller_without_pausing_it() {
+        let mut board = Board::default();
+        let lead = board.create_agent_session(Placement::default(), "lead", "m");
+        board.apply(AgentUpdate::SetStatus {
+            target: lead.clone(),
+            status: Status::Running,
+        });
+        let helper = board.add_child_branch(&lead, "check the tests").unwrap();
+        board.record_spawn(&lead, &helper, true);
+        assert_eq!(
+            board.node(&lead).unwrap().status,
+            Status::Running,
+            "caller keeps working"
+        );
+        assert_eq!(board.node(&helper).unwrap().status, Status::Running);
+        assert_eq!(board.spawned_by(&helper), Some(&lead));
+        assert_eq!(
+            board.session_spawned_by(lead.session),
+            None,
+            "not a helper session"
+        );
+        assert_eq!(board.helpers_of(lead.session), 1);
+        let text = summary(&board, &lead, AgentTools::OwnSwarm);
+        assert!(
+            text.contains(&format!("(started by {})", branch_id(&lead))),
+            "{text}"
+        );
+
+        // Finished, it reports to the agent: done, not waiting on the human.
+        board.apply(AgentUpdate::SetStatus {
+            target: helper.clone(),
+            status: Status::Waiting,
+        });
+        assert!(board.settle_helpers());
+        assert_eq!(board.node(&helper).unwrap().status, Status::Done);
+        assert!(
+            settled(&board, std::slice::from_ref(&helper)),
+            "wait still sees it finish"
+        );
+        // The caller's own branch is the human's, as before.
+        board.apply(AgentUpdate::SetStatus {
+            target: lead.clone(),
+            status: Status::Waiting,
+        });
+        assert!(!board.settle_helpers());
+        assert_eq!(board.node(&lead).unwrap().status, Status::Waiting);
+    }
+
+    #[test]
     fn swarms_and_worktrees_resolve_by_id_or_name() {
         let mut board = Board::default();
         let s = board.create_swarm("alpha");
@@ -536,7 +597,7 @@ mod tests {
         let mut helpers = Vec::new();
         for _ in 0..s.agent_max_spawns {
             let h = board.create_agent_session(Placement::default(), "helper", "m");
-            board.record_spawn(&caller, h.session);
+            board.record_spawn(&caller, &h, false);
             helpers.push(h);
         }
         let err = check_spawn(&board, &caller, &s).unwrap_err();
@@ -548,8 +609,8 @@ mod tests {
         // Depth: at the default 2, a helper's helper may not start another.
         let a = helpers[1].clone();
         let b = board.create_agent_session(Placement::default(), "b", "m");
-        board.record_spawn(&a, b.session);
-        assert_eq!(board.spawn_depth(b.session), 2);
+        board.record_spawn(&a, &b, false);
+        assert_eq!(board.spawn_depth(&b), 2);
         assert!(check_spawn(&board, &a, &s).is_ok(), "a's helper is depth 2");
         let err = check_spawn(&board, &b, &s).unwrap_err();
         assert!(err.contains("deep"), "{err}");

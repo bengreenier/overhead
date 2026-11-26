@@ -31,10 +31,11 @@ pub struct Offer {
 }
 
 /// The board tools' names (answered by the workspace).
-/// (`fork` of the caller itself waits for a "fork when the turn ends"
-/// mechanism: forking a branch mid-turn would end it.)
-pub const BOARD_TOOLS: [&str; 13] = [
+/// (Not "fork" for `branch_self`: Claude Code's Agent tool has a fork of
+/// its own, and models mixed the two up.)
+pub const BOARD_TOOLS: [&str; 14] = [
     "board",
+    "branch_self",
     "read_branch",
     "spawn_agent",
     "message",
@@ -122,7 +123,8 @@ fn instructions(offer: Offer) -> String {
     if offer.board {
         parts.push(
             "Board tools: see the overhead board (board, read_branch), start helper agents \
-             (spawn_agent), steer them (message) and collect their results (wait); make \
+             (spawn_agent), branch yourself (branch_self), steer helpers (message) and collect \
+             their results (wait); make \
              worktrees and swarms, configure and run a swarm's loop. Everything you start is a \
              real session the human can see and steer. Some actions (removing, deleting, \
              merging, approving check commands, unbounded loops) may wait for the human's \
@@ -152,7 +154,7 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "spawn_agent",
-            "description": "Start a new helper agent session working on `prompt` (by default in your swarm and worktree). Returns its branch id right away; use wait to collect the result. The human sees and can steer it.",
+            "description": "Start a helper agent on `prompt` (a fresh conversation, no copy of yours). By default it's a branch under yours; with `swarm` or `worktree` it's a session of its own there. Returns its branch id right away, so several can run at once; use wait to collect results. The human sees and can steer them.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "The helper's task, self-contained."},
                 "swarm": swarm.clone(),
@@ -174,6 +176,13 @@ fn board_tools() -> Vec<Value> {
                 "branches": {"type": "array", "items": branch},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 300."}
             }, "required": ["branches"]}
+        }),
+        json!({
+            "name": "branch_self",
+            "description": "Branch your own conversation: a copy of it so far continues with `prompt` as a new branch under yours on the overhead board (the human can see and steer it), and this call returns that branch's final answer. Use it to try an alternative or hand off a part that needs your context.",
+            "inputSchema": {"type": "object", "properties": {
+                "prompt": {"type": "string", "description": "What the new branch should do differently."}
+            }, "required": ["prompt"]}
         }),
         json!({
             "name": "create_worktree",

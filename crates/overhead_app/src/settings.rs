@@ -153,6 +153,10 @@ pub enum BoolSetting {
     HoverTitles,
     /// Ask the human before agents take risky board actions (off: headless).
     AgentToolApprovals,
+    /// Listen for agents outside overhead (`overhead mcp`).
+    AgentBridge,
+    /// Claude Code's own subagent tool (Agent).
+    ClaudeSubagents,
     IntroAnimation,
 }
 
@@ -219,6 +223,11 @@ pub struct Settings {
     pub agent_tools: AgentTools,
     /// Ask before risky agent board actions; off runs headless.
     pub agent_tool_approvals: bool,
+    /// Agents outside overhead may use the board tools (`overhead mcp`).
+    pub agent_bridge: bool,
+    /// Claude Code's own subagents (its Agent tool); off leaves helpers to
+    /// the board tools.
+    pub claude_subagents: bool,
     /// Helpers one agent session may start (spawns and forks).
     pub agent_max_spawns: usize,
     /// How deep helpers may nest (a helper's helper is depth 2).
@@ -253,6 +262,8 @@ impl Default for Settings {
             intro_animation: true,
             agent_tools: AgentTools::OwnSwarm,
             agent_tool_approvals: true,
+            agent_bridge: false,
+            claude_subagents: false,
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
@@ -302,6 +313,8 @@ impl Settings {
             BoolSetting::HoverTitles => self.hover_titles,
             BoolSetting::IntroAnimation => self.intro_animation,
             BoolSetting::AgentToolApprovals => self.agent_tool_approvals,
+            BoolSetting::AgentBridge => self.agent_bridge,
+            BoolSetting::ClaudeSubagents => self.claude_subagents,
         }
     }
 
@@ -324,6 +337,8 @@ impl Settings {
                     BoolSetting::HoverTitles => &mut self.hover_titles,
                     BoolSetting::IntroAnimation => &mut self.intro_animation,
                     BoolSetting::AgentToolApprovals => &mut self.agent_tool_approvals,
+                    BoolSetting::AgentBridge => &mut self.agent_bridge,
+                    BoolSetting::ClaudeSubagents => &mut self.claude_subagents,
                 };
                 *value = !*value;
             }
@@ -511,6 +526,18 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Ask before risky agent actions",
             description: "Agents ask you (an approval card on their branch) before deleting, merging, removing worktrees or starting loops past budget with the board tools. Off: they just do it — headless, for when you know what you're doing. Caps still apply.",
             control: Control::Toggle(BoolSetting::AgentToolApprovals),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Let outside agents use the board",
+            description: "Agents outside overhead (Claude Code in a terminal, any MCP client) get the board tools: add them with `claude mcp add overhead -- overhead mcp`. They see and act on the whole board (Read only stays read only); actions that would ask you first are refused unless approvals are off. Off by default.",
+            control: Control::Toggle(BoolSetting::AgentBridge),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Claude's own subagents",
+            description: "Claude Code's own Agent tool (subagents run inside one conversation, shown as branches you can't reply to). Off (default): agents start helpers with the board tools instead (spawn_agent, branch_self), as branches you can see, reply to and fork, and don't confuse the two. Applies to sessions started after the change.",
+            control: Control::Toggle(BoolSetting::ClaudeSubagents),
         },
         SettingDef {
             section: Section::General,

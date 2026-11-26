@@ -28,6 +28,9 @@ pub struct AgentDefaults {
     pub verdict_tool: bool,
     /// Offer the board tools (Settings → Agents → "Agent board tools").
     pub board_tools: bool,
+    /// Take away Claude Code's own subagent tool (Agent), so helpers are
+    /// started with the board tools instead (Settings → Agents).
+    pub hide_agent_tool: bool,
 }
 
 /// Something sent with a prompt besides its text.
@@ -584,6 +587,7 @@ mod tests {
             model: "default".into(),
             verdict_tool: false,
             board_tools: false,
+            hide_agent_tool: false,
         }
     }
 

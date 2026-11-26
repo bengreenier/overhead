@@ -93,10 +93,12 @@ esac
 mkdir -p "$BIN_DIR"
 cat > "$BIN_DIR/overhead" <<SHIM
 #!/usr/bin/env bash
-# Open a repo (default: the current directory) in the installed overhead.
+# Open a repo (default: the current directory) in the installed overhead;
+# `overhead mcp` relays an outside agent's MCP to it.
 exec "$EXE" "\$@"
 SHIM
 chmod +x "$BIN_DIR/overhead"
 
 echo "Installed $EXE"
 echo "Run: overhead [repo-dir]   (make sure $BIN_DIR is on your PATH)"
+echo "Outside agents: turn on Settings → Agents → \"Let outside agents use the board\", then: claude mcp add overhead -- overhead mcp"

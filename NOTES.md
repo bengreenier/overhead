@@ -73,9 +73,56 @@ project.
       remove_worktree "tmp-wt" removed it with no card, after a restart.
       Found: agents name worktrees by the name they created them with, so
       that resolves too.
-- [ ] Board tools phase 3: lineage lines on the canvas (data is saved
-      now), `fork` of the caller once a turn can end first, optional
-      socket bridge for agents outside overhead.
+- [x] Board tools phase 3 (2026-11-26, `feat/board-tools-phase3`):
+      - Lineage arcs on the canvas: a dashed accent arc, bowed upward,
+        from the branch that called spawn_agent to the helper's trunk (star
+        to star zoomed out, header sides up close; brighter while the
+        helper works). Drawn in the connector layer from `hit_nodes`; both
+        ends off the same side of the view are skipped. The demo board has
+        one (token refresh → reviewer).
+      - Helpers look and act like Claude's own subagents (decided with the
+        user 2026-11-26): `spawn_agent` makes a branch under the caller's
+        (`Board::add_child_branch`, which doesn't pause the working
+        parent) with a fresh conversation (`AgentCommand::Start` on that
+        branch), still async (wait). Naming a swarm/worktree, or calling
+        from outside, makes a session (arc). `branch_self` forks the
+        caller right now (session/fork mid-turn works) as a child branch
+        and answers with the fork's final reply. The fork's history ends
+        inside the caller's call, so its prompt is framed ("you are the
+        branch… don't repeat that call"); unframed, gemma re-called it.
+        Finished helpers are settled to done (`Board::settle_helpers`):
+        they report to their agent, not to the human; an approval still
+        needs the human. Lineage entries can name a branch
+        (`Spawned::node`).
+      - Claude Code kills an MCP tool call after `MCP_TOOL_TIMEOUT` (hard
+        wall clock; progress doesn't extend it): a long branch_self came
+        back "The operation timed out." We now set it to 31 min for our
+        agents unless the user set one.
+      - Bridge for outside agents: Settings → Agents → "Let outside agents
+        use the board" (default off) listens on a Unix socket in the temp
+        dir named by a hash of the data dir (socket paths max ~104 bytes);
+        `overhead mcp` is a stdio MCP relay to it: `claude mcp add overhead
+        -- overhead mcp`. Outside calls use caller `bridge::OUTSIDE`
+        (session 0): scope Own swarm widens to the whole board, `fork` is
+        refused, and risky actions are refused unless approvals are off (no
+        branch to put a card on). Reply ids from the bridge start at 2^48
+        so `board_reply` routes them back. Outside helpers go in the main
+        worktree.
+      Verified: a shell MCP session through `overhead_app mcp` (initialize,
+      tools/list = 14, spawn_agent, board, delete_session refused, fork
+      refused); a real Claude Code (Ollama) with `--mcp-config` called
+      `wait` through the bridge and got the helper's reply. `fork` live: the
+      agent got "Queued…", ended its turn with "original", then a branch
+      "Reply with just the word forked" was created from it and ran. Found: asked
+      for "your fork tool", gemma used Claude Code's built-in Agent tool.
+      Fixed two ways: the tool is now `branch_self` ("not a subagent"),
+      and Settings → Agents → "Claude's own subagents" (default off, per
+      the user: our helpers replace them) takes the Agent tool away. There's no env var for that: the adapter
+      passes `_meta.claudeCode.options` on session/new|fork|resume to
+      Claude Code, so we send `disallowedTools: ["Agent", "Task"]`
+      (`acp::session_meta`). New sessions only (live ones keep their
+      tools). Verified: same "list your tools" prompt on Ollama, setting
+      on → "Agent, AskUserQuestion, Bash…", off → no Agent.
 - [x] Test runs on a local model (2026-11-25): `scripts/with-ollama.sh CMD…`
       points Claude Code (and so overhead's agents via claude-agent-acp) at
       Ollama's Anthropic-compatible API (Ollama ≥0.14; here 0.40.14), maps
