@@ -59,11 +59,30 @@ release keeps up.
   printf '# demo\n' > README.md && git add . && git -c user.name=t -c user.email=t@t commit -qm init
   git worktree add -q ../demo-repo-feature -b feature
   ```
-- Use a scratch `OVERHEAD_DATA_DIR` so your test boards don't mix with real ones.
+- **Always** set a scratch `OVERHEAD_DATA_DIR` (release builds default to the
+  user's real data dir; even a killed run writes the scratch repo's board
+  there).
+- **Use a local model for every test run** (no API cost): wrap the launch in
+  `scripts/with-ollama.sh`, which points Claude Code at Ollama's
+  Anthropic-compatible API and maps every model alias (sonnet/opus/haiku)
+  to a 64k-context local variant:
+  ```sh
+  OVERHEAD_DATA_DIR=$SCRATCH/data scripts/with-ollama.sh \
+    ./target/debug/overhead_app $SCRATCH/demo-repo & PID=$!
+  # a direct CLI check: scripts/with-ollama.sh claude -p "…" --model sonnet
+  ```
+  Default model `gemma4:latest` (8B): ~20 s per tool-using turn on an M3
+  Pro, reliable tool calls. `OVERHEAD_OLLAMA_MODEL=qwen3.8` for harder
+  prompts (slower). The "$" shown on cards is Claude Code's estimate at
+  Anthropic prices, not a real charge. Local models are weaker: keep
+  prompts tiny and explicit ("Use your Bash tool to run: … Then reply with
+  just: done"). Use the real API only when a test is about Claude's own
+  behavior (and say so); then follow the cost discipline below.
 - Keep permission mode at "Ask first" (default) and approve only reads.
-- **Cost discipline:** switch the model to Sonnet first (⌘K → "model" → Sonnet),
-  use tiny deterministic prompts ("Reply with just: A"), and tell the user
-  roughly what the run cost. Every turn carries ~20k tokens of base context.
+- **Cost discipline (real API only):** switch the model to Sonnet first
+  (⌘K → "model" → Sonnet), use tiny deterministic prompts ("Reply with just:
+  A"), and tell the user roughly what the run cost. Every turn carries ~20k
+  tokens of base context.
 - Design prompts that *prove* behavior (e.g. fork at a cursor, then ask each
   branch "list every letter you have said" → "A, B" vs "A, C").
 
