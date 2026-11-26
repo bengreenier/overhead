@@ -34,6 +34,17 @@ project.
 
 ## Follow-ups
 
+- [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
+      very developer designed"). Vendored two design skills, Markdown only:
+      `impeccable` (critique / audit / polish / typeset / layout / colorize
+      playbooks, with native references; its binary launcher and `npx`
+      steps are excluded, see its VENDORED.md) and Anthropic's
+      `frontend-design` (aesthetic direction, AI-default tells). Next: write
+      PRODUCT.md (impeccable `init`), run `critique` on screenshots of the
+      real board, then fix in priority order. Skipped: ui-ux-pro-max
+      (Python search DB, web/mobile-leaning), high-end-visual-design
+      (Tailwind, agency whitespace), ui-taste (vendor-hosted), emil-design-eng
+      (mostly CSS motion; worth a look for motion later).
 - Dogfooding feedback, round 1 (2026-11-25). Tried a 3-worker Best-of-N
   swarm on overhead itself and quit after ~5 minutes. What hurt:
   - [x] [P0] **Permission mode didn't reach running agents**, and the
