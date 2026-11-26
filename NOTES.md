@@ -34,6 +34,16 @@ project.
 
 ## Follow-ups
 
+- [x] Test runs on a local model (2026-11-25): `scripts/with-ollama.sh CMD…`
+      points Claude Code (and so overhead's agents via claude-agent-acp) at
+      Ollama's Anthropic-compatible API (Ollama ≥0.14; here 0.40.14), maps
+      all model aliases to `overhead-test-<model>-65536` (created on demand
+      with num_ctx; Ollama's default here was 32k), disables nonessential
+      traffic. Verified: CLI tool call and an overhead session (thinking,
+      Bash tool, needs input) on gemma4:latest, ~20 s/turn; gemma4:12b ~60
+      s; ornith-1.5:9b erratic. Cards show Claude Code's $ estimate (not
+      billed). Gotchas: macOS grep has no `\s`; `grep -q` + pipefail fails
+      on a match; `ollama create -f -` doesn't read stdin.
 - [ ] [P1] **Stress/perf test** (2026-11-25): report in
       docs/perf/stress-2026-11-25.md, harness `scripts/perf/run.sh` with dev
       hooks `OVERHEAD_STRESS` (mock.rs) and `OVERHEAD_PERF` (perf.rs).
