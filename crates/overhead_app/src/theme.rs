@@ -16,6 +16,9 @@ pub struct Theme {
     pub text_muted: Hsla,
     pub text_faint: Hsla,
     pub accent: Hsla,
+    /// The selected box's outline: neutral, so it never reads as a status
+    /// (blue is "running", warm is "needs you").
+    pub selection: Hsla,
     pub backdrop: Hsla,
     pub terminal_bg: Hsla,
     /// Cluster tints, cycled by nesting depth.
@@ -43,6 +46,7 @@ impl Theme {
             text_muted: rgb(0x9aa3b2).into(),
             text_faint: rgb(0x5f6878).into(),
             accent: rgb(0x7aa2ff).into(),
+            selection: rgb(0xe6e9ef).into(),
             backdrop: a(0x000000, 0.55),
             terminal_bg: rgb(0x0a0c0f).into(),
             cluster_fills: vec![a(0x7aa2ff, 0.05), a(0xb48ead, 0.06), a(0xa3be8c, 0.06)],

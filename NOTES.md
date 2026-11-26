@@ -62,7 +62,12 @@ project.
         reads at 12%. gpui gotcha: text only ellipsizes when laid out as a
         block with a definite width — a flex-row child is measured at its
         natural width and just clips.
-  - [ ] Needs-input signal (P1, colorize).
+  - [x] Needs-input signal (P1, colorize). Selection is a neutral light
+        outline (`Theme::selection`; the card's at 45% so the branch's
+        reads first). A branch needing the human gets a full-strength warm
+        border, a tinted header and its status as a filled pill; zoomed
+        out its box is tinted. Only waiting / running / failed branches get
+        a coloured outline now; done and idle are quiet.
   - [ ] Fewer frames (P1, quieter).
   - [ ] Type scale, drop eyebrows/badges, `text_faint` contrast (P2).
   - [ ] First-run empty state (P2, onboard).
