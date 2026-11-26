@@ -1090,6 +1090,31 @@ pub struct Board {
     commands: std::collections::HashMap<SessionId, Vec<SlashCommand>>,
     #[serde(skip)]
     latest_commands: Vec<SlashCommand>,
+    /// Which board this is (unique per instance, also after loading), and
+    /// each session's revision: bumped whenever the session may change, so
+    /// layout can reuse an unchanged session's frame (see `revision`).
+    #[serde(skip)]
+    epoch: Epoch,
+    #[serde(skip)]
+    revs: std::collections::HashMap<SessionId, u64>,
+}
+
+/// Revisions come from one counter so they never repeat across boards.
+static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A board instance's identity for layout caching (fresh on every new or
+/// loaded board).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Epoch(u64);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        Epoch(next_revision())
+    }
 }
 
 /// A command the agent accepts as `/name …` (ACP `available_commands_update`).
@@ -1112,6 +1137,8 @@ impl Board {
             missing_worktrees: Default::default(),
             commands: Default::default(),
             latest_commands: Vec::new(),
+            epoch: Epoch::default(),
+            revs: Default::default(),
         };
         board.assign_ids();
         board
@@ -1135,6 +1162,7 @@ impl Board {
             .unwrap_or(0);
         let mut next = max.max(self.next_node.saturating_sub(1)) + 1;
         for session in &mut self.sessions {
+            self.revs.insert(session.id, next_revision());
             if let SessionBody::Agent(agent) = &mut session.body {
                 agent.root.assign_ids(&mut next);
             }
@@ -1200,6 +1228,7 @@ impl Board {
             crate::loops::settle_after_load(&mut swarm.plan, swarm.run.as_mut());
         }
         for session in &mut self.sessions {
+            self.revs.insert(session.id, next_revision());
             match &mut session.body {
                 SessionBody::Agent(agent) => {
                     fn settle(node: &mut ReasoningNode) {
@@ -1389,7 +1418,16 @@ impl Board {
     }
 
     pub fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        // Any mutable access may change it: a new revision.
+        self.revs.insert(id, next_revision());
         self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    /// A key that changes whenever session `id` may have changed (and
+    /// differs between board instances): layout reuses a session's frame
+    /// while its key is the same.
+    pub fn revision(&self, id: SessionId) -> (u64, u64) {
+        (self.epoch.0, self.revs.get(&id).copied().unwrap_or(0))
     }
 
     pub fn node(&self, target: &Target) -> Option<&ReasoningNode> {

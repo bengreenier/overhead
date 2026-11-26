@@ -42,11 +42,16 @@ project.
       huge boards (1,024 sessions × 410 streaming → 70 fps, 50 ms hitches)
       and, for real agents, ~320 MB per active `claude` process, CPU for
       builds and 4–5 GB per built Rust worktree. Fixes, in order:
-  - [ ] Incremental layout (only the session that changed).
-  - [ ] Text-wrap cache: hash instead of copying text per lookup; LRU
-        instead of clear-at-8192.
-  - [ ] Throttle spark redraws (on-screen only, ≤60 fps, none when
-        unfocused): ~45% CPU "idle" while 40+ branches stream.
+  - [x] Incremental layout (only the session that changed): per-session
+        revisions (`Board::revision`, bumped in `session_mut` and the bulk
+        loops) key `layout::SessionCache`; the canvas uses `layout_with`.
+  - [x] Text-wrap cache: hashed keys (text kept in the value for
+        collisions), two 16k generations instead of clear-at-8192.
+  - [x] Spark redraws: 30 fps when only sparks move, none while the
+        window is inactive (43% → 24% CPU with 43 streaming at 144
+        sessions). Also made the ghost bookkeeping after relayout linear.
+        Left: ~22 ms relayouts when ~400 sessions change per poll
+        (per-branch layout / staggering if it ever matters).
   - [ ] Min zoom 3–5% or a galaxy band; abbreviated swarm names far out.
   - [ ] Collapse edge beacons per edge with a count; group needs-you.
   - [ ] Reap idle `claude` processes, resume on demand.

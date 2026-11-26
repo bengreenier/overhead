@@ -16,6 +16,8 @@ fn enabled() -> bool {
 struct Window {
     since: Option<Instant>,
     frames: u32,
+    layouts: u32,
+    layout_total: Duration,
     total: Duration,
     worst: Duration,
     last_frame: Option<Instant>,
@@ -24,6 +26,17 @@ struct Window {
 
 thread_local! {
     static STATS: RefCell<Window> = RefCell::new(Window::default());
+}
+
+/// Record one relayout's duration (reported with the frame stats).
+pub fn layout_took(took: Duration) {
+    if !enabled() {
+        return;
+    }
+    STATS.with_borrow_mut(|w| {
+        w.layouts += 1;
+        w.layout_total += took;
+    });
 }
 
 /// Times one canvas frame build; reports when dropped.
@@ -51,11 +64,13 @@ impl Drop for FrameTimer {
             w.worst = w.worst.max(took);
             if now - since >= Duration::from_secs(1) {
                 eprintln!(
-                    "[perf] frames={} build_avg_ms={:.2} build_max_ms={:.2} gap_max_ms={:.1}",
+                    "[perf] frames={} build_avg_ms={:.2} build_max_ms={:.2} gap_max_ms={:.1} layouts={} layout_avg_ms={:.2}",
                     w.frames,
                     w.total.as_secs_f64() * 1000. / w.frames as f64,
                     w.worst.as_secs_f64() * 1000.,
                     w.worst_gap.as_secs_f64() * 1000.,
+                    w.layouts,
+                    if w.layouts > 0 { w.layout_total.as_secs_f64() * 1000. / w.layouts as f64 } else { 0. },
                 );
                 *w = Window {
                     last_frame: w.last_frame,
