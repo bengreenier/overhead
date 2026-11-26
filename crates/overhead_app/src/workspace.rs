@@ -1711,6 +1711,7 @@ impl Workspace {
             board: self.board.read(cx),
             settings: cx.global::<Settings>(),
             selected: self.canvas.read(cx).selected(),
+            label_filter: self.canvas.read(cx).label_filter(),
         });
         let palette = cx.new(|cx| CommandPalette::new(items, cx));
         let sub = cx.subscribe_in(
@@ -2397,6 +2398,9 @@ impl Workspace {
             "annotate" => {
                 use crate::model::Subject;
                 let subject = match (args.get("session"), args.get("swarm")) {
+                    (None, None) if args.get("branch").is_some() => {
+                        Subject::branch(&branch(self, &str_arg("branch"), cx)?)
+                    }
                     (Some(raw), None) => {
                         let raw = match raw {
                             serde_json::Value::Number(n) => n.to_string(),
@@ -2413,7 +2417,9 @@ impl Workspace {
                         }
                         Subject::Swarm(swarm)
                     }
-                    _ => return Err("Pass `session` or `swarm` (one of them).".into()),
+                    _ => {
+                        return Err("Pass one of `branch`, `session` or `swarm`.".into());
+                    }
                 };
                 let list = |k: &str| -> Vec<String> {
                     args.get(k)
@@ -3508,6 +3514,12 @@ impl Render for Workspace {
                     this.with_canvas(cx, |c, cx| c.show_note(subject, cx));
                 }
             }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::FilterByLabel, _, cx| {
+                    let label = a.0.clone();
+                    this.with_canvas(cx, |c, cx| c.set_label_filter(label, cx));
+                }),
+            )
             .on_action(cx.listener(|this, a: &crate::commands::ToggleNote, _, cx| {
                 let subject = a.0;
                 this.with_canvas(cx, |c, cx| c.toggle_note(subject, cx));

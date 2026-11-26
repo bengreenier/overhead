@@ -717,8 +717,14 @@ without a round of questions): they go on **sessions and swarms**.
   `[labels: …] [note: first line]`.
 - Verified in the demo (which now has labels and a note): chips, "+1",
   ✎ click opens the popover, Edit fills the composer, ⌘K add label.
-- Not yet: labels on branches, filtering/finding by label, chips when
-  zoomed out.
+- Then (same PR): **branch labels** (`Subject::Branch(session, node)`;
+  ⌘K offers branch, session and swarm for a non-trunk branch; chips in
+  the branch header; `annotate { branch }`), a **label filter** (⌘K
+  "Filter by label…": sessions without it, on themselves, their swarm or
+  any branch, dim like planning mode; a "Showing <label> ✕" pill at the
+  top clears it), and **chips zoomed out** (two at most, right after the
+  session title or swarm name, at reading size, only when they fit; the
+  title width is estimated at 0.45em a character, measured ~0.41).
 
 ## Terminal sessions (2026-11-23)
 

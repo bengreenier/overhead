@@ -381,6 +381,8 @@ pub struct CanvasView {
     board: Entity<Board>,
     /// The note shown over the canvas (✎ on a card or swarm header).
     open_note: Option<crate::model::Subject>,
+    /// Show only sessions with this label (the rest dim).
+    label_filter: Option<String>,
     /// Terminal grids as last painted (mouse selection maps through these).
     grids: GridAt,
     /// The terminal being selected with the mouse.
@@ -469,6 +471,16 @@ impl CanvasView {
         cx.notify();
     }
 
+    pub fn label_filter(&self) -> Option<&str> {
+        self.label_filter.as_deref()
+    }
+
+    /// Dim everything without `label` (`None`: show everything).
+    pub fn set_label_filter(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        self.label_filter = label;
+        cx.notify();
+    }
+
     /// Show `subject`'s note.
     pub fn show_note(&mut self, subject: crate::model::Subject, cx: &mut Context<Self>) {
         self.open_note = Some(subject);
@@ -540,6 +552,7 @@ impl CanvasView {
             hit_cards: Vec::new(),
             hit_nodes: Vec::new(),
             open_note: None,
+            label_filter: None,
             node_scroll: HashMap::new(),
             selected: None,
             pending_focus: None,
@@ -1604,7 +1617,14 @@ impl Render for CanvasView {
                 continue;
             };
             let card = self.tracks.place(&Key::Session(frame.id), frame.rect);
-            let card = dim(card, planning.is_none_or(|p| session.swarm == Some(p)));
+            let card = dim(
+                card,
+                planning.is_none_or(|p| session.swarm == Some(p))
+                    && self
+                        .label_filter
+                        .as_deref()
+                        .is_none_or(|l| board.session_has_label(frame.id, l)),
+            );
             card_rects.insert(frame.id, card);
             // Nodes must be placed every frame (even when culled) to stay tracked.
             let nodes: Vec<(Animated, &NodeFrame)> = frame
@@ -1954,6 +1974,10 @@ impl Render for CanvasView {
                 crate::model::Subject::Session(id) => card_rects
                     .get(&id)
                     .map(|a| (cam.to_screen(a.rect), 44. * z)),
+                crate::model::Subject::Branch(session, node) => hit_nodes
+                    .iter()
+                    .find(|(t, _)| t.session == session && t.node == node)
+                    .map(|(_, r)| (cam.to_screen(*r), 36. * z)),
                 crate::model::Subject::Swarm(id) => self
                     .scene
                     .clusters
@@ -1964,6 +1988,45 @@ impl Render for CanvasView {
             if let Some((r, header)) = anchor {
                 popovers.push(note_panel(subject, note, r, header, z, &theme));
             }
+        }
+        // The label filter, and a way out of it.
+        if let Some(label) = self.label_filter.clone() {
+            popovers.push(
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("label-filter")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(14.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.surface_raised)
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .font_family(UI_FONT)
+                            .cursor_pointer()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::commands::FilterByLabel(None)),
+                                    cx,
+                                )
+                            })
+                            .child("Showing")
+                            .child(label_chip(&label, 1.))
+                            .child(div().text_color(theme.text).child("✕")),
+                    )
+                    .into_any_element(),
+            );
         }
         self.hit_cards = hit_cards;
         self.hit_nodes = hit_nodes;
@@ -2155,6 +2218,17 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let text_left = 8. + 7. + 6.;
     // Too narrow for the whole title: just its star, and the title on hover.
     let whole = !paint.hover_titles || !session_title_hidden(&session.title, r.w);
+    // Labels at reading size after the title (two at most), when there's
+    // room for them beside it.
+    let labels: Vec<&String> = paint
+        .annotation(crate::model::Subject::Session(session.id))
+        .map(|a| a.labels.iter().take(2).collect())
+        .unwrap_or_default();
+    let chips_w: f32 = labels
+        .iter()
+        .map(|l| l.chars().count() as f32 * 10.5 * 0.55 + 16.)
+        .sum();
+    let show_chips = whole && !labels.is_empty() && r.w >= chips_w + text_left + 60.;
     let hovered = paint.hovered == Some(&HoverTitle::Session(session.id));
     div()
         .absolute()
@@ -2181,10 +2255,24 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
             d.child(
                 div()
                     .ml(px(text_left))
-                    .mr(px(8.))
+                    .mr(px(if show_chips { chips_w + 12. } else { 8. }))
                     .whitespace_nowrap()
                     .truncate()
                     .child(session.title.clone()),
+            )
+        })
+        .when(show_chips, |d| {
+            // Right after the title (estimated), else as far as fits.
+            let title_w = session.title.chars().count() as f32 * size * 0.45;
+            let left = (text_left + title_w + 8.).min(r.w - 8. - chips_w);
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px((band.min(r.h) - 18.) / 2.))
+                    .flex()
+                    .gap(px(4.))
+                    .children(labels.into_iter().map(|l| label_chip(l, 1.))),
             )
         })
         .when(!whole && hovered, |d| {
@@ -2405,6 +2493,38 @@ fn render_cluster(
             .when(hidden && hovered, |d| {
                 d.child(hover_label(frame.title.clone(), size, pad, theme))
             })
+            // A swarm's labels at reading size after its name (two at
+            // most), when there's room beside it.
+            .children(
+                match frame.path.as_slice() {
+                    [ClusterKey::Swarm(Some(id))] if !hidden => annotations
+                        .iter()
+                        .find(|a| a.subject == crate::model::Subject::Swarm(*id)),
+                    _ => None,
+                }
+                .filter(|an| {
+                    let need: f32 = an
+                        .labels
+                        .iter()
+                        .take(2)
+                        .map(|l| l.chars().count() as f32 * 10.5 * 0.55 + 16.)
+                        .sum::<f32>()
+                        + frame.title.chars().count() as f32 * size * 0.55
+                        + 3. * pad;
+                    !an.labels.is_empty() && r_w(a, cam) >= need
+                })
+                .map(|an| {
+                    // Right after the name (estimated).
+                    let name_w = frame.title.chars().count() as f32 * size * 0.45;
+                    div()
+                        .absolute()
+                        .left(px(pad + name_w + 10.))
+                        .top(px(((band - 18.) / 2.).max(2.)))
+                        .flex()
+                        .gap(px(4.))
+                        .children(an.labels.iter().take(2).map(|l| label_chip(l, 1.)))
+                }),
+            )
             .into_any_element();
     }
 
@@ -3395,6 +3515,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .truncate()
                 .when(frame.collapsed, |d| d.line_through())
                 .child(frame.label.clone()),
+        )
+        .children(
+            paint
+                .annotation(crate::model::Subject::Branch(session, frame.id))
+                .map(|a| annotation_marks(a, z, theme)),
         )
         .when_some(frame.context, |d, fraction| {
             let color = match crate::model::context_level(fraction) {

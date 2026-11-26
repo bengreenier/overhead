@@ -187,8 +187,9 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "annotate",
-            "description": "Read or change the labels (short tags shown as chips) and note (long-form text) on a session or swarm. Pass only `session` or `swarm` to read them. Use labels for state others should see at a glance (\"blocked\", \"needs review\"), and the note for what's worth remembering about the work.",
+            "description": "Read or change the labels (short tags shown as chips) and note (long-form text) on a branch, session or swarm. Pass only `branch`, `session` or `swarm` to read them. Use labels for state others should see at a glance (\"blocked\", \"needs review\"), and the note for what's worth remembering about the work.",
             "inputSchema": {"type": "object", "properties": {
+                "branch": branch.clone(),
                 "session": {"type": ["string", "integer"], "description": "A session id (or a branch id in it)."},
                 "swarm": swarm.clone(),
                 "add_labels": {"type": "array", "items": {"type": "string"}},

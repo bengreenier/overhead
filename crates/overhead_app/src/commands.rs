@@ -110,6 +110,11 @@ pub struct ComposeNote(pub crate::model::Subject);
 #[action(namespace = overhead, no_json)]
 pub struct ToggleNote(pub crate::model::Subject);
 
+/// Dim everything without label `.0` (`None`: show everything).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FilterByLabel(pub Option<String>);
+
 /// Add labels (comma-separated) to `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -543,6 +548,8 @@ pub struct CommandContext<'a> {
     pub board: &'a Board,
     pub settings: &'a Settings,
     pub selected: Option<&'a Target>,
+    /// The canvas's label filter, if any.
+    pub label_filter: Option<&'a str>,
 }
 
 /// Places a new session could go: every swarm/worktree pair in use, plus
@@ -836,13 +843,49 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         }
     }
 
+    // Filter the board by a label (everything else dims).
+    let labels = cx.board.all_labels();
+    if !labels.is_empty() {
+        items.push(PaletteItem::page(
+            "View",
+            "Filter by label…",
+            labels
+                .into_iter()
+                .map(|l| {
+                    let on = cx.label_filter.is_some_and(|f| f.eq_ignore_ascii_case(&l));
+                    PaletteItem::run("Label", l.clone(), FilterByLabel(Some(l))).checked(on)
+                })
+                .collect(),
+        ));
+    }
+    if let Some(f) = cx.label_filter {
+        items.push(
+            PaletteItem::run("View", "Clear label filter", FilterByLabel(None))
+                .detail(f.to_string()),
+        );
+    }
+
     if let Some(selected) = cx.selected.and_then(|t| cx.board.session(t.session)) {
-        // Labels and notes: on the session, and on its swarm.
+        // Labels and notes: on the branch, the session, and its swarm.
         let mut subjects = vec![(
             crate::model::Subject::Session(selected.id),
             "Session",
             selected.title.clone(),
         )];
+        // The selected branch too (when it isn't the trunk).
+        if let Some(t) = cx.selected
+            && let Some(node) = cx.board.node(t)
+            && cx.board.root_target(t.session).as_ref() != Some(t)
+        {
+            subjects.insert(
+                0,
+                (
+                    crate::model::Subject::branch(t),
+                    "Branch",
+                    node.label.clone(),
+                ),
+            );
+        }
         if let Some(swarm) = selected.swarm.and_then(|id| cx.board.swarm(id)) {
             subjects.push((
                 crate::model::Subject::Swarm(swarm.id),
@@ -851,10 +894,10 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
             ));
         }
         for (subject, category, name) in subjects {
-            let what = if category == "Swarm" {
-                "swarm"
-            } else {
-                "session"
+            let what = match category {
+                "Swarm" => "swarm",
+                "Branch" => "branch",
+                _ => "session",
             };
             items.push(
                 PaletteItem::run(
@@ -1252,6 +1295,7 @@ mod tests {
             board: &board,
             settings: &settings,
             selected: None,
+            label_filter: None,
         });
         let settings_items = items
             .iter()
@@ -1268,6 +1312,7 @@ mod tests {
             board: &board,
             settings: &settings,
             selected: None,
+            label_filter: None,
         });
         let hits: Vec<_> = items
             .iter()

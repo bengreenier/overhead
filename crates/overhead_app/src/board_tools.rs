@@ -350,6 +350,7 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
                         node: node.id,
                     };
                     let you = if t == *caller { " (you)" } else { "" };
+                    let notes = annotation_line(board, crate::model::Subject::branch(&t));
                     // A helper branch: who started it.
                     let by = board
                         .lineage
@@ -359,7 +360,7 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
                         .map(|h| format!(" (started by {})", branch_id(&h.by)))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "    branch {} \"{}\" {}{you}{by}: {}\n",
+                        "    branch {} \"{}\" {}{you}{by}{notes}: {}\n",
                         branch_id(&t),
                         node.label,
                         status_word(node),

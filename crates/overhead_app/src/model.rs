@@ -1119,6 +1119,14 @@ pub struct Board {
 pub enum Subject {
     Session(SessionId),
     Swarm(SwarmId),
+    /// One branch of a session.
+    Branch(SessionId, NodeId),
+}
+
+impl Subject {
+    pub fn branch(t: &Target) -> Self {
+        Subject::Branch(t.session, t.node)
+    }
 }
 
 /// A subject's labels (short tags, shown as chips) and note (long-form
@@ -1245,6 +1253,7 @@ impl Board {
         match subject {
             Subject::Session(id) => self.session(id).is_some(),
             Subject::Swarm(id) => self.swarm(id).is_some(),
+            Subject::Branch(session, node) => self.node(&Target { session, node }).is_some(),
         }
     }
 
@@ -1272,7 +1281,7 @@ impl Board {
         }
         if changed {
             match subject {
-                Subject::Session(id) => {
+                Subject::Session(id) | Subject::Branch(id, _) => {
                     self.session_mut(id);
                 }
                 Subject::Swarm(id) => {
@@ -1327,6 +1336,19 @@ impl Board {
             let changed = a.note != text;
             a.note = text;
             changed
+        })
+    }
+
+    /// Does session `id` carry `label` (on itself, its swarm or any of its
+    /// branches)? For the label filter.
+    pub fn session_has_label(&self, id: SessionId, label: &str) -> bool {
+        let swarm = self.session(id).and_then(|s| s.swarm);
+        self.annotations.iter().any(|a| {
+            let mine = match a.subject {
+                Subject::Session(s) | Subject::Branch(s, _) => s == id,
+                Subject::Swarm(s) => Some(s) == swarm,
+            };
+            mine && a.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
         })
     }
 
@@ -2826,6 +2848,18 @@ mod tests {
         let other = board.create_agent_session(Placement::default(), "w2", "m");
         board.add_labels(Subject::Session(other.session), "b, a");
         assert_eq!(board.all_labels(), ["a", "b"]);
+        // A branch label, and the filter's view of it.
+        let fork = board.fork_with_prompt(&t, "try another way").unwrap();
+        assert!(board.add_labels(Subject::branch(&fork), "spike"));
+        assert!(board.session_has_label(t.session, "SPIKE"));
+        assert!(!board.session_has_label(other.session, "spike"));
+        let swarm = board.create_swarm("s");
+        board.reswarm(other.session, Some(swarm));
+        board.add_labels(Subject::Swarm(swarm), "q3");
+        assert!(
+            board.session_has_label(other.session, "q3"),
+            "through its swarm"
+        );
     }
 
     fn agent_with_forks() -> (Board, SessionId) {

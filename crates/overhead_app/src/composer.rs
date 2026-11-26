@@ -894,6 +894,9 @@ fn subject_name(board: &Board, subject: crate::model::Subject) -> String {
         crate::model::Subject::Swarm(id) => board
             .swarm(id)
             .map_or("the swarm".into(), |s| format!("swarm {}", s.name)),
+        crate::model::Subject::Branch(session, node) => board
+            .node(&crate::model::Target { session, node })
+            .map_or("the branch".into(), |n| format!("branch \"{}\"", n.label)),
     }
 }
 
