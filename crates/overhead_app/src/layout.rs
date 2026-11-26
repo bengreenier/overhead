@@ -189,7 +189,6 @@ pub struct ClusterFrame {
     pub key: ClusterKey,
     pub title: SharedString,
     pub subtitle: Option<SharedString>,
-    pub depth: usize,
     pub rect: Rect,
     pub session_count: usize,
 }
@@ -614,7 +613,6 @@ fn layout_cluster(
                 key,
                 title: key.title(cx.board).into(),
                 subtitle: key.subtitle(cx.board).map(Into::into),
-                depth,
                 rect: scene.bounds,
                 session_count: cluster.session_count(),
             },
@@ -1153,7 +1151,7 @@ mod tests {
         for other in scene
             .clusters
             .iter()
-            .filter(|c| c.depth == frame.depth && c.key != frame.key)
+            .filter(|c| c.path.len() == frame.path.len() && c.key != frame.key)
         {
             assert!(!other.rect.intersects(&frame.rect));
         }

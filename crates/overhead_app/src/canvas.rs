@@ -49,6 +49,18 @@ use crate::theme::Theme;
 const LOD_ZOOM: f32 = 0.45;
 /// Screen-size text used when zoomed out, so labels stay legible.
 const LOD_TEXT: f32 = 11.0;
+/// Below this zoom the sky is stars only: no labels under the branches.
+const FAR_ZOOM: f32 = 0.22;
+/// Something under the pointer whose name may be shown on hover.
+#[derive(Clone, Debug, PartialEq)]
+enum HoverTitle {
+    Branch(Target),
+    Session(SessionId),
+    Cluster(Vec<ClusterKey>),
+}
+
+/// How long a spark takes to run down a connection.
+const SPARK_SECS: f32 = 0.7;
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
@@ -192,6 +204,13 @@ struct Paint<'a> {
     terms: &'a HashMap<SessionId, TermView>,
     /// Branches scrolled away from their latest output.
     scroll: &'a HashMap<Target, f32>,
+    /// When each branch last produced output (as of the previous frame;
+    /// only known since the app started).
+    changed: &'a HashMap<Target, (u64, Option<Instant>)>,
+    /// Zoomed-out names that don't fit: hide and show on hover (else "…").
+    hover_titles: bool,
+    /// The one item whose hidden name is shown right now (pointer over it).
+    hovered: Option<&'a HoverTitle>,
 }
 
 /// The cell at an offset (px) from a terminal grid's origin: (row, col,
@@ -320,6 +339,13 @@ pub struct CanvasView {
     layout_dirty: bool,
     /// Canvas bounds in window coordinates, captured during prepaint.
     viewport: Rc<Cell<Bounds<Pixels>>>,
+    /// Per branch: a fingerprint of its output and when it last changed,
+    /// for the spark that runs down its connection when it does.
+    output_marks: HashMap<Target, (u64, Option<Instant>)>,
+    /// What's under the pointer, innermost first (branch, session, then
+    /// clusters from inner to outer). Only the first whose name is hidden
+    /// gets a hover label, so nested areas never stack two.
+    hover_chain: Vec<HoverTitle>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -350,6 +376,19 @@ impl CanvasView {
                 }
             }),
         ];
+        // "4m ago" labels age even when nothing else changes: redraw now and
+        // then (cheap; the canvas is otherwise idle).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             board,
             terminals,
@@ -388,6 +427,8 @@ impl CanvasView {
             rings: Rc::default(),
             layout_dirty: true,
             viewport: Rc::default(),
+            output_marks: HashMap::new(),
+            hover_chain: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -522,6 +563,53 @@ impl CanvasView {
     fn viewport_size(&self) -> (f32, f32) {
         let size = self.viewport.get().size;
         (f32::from(size.width), f32::from(size.height))
+    }
+
+    /// Record what's under the pointer for zoomed-out hover titles.
+    fn track_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let camera = self.current_camera();
+        let settings = cx.global::<Settings>();
+        let lod = settings.level_of_detail && camera.zoom < LOD_ZOOM;
+        let mut chain = Vec::new();
+        if lod && settings.hover_titles {
+            let (x, y) = self.local(position);
+            let (wx, wy) = camera.to_world(x, y);
+            if let Some((t, _)) = self
+                .hit_nodes
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains_point(wx, wy))
+            {
+                chain.push(HoverTitle::Branch(t.clone()));
+            }
+            // A session's area includes its title band, which can rise above
+            // the card when zoomed out (see `lod_title`).
+            let header = LayoutConfig::default().card_header * camera.zoom;
+            let band = header.max(LOD_TEXT + 9.);
+            if let Some((id, _)) = self.hit_cards.iter().rev().find(|(_, r)| {
+                let s = camera.to_screen(*r);
+                let top = s.y + header - band;
+                x >= s.x && x <= s.x + s.w && y >= top.min(s.y) && y <= s.y + s.h
+            }) {
+                chain.push(HoverTitle::Session(*id));
+            }
+            let mut clusters: Vec<&ClusterFrame> = self
+                .scene
+                .clusters
+                .iter()
+                .filter(|c| c.rect.contains_point(wx, wy))
+                .collect();
+            clusters.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+            chain.extend(
+                clusters
+                    .into_iter()
+                    .map(|c| HoverTitle::Cluster(c.path.clone())),
+            );
+        }
+        if chain != self.hover_chain {
+            self.hover_chain = chain;
+            cx.notify();
+        }
     }
 
     fn local(&self, position: Point<Pixels>) -> (f32, f32) {
@@ -849,6 +937,7 @@ impl CanvasView {
             }
             return;
         }
+        self.track_hover(event.position, cx);
         let Some(last) = self.drag_last else { return };
         if event.pressed_button.is_none() {
             self.drag_last = None;
@@ -1157,6 +1246,42 @@ impl Render for CanvasView {
                 .collect::<HashMap<_, _>>()
         };
         let node_scroll = self.node_scroll.clone();
+        let output_marks = self.output_marks.clone();
+        // The innermost thing under the pointer whose name is actually
+        // hidden: the only hover label drawn this frame.
+        let lod_now = settings.level_of_detail && z < LOD_ZOOM;
+        let hovered: Option<HoverTitle> = (lod_now && settings.hover_titles)
+            .then(|| {
+                self.hover_chain.iter().find(|h| match h {
+                    HoverTitle::Branch(t) => self
+                        .scene
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == t.session)
+                        .and_then(|s| {
+                            let n = s.nodes.iter().find(|n| n.id == t.node)?;
+                            Some(branch_name_hidden(&n.label, n.rect.w * z, z))
+                        })
+                        .unwrap_or(false),
+                    HoverTitle::Session(id) => self
+                        .scene
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .zip(board.session(*id))
+                        .is_some_and(|(f, s)| {
+                            z >= FAR_ZOOM && session_title_hidden(&s.title, f.rect.w * z)
+                        }),
+                    HoverTitle::Cluster(path) => self
+                        .scene
+                        .clusters
+                        .iter()
+                        .find(|c| &c.path == path)
+                        .is_some_and(|c| cluster_title_hidden(c, c.rect.w * z, z)),
+                })
+            })
+            .flatten()
+            .cloned();
         let paint = Paint {
             cam,
             theme: &theme,
@@ -1166,6 +1291,9 @@ impl Render for CanvasView {
             visible,
             terms: &terms,
             scroll: &node_scroll,
+            changed: &output_marks,
+            hover_titles: settings.hover_titles,
+            hovered: hovered.as_ref(),
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -1175,6 +1303,12 @@ impl Render for CanvasView {
         let mut hit_nodes = Vec::new();
         let mut card_rects: HashMap<SessionId, Animated> = HashMap::new();
         let mut rings = Vec::new();
+        // Sparks running down connections into branches that just produced
+        // output (from, to, progress 0–1, colour).
+        let mut sparks: Vec<(Point<Pixels>, Point<Pixels>, f32, Hsla)> = Vec::new();
+        // Branches needing the human that are off screen: pinned to the edge.
+        let mut beacons: Vec<(Target, SharedString, f32, f32, Hsla)> = Vec::new();
+        let now = Instant::now();
 
         self.tracks.begin();
 
@@ -1193,7 +1327,17 @@ impl Render for CanvasView {
                 planning.is_none_or(|p| frame.path.first() == Some(&ClusterKey::Swarm(Some(p)))),
             );
             if a.rect.intersects(&visible) {
-                cluster_layer.push(render_cluster(frame, a, &cam, &theme, &rails, paint.lod));
+                cluster_layer.push(render_cluster(
+                    frame,
+                    a,
+                    &cam,
+                    &theme,
+                    &rails,
+                    paint.lod,
+                    paint
+                        .hover_titles
+                        .then(|| paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))),
+                ));
             }
         }
 
@@ -1232,14 +1376,71 @@ impl Render for CanvasView {
                     a.rect,
                 ));
             }
+            for (a, n) in &nodes {
+                let target = Target {
+                    session: frame.id,
+                    node: n.id,
+                };
+                let print = output_print(n);
+                let mark = self
+                    .output_marks
+                    .entry(target.clone())
+                    .or_insert((print, None));
+                if mark.0 != print {
+                    *mark = (print, Some(now));
+                }
+                let progress = mark
+                    .1
+                    .map(|t| now.duration_since(t).as_secs_f32() / SPARK_SECS)
+                    .filter(|p| *p < 1.0);
+                if let (Some(t), Some(parent)) = (progress, n.parent)
+                    && let Some((pa, _)) = nodes.get(parent)
+                    && a.rect.intersects(&visible)
+                {
+                    let (from, to) = (cam.to_screen(pa.rect), cam.to_screen(a.rect));
+                    let (start, end) = if paint.lod {
+                        let (fx, fy) = star_point(from);
+                        let (tx, ty) = star_point(to);
+                        (point(px(fx), px(fy)), point(px(tx), px(ty)))
+                    } else {
+                        (
+                            point(px(from.x + from.w / 2.0), px(from.bottom())),
+                            point(px(to.x + to.w / 2.0), px(to.y)),
+                        )
+                    };
+                    let color = if n.status.is_live() {
+                        theme.status(n.status)
+                    } else {
+                        theme.text
+                    };
+                    sparks.push((start, end, t, color));
+                }
+                if n.needs_input() && !a.rect.intersects(&visible) {
+                    let r = cam.to_screen(a.rect);
+                    beacons.push((
+                        target,
+                        session.title.clone().into(),
+                        r.x + r.w / 2.,
+                        r.y + r.h / 2.,
+                        theme.status(n.status),
+                    ));
+                }
+            }
             if !card.rect.intersects(&visible) {
                 continue;
             }
             for (a, n) in &nodes {
-                if n.needs_input() && !paint.lod {
+                if n.needs_input() {
+                    // Zoomed out the branch is a star: the ring pulses round it.
+                    let (rect, radius) = if paint.lod {
+                        let (x, y) = star_point(cam.to_screen(a.rect));
+                        (Rect::new(x - 9., y - 9., 18., 18.), 9.)
+                    } else {
+                        (cam.to_screen(a.rect), 8.0 * z)
+                    };
                     rings.push(PulseRing {
-                        rect: cam.to_screen(a.rect),
-                        radius: 8.0 * z,
+                        rect,
+                        radius,
                         color: theme.status(n.status),
                     });
                 }
@@ -1340,8 +1541,20 @@ impl Render for CanvasView {
                 Key::PlanStep(..) => {}
                 Key::Cluster(path) => {
                     if let Some(frame) = self.ghost_clusters.get(&path) {
-                        cluster_layer
-                            .insert(0, render_cluster(frame, a, &cam, &theme, &rails, paint.lod));
+                        cluster_layer.insert(
+                            0,
+                            render_cluster(
+                                frame,
+                                a,
+                                &cam,
+                                &theme,
+                                &rails,
+                                paint.lod,
+                                paint.hover_titles.then(|| {
+                                    paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))
+                                }),
+                            ),
+                        );
                     }
                 }
                 Key::Session(id) => {
@@ -1410,7 +1623,7 @@ impl Render for CanvasView {
             cx.emit(CanvasEvent::RingsMoved);
         }
 
-        if !measured || self.tracks.is_animating() || !self.rig.is_settled() {
+        if !measured || self.tracks.is_animating() || !self.rig.is_settled() || !sparks.is_empty() {
             window.request_animation_frame();
         }
 
@@ -1453,6 +1666,9 @@ impl Render for CanvasView {
                 for (from, to, color) in connectors {
                     paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
                 }
+                for (from, to, t, color) in sparks {
+                    paint_spark(bounds.origin + from, bounds.origin + to, t, color, window);
+                }
             },
         )
         .absolute()
@@ -1477,6 +1693,7 @@ impl Render for CanvasView {
             .children(card_layer)
             .child(connector_layer)
             .child(plan_edge_layer)
+            .children(render_beacons(beacons, self.viewport.get(), &theme))
     }
 }
 
@@ -1506,41 +1723,61 @@ fn push_session(
         {
             let from = paint.cam.to_screen(pa.rect);
             let to = paint.cam.to_screen(a.rect);
-            let fade = if frame.collapsed { 0.3 } else { 0.7 };
-            connectors.push((
-                point(px(from.x + from.w / 2.0), px(from.bottom())),
-                point(px(to.x + to.w / 2.0), px(to.y)),
-                paint.theme.status(frame.status).opacity(fade * a.opacity),
-            ));
+            let fade = if frame.collapsed { 0.3 } else { 1.0 };
+            // Faint starlight; a branch that's working lights its line.
+            let color = if frame.status.is_live() {
+                paint.theme.status(frame.status).opacity(0.85)
+            } else {
+                paint.theme.text_muted.opacity(0.35)
+            };
+            let (start, end) = if paint.lod {
+                // Zoomed out: constellation lines, star to star.
+                let (fx, fy) = star_point(from);
+                let (tx, ty) = star_point(to);
+                (point(px(fx), px(fy)), point(px(tx), px(ty)))
+            } else {
+                (
+                    point(px(from.x + from.w / 2.0), px(from.bottom())),
+                    point(px(to.x + to.w / 2.0), px(to.y)),
+                )
+            };
+            connectors.push((start, end, color.opacity(fade * a.opacity)));
         }
         out.push(render_node(session.id, frame, *a, paint));
     }
-    if paint.lod {
+    // Far out it's points of light under their swarm's name; session titles
+    // join in the middle band.
+    if paint.lod && paint.cam.zoom >= FAR_ZOOM {
         out.push(lod_title(session, card, paint));
     }
 }
 
-/// Zoomed out: the card's header as a band of readable, zoom-independent
-/// text across its top, truncated to the card's width.
+/// Zoomed out: the session's title floating over its constellation, in
+/// readable, zoom-independent text truncated to its width.
 fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let theme = paint.theme;
     let r = paint.cam.to_screen(card.rect);
-    let band = (LayoutConfig::default().card_header * paint.cam.zoom).max(LOD_TEXT + 9.);
-    if r.w < 40. {
+    let header = LayoutConfig::default().card_header * paint.cam.zoom;
+    let band = header.max(LOD_TEXT + 9.);
+    if r.w < 16. {
         return div().into_any_element();
     }
+    let size = LOD_TEXT + 2.;
+    let text_left = 8. + 7. + 6.;
+    // Too narrow for the whole title: just its star, and the title on hover.
+    let whole = !paint.hover_titles || !session_title_hidden(&session.title, r.w);
+    let hovered = paint.hovered == Some(&HoverTitle::Session(session.id));
     div()
         .absolute()
         .left(px(r.x))
-        .top(px(r.y))
+        // Bottom-aligned with the header area, so when the header is shorter
+        // than the text it rises above the card instead of covering stars.
+        .top(px(r.y + header - band))
         .w(px(r.w))
         .h(px(band.min(r.h)))
         .opacity(card.opacity)
-        .rounded_t(px(10. * paint.cam.zoom))
-        .bg(theme.surface_raised)
-        .overflow_hidden()
         .font_family(UI_FONT)
-        .text_size(px(LOD_TEXT + 2.))
+        .text_size(px(size))
         .line_height(px(band.min(r.h)))
         .text_color(theme.text)
         // Not a flex row: gpui only ellipsizes text laid out in a block.
@@ -1549,17 +1786,78 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
                 .absolute()
                 .left(px(8.))
                 .top(px((band.min(r.h) - 7.) / 2.))
-                .child(status_dot(session.status, 7., theme)),
+                .child(star_dot(session.status, 7., theme)),
         )
-        .child(
-            div()
-                .ml(px(8. + 7. + 6.))
-                .mr(px(8.))
-                .whitespace_nowrap()
-                .truncate()
-                .child(session.title.clone()),
-        )
+        .when(whole, |d| {
+            d.child(
+                div()
+                    .ml(px(text_left))
+                    .mr(px(8.))
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(session.title.clone()),
+            )
+        })
+        .when(!whole && hovered, |d| {
+            d.child(hover_label(
+                session.title.clone().into(),
+                size,
+                text_left - 6.,
+                theme,
+            ))
+        })
         .into_any_element()
+}
+
+/// Whether `text` fits in `width` px at `size` (UI sans, estimated at
+/// 0.55em a character; errs towards "doesn't fit").
+fn text_fits(text: &str, size: f32, width: f32) -> bool {
+    text.chars().count() as f32 * size * 0.55 <= width
+}
+
+/// Zoomed out, does a cluster's name not fit across it (so it's hidden)?
+fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
+    let outermost = frame.path.len() == 1;
+    let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
+    let band = LayoutConfig::default().cluster_header * z;
+    let fits = band >= size * 1.15 + 2.;
+    let pad = (16. * z).max(6.);
+    !(fits || outermost) || !text_fits(&frame.title, size, width - 2. * pad)
+}
+
+/// Zoomed out, does a session's title not fit beside its star?
+fn session_title_hidden(title: &str, width: f32) -> bool {
+    !text_fits(title, LOD_TEXT + 2., width - (8. + 7. + 6.) - 8.)
+}
+
+/// In the middle band, does a branch's name not fit under its star?
+fn branch_name_hidden(label: &str, width: f32, z: f32) -> bool {
+    z >= FAR_ZOOM && width >= 48. && !text_fits(label, LOD_TEXT, width.max(60.))
+}
+
+/// A cluster's on-screen width.
+fn r_w(a: Animated, cam: &Camera) -> f32 {
+    cam.to_screen(a.rect).w
+}
+
+/// A name that didn't fit, shown whole over the sky while it's the
+/// innermost hovered thing (see `HoverTitle`).
+fn hover_label(text: SharedString, size: f32, left: f32, theme: &Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(-(size * 1.6 + 6.)))
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .bg(theme.surface_raised)
+        .border_1()
+        .border_color(theme.border_strong)
+        .text_size(px(size))
+        .line_height(px(size * 1.3))
+        .text_color(theme.text)
+        .whitespace_nowrap()
+        .child(text)
 }
 
 /// Absolutely position a div at an animated world rect.
@@ -1670,7 +1968,11 @@ fn render_cluster(
     theme: &Theme,
     rails: &HashMap<SwarmId, Rail>,
     lod: bool,
+    // Titles on hover: None when off; else whether this cluster is the one
+    // whose hidden name is shown.
+    hover: Option<bool>,
 ) -> AnyElement {
+    let (hover_titles, hovered) = (hover.is_some(), hover.unwrap_or(false));
     let z = cam.zoom;
     let rail = match frame.key {
         ClusterKey::Swarm(Some(id)) => rails.get(&id),
@@ -1686,15 +1988,19 @@ fn render_cluster(
         let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
         let band = LayoutConfig::default().cluster_header * z;
         let fits = band >= size * 1.15 + 2.;
+        let pad = (16. * z).max(6.);
+        // A name cut down to "Pr…" says nothing: when it won't fit across
+        // the cluster, hide it and show it whole on hover instead.
+        let hidden = hover_titles && cluster_title_hidden(frame, r_w(a, cam), z);
         return placed(a, cam)
             .rounded(px(14. * z))
-            .bg(theme.cluster_fill(frame.depth))
-            .overflow_hidden()
+            // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
-            .when(fits || outermost, |d| {
+            .children(nebula(frame, a, cam, theme))
+            .when((fits || outermost) && !hidden, |d| {
                 d.child(
                     div()
-                        .px(px((16. * z).max(6.)))
+                        .px(px(pad))
                         .pt(px(((band - size * 1.15) / 2.).max(2.)))
                         .text_size(px(size))
                         .line_height(px(size * 1.15))
@@ -1705,14 +2011,17 @@ fn render_cluster(
                         .child(frame.title.clone()),
                 )
             })
+            .when(hidden && hovered, |d| {
+                d.child(hover_label(frame.title.clone(), size, pad, theme))
+            })
             .into_any_element();
     }
 
     placed(a, cam)
         .rounded(px(14. * z))
-        .bg(theme.cluster_fill(frame.depth))
-        .overflow_hidden()
+        // Not clipped: the nebula fades out past the cluster's edge.
         .font_family(UI_FONT)
+        .children(nebula(frame, a, cam, theme))
         .child(
             div()
                 .flex()
@@ -1811,12 +2120,77 @@ fn render_cluster(
         .into_any_element()
 }
 
-fn status_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
+/// A swarm's nebula: a soft glow of its colour behind its sessions (only
+/// on outermost clusters; inner ones are just their label). gpui has no
+/// radial gradient, so it's a blurred shadow of an ellipse at the cluster's
+/// centre; the cluster doesn't clip, so it fades out naturally.
+fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Option<gpui::Div> {
+    if frame.path.len() != 1 {
+        return None;
+    }
+    let r = cam.to_screen(a.rect);
+    let hue = frame
+        .title
+        .bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+    let color = theme.cluster_fill(hue);
+    // A small ellipse at the centre whose wide blur is the whole glow: no
+    // solid core, so it never reads as a shape.
+    let inset_x = r.w * 0.32;
+    let inset_y = r.h * 0.34;
+    let blur = (r.w.min(r.h) * 0.42).max(8.);
+    let mut glow = color;
+    glow.a = (glow.a * 2.2).min(0.7);
+    Some(
+        div()
+            .absolute()
+            .left(px(inset_x))
+            .top(px(inset_y))
+            .w(px((r.w - 2. * inset_x).max(1.)))
+            .h(px((r.h - 2. * inset_y).max(1.)))
+            .rounded_full()
+            .shadow(vec![gpui::BoxShadow {
+                color: glow,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(blur),
+                spread_radius: px(blur * 0.35),
+            }]),
+    )
+}
+
+/// A status dot that glows like a star: the dot plus a soft halo of its
+/// colour (stronger for states that deserve a look).
+fn star_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
+    let color = theme.status(status);
+    let bright = matches!(
+        status,
+        Status::Running | Status::Waiting | Status::Blocked | Status::Failed
+    );
+    let mut halo = color;
+    halo.a = if bright { 0.75 } else { 0.35 };
     div()
         .flex_none()
         .size(px(size))
         .rounded_full()
-        .bg(theme.status(status))
+        .bg(color)
+        .shadow(vec![gpui::BoxShadow {
+            color: halo,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(size * if bright { 1.6 } else { 0.9 }),
+            spread_radius: px(0.),
+        }])
+}
+
+/// The soft light a card gives off when it deserves a look.
+fn card_glow(color: Hsla, z: f32) -> Vec<gpui::BoxShadow> {
+    let mut c = color;
+    c.a = 0.28;
+    vec![gpui::BoxShadow {
+        color: c,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px((18. * z).max(4.)),
+        spread_radius: px(0.),
+    }]
 }
 
 fn render_card(
@@ -1865,6 +2239,9 @@ fn render_card(
     };
 
     let focused = term_view.is_some_and(|v| v.focused);
+    // An agent session is a constellation, not a box: its title floats over
+    // its branches, which are the cards. A terminal stays a solid card.
+    let agent = matches!(session.body, SessionBody::Agent(_));
     let border = if selected || focused {
         // Softer than the selected branch's outline inside it.
         theme.selection.opacity(0.45)
@@ -1873,15 +2250,47 @@ fn render_card(
     };
     let card = placed(a, cam)
         .rounded(px(10. * z))
-        .border(px(if selected { 2. } else { 1. }))
-        .border_color(border)
-        .bg(theme.surface)
+        .when(!agent, |d| {
+            d.border(px(if selected { 2. } else { 1. }))
+                .border_color(border)
+                .bg(theme.surface)
+        })
         .overflow_hidden()
         .font_family(UI_FONT);
 
     if lod {
-        // Its title is a label painted above the branches (`lod_title`).
-        return card.into_any_element();
+        // In the middle band the title (`lod_title`) and its glowing dot
+        // stand for the session; agents also show their branches as stars.
+        if agent || cam.zoom >= FAR_ZOOM {
+            return card.into_any_element();
+        }
+        // Far out, a terminal is one star: lit while its shell runs.
+        let alive = matches!(&session.body, SessionBody::Terminal(t) if t.exit.is_none());
+        let color = if alive {
+            theme.status(Status::Running)
+        } else {
+            theme.text_faint
+        };
+        let r = cam.to_screen(a.rect);
+        let (sx, sy) = (r.x + r.w / 2., r.y + r.h / 2.);
+        let core = 3.;
+        let mut halo = color;
+        halo.a = if alive { 0.7 } else { 0.35 };
+        return div()
+            .absolute()
+            .left(px(sx - core))
+            .top(px(sy - core))
+            .size(px(core * 2.))
+            .rounded_full()
+            .opacity(a.opacity)
+            .bg(color)
+            .shadow(vec![gpui::BoxShadow {
+                color: halo,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(core * 5.),
+                spread_radius: px(core * 0.6),
+            }])
+            .into_any_element();
     }
 
     let header = div()
@@ -1891,12 +2300,17 @@ fn render_card(
         .gap(px(8. * z))
         .h(px(44. * z))
         .px(px(12. * z))
-        .border_b_1()
-        .border_color(theme.border)
-        .bg(theme.surface_raised)
+        .when(!agent, |d| {
+            d.border_b_1()
+                .border_color(theme.border)
+                .bg(theme.surface_raised)
+        })
+        .when(agent && selected, |d| {
+            d.rounded(px(8. * z)).bg(theme.selection.opacity(0.06))
+        })
         .whitespace_nowrap()
         .overflow_hidden()
-        .child(status_dot(session.status, 8. * z, theme))
+        .child(star_dot(session.status, 8. * z, theme))
         .child(
             div()
                 .min_w_0()
@@ -2079,6 +2493,147 @@ fn render_terminal(
     body.relative().child(grid).child(grip).into_any_element()
 }
 
+/// Where a zoomed-out branch's star sits in its (screen) rect: centred,
+/// near the top, so a label fits beneath it.
+fn star_point(r: Rect) -> (f32, f32) {
+    (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
+}
+
+/// A branch seen from far away: a star whose size is how much it has
+/// produced and whose colour is its state, with (in the middle band) its
+/// name, state and latest line beneath it. No box.
+fn render_star(
+    frame: &NodeFrame,
+    a: Animated,
+    selected: bool,
+    waiting: bool,
+    color: Hsla,
+    paint: &Paint,
+) -> AnyElement {
+    let theme = paint.theme;
+    let r = paint.cam.to_screen(a.rect);
+    let (sx, sy) = star_point(r);
+    let lines: usize = frame.entries.iter().map(|e| e.lines.len()).sum();
+    // 2.2px for an empty branch, up to ~5px for a long one.
+    let core = 2.2 + (lines as f32).sqrt().min(12.) * 0.24;
+    let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
+    let mut halo = color;
+    halo.a = if bright { 0.8 } else { 0.4 };
+    let opacity = a.opacity * if frame.collapsed { 0.4 } else { 1.0 };
+
+    let star = div()
+        .absolute()
+        .left(px(sx - core))
+        .top(px(sy - core))
+        .size(px(core * 2.))
+        .rounded_full()
+        .bg(color)
+        .shadow(vec![gpui::BoxShadow {
+            color: halo,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(core * if bright { 6. } else { 3.5 }),
+            spread_radius: px(core * if bright { 0.8 } else { 0.4 }),
+        }]);
+    let ring = selected.then(|| {
+        div()
+            .absolute()
+            .left(px(sx - core - 5.))
+            .top(px(sy - core - 5.))
+            .size(px(core * 2. + 10.))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.selection.opacity(0.8))
+    });
+
+    // Middle band: name, state and the latest line, centred under the star.
+    let label = (paint.cam.zoom >= FAR_ZOOM && r.w >= 48.).then(|| {
+        let word = if waiting {
+            "needs input"
+        } else if frame.in_background() {
+            "background"
+        } else {
+            frame.status.label()
+        };
+        let line_h = LOD_TEXT + 4.;
+        let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
+        let width = r.w.max(60.);
+        let whole = !paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom);
+        div()
+            .absolute()
+            .left(px(sx - width / 2.))
+            .top(px(sy + core + 6.))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .items_center()
+            .text_size(px(LOD_TEXT))
+            .line_height(px(line_h))
+            .font_family(UI_FONT)
+            .when(whole, |d| {
+                d.child(
+                    div()
+                        .w(px(width))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_color(theme.text)
+                        .child(frame.label.clone()),
+                )
+            })
+            .child(
+                div()
+                    .w(px(width))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(color)
+                    .child(word),
+            )
+            .children(lod_preview(frame, room).into_iter().map(|line| {
+                div()
+                    .w(px(width))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(theme.text_faint)
+                    .child(line)
+            }))
+    });
+
+    // A name that didn't fit under its star: shown whole, just above the
+    // star, while the pointer is on this branch (and nothing inside it).
+    let hidden_name = (paint.hover_titles
+        && matches!(paint.hovered, Some(HoverTitle::Branch(t)) if t.node == frame.id)
+        && branch_name_hidden(&frame.label, r.w, paint.cam.zoom))
+    .then(|| {
+        let est = frame.label.chars().count() as f32 * LOD_TEXT * 0.55 + 16.;
+        div()
+            .absolute()
+            .left(px(r.x))
+            .top(px(r.y))
+            .w(px(r.w))
+            .font_family(UI_FONT)
+            .child(hover_label(
+                frame.label.clone(),
+                LOD_TEXT,
+                r.w / 2. - est / 2.,
+                theme,
+            ))
+    });
+
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .size_full()
+        .opacity(opacity)
+        .child(star)
+        .children(ring)
+        .children(label)
+        .children(hidden_name)
+        .into_any_element()
+}
+
 /// The last `max` non-blank lines a branch shows, oldest first: its
 /// zoomed-out preview.
 fn lod_preview(frame: &NodeFrame, max: usize) -> Vec<SharedString> {
@@ -2142,83 +2697,16 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
     // measured (see `layout::BORDER_ALLOWANCE`).
     .border(px((if selected || waiting { 2. } else { 1. } * z).max(0.5)))
     .border_color(border)
-    .bg(theme.background)
+    .bg(theme.surface)
+    // Working and waiting cards give off light; finished ones are quiet.
+    .when((live || waiting) && !paint.lod, |d| {
+        d.shadow(card_glow(status_color, z))
+    })
     .overflow_hidden()
     .font_family(UI_FONT);
 
     if paint.lod {
-        // Zoomed out: what state it's in and what it last said, in text that
-        // stays readable however far out you are.
-        let r = paint.cam.to_screen(a.rect);
-        let word = if waiting {
-            "needs input"
-        } else if frame.in_background() {
-            "background"
-        } else {
-            status.label()
-        };
-        // Roughly the status word's width at LOD_TEXT (UI sans ≈0.52em).
-        let word_w = word.len() as f32 * LOD_TEXT * 0.52;
-        let line_h = LOD_TEXT + 4.;
-        let room = ((r.h - 8. - line_h) / line_h).floor().max(0.) as usize;
-        let preview = lod_preview(frame, room);
-        let readable = r.h >= line_h + 4. && r.w >= 48.;
-        return panel
-            .border_t(px(3. * z))
-            // Colour only what deserves a look (needs you, working, failed);
-            // finished and idle branches stay quiet. The status word says it.
-            .border_color(if selected {
-                theme.selection
-            } else if waiting || live || status == Status::Failed {
-                status_color
-            } else {
-                theme.border_strong
-            })
-            // Too small for words: the status is the box's colour.
-            .when(!readable, |d| d.bg(status_color.opacity(0.45)))
-            .when(readable && waiting, |d| d.bg(status_color.opacity(0.2)))
-            .when(readable, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .px(px(6.))
-                        .pt(px(2.))
-                        .text_size(px(LOD_TEXT))
-                        .line_height(px(line_h))
-                        // Not a flex row: gpui only ellipsizes text laid
-                        // out in a block.
-                        .child(
-                            div()
-                                .relative()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .whitespace_nowrap()
-                                        .text_color(status_color)
-                                        .child(word),
-                                )
-                                .child(
-                                    div()
-                                        .ml(px(word_w + 6.))
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_color(theme.text)
-                                        .child(frame.label.clone()),
-                                ),
-                        )
-                        .children(preview.into_iter().map(|line| {
-                            div()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .text_color(theme.text_muted)
-                                .child(line)
-                        })),
-                )
-            })
-            .into_any_element();
+        return render_star(frame, a, selected, waiting, status_color, paint);
     }
 
     let header = div()
@@ -2231,7 +2719,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .border_color(theme.border)
         .whitespace_nowrap()
         .overflow_hidden()
-        .child(status_dot(status, 6. * z, theme))
+        .child(star_dot(status, 6. * z, theme))
         // A subagent's branch: say so, and what kind.
         .children(frame.subagent.clone().map(|kind| {
             div()
@@ -2315,19 +2803,35 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         .rounded(px(4. * z))
                         .bg(status_color.opacity(0.22))
                 })
-                .child(if frame.collapsed {
-                    "folded".into()
-                } else if frame.in_background() {
-                    format!("⧗ {} in background", frame.background)
-                } else if status == Status::Waiting {
-                    "needs input".into()
-                } else if status == Status::Blocked
-                    && frame.question.is_some()
-                    && frame.permission.is_none()
-                {
-                    "needs answer".into()
-                } else {
-                    status.label().to_string()
+                .child({
+                    // Settled branches say how long ago they last spoke; one
+                    // waiting on you says how long it has been waiting.
+                    let since = paint
+                        .changed
+                        .get(&Target {
+                            session,
+                            node: frame.id,
+                        })
+                        .and_then(|(_, at)| *at)
+                        .filter(|_| !live && !frame.collapsed);
+                    let word: String = if frame.collapsed {
+                        "folded".into()
+                    } else if frame.in_background() {
+                        format!("⧗ {} in background", frame.background)
+                    } else if status == Status::Waiting {
+                        "needs input".into()
+                    } else if status == Status::Blocked
+                        && frame.question.is_some()
+                        && frame.permission.is_none()
+                    {
+                        "needs answer".into()
+                    } else {
+                        status.label().to_string()
+                    };
+                    match since {
+                        Some(at) => format!("{word} · {}", ago(at.elapsed())),
+                        None => word,
+                    }
                 }),
         );
 
@@ -2937,38 +3441,64 @@ fn render_rich_line(
     .children(copy)
 }
 
+/// The night sky behind the board: two parallax layers of fixed stars,
+/// deterministic per screen tile so they never shimmer. They drift slower
+/// than the board when you pan (far layer slowest), and keep a constant
+/// density at every zoom.
 fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Window) {
-    // Pick a world spacing that keeps dots >= 18px apart on screen.
-    let mut spacing = 24.0f32;
-    while spacing * cam.zoom < 18.0 {
-        spacing *= 2.0;
-    }
-    let step = spacing * cam.zoom;
-    let dot = (1.6 * cam.zoom.sqrt()).clamp(1.0, 2.0);
+    const TILE: f32 = 180.0;
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    let start_x = (-cam.x * cam.zoom).rem_euclid(step);
-    let start_y = (-cam.y * cam.zoom).rem_euclid(step);
-
-    let mut y = start_y;
-    while y < h {
-        let mut x = start_x;
-        while x < w {
-            window.paint_quad(quad(
-                Bounds::new(
-                    bounds.origin + point(px(x), px(y)),
-                    gpui::size(px(dot), px(dot)),
-                ),
-                px(dot / 2.0),
-                color,
-                px(0.),
-                gpui::transparent_black(),
-                Default::default(),
-            ));
-            x += step;
+    for (layer, (parallax, per_tile, max_size, max_alpha)) in
+        [(0.06f32, 4u32, 1.1f32, 0.45f32), (0.18, 2, 1.7, 0.8)]
+            .into_iter()
+            .enumerate()
+    {
+        // Screen-space offset of this layer: a fraction of the camera pan.
+        let ox = -cam.x * cam.zoom * parallax;
+        let oy = -cam.y * cam.zoom * parallax;
+        let tx0 = ((-ox) / TILE).floor() as i64;
+        let ty0 = ((-oy) / TILE).floor() as i64;
+        let tx1 = ((w - ox) / TILE).ceil() as i64;
+        let ty1 = ((h - oy) / TILE).ceil() as i64;
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                for i in 0..per_tile {
+                    let r = |salt: u32| star_hash(tx, ty, layer as u32 * 97 + i * 13 + salt);
+                    let x = ox + (tx as f32 + r(1)) * TILE;
+                    let y = oy + (ty as f32 + r(2)) * TILE;
+                    if x < 0. || y < 0. || x > w || y > h {
+                        continue;
+                    }
+                    let size = 0.5 + r(3) * (max_size - 0.5);
+                    let mut c = color;
+                    c.a = color.a * (0.15 + r(4) * (max_alpha - 0.15));
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            bounds.origin + point(px(x), px(y)),
+                            gpui::size(px(size), px(size)),
+                        ),
+                        px(size / 2.0),
+                        c,
+                        px(0.),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+                }
+            }
         }
-        y += step;
     }
+}
+
+/// A stable pseudo-random number in [0, 1) for a star slot.
+fn star_hash(x: i64, y: i64, salt: u32) -> f32 {
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (salt as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
 fn render_plan_step(
@@ -3137,6 +3667,145 @@ fn paint_plan_edge(
     }
 }
 
+/// "just now", "4m", "2h", "3d": how long ago, at a glance.
+fn ago(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+/// A cheap fingerprint of what a branch has produced: changes whenever it
+/// gains an entry or its last entry grows.
+fn output_print(n: &NodeFrame) -> u64 {
+    let lines: usize = n.entries.iter().map(|e| e.lines.len()).sum();
+    let tail = n
+        .entries
+        .last()
+        .and_then(|e| e.lines.last())
+        .map_or(0, |l| l.len());
+    (n.entries.len() as u64) << 40 ^ (lines as u64) << 20 ^ tail as u64
+}
+
+/// One spark, `t` of the way down a connector's curve (same curve as
+/// `paint_connector`): a bright core in a soft halo, fading at the end.
+fn paint_spark(from: Point<Pixels>, to: Point<Pixels>, t: f32, color: Hsla, window: &mut Window) {
+    let (x0, y0) = (f32::from(from.x), f32::from(from.y));
+    let (x3, y3) = (f32::from(to.x), f32::from(to.y));
+    let mid = (y3 - y0) / 2.0;
+    let (x1, y1, x2, y2) = (x0, y0 + mid, x3, y3 - mid);
+    // Ease out: fast from the parent, settling into the branch.
+    let t = 1.0 - (1.0 - t).powi(2);
+    let u = 1.0 - t;
+    let x = u * u * u * x0 + 3. * u * u * t * x1 + 3. * u * t * t * x2 + t * t * t * x3;
+    let y = u * u * u * y0 + 3. * u * u * t * y1 + 3. * u * t * t * y2 + t * t * t * y3;
+    let fade = if t > 0.85 { (1.0 - t) / 0.15 } else { 1.0 };
+    for (r, alpha) in [(7.0f32, 0.18f32), (4.0, 0.35), (2.0, 1.0)] {
+        let mut c = color;
+        c.a = alpha * fade;
+        window.paint_quad(quad(
+            Bounds::new(
+                point(px(x - r), px(y - r)),
+                gpui::size(px(r * 2.), px(r * 2.)),
+            ),
+            px(r),
+            c,
+            px(0.),
+            gpui::transparent_black(),
+            Default::default(),
+        ));
+    }
+}
+
+/// Branches that need the human but are off screen: an amber star pinned
+/// to the edge in their direction, with the session's name. Click to fly
+/// there (the same as ⌘J, but to that one).
+fn render_beacons(
+    beacons: Vec<(Target, SharedString, f32, f32, Hsla)>,
+    viewport: Bounds<Pixels>,
+    theme: &Theme,
+) -> Vec<AnyElement> {
+    let w = f32::from(viewport.size.width);
+    let h = f32::from(viewport.size.height);
+    if w <= 0. || h <= 0. {
+        return Vec::new();
+    }
+    const MARGIN: f32 = 26.;
+    let (cx, cy) = (w / 2., h / 2.);
+    beacons
+        .into_iter()
+        .take(6)
+        .map(|(target, title, x, y, color)| {
+            let (dx, dy) = (x - cx, y - cy);
+            let sx = if dx.abs() > 0.01 {
+                (cx - MARGIN) / dx.abs()
+            } else {
+                f32::MAX
+            };
+            let sy = if dy.abs() > 0.01 {
+                (cy - MARGIN) / dy.abs()
+            } else {
+                f32::MAX
+            };
+            let k = sx.min(sy).min(1.0);
+            let (bx, by) = (cx + dx * k, cy + dy * k);
+            // The label sits on the inner side of the star.
+            let label_left = bx > cx;
+            let mut halo = color;
+            halo.a = 0.7;
+            let label = div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(color.opacity(0.35))
+                .text_size(px(11.))
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(format!("{title} needs you"));
+            let star = div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(color)
+                .shadow(vec![gpui::BoxShadow {
+                    color: halo,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(2.),
+                }]);
+            let row = div()
+                .id(SharedString::from(format!(
+                    "beacon-{}-{}",
+                    target.session, target.node
+                )))
+                .absolute()
+                .top(px(by - 9.))
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .font_family(UI_FONT)
+                .cursor_pointer()
+                .tooltip(crate::tooltip::tip("Go to the branch that needs you"))
+                .on_click(move |_, window, cx| {
+                    window
+                        .dispatch_action(Box::new(crate::commands::FocusTarget(target.clone())), cx)
+                });
+            let row = if label_left {
+                row.right(px(w - bx - 4.)).child(label).child(star)
+            } else {
+                row.left(px(bx - 4.)).child(star).child(label)
+            };
+            row.into_any_element()
+        })
+        .collect()
+}
+
 fn paint_connector(
     from: Point<Pixels>,
     to: Point<Pixels>,
@@ -3261,6 +3930,15 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages_read_at_a_glance() {
+        use std::time::Duration;
+        assert_eq!(ago(Duration::from_secs(5)), "just now");
+        assert_eq!(ago(Duration::from_secs(4 * 60 + 10)), "4m ago");
+        assert_eq!(ago(Duration::from_secs(2 * 3600)), "2h ago");
+        assert_eq!(ago(Duration::from_secs(3 * 86_400)), "3d ago");
+    }
 
     #[test]
     fn zoomed_out_branches_preview_their_latest_lines() {

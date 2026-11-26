@@ -34,6 +34,30 @@ project.
 
 ## Follow-ups
 
+- [x] [P1] **Long Exposure visual world** (2026-11-25; the user's "galaxy
+      of thoughts / neurons" brief, chosen from three directions shown as a
+      Claude artifact). Rules in DESIGN.md. Night palette (amber = needs
+      you, the only warm colour), parallax starfield, swarm nebulae, agent
+      sessions as floating titles over glowing branch cards; zoomed out,
+      branches are stars in constellations (middle band adds name, state,
+      latest line; far band is points of light); a spark runs down a
+      connection on new output; off-screen needs-you branches are edge
+      beacons; settled labels say "· 4m ago" (30s redraw tick). Verified on
+      the demo and with a real agent (spark burst contact sheet, beacon
+      click, ages advancing).
+  - [x] Zoomed-out titles that don't fit (swarm, worktree, session) are
+        hidden instead of truncated to "Pr…", and shown whole in a small
+        label while hovered, branch names under stars
+        too. Behind Settings → Canvas → "Titles on hover" (`hover_titles`,
+        default on; off restores "…" truncation). (2026-11-25, user
+        feedback.) Only one label at a time: nested hover areas (worktree >
+        session > branch) used to stack two overlapping labels with gpui
+        `group_hover`; the canvas now tracks what's under the pointer
+        innermost-first (`HoverTitle`, `track_hover`) and labels only the
+        first whose name is hidden.
+  - [ ] Trail length as elapsed running time (not built: needs a
+        running-since timestamp).
+  - [ ] Ages are known only since app start (no per-entry timestamps).
 - [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
       very developer designed"). Installed two design skills with
       `npx skills add … -a claude-code` (project-level, pinned in
