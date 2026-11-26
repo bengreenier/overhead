@@ -730,6 +730,42 @@ project.
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
 
+## Labels and notes (2026-11-26)
+
+Requested by the user: labels are custom tags shown as chips; notes are
+long-form text a dev keeps alongside the work. Decided (defaults, built
+without a round of questions): they go on **sessions and swarms**.
+
+- Model: `Board::annotations: Vec<Annotation { subject: Subject::Session
+  | Subject::Swarm, labels, note }>`, saved in the board index (dropped on
+  load if the subject is gone). `add_labels` takes comma-separated text
+  (cleaned: trimmed, `#` dropped, ≤32 chars, deduped ignoring case),
+  `remove_label`, `set_note` (empty removes); an annotation with nothing
+  left is dropped. Edits bump the session revisions (cached layout).
+- Canvas: up to 3 chips (then "+n") after the card title and the swarm
+  name, each in a steady muted hue picked by hashing the label; ✎ when
+  there's a note. Clicking ✎ (or ⌘K "Show … note") opens the note as a
+  popover under the header, over everything, with Edit and ✕; saving a
+  note opens it. Hidden zoomed out. Tried first: the selected session's
+  note pinned beside its card; it collided with the next session and
+  covered branches, so it's on demand now.
+- ⌘K (selected session, and its swarm): Add label…, Remove label…, Add/
+  Edit note…, Show note, Remove note. Composer modes `Labels` (lists the
+  labels already in use) and `Note` (multi-line, starts from the note).
+- Agents: board tool `annotate { session | swarm, add_labels,
+  remove_labels, note }` (read with just the subject); `board` shows
+  `[labels: …] [note: first line]`.
+- Verified in the demo (which now has labels and a note): chips, "+1",
+  ✎ click opens the popover, Edit fills the composer, ⌘K add label.
+- Then (same PR): **branch labels** (`Subject::Branch(session, node)`;
+  ⌘K offers branch, session and swarm for a non-trunk branch; chips in
+  the branch header; `annotate { branch }`), a **label filter** (⌘K
+  "Filter by label…": sessions without it, on themselves, their swarm or
+  any branch, dim like planning mode; a "Showing <label> ✕" pill at the
+  top clears it), and **chips zoomed out** (two at most, right after the
+  session title or swarm name, at reading size, only when they fit; the
+  title width is estimated at 0.45em a character, measured ~0.41).
+
 ## Terminal sessions (2026-11-23)
 
 - Real shells via `alacritty_terminal` 0.26 (PTY + VT parser + grid, the core

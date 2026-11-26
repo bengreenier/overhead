@@ -326,6 +326,7 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
                 if !s.goal.is_empty() {
                     out.push_str(&format!(" — goal: {}", s.goal));
                 }
+                out.push_str(&annotation_line(board, crate::model::Subject::Swarm(s.id)));
                 out.push_str(&format!("\n  {}\n", loop_line(s)));
             }
             None if sessions.is_empty() => continue,
@@ -340,6 +341,10 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
             out.push_str(&format!(
                 "  session {} \"{}\"{you}",
                 session.id.0, session.title
+            ));
+            out.push_str(&annotation_line(
+                board,
+                crate::model::Subject::Session(session.id),
             ));
             if let Some(wt) = session.worktree.and_then(|w| board.worktree(w)) {
                 out.push_str(&format!(" [worktree {} {}]", wt.id.0, wt.branch));
@@ -362,6 +367,7 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
                         node: node.id,
                     };
                     let you = if t == *caller { " (you)" } else { "" };
+                    let notes = annotation_line(board, crate::model::Subject::branch(&t));
                     // A helper branch: who started it.
                     let by = board
                         .lineage
@@ -371,7 +377,7 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
                         .map(|h| format!(" (started by {})", branch_id(&h.by)))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "    branch {} \"{}\" {}{you}{by}: {}\n",
+                        "    branch {} \"{}\" {}{you}{by}{notes}: {}\n",
                         branch_id(&t),
                         node.label,
                         status_word(node),
@@ -391,6 +397,36 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
         out.push_str("Nothing on the board you can see.");
     }
     out
+}
+
+/// " [labels: a, b] [note: first line…]" for `board`'s summary.
+fn annotation_line(board: &Board, subject: crate::model::Subject) -> String {
+    let mut out = String::new();
+    let labels = board.labels(subject);
+    if !labels.is_empty() {
+        out.push_str(&format!(" [labels: {}]", labels.join(", ")));
+    }
+    let note = board.note(subject);
+    if !note.is_empty() {
+        let first = note.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        out.push_str(&format!(" [note: {}]", clip(first, 80)));
+    }
+    out
+}
+
+/// `annotate`'s answer: a subject's labels and full note.
+pub fn annotation_report(board: &Board, subject: crate::model::Subject) -> String {
+    let labels = board.labels(subject);
+    let note = board.note(subject);
+    format!(
+        "labels: {}\nnote:\n{}",
+        if labels.is_empty() {
+            "(none)".into()
+        } else {
+            labels.join(", ")
+        },
+        if note.is_empty() { "(none)" } else { note }
+    )
 }
 
 fn status_word(node: &ReasoningNode) -> &'static str {
@@ -663,8 +699,20 @@ mod tests {
         assert!(can_see(&board, &a, &b, AgentTools::Everywhere));
         assert!(owns_swarm(&board, &a, Some(s3), own), "made it");
         assert!(!owns_swarm(&board, &b, Some(s3), own));
+        board.add_labels(crate::model::Subject::Session(a.session), "blocked");
+        board.set_note(
+            crate::model::Subject::Swarm(s1),
+            "Ship by Friday.\nMore detail.",
+        );
         let text = summary(&board, &a, own);
         assert!(text.contains("\"one\"") && text.contains("(you)"), "{text}");
+        assert!(text.contains("[labels: blocked]"), "{text}");
+        assert!(text.contains("[note: Ship by Friday.]"), "{text}");
+        let report = annotation_report(&board, crate::model::Subject::Swarm(s1));
+        assert!(
+            report.contains("labels: (none)") && report.contains("More detail."),
+            "{report}"
+        );
         assert!(
             text.contains("\"three\"") && text.contains("not started"),
             "{text}"

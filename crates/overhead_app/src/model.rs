@@ -1109,6 +1109,49 @@ pub struct Board {
     /// board tools (saved with the board).
     #[serde(default)]
     pub lineage: Lineage,
+    /// Labels and notes on sessions and swarms (saved with the board).
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
+}
+
+/// What a label or note is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Subject {
+    Session(SessionId),
+    Swarm(SwarmId),
+    /// One branch of a session.
+    Branch(SessionId, NodeId),
+}
+
+impl Subject {
+    pub fn branch(t: &Target) -> Self {
+        Subject::Branch(t.session, t.node)
+    }
+}
+
+/// A subject's labels (short tags, shown as chips) and note (long-form
+/// text a dev keeps alongside the work).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub subject: Subject,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// Longest label, in characters.
+pub const MAX_LABEL: usize = 32;
+
+/// A label as typed, cleaned up: trimmed, inner whitespace collapsed, a
+/// leading `#` dropped, cut to [`MAX_LABEL`]. Empty: not a label.
+pub fn clean_label(raw: &str) -> String {
+    let words: Vec<&str> = raw
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect();
+    words.join(" ").chars().take(MAX_LABEL).collect()
 }
 
 /// What agents made with the board tools.
@@ -1185,9 +1228,144 @@ impl Board {
             epoch: Epoch::default(),
             revs: Default::default(),
             lineage: Lineage::default(),
+            annotations: Vec::new(),
         };
         board.assign_ids();
         board
+    }
+
+    // --- labels and notes ---------------------------------------------------
+
+    pub fn annotation(&self, subject: Subject) -> Option<&Annotation> {
+        self.annotations.iter().find(|a| a.subject == subject)
+    }
+
+    pub fn labels(&self, subject: Subject) -> &[String] {
+        self.annotation(subject).map_or(&[], |a| &a.labels)
+    }
+
+    pub fn note(&self, subject: Subject) -> &str {
+        self.annotation(subject).map_or("", |a| &a.note)
+    }
+
+    /// Whether `subject` is on the board.
+    pub fn has_subject(&self, subject: Subject) -> bool {
+        match subject {
+            Subject::Session(id) => self.session(id).is_some(),
+            Subject::Swarm(id) => self.swarm(id).is_some(),
+            Subject::Branch(session, node) => self.node(&Target { session, node }).is_some(),
+        }
+    }
+
+    /// Change a subject's annotation (made on first use, dropped once
+    /// empty). Bumps the session's revision so cached layout redraws it.
+    fn annotate(&mut self, subject: Subject, f: impl FnOnce(&mut Annotation) -> bool) -> bool {
+        if !self.has_subject(subject) {
+            return false;
+        }
+        let ix = match self.annotations.iter().position(|a| a.subject == subject) {
+            Some(ix) => ix,
+            None => {
+                self.annotations.push(Annotation {
+                    subject,
+                    labels: Vec::new(),
+                    note: String::new(),
+                });
+                self.annotations.len() - 1
+            }
+        };
+        let changed = f(&mut self.annotations[ix]);
+        let a = &self.annotations[ix];
+        if a.labels.is_empty() && a.note.is_empty() {
+            self.annotations.remove(ix);
+        }
+        if changed {
+            match subject {
+                Subject::Session(id) | Subject::Branch(id, _) => {
+                    self.session_mut(id);
+                }
+                Subject::Swarm(id) => {
+                    let ids: Vec<SessionId> = self
+                        .sessions
+                        .iter()
+                        .filter(|s| s.swarm == Some(id))
+                        .map(|s| s.id)
+                        .collect();
+                    for id in ids {
+                        self.session_mut(id);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Add labels (comma-separated text is split); ones already there
+    /// (any case) are skipped. Returns whether any was added.
+    pub fn add_labels(&mut self, subject: Subject, text: &str) -> bool {
+        let new: Vec<String> = text
+            .split(',')
+            .map(clean_label)
+            .filter(|l| !l.is_empty())
+            .collect();
+        self.annotate(subject, |a| {
+            let mut changed = false;
+            for label in new {
+                if !a.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
+                    a.labels.push(label);
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
+
+    pub fn remove_label(&mut self, subject: Subject, label: &str) -> bool {
+        let label = clean_label(label);
+        self.annotate(subject, |a| {
+            let before = a.labels.len();
+            a.labels.retain(|l| !l.eq_ignore_ascii_case(&label));
+            a.labels.len() != before
+        })
+    }
+
+    /// Replace the note (trimmed; empty removes it).
+    pub fn set_note(&mut self, subject: Subject, text: &str) -> bool {
+        let text = text.trim().to_string();
+        self.annotate(subject, |a| {
+            let changed = a.note != text;
+            a.note = text;
+            changed
+        })
+    }
+
+    /// Does session `id` carry `label` (on itself, its swarm or any of its
+    /// branches)? For the label filter.
+    pub fn session_has_label(&self, id: SessionId, label: &str) -> bool {
+        let swarm = self.session(id).and_then(|s| s.swarm);
+        self.annotations.iter().any(|a| {
+            let mine = match a.subject {
+                Subject::Session(s) | Subject::Branch(s, _) => s == id,
+                Subject::Swarm(s) => Some(s) == swarm,
+            };
+            mine && a.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+        })
+    }
+
+    /// Every label on the board, for suggestions (most used first).
+    pub fn all_labels(&self) -> Vec<String> {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for label in self.annotations.iter().flat_map(|a| &a.labels) {
+            match counts
+                .iter_mut()
+                .find(|(l, _)| l.eq_ignore_ascii_case(label))
+            {
+                Some((_, n)) => *n += 1,
+                None => counts.push((label.clone(), 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        counts.into_iter().map(|(l, _)| l).collect()
     }
 
     // --- lineage (board tools) ---------------------------------------------
@@ -2644,6 +2822,45 @@ impl gpui::EventEmitter<BoardEvent> for Board {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_are_cleaned_deduped_and_annotations_vanish_when_empty() {
+        assert_eq!(clean_label("  #needs   review "), "needs review");
+        assert_eq!(clean_label(&"x".repeat(50)).len(), MAX_LABEL);
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "work", "m");
+        let s = Subject::Session(t.session);
+        let rev = board.revision(t.session);
+        assert!(board.add_labels(s, "blocked, Blocked, , perf"));
+        assert_eq!(board.labels(s), ["blocked", "perf"]);
+        assert_ne!(board.revision(t.session), rev, "the card redraws");
+        assert!(!board.add_labels(s, "BLOCKED"), "already there");
+        assert!(board.remove_label(s, "Blocked"));
+        assert!(board.set_note(s, "  why  "));
+        assert_eq!(board.note(s), "why");
+        assert!(!board.set_note(s, "why"));
+        assert!(board.remove_label(s, "perf"));
+        assert!(board.set_note(s, ""));
+        assert!(board.annotations.is_empty(), "nothing left to keep");
+        // Only things on the board.
+        assert!(!board.add_labels(Subject::Session(SessionId(999)), "x"));
+        board.add_labels(s, "a");
+        let other = board.create_agent_session(Placement::default(), "w2", "m");
+        board.add_labels(Subject::Session(other.session), "b, a");
+        assert_eq!(board.all_labels(), ["a", "b"]);
+        // A branch label, and the filter's view of it.
+        let fork = board.fork_with_prompt(&t, "try another way").unwrap();
+        assert!(board.add_labels(Subject::branch(&fork), "spike"));
+        assert!(board.session_has_label(t.session, "SPIKE"));
+        assert!(!board.session_has_label(other.session, "spike"));
+        let swarm = board.create_swarm("s");
+        board.reswarm(other.session, Some(swarm));
+        board.add_labels(Subject::Swarm(swarm), "q3");
+        assert!(
+            board.session_has_label(other.session, "q3"),
+            "through its swarm"
+        );
+    }
 
     fn agent_with_forks() -> (Board, SessionId) {
         let mut board = Board::default();

@@ -1803,6 +1803,7 @@ impl Workspace {
             board: self.board.read(cx),
             settings: cx.global::<Settings>(),
             selected: self.canvas.read(cx).selected(),
+            label_filter: self.canvas.read(cx).label_filter(),
         });
         let palette = cx.new(|cx| CommandPalette::new(items, cx));
         let sub = cx.subscribe_in(
@@ -2485,6 +2486,59 @@ impl Workspace {
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(1800),
                 });
                 Ok(None)
+            }
+            "annotate" => {
+                use crate::model::Subject;
+                let subject = match (args.get("session"), args.get("swarm")) {
+                    (None, None) if args.get("branch").is_some() => {
+                        Subject::branch(&branch(self, &str_arg("branch"), cx)?)
+                    }
+                    (Some(raw), None) => {
+                        let raw = match raw {
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) => s.clone(),
+                            _ => return Err("`session` must be an id.".into()),
+                        };
+                        Subject::Session(branch(self, &raw, cx)?.session)
+                    }
+                    (None, Some(_)) => {
+                        let board = self.board.read(cx);
+                        let swarm = bt::parse_swarm(board, args.get("swarm"))?;
+                        if !bt::owns_swarm(board, caller, Some(swarm), scope) {
+                            return Err("That swarm is outside yours.".into());
+                        }
+                        Subject::Swarm(swarm)
+                    }
+                    _ => {
+                        return Err("Pass one of `branch`, `session` or `swarm`.".into());
+                    }
+                };
+                let list = |k: &str| -> Vec<String> {
+                    args.get(k)
+                        .and_then(serde_json::Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let (add, remove) = (list("add_labels"), list("remove_labels"));
+                let note = args.get("note").and_then(serde_json::Value::as_str);
+                if !add.is_empty() || !remove.is_empty() || note.is_some() {
+                    bt::can_act(scope)?;
+                    self.board.update(cx, |board, cx| {
+                        board.add_labels(subject, &add.join(","));
+                        for label in &remove {
+                            board.remove_label(subject, label);
+                        }
+                        if let Some(note) = note {
+                            board.set_note(subject, note);
+                        }
+                        cx.notify();
+                    });
+                }
+                Ok(Some(bt::annotation_report(self.board.read(cx), subject)))
             }
             "create_worktree" => {
                 let name = worktree_name(&str_arg("name"));
@@ -3514,6 +3568,54 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::terminal_paste))
             .on_action(cx.listener(Self::control_loop))
             .on_action(cx.listener(Self::update_loop))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ComposeLabels, window, cx| {
+                    this.compose(ComposerMode::Labels(a.0), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ComposeNote, window, cx| {
+                    this.compose(ComposerMode::Note(a.0), window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, a: &crate::commands::AddLabels, _, cx| {
+                this.board.update(cx, |board, cx| {
+                    if board.add_labels(a.0, &a.1) {
+                        cx.notify();
+                    }
+                });
+            }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::RemoveLabel, _, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if board.remove_label(a.0, &a.1) {
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
+            .on_action(cx.listener(|this, a: &crate::commands::SetNote, _, cx| {
+                this.board.update(cx, |board, cx| {
+                    if board.set_note(a.0, &a.1) {
+                        cx.notify();
+                    }
+                });
+                // Show what was written.
+                if !a.1.trim().is_empty() {
+                    let subject = a.0;
+                    this.with_canvas(cx, |c, cx| c.show_note(subject, cx));
+                }
+            }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::FilterByLabel, _, cx| {
+                    let label = a.0.clone();
+                    this.with_canvas(cx, |c, cx| c.set_label_filter(label, cx));
+                }),
+            )
+            .on_action(cx.listener(|this, a: &crate::commands::ToggleNote, _, cx| {
+                let subject = a.0;
+                this.with_canvas(cx, |c, cx| c.toggle_note(subject, cx));
+            }))
             .on_action(cx.listener(|this, a: &ComposeLoopText, window, cx| {
                 this.compose(ComposerMode::LoopText(a.0, a.1), window, cx)
             }))

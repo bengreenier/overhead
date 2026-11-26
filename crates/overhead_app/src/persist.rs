@@ -161,6 +161,9 @@ struct BoardFile {
     /// Helpers and swarms agents made with the board tools.
     #[serde(default, skip_serializing_if = "crate::model::Lineage::is_empty")]
     lineage: crate::model::Lineage,
+    /// Labels and notes on sessions and swarms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    annotations: Vec<crate::model::Annotation>,
 }
 
 /// One session's file.
@@ -213,6 +216,7 @@ pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml:
         sessions: Vec::new(),
         session_order: board.sessions.iter().map(|s| s.id.0).collect(),
         lineage: board.lineage.clone(),
+        annotations: board.annotations.clone(),
     })?;
     let sessions = board
         .sessions
@@ -314,6 +318,12 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     // `Board::new` assigns ids to nodes saved before ids existed.
     let mut board = Board::new(file.swarms, current, sessions);
     board.lineage = file.lineage;
+    // Annotations of sessions or swarms that are gone go with them.
+    board.annotations = file
+        .annotations
+        .into_iter()
+        .filter(|a| board.has_subject(a.subject))
+        .collect();
     reconcile_worktrees(&mut board, file.worktrees);
     board.settle_after_load();
     Ok(Some(board))
@@ -396,6 +406,7 @@ mod tests {
             sessions: board.sessions.clone(),
             session_order: Vec::new(),
             lineage: board.lineage.clone(),
+            annotations: board.annotations.clone(),
         })
     }
 
@@ -429,6 +440,28 @@ mod tests {
             board_to_toml(&loaded, repo).unwrap()
         );
         assert!(text.contains("Design token refresh"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn labels_and_notes_survive_a_restart() {
+        use crate::model::Subject;
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "work", "m");
+        let swarm = board.create_swarm("s");
+        let session = Subject::Session(t.session);
+        assert!(board.add_labels(session, "#blocked, needs review,  "));
+        assert!(board.set_note(session, "Line one\n\nWhy: the API is flaky."));
+        assert!(board.add_labels(Subject::Swarm(swarm), "q3"));
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("annotations");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+
+        let loaded = load_board(&path, Vec::new()).unwrap().unwrap();
+        assert_eq!(loaded.labels(session), ["blocked", "needs review"]);
+        assert_eq!(loaded.note(session), "Line one\n\nWhy: the API is flaky.");
+        assert_eq!(loaded.labels(Subject::Swarm(swarm)), ["q3"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
