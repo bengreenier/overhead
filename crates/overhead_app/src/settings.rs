@@ -385,8 +385,8 @@ pub fn definitions() -> Vec<SettingDef> {
         },
         SettingDef {
             section: Section::General,
-            title: "Simulate live activity",
-            description: "Stream mock reasoning and terminal output.",
+            title: "Animate the demo",
+            description: "Demo board only: stream the scripted agent's reasoning and terminal output. Real agents always stream.",
             control: Control::Toggle(BoolSetting::SimulateActivity),
         },
         SettingDef {

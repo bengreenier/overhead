@@ -94,6 +94,7 @@ impl CommandPalette {
             .items
             .iter()
             .enumerate()
+            .filter(|(_, item)| !(query.is_empty() && item.search_only))
             .filter_map(|(i, item)| fuzzy_score(query, &item.search_text()).map(|s| (s, i)))
             .collect();
         // Stable: equal scores keep registry order.
