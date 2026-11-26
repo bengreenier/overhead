@@ -1679,6 +1679,14 @@ impl Render for CanvasView {
             .relative()
             .size_full()
             .overflow_hidden()
+            // Moves stop reaching the canvas once the pointer leaves it, so
+            // forget what it was over (no hover title left hanging).
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && !this.hover_chain.is_empty() {
+                    this.hover_chain.clear();
+                    cx.notify();
+                }
+            }))
             .bg(theme.background)
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -2259,37 +2267,108 @@ fn render_card(
         .font_family(UI_FONT);
 
     if lod {
-        // In the middle band the title (`lod_title`) and its glowing dot
-        // stand for the session; agents also show their branches as stars.
-        if agent || cam.zoom >= FAR_ZOOM {
+        if agent {
+            // Its title floats above (`lod_title`); its branches are stars.
             return card.into_any_element();
         }
-        // Far out, a terminal is one star: lit while its shell runs.
-        let alive = matches!(&session.body, SessionBody::Terminal(t) if t.exit.is_none());
+        // A terminal zoomed out is a star like a branch, lit while its shell
+        // runs: far out just the star at its centre; in the middle band the
+        // star under its title, with its state and last lines beneath.
+        let exit = match &session.body {
+            SessionBody::Terminal(t) => t.exit,
+            SessionBody::Agent(_) => None,
+        };
+        let alive = exit.is_none();
         let color = if alive {
             theme.status(Status::Running)
         } else {
             theme.text_faint
         };
         let r = cam.to_screen(a.rect);
-        let (sx, sy) = (r.x + r.w / 2., r.y + r.h / 2.);
+        let middle = cam.zoom >= FAR_ZOOM;
+        let header = LayoutConfig::default().card_header * cam.zoom;
+        let (sx, sy) = if middle {
+            (r.x + r.w / 2., r.y + header + 10f32.min(r.h / 2.))
+        } else {
+            (r.x + r.w / 2., r.y + r.h / 2.)
+        };
         let core = 3.;
         let mut halo = color;
         halo.a = if alive { 0.7 } else { 0.35 };
-        return div()
+        let star = div()
             .absolute()
             .left(px(sx - core))
             .top(px(sy - core))
             .size(px(core * 2.))
             .rounded_full()
-            .opacity(a.opacity)
             .bg(color)
             .shadow(vec![gpui::BoxShadow {
                 color: halo,
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(core * 5.),
                 spread_radius: px(core * 0.6),
-            }])
+            }]);
+        let label = (middle && r.w >= 48.).then(|| {
+            let word = match exit {
+                None => "running".to_string(),
+                Some(Some(code)) => format!("exited {code}"),
+                Some(None) => "ended".to_string(),
+            };
+            let lines: Vec<String> = term_view
+                .and_then(|v| v.screen.as_ref())
+                .map(|screen| {
+                    let mut out: Vec<String> = screen
+                        .rows
+                        .iter()
+                        .rev()
+                        .filter_map(|row| readable_line(&row.text))
+                        .take(2)
+                        .collect();
+                    out.reverse();
+                    out
+                })
+                .unwrap_or_default();
+            let line_h = LOD_TEXT + 4.;
+            let width = r.w.max(60.);
+            div()
+                .absolute()
+                .left(px(sx - width / 2.))
+                .top(px(sy + core + 6.))
+                .w(px(width))
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_size(px(LOD_TEXT))
+                .line_height(px(line_h))
+                .font_family(UI_FONT)
+                .child(
+                    div()
+                        .w(px(width))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_color(color)
+                        .child(word),
+                )
+                .children(lines.into_iter().map(|line| {
+                    div()
+                        .w(px(width))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_color(theme.text_faint)
+                        .child(line)
+                }))
+        });
+        return div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .opacity(a.opacity)
+            .child(star)
+            .children(label)
             .into_any_element();
     }
 
@@ -2491,6 +2570,24 @@ fn render_terminal(
         .text_color(theme.text_faint)
         .child("◢");
     body.relative().child(grid).child(grip).into_any_element()
+}
+
+/// A terminal row as a short readable line for the zoomed-out preview:
+/// prompt-theme glyphs (private-use icons, powerline arrows) dropped and
+/// spaces collapsed. `None` for a blank row or a bare prompt ("❯", "$").
+fn readable_line(text: &str) -> Option<String> {
+    let kept: String = text
+        .chars()
+        .filter(|c| {
+            let u = *c as u32;
+            !(0xE000..=0xF8FF).contains(&u)
+                && !(0xF0000..=0x10FFFF).contains(&u)
+                && *c != '\u{FFFD}'
+        })
+        .collect();
+    let line = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let meaningful = line.chars().filter(|c| c.is_alphanumeric()).count();
+    (meaningful >= 2).then_some(line)
 }
 
 /// Where a zoomed-out branch's star sits in its (screen) rect: centred,
@@ -3930,6 +4027,20 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_previews_drop_prompt_glyphs_and_bare_prompts() {
+        assert_eq!(
+            readable_line("bengreenier \u{e0b0} ~  \u{f017} 22:04"),
+            Some("bengreenier ~ 22:04".into())
+        );
+        assert_eq!(readable_line("❯ "), None);
+        assert_eq!(readable_line("   "), None);
+        assert_eq!(
+            readable_line("Compiling overhead v0.1.0"),
+            Some("Compiling overhead v0.1.0".into())
+        );
+    }
 
     #[test]
     fn ages_read_at_a_glance() {
