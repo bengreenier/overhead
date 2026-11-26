@@ -34,6 +34,17 @@ project.
 
 ## Follow-ups
 
+- [ ] jev agents for verification and judgment (requested 2026-11-26): use
+      jev (or jev-compatible) agents for the verification and judgment
+      tasks: loop judges, check steps, reviewers. Not started: first learn
+      what jev is and its interface (the user's term; unknown to us so
+      far), and how it would slot in beside the ACP agent for those roles.
+- [ ] Labels and notes on the work (requested 2026-11-26):
+      - Labels: custom tags shown as chips.
+      - Notes: long-form text a dev records alongside the work.
+      Open: what they attach to (swarm, session, branch?), whether agents
+      can read/write them (board tools), and where they show at each
+      zoom level.
 - [x] Agent board tools, phase 1 (2026-11-25, `feat/agent-board-tools`):
       agents act on the board through the app's MCP-over-ACP server
       ("overhead", which already carried `submit_verdict`). Tools: `board`,
