@@ -55,6 +55,12 @@ project.
         `group_hover`; the canvas now tracks what's under the pointer
         innermost-first (`HoverTitle`, `track_hover`) and labels only the
         first whose name is hidden.
+  - [x] Terminals in the middle band were still empty boxes (their grid
+        isn't drawn zoomed out): now a star under the title with
+        running / exited N and the last two readable screen lines
+        (`readable_line` drops prompt-theme glyphs and bare prompts). Also:
+        hover titles clear when the pointer leaves the canvas (moves stop
+        arriving there, so the last label used to hang).
   - [ ] Trail length as elapsed running time (not built: needs a
         running-since timestamp).
   - [ ] Ages are known only since app start (no per-entry timestamps).
