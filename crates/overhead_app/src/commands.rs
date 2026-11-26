@@ -22,6 +22,7 @@ actions!(
     [
         ToggleSettings,
         ToggleCommandPalette,
+        UndoDelete,
         ZoomIn,
         ZoomOut,
         ZoomToFit,

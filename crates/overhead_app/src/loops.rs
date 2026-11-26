@@ -58,7 +58,7 @@ impl LoopTemplate {
 
     pub fn label(self) -> &'static str {
         match self {
-            LoopTemplate::Ralph => "Ralph",
+            LoopTemplate::Ralph => "Repeat until done",
             LoopTemplate::BestOfN => "Best-of-N",
             LoopTemplate::ImplementReview => "Implement ↔ Review",
             LoopTemplate::Custom => "Custom",
@@ -67,7 +67,9 @@ impl LoopTemplate {
 
     pub fn description(self) -> &'static str {
         match self {
-            LoopTemplate::Ralph => "One agent, repeated until its reply says it's done.",
+            LoopTemplate::Ralph => {
+                "One agent, repeated until its reply says it's done (the \"Ralph\" loop)."
+            }
             LoopTemplate::BestOfN => {
                 "Parallel attempts in separate worktrees; a judge picks a winner."
             }
@@ -2878,7 +2880,7 @@ impl Guards {
             parts.push(format!("{m} min"));
         }
         if self.stall_after >= 2 {
-            parts.push(format!("stall {}", self.stall_after));
+            parts.push(format!("stops if stuck ×{}", self.stall_after));
         }
         parts.join(" · ")
     }

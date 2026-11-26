@@ -25,6 +25,118 @@ pub const CARD_BORDER: f32 = 2.0;
 /// Appended to the last entry of a live node.
 pub const LIVE_CURSOR: char = '▍';
 
+/// A branch's latest words for its zoomed-out caption: whole text, never a
+/// wrapped fragment. The agent's latest prose (its last sentence or two),
+/// else what its latest tool did ("edit client.rs (+38 −4)"), else its
+/// prompt. Code, fences and shell output are skipped.
+pub fn preview_of(node: &crate::model::ReasoningNode) -> String {
+    use crate::model::EntryKind;
+    for e in node.entries.iter().rev() {
+        let text = e.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match e.kind {
+            EntryKind::Message | EntryKind::Thought => {
+                if let Some(p) = last_prose(text) {
+                    return p;
+                }
+            }
+            EntryKind::Tool => return tool_phrase(text),
+            EntryKind::User => {
+                return text.lines().next().unwrap_or("").trim().to_string();
+            }
+            EntryKind::Notice => {}
+        }
+    }
+    String::new()
+}
+
+/// The last sentence (two if it's short) of the last prose paragraph.
+fn last_prose(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        let prose = !in_fence
+            && !t.is_empty()
+            && !t.starts_with('$')
+            && !t.starts_with('|')
+            && !line.starts_with("    ")
+            && t.chars().filter(|c| c.is_alphabetic()).count() * 2 >= t.chars().count();
+        if prose {
+            let t = strip_links(
+                t.trim_start_matches('#')
+                    .trim_start_matches("- ")
+                    .trim_start_matches("* "),
+            )
+            .replace(['*', '`'], "");
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(t.trim());
+        } else if !current.is_empty() {
+            paragraphs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    let last = paragraphs.pop()?;
+    let sentences: Vec<&str> = last
+        .split_inclusive(['.', '!', '?'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let n = sentences.len();
+    Some(match n {
+        0 => last.clone(),
+        1 => sentences[0].to_string(),
+        _ if sentences[n - 1].chars().count() < 40 => {
+            format!("{} {}", sentences[n - 2], sentences[n - 1])
+        }
+        _ => sentences[n - 1].to_string(),
+    })
+}
+
+/// Markdown links as their text: "[RFC 6749](https://…)" → "RFC 6749".
+fn strip_links(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find("](").map(|i| open + i) else {
+            break;
+        };
+        let Some(end) = rest[close..].find(')').map(|i| close + i) else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..close]);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A tool call as a short phrase: its first line, paths cut to file names.
+fn tool_phrase(text: &str) -> String {
+    let first = text.lines().next().unwrap_or("").trim();
+    let first = first.strip_prefix("$ ").unwrap_or(first);
+    first
+        .split(' ')
+        .map(|w| match w.rsplit_once('/') {
+            Some((_, name)) if !name.is_empty() && !w.starts_with("http") => name,
+            _ => w,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -219,6 +331,8 @@ pub struct NodeFrame {
     /// `LayoutConfig::max_entries_height` they scroll inside the box.
     pub entries_h: f32,
     pub entries_view: f32,
+    /// Its latest words for the zoomed-out caption (see [`preview_of`]).
+    pub preview: SharedString,
 }
 
 impl NodeFrame {
@@ -1031,9 +1145,10 @@ fn layout_node(
             node_h,
         ),
         parent,
-        label: node.label.clone().into(),
+        label: crate::model::shown_label(&node.label).to_string().into(),
         status: node.status,
         collapsed: node.collapsed,
+        preview: preview_of(node).into(),
         entries,
         permission,
         question,
@@ -1062,6 +1177,51 @@ fn layout_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoomed_out_captions_are_whole_words_not_wrapped_fragments() {
+        use crate::model::{Entry, EntryKind, ReasoningNode, Status};
+        let node =
+            |entries: Vec<Entry>| ReasoningNode::new("trunk", Status::Done).with_entries(entries);
+        // The last sentence of the last prose paragraph; code skipped.
+        let n = node(vec![Entry::new(
+            EntryKind::Message,
+            "## Single-flight refresh\n\nOne **shared future** per token.\n\n```rust\nlet token = self.refresh.shared(\n).await?;\n```\n\nSee RFC 6749 for the details of refresh token rotation.",
+        )]);
+        assert_eq!(
+            preview_of(&n),
+            "See RFC 6749 for the details of refresh token rotation."
+        );
+        // Links read as their text.
+        let n = node(vec![Entry::new(
+            EntryKind::Message,
+            "See [RFC 6749](https://www.ietf.org/doc/html/rfc6749).",
+        )]);
+        assert_eq!(preview_of(&n), "See RFC 6749.");
+        // A short last sentence brings the one before it.
+        let n = node(vec![Entry::new(
+            EntryKind::Message,
+            "Viable as a baseline. Needs a fallback anyway.",
+        )]);
+        assert_eq!(
+            preview_of(&n),
+            "Viable as a baseline. Needs a fallback anyway."
+        );
+        // A tool call: what it did, paths cut to file names.
+        let n = node(vec![Entry::new(
+            EntryKind::Tool,
+            "$ read_file src/auth/session.rs (412 lines)\n…",
+        )]);
+        assert_eq!(preview_of(&n), "read_file session.rs (412 lines)");
+        // Nothing yet but the prompt.
+        let n = node(vec![Entry::new(
+            EntryKind::User,
+            "Tokens expire every 15m.\nMore.",
+        )]);
+        assert_eq!(preview_of(&n), "Tokens expire every 15m.");
+        assert_eq!(crate::model::shown_label("trunk"), "main line");
+        assert_eq!(crate::model::shown_label("Proposal A"), "Proposal A");
+    }
     use crate::grouping::{GroupKey, build_clusters};
     use crate::mock;
     use crate::text::FixedTextMeasure;

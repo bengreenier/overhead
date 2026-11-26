@@ -1140,6 +1140,21 @@ pub struct Annotation {
     pub note: String,
 }
 
+/// "1 session", "3 sessions".
+pub fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// A branch's name as people see it: the first branch is the "main line"
+/// (stored as "trunk").
+pub fn shown_label(label: &str) -> &str {
+    if label == "trunk" { "main line" } else { label }
+}
+
 /// Longest label, in characters.
 pub const MAX_LABEL: usize = 32;
 
@@ -2010,6 +2025,14 @@ impl Board {
             }
             _ => false,
         }
+    }
+
+    /// Put a removed session back where it was (undoing a delete).
+    pub fn restore_session(&mut self, index: usize, session: Session) {
+        let id = session.id;
+        let index = index.min(self.sessions.len());
+        self.sessions.insert(index, session);
+        self.revs.insert(id, next_revision());
     }
 
     pub fn remove_session(&mut self, id: SessionId) -> Option<Session> {

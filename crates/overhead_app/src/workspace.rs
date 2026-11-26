@@ -85,6 +85,16 @@ const WORKTREE_RESCAN: Duration = Duration::from_secs(3);
 /// How long a status-bar message stays.
 const FLASH_FOR: Duration = Duration::from_secs(5);
 
+/// How long a deleted session can be brought back with ⌘Z.
+const UNDO_FOR: Duration = Duration::from_secs(10);
+
+/// A deleted session kept for undo, and where it was on the board.
+struct Deleted {
+    session: crate::model::Session,
+    index: usize,
+    at: std::time::Instant,
+}
+
 /// Approval card option ids for board actions.
 const BOARD_ALLOW: &str = "overhead-board-allow";
 const BOARD_DENY: &str = "overhead-board-deny";
@@ -185,6 +195,8 @@ pub struct Workspace {
     /// Listening for outside agents (Settings → "Let outside agents use the
     /// board"); see `bridge.rs`.
     bridge: Option<crate::bridge::Bridge>,
+    /// The last deleted session, until ⌘Z brings it back or time runs out.
+    recently_deleted: Option<Deleted>,
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
     /// Jev judge requests not yet answered: (swarm, iteration, step).
@@ -514,6 +526,7 @@ impl Workspace {
             find_hits: Vec::new(),
             find_at: 0,
             board_approvals: Default::default(),
+            recently_deleted: None,
             bridge: None,
             board_waits: Vec::new(),
             jev_in_flight: Default::default(),
@@ -547,7 +560,8 @@ impl Workspace {
 
     fn model_label(defaults: &AgentDefaults) -> String {
         match defaults.model.as_str() {
-            "default" => "claude".to_string(),
+            // Say which model it really is when the environment picks one.
+            "default" => crate::backend::env_model().unwrap_or_else(|| "claude".to_string()),
             m => format!("claude · {m}"),
         }
     }
@@ -1170,9 +1184,8 @@ impl Workspace {
                         )),
                 )
                 .child(div().text_color(theme.text_muted).child(format!(
-                    "{} template · rev {} · {}",
+                    "{} · {}",
                     s.plan.template.label(),
-                    s.plan.rev,
                     commands::loop_status(board, s)
                 )))
                 .child(
@@ -1957,6 +1970,8 @@ impl Workspace {
             window,
             |this, _, event: &crate::find::FindEvent, window, cx| match event {
                 crate::find::FindEvent::Query(q) => {
+                    let query = q.clone();
+                    this.with_canvas(cx, |c, cx| c.set_find_query(Some(query), cx));
                     this.find_hits = this.board.read(cx).search(q);
                     this.find_at = 0;
                     this.show_hit(cx);
@@ -1973,7 +1988,10 @@ impl Workspace {
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find = None;
         self.find_hits.clear();
-        self.with_canvas(cx, |c, cx| c.clear_highlight(cx));
+        self.with_canvas(cx, |c, cx| {
+            c.clear_highlight(cx);
+            c.set_find_query(None, cx);
+        });
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -3124,15 +3142,62 @@ impl Workspace {
         self.delete_session(id, cx);
     }
 
+    /// Delete a session, undoably: it leaves the board now, but its agent
+    /// (or shell) is only stopped once [`UNDO_FOR`] passes without ⌘Z.
     fn delete_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        // One undo at a time: an earlier delete becomes final.
+        if let Some(earlier) = self.recently_deleted.take() {
+            self.finish_delete(earlier.session.id, cx);
+        }
+        let index = self.board.read(cx).sessions.iter().position(|s| s.id == id);
+        let removed = self.board.update(cx, |board, cx| {
+            let session = board.remove_session(id)?;
+            cx.emit(BoardEvent::SessionRemoved(Box::new(session.clone())));
+            cx.notify();
+            Some(session)
+        });
+        let (Some(session), Some(index)) = (removed, index) else {
+            return;
+        };
+        let at = std::time::Instant::now();
+        self.recently_deleted = Some(Deleted { session, index, at });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                // Still the same delete, not undone: make it final.
+                if this.recently_deleted.as_ref().is_some_and(|d| d.at == at) {
+                    let d = this.recently_deleted.take().unwrap();
+                    this.finish_delete(d.session.id, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Stop a deleted session's agent or shell for good.
+    fn finish_delete(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.backend.submit(AgentCommand::Close { session: id });
         self.terminals.update(cx, |t, cx| t.close(id, cx));
+    }
+
+    /// ⌘Z: bring the last deleted session back, while it can be.
+    fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.recently_deleted.take() else {
+            self.flash("Nothing to undo", cx);
+            return;
+        };
+        let (id, title) = (d.session.id, d.session.title.clone());
         self.board.update(cx, |board, cx| {
-            if let Some(session) = board.remove_session(id) {
-                cx.emit(BoardEvent::SessionRemoved(Box::new(session)));
-                cx.notify();
-            }
+            board.restore_session(d.index, d.session);
+            cx.notify();
         });
+        self.with_canvas(cx, |c, cx| {
+            c.restored(id, cx);
+            c.focus_session(id, cx);
+        });
+        self.flash(format!("Restored “{title}”"), cx);
     }
 
     fn move_to_swarm(
@@ -3398,11 +3463,10 @@ impl Workspace {
             .bg(theme.surface)
             .text_xs()
             .child(div().text_color(theme.text).child("overhead"))
-            .child(
-                div()
-                    .text_color(theme.text_faint)
-                    .child(format!("{} sessions · {live} live", board.sessions.len())),
-            )
+            .child(div().text_color(theme.text_faint).child(format!(
+                "{} · {live} live",
+                crate::model::plural(board.sessions.len(), "session")
+            )))
             .when(waiting > 0, |d| {
                 let color = theme.status(crate::model::Status::Waiting);
                 d.child(
@@ -3415,6 +3479,26 @@ impl Workspace {
                     .text_color(color),
                 )
             })
+            // The label filter, and a way out of it.
+            .children(self.canvas.read(cx).label_filter().map(|label| {
+                pill(
+                    "label-filter",
+                    format!("Showing “{label}” ✕"),
+                    "Show everything again",
+                    Box::new(crate::commands::FilterByLabel(None)),
+                )
+                .text_color(theme.text)
+            }))
+            // A delete that can still be undone.
+            .children(self.recently_deleted.as_ref().map(|d| {
+                pill(
+                    "undo-delete",
+                    format!("Deleted “{}” · Undo ⌘Z", d.session.title),
+                    "Bring it back (its agent keeps running until this goes)",
+                    Box::new(crate::commands::UndoDelete),
+                )
+                .text_color(theme.text)
+            }))
             .child(div().flex_1())
             .children(
                 self.flash
@@ -3459,7 +3543,13 @@ impl Workspace {
                         "How sessions are grouped on the canvas (Settings → General)",
                     ))
                     .text_color(theme.text_faint)
-                    .child(settings.grouping_label()),
+                    .child(format!(
+                        "Group: {}",
+                        settings
+                            .grouping_label()
+                            .to_lowercase()
+                            .replace(" → ", " › ")
+                    )),
             )
             .child(pill(
                 "zoom",
@@ -3778,6 +3868,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_needs_input))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::delete_selected))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::UndoDelete, _, cx| this.undo_delete(cx)),
+            )
             .on_action(cx.listener(Self::move_to_swarm))
             .on_action(cx.listener(Self::move_to_new_swarm))
             .on_action(cx.listener(Self::new_swarm))

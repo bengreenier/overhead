@@ -310,6 +310,40 @@ struct Paint<'a> {
     hovered: Option<&'a HoverTitle>,
     /// Labels and notes on sessions and swarms.
     annotations: &'a [crate::model::Annotation],
+    /// The find bar's text (its current match's words are marked).
+    find_query: Option<&'a str>,
+}
+
+/// `text` cut (at a word, with "…") to about what fits in `lines` lines
+/// of `width` px of zoomed-out caption text. gpui's own ellipsis misplaces
+/// centred text, so captions arrive already short enough.
+fn fit_words(text: &str, width: f32, lines: usize) -> SharedString {
+    let per_line = (width / (LOD_TEXT * 0.52)).max(8.) as usize;
+    // Wrapping loses a little at each line end.
+    let max = (per_line * lines).saturating_sub(lines * 4).max(8);
+    if text.chars().count() <= max {
+        return text.to_string().into();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{}…", cut.trim_end_matches([',', ';', ':', '.', ' '])).into()
+}
+
+/// Where `query` occurs in `line`, ignoring ASCII case (byte ranges).
+fn match_ranges(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let hay = line.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(&q) {
+        let start = from + i;
+        out.push(start..start + q.len());
+        from = start + q.len();
+    }
+    out
 }
 
 impl Paint<'_> {
@@ -383,6 +417,8 @@ pub struct CanvasView {
     open_note: Option<crate::model::Subject>,
     /// Show only sessions with this label (the rest dim).
     label_filter: Option<String>,
+    /// The find bar's text, for marking the current match.
+    find_query: Option<String>,
     /// Terminal grids as last painted (mouse selection maps through these).
     grids: GridAt,
     /// The terminal being selected with the mouse.
@@ -471,6 +507,11 @@ impl CanvasView {
         cx.notify();
     }
 
+    pub fn set_find_query(&mut self, query: Option<String>, cx: &mut Context<Self>) {
+        self.find_query = query.filter(|q| !q.trim().is_empty());
+        cx.notify();
+    }
+
     pub fn label_filter(&self) -> Option<&str> {
         self.label_filter.as_deref()
     }
@@ -478,6 +519,13 @@ impl CanvasView {
     /// Dim everything without `label` (`None`: show everything).
     pub fn set_label_filter(&mut self, label: Option<String>, cx: &mut Context<Self>) {
         self.label_filter = label;
+        cx.notify();
+    }
+
+    /// A deleted session came back (undo): no exit animation for it.
+    pub fn restored(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.removed.remove(&id);
+        self.layout_dirty = true;
         cx.notify();
     }
 
@@ -553,6 +601,7 @@ impl CanvasView {
             hit_nodes: Vec::new(),
             open_note: None,
             label_filter: None,
+            find_query: None,
             node_scroll: HashMap::new(),
             selected: None,
             pending_focus: None,
@@ -698,9 +747,37 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// 100%, landing on something: the selected branch, else the branch
+    /// nearest the middle of the view (not whatever sky was there).
     pub fn actual_size(&mut self, cx: &mut Context<Self>) {
         let zoom = cx.global::<Settings>().clamp_zoom(1.0);
-        self.rig.set_zoom_target(zoom);
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|t| self.hit_nodes.iter().find(|(h, _)| h == t))
+            .map(|(_, r)| *r);
+        let nearest = || {
+            let (vw, vh) = self.viewport_size();
+            let (mx, my) = self
+                .rig
+                .camera(vw.max(1.), vh.max(1.))
+                .to_world(vw / 2., vh / 2.);
+            let d = |r: &Rect| (r.x + r.w / 2. - mx).powi(2) + (r.y + r.h / 2. - my).powi(2);
+            self.hit_nodes
+                .iter()
+                .map(|(_, r)| *r)
+                .chain(self.hit_cards.iter().map(|(_, r)| *r))
+                .min_by(|a, b| d(a).total_cmp(&d(b)))
+        };
+        match selected.or_else(nearest) {
+            // Its top in view: a tall branch shows its header, not its middle.
+            Some(r) => {
+                let (_, vh) = self.viewport_size();
+                let y = (r.y + r.h / 2.).min(r.y + vh / zoom / 2. - 40.);
+                self.rig.animate_to(r.x + r.w / 2., y, zoom);
+            }
+            None => self.rig.set_zoom_target(zoom),
+        }
         cx.notify();
     }
 
@@ -1388,7 +1465,34 @@ impl Render for CanvasView {
         }
         if measured {
             if let Some(snap) = self.pending_fit.take() {
-                let (x, y, z) = self.frame_rect(self.scene.bounds, &settings, 1.0);
+                // What's drawn (branches, terminals, swarm headers), not the
+                // layout's reserved width, so a small window isn't lopsided.
+                let drawn = self
+                    .scene
+                    .sessions
+                    .iter()
+                    .flat_map(|s| {
+                        // Node rects are already in board coordinates.
+                        let nodes: Vec<Rect> = s.nodes.iter().map(|n| n.rect).collect();
+                        if nodes.is_empty() {
+                            vec![s.rect]
+                        } else {
+                            nodes
+                        }
+                    })
+                    .chain(
+                        self.scene
+                            .clusters
+                            .iter()
+                            .map(|c| Rect::new(c.rect.x, c.rect.y, 1., 1.)),
+                    )
+                    .reduce(|a, b| {
+                        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+                        let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+                        Rect::new(x0, y0, x1 - x0, y1 - y0)
+                    })
+                    .unwrap_or(self.scene.bounds);
+                let (x, y, z) = self.frame_rect(drawn, &settings, 1.0);
                 if snap {
                     self.rig.snap_to(x, y, z);
                 } else {
@@ -1508,7 +1612,12 @@ impl Render for CanvasView {
                         .find(|s| s.id == *id)
                         .zip(board.session(*id))
                         .is_some_and(|(f, s)| {
-                            z >= FAR_ZOOM && session_title_hidden(&s.title, f.rect.w * z)
+                            z >= FAR_ZOOM
+                                && session_title_hidden(
+                                    &s.title,
+                                    f.rect.w * z,
+                                    s.status.needs_input(),
+                                )
                         }),
                     HoverTitle::Cluster(path) => self
                         .scene
@@ -1521,7 +1630,9 @@ impl Render for CanvasView {
             .flatten()
             .cloned();
         let annotations = self.board.read(cx).annotations.clone();
+        let find_query = self.find_query.clone();
         let paint = Paint {
+            find_query: find_query.as_deref(),
             annotations: &annotations,
             cam,
             theme: &theme,
@@ -1989,45 +2100,6 @@ impl Render for CanvasView {
                 popovers.push(note_panel(subject, note, r, header, z, &theme));
             }
         }
-        // The label filter, and a way out of it.
-        if let Some(label) = self.label_filter.clone() {
-            popovers.push(
-                div()
-                    .absolute()
-                    .top(px(12.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("label-filter")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded(px(14.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.surface_raised)
-                            .text_size(px(12.))
-                            .text_color(theme.text_muted)
-                            .font_family(UI_FONT)
-                            .cursor_pointer()
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(crate::commands::FilterByLabel(None)),
-                                    cx,
-                                )
-                            })
-                            .child("Showing")
-                            .child(label_chip(&label, 1.))
-                            .child(div().text_color(theme.text).child("✕")),
-                    )
-                    .into_any_element(),
-            );
-        }
         self.hit_cards = hit_cards;
         self.hit_nodes = hit_nodes;
         // The overlay that paints the rings lives in the workspace and only
@@ -2217,7 +2289,8 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let size = LOD_TEXT + 2.;
     let text_left = 8. + 7. + 6.;
     // Too narrow for the whole title: just its star, and the title on hover.
-    let whole = !paint.hover_titles || !session_title_hidden(&session.title, r.w);
+    let whole = !paint.hover_titles
+        || !session_title_hidden(&session.title, r.w, session.status.needs_input());
     // Labels at reading size after the title (two at most), when there's
     // room for them beside it.
     let labels: Vec<&String> = paint
@@ -2302,14 +2375,35 @@ fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
     !(fits || outermost) || !text_fits(&frame.title, size, width - 2. * pad)
 }
 
-/// Zoomed out, does a session's title not fit beside its star?
-fn session_title_hidden(title: &str, width: f32) -> bool {
-    !text_fits(title, LOD_TEXT + 2., width - (8. + 7. + 6.) - 8.)
+/// Characters of a name that must show for a truncated name to still say
+/// something ("Review auth/to…" does; "Re…" doesn't, so that's hidden and
+/// shown on hover). A name that needs you settles for fewer.
+const MEANINGFUL_CHARS: f32 = 10.;
+const URGENT_CHARS: f32 = 4.;
+
+/// How many characters of text at `size` fit in `width` (estimated).
+fn chars_fitting(size: f32, width: f32) -> f32 {
+    width / (size * 0.55)
 }
 
-/// In the middle band, does a branch's name not fit under its star?
+/// Zoomed out, is a session's title hidden (shown on hover instead)? Only
+/// when not even a meaningful start of it fits beside its star.
+fn session_title_hidden(title: &str, width: f32, urgent: bool) -> bool {
+    let room = width - (8. + 7. + 6.) - 8.;
+    let min = if urgent {
+        URGENT_CHARS
+    } else {
+        MEANINGFUL_CHARS
+    };
+    !text_fits(title, LOD_TEXT + 2., room) && chars_fitting(LOD_TEXT + 2., room) < min
+}
+
+/// In the middle band, is a branch's name hidden under its star? Same rule.
 fn branch_name_hidden(label: &str, width: f32, z: f32) -> bool {
-    z >= FAR_ZOOM && width >= 48. && !text_fits(label, LOD_TEXT, width.max(60.))
+    z >= FAR_ZOOM
+        && width >= 48.
+        && !text_fits(label, LOD_TEXT, width.max(60.))
+        && chars_fitting(LOD_TEXT, width.max(60.)) < MEANINGFUL_CHARS
 }
 
 /// A cluster's on-screen width.
@@ -2563,7 +2657,7 @@ fn render_cluster(
                     div()
                         .text_size(px(11. * z))
                         .text_color(theme.text_faint)
-                        .child(format!("{} sessions", frame.session_count)),
+                        .child(crate::model::plural(frame.session_count, "session")),
                 )
                 .when_some(frame.subtitle.clone(), |d, sub| {
                     d.child(
@@ -2734,7 +2828,12 @@ fn render_card(
                 detail.push_str(&format!(" · {live} live branches"));
             }
             // Kept separate so a narrow card truncates the detail, not this.
-            let cost = agent.root.total_cost().map(|c| format!("${c:.2}"));
+            // Not shown when it's a list-price guess for a local model.
+            let cost = agent
+                .root
+                .total_cost()
+                .filter(|_| !crate::backend::costs_are_estimates())
+                .map(|c| format!("${c:.2}"));
             // The trunk's context fill, for the session at a glance.
             let context = agent
                 .root
@@ -3361,15 +3460,18 @@ fn render_star(
                     .text_color(color)
                     .child(word),
             )
-            .children(lod_preview(frame, room).into_iter().map(|line| {
-                div()
-                    .w(px(width))
-                    .text_center()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .text_color(theme.text_faint)
-                    .child(line)
-            }))
+            // Its latest words, whole (not wrapped-line fragments).
+            .when(room > 0 && !frame.preview.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w(px(width))
+                        .text_center()
+                        .whitespace_normal()
+                        .line_clamp(room)
+                        .text_color(theme.text_faint)
+                        .child(fit_words(&frame.preview, width, room)),
+                )
+            })
     });
 
     // A name that didn't fit under its star: shown whole, just above the
@@ -3404,27 +3506,6 @@ fn render_star(
         .children(label)
         .children(hidden_name)
         .into_any_element()
-}
-
-/// The last `max` non-blank lines a branch shows, oldest first: its
-/// zoomed-out preview.
-fn lod_preview(frame: &NodeFrame, max: usize) -> Vec<SharedString> {
-    let mut out = Vec::new();
-    'entries: for entry in frame.entries.iter().rev() {
-        if entry.fold.is_some() {
-            continue;
-        }
-        for line in entry.lines.iter().rev() {
-            if out.len() >= max {
-                break 'entries;
-            }
-            if !line.trim().is_empty() {
-                out.push(line.clone());
-            }
-        }
-    }
-    out.reverse();
-    out
 }
 
 fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint) -> AnyElement {
@@ -3717,13 +3798,19 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                             .tooltip(crate::tooltip::tip(tip))
                             .child(label)
                     };
+                // Floats on the entry's top edge, not over its first line.
                 let base = base.relative().group(group.clone()).child(
                     div()
                         .absolute()
-                        .top(px(2. * z))
-                        .right(px(2. * z))
+                        .top(px(-9. * z))
+                        .right(px(6. * z))
                         .flex()
                         .gap(px(4. * z))
+                        .p(px(2. * z))
+                        .rounded(px(5. * z))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.surface_raised)
                         .opacity(0.)
                         .group_hover(group.clone(), |s| s.opacity(1.))
                         .child(hover_button(
@@ -3750,6 +3837,12 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         .children(thumbnails(&entry.images, &config, z, theme))
                         .into_any_element();
                 }
+                // The current find match: mark the matched text itself.
+                let query = paint.find_query.filter(|_| {
+                    paint.highlight.is_some_and(|(t, i)| {
+                        t.session == session && t.node == frame.id && *i == entry.index
+                    })
+                });
                 base.children(
                     entry
                         .lines
@@ -3757,11 +3850,28 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         .zip(entry.tones.iter())
                         .map(|(line, tone)| {
                             use crate::tool_detail::Tone;
+                            let ranges = query.map(|q| match_ranges(line, q)).unwrap_or_default();
+                            let text = if ranges.is_empty() {
+                                line.clone().into_any_element()
+                            } else {
+                                gpui::StyledText::new(line.clone())
+                                    .with_highlights(ranges.into_iter().map(|r| {
+                                        (
+                                            r,
+                                            gpui::HighlightStyle {
+                                                background_color: Some(theme.accent.opacity(0.55)),
+                                                color: Some(theme.text),
+                                                ..Default::default()
+                                            },
+                                        )
+                                    }))
+                                    .into_any_element()
+                            };
                             let line = div()
                                 .h(px(line_h))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
-                                .child(line.clone());
+                                .child(text);
                             match tone {
                                 None => line,
                                 // Tool output / diff: small mono, colored by tone.
@@ -4507,78 +4617,121 @@ fn render_beacons(
 ) -> Vec<AnyElement> {
     let w = f32::from(viewport.size.width);
     let h = f32::from(viewport.size.height);
-    if w <= 0. || h <= 0. {
+    if w <= 0. || h <= 0. || beacons.is_empty() {
         return Vec::new();
     }
-    const MARGIN: f32 = 26.;
+    // One pill per edge, hugging it, at the average place its branches
+    // lie: "↓ Profile cold start needs you", or "↓ 3 need you". Solid, with
+    // a shadow: an overlay at the edge, not words dropped onto a card.
+    const EDGE: f32 = 8.;
     let (cx, cy) = (w / 2., h / 2.);
-    beacons
+    #[derive(Clone, Copy, PartialEq)]
+    enum Side {
+        Top,
+        Bottom,
+        Left,
+        Right,
+    }
+    // A branch that needs you: where it is, and its session's title.
+    type Item = (Target, SharedString, f32, f32);
+    let mut groups: Vec<(Side, Vec<Item>)> = Vec::new();
+    for (target, title, x, y, _) in beacons {
+        let (dx, dy) = (x - cx, y - cy);
+        // Which edge the direction to it crosses first.
+        let side = if dx.abs() * cy > dy.abs() * cx {
+            if dx > 0. { Side::Right } else { Side::Left }
+        } else if dy > 0. {
+            Side::Bottom
+        } else {
+            Side::Top
+        };
+        match groups.iter_mut().find(|(s, _)| *s == side) {
+            Some((_, v)) => v.push((target, title, x, y)),
+            None => groups.push((side, vec![(target, title, x, y)])),
+        }
+    }
+    let color = theme.status(Status::Waiting);
+    groups
         .into_iter()
-        .take(6)
-        .map(|(target, title, x, y, color)| {
-            let (dx, dy) = (x - cx, y - cy);
-            let sx = if dx.abs() > 0.01 {
-                (cx - MARGIN) / dx.abs()
-            } else {
-                f32::MAX
+        .map(|(side, items)| {
+            let n = items.len();
+            // Go to the nearest one (⌘J walks the rest).
+            let nearest = items
+                .iter()
+                .min_by(|a, b| {
+                    let d = |i: &(Target, SharedString, f32, f32)| {
+                        (i.2 - cx).powi(2) + (i.3 - cy).powi(2)
+                    };
+                    d(a).total_cmp(&d(b))
+                })
+                .map(|i| i.0.clone())
+                .unwrap();
+            let arrow = match side {
+                Side::Top => "↑",
+                Side::Bottom => "↓",
+                Side::Left => "←",
+                Side::Right => "→",
             };
-            let sy = if dy.abs() > 0.01 {
-                (cy - MARGIN) / dy.abs()
+            let text = if n == 1 {
+                format!("{arrow}  {} needs you", items[0].1)
             } else {
-                f32::MAX
+                format!("{arrow}  {n} need you")
             };
-            let k = sx.min(sy).min(1.0);
-            let (bx, by) = (cx + dx * k, cy + dy * k);
-            // The label sits on the inner side of the star.
-            let label_left = bx > cx;
-            let mut halo = color;
-            halo.a = 0.7;
-            let label = div()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(6.))
-                .bg(theme.surface)
-                .border_1()
-                .border_color(color.opacity(0.35))
-                .text_size(px(11.))
-                .text_color(color)
-                .whitespace_nowrap()
-                .child(format!("{title} needs you"));
-            let star = div()
-                .flex_none()
-                .size(px(7.))
-                .rounded_full()
-                .bg(color)
-                .shadow(vec![gpui::BoxShadow {
-                    color: halo,
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(12.),
-                    spread_radius: px(2.),
-                }]);
-            let row = div()
-                .id(SharedString::from(format!(
-                    "beacon-{}-{}",
-                    target.session, target.node
-                )))
+            let mx = items.iter().map(|i| i.2).sum::<f32>() / n as f32;
+            let my = items.iter().map(|i| i.3).sum::<f32>() / n as f32;
+            let pill = div()
+                .id(SharedString::from(format!("beacon-{}", arrow)))
                 .absolute()
-                .top(px(by - 9.))
-                .h(px(18.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .h(px(24.))
+                .px(px(10.))
+                .max_w(px(320.))
+                .rounded(px(12.))
+                .bg(theme.surface_raised)
+                .border_1()
+                .border_color(color.opacity(0.5))
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.5),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(0.),
+                }])
+                .text_size(px(12.))
+                .text_color(color)
                 .font_family(UI_FONT)
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .cursor_pointer()
-                .tooltip(crate::tooltip::tip("Go to the branch that needs you"))
+                .tooltip(crate::tooltip::tip(if n == 1 {
+                    "Go to the branch that needs you"
+                } else {
+                    "Go to the nearest; ⌘J goes through them all"
+                }))
                 .on_click(move |_, window, cx| {
-                    window
-                        .dispatch_action(Box::new(crate::commands::FocusTarget(target.clone())), cx)
-                });
-            let row = if label_left {
-                row.right(px(w - bx - 4.)).child(label).child(star)
-            } else {
-                row.left(px(bx - 4.)).child(star).child(label)
-            };
-            row.into_any_element()
+                    window.dispatch_action(
+                        Box::new(crate::commands::FocusTarget(nearest.clone())),
+                        cx,
+                    )
+                })
+                .child(text);
+            // Estimated width, to keep it on screen when centred on (mx, my).
+            let est = 260f32.min(w - 2. * EDGE);
+            match side {
+                Side::Top => pill
+                    .top(px(EDGE))
+                    .left(px((mx - est / 2.).clamp(EDGE, w - est - EDGE))),
+                Side::Bottom => pill
+                    .bottom(px(EDGE))
+                    .left(px((mx - est / 2.).clamp(EDGE, w - est - EDGE))),
+                Side::Left => pill
+                    .left(px(EDGE))
+                    .top(px((my - 12.).clamp(EDGE + 30., h - 36.))),
+                Side::Right => pill
+                    .right(px(EDGE))
+                    .top(px((my - 12.).clamp(EDGE + 30., h - 36.))),
+            }
+            .into_any_element()
         })
         .collect()
 }
@@ -4946,42 +5099,6 @@ mod tests {
         assert_eq!(ago(Duration::from_secs(4 * 60 + 10)), "4m ago");
         assert_eq!(ago(Duration::from_secs(2 * 3600)), "2h ago");
         assert_eq!(ago(Duration::from_secs(3 * 86_400)), "3d ago");
-    }
-
-    #[test]
-    fn zoomed_out_branches_preview_their_latest_lines() {
-        use crate::{
-            grouping::{GroupKey, build_clusters},
-            layout::layout,
-        };
-        let board = crate::mock::board();
-        let scene = layout(
-            &board,
-            &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
-            &LayoutConfig::default(),
-            &mut crate::text::FixedTextMeasure { advance: 6.5 },
-        );
-        let frame = scene
-            .sessions
-            .iter()
-            .flat_map(|s| &s.nodes)
-            .find(|n| n.entries.iter().map(|e| e.lines.len()).sum::<usize>() > 3)
-            .expect("a branch with some output");
-        let last: Vec<_> = frame
-            .entries
-            .iter()
-            .filter(|e| e.fold.is_none())
-            .flat_map(|e| e.lines.iter())
-            .filter(|l| !l.trim().is_empty())
-            .cloned()
-            .collect();
-        let preview = lod_preview(frame, 3);
-        assert_eq!(
-            preview,
-            last[last.len() - 3..],
-            "the newest three, oldest first"
-        );
-        assert!(lod_preview(frame, 0).is_empty());
     }
 
     #[test]
