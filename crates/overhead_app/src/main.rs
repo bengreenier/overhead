@@ -19,6 +19,7 @@ mod jev;
 mod layout;
 mod loops;
 mod markdown;
+mod meta;
 mod mock;
 mod model;
 mod notify;

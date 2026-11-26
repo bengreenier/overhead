@@ -164,6 +164,9 @@ struct BoardFile {
     /// Labels and notes on sessions and swarms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     annotations: Vec<crate::model::Annotation>,
+    /// What the metadata model has named and labeled.
+    #[serde(default, skip_serializing_if = "crate::meta::MetaState::is_empty")]
+    meta: crate::meta::MetaState,
 }
 
 /// One session's file.
@@ -217,6 +220,7 @@ pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml:
         session_order: board.sessions.iter().map(|s| s.id.0).collect(),
         lineage: board.lineage.clone(),
         annotations: board.annotations.clone(),
+        meta: board.meta.clone(),
     })?;
     let sessions = board
         .sessions
@@ -318,6 +322,7 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     // `Board::new` assigns ids to nodes saved before ids existed.
     let mut board = Board::new(file.swarms, current, sessions);
     board.lineage = file.lineage;
+    board.meta = file.meta;
     // Annotations of sessions or swarms that are gone go with them.
     board.annotations = file
         .annotations
@@ -407,6 +412,7 @@ mod tests {
             session_order: Vec::new(),
             lineage: board.lineage.clone(),
             annotations: board.annotations.clone(),
+            meta: board.meta.clone(),
         })
     }
 
@@ -453,6 +459,9 @@ mod tests {
         assert!(board.add_labels(session, "#blocked, needs review,  "));
         assert!(board.set_note(session, "Line one\n\nWhy: the API is flaky."));
         assert!(board.add_labels(Subject::Swarm(swarm), "q3"));
+        board.set_auto_labels(session, &["risky".to_string()]);
+        board.meta.titled.push((t.session, 2));
+        board.rename(Subject::Swarm(swarm), "auth");
         let repo = Path::new("/src/demo");
         let dir = temp_dir("annotations");
         let path = board_path(&dir, repo);
@@ -462,6 +471,9 @@ mod tests {
         assert_eq!(loaded.labels(session), ["blocked", "needs review"]);
         assert_eq!(loaded.note(session), "Line one\n\nWhy: the API is flaky.");
         assert_eq!(loaded.labels(Subject::Swarm(swarm)), ["q3"]);
+        assert_eq!(loaded.annotation(session).unwrap().auto_labels, ["risky"]);
+        assert_eq!(loaded.meta.titled, [(t.session, 2)]);
+        assert!(loaded.meta.human_named.contains(&Subject::Swarm(swarm)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

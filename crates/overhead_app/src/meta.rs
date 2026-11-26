@@ -1,0 +1,732 @@
+//! The metadata model: a second, small model that keeps the board's words
+//! up to date (session titles, branch and swarm names, status labels, a
+//! summary note) while the agents do the work. Claude Code names sessions
+//! with its own small model through the same endpoint as everything else,
+//! so "Claude works, a local model names" can't be set up inside it: the
+//! app makes these calls itself.
+//!
+//! One protocol: Anthropic's Messages API (`POST <base>/v1/messages`),
+//! which Anthropic, Ollama (≥ 0.14) and most gateways serve. Pure except
+//! [`ask`]; the workspace decides when to run what (`meta_jobs`).
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::model::{
+    Board, EntryKind, ReasoningNode, SessionBody, SessionId, Subject, SwarmId, Target,
+};
+
+/// Who keeps names and labels up to date (Settings → Agents).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Provider {
+    /// The agents (Claude Code's own titles); no metadata model.
+    #[default]
+    Agent,
+    /// Ollama on this machine.
+    Local,
+    /// Anthropic's API (e.g. Haiku).
+    Anthropic,
+    /// Any endpoint serving the Messages API (`meta_endpoint`).
+    Custom,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 4] = [
+        Provider::Agent,
+        Provider::Local,
+        Provider::Anthropic,
+        Provider::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Agent => "The agents",
+            Provider::Local => "Local model (Ollama)",
+            Provider::Anthropic => "Anthropic",
+            Provider::Custom => "Custom endpoint",
+        }
+    }
+
+    fn default_endpoint(self) -> &'static str {
+        match self {
+            Provider::Local => "http://localhost:11434",
+            Provider::Anthropic => "https://api.anthropic.com",
+            Provider::Agent | Provider::Custom => "",
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Provider::Local => "gemma4:latest",
+            Provider::Anthropic => "claude-haiku-5-5",
+            Provider::Agent | Provider::Custom => "",
+        }
+    }
+}
+
+/// Who picks status labels from the vocabulary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabelPicker {
+    /// Jev's typed answers (probabilities; only confident labels).
+    #[default]
+    Jev,
+    /// The metadata model, with a constrained prompt.
+    MetadataModel,
+}
+
+impl LabelPicker {
+    pub const ALL: [LabelPicker; 2] = [LabelPicker::Jev, LabelPicker::MetadataModel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LabelPicker::Jev => "Jev",
+            LabelPicker::MetadataModel => "The metadata model",
+        }
+    }
+}
+
+/// Where and how to reach the metadata model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetaConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
+impl MetaConfig {
+    /// `None` when it's off or has nowhere to go. The key comes from the
+    /// environment only: `OVERHEAD_META_API_KEY`, else (Anthropic)
+    /// `ANTHROPIC_API_KEY`.
+    pub fn resolve(provider: Provider, endpoint: &str, model: &str) -> Option<Self> {
+        if provider == Provider::Agent {
+            return None;
+        }
+        let pick = |set: &str, default: &str| {
+            let v = set.trim();
+            if v.is_empty() {
+                default.to_string()
+            } else {
+                v.to_string()
+            }
+        };
+        let endpoint = pick(endpoint, provider.default_endpoint());
+        let model = pick(model, provider.default_model());
+        if endpoint.is_empty() || model.is_empty() {
+            return None;
+        }
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let api_key = env("OVERHEAD_META_API_KEY").or_else(|| {
+            (provider == Provider::Anthropic)
+                .then(|| env("ANTHROPIC_API_KEY"))
+                .flatten()
+        });
+        Some(MetaConfig {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            model,
+            api_key,
+        })
+    }
+}
+
+/// One request: `system` + `user`, a short text answer back. Blocking (run
+/// it off the UI thread).
+pub fn ask(
+    config: &MetaConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(90)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let url = format!("{}/v1/messages", config.endpoint);
+    let mut request = agent
+        .post(&url)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json");
+    if let Some(key) = &config.api_key {
+        request = request.header("x-api-key", key);
+    }
+    let body = json!({
+        "model": config.model,
+        "max_tokens": max_tokens,
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+        // Short answers: no reasoning first. A thinking model (gemma4,
+        // qwen3) otherwise spends the small budget thinking and never
+        // answers. Anthropic and Ollama both honor this.
+        "thinking": {"type": "disabled"},
+    });
+    let mut response = request
+        .send_json(&body)
+        .map_err(|e| format!("Couldn't reach the metadata model at {url}: {e}"))?;
+    let status = response.status();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Couldn't read the metadata model's answer: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "The metadata model answered {status}: {}",
+            clip(&text, 300)
+        ));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("The metadata model's answer isn't JSON: {e}"))?;
+    answer_text(&value).ok_or_else(|| {
+        format!(
+            "No text in the metadata model's answer: {}",
+            clip(&text, 200)
+        )
+    })
+}
+
+/// The text of a Messages API answer (skipping thinking blocks).
+fn answer_text(value: &Value) -> Option<String> {
+    value["content"]
+        .as_array()?
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .map(str::trim)
+        .find(|t| !t.is_empty())
+        .map(String::from)
+}
+
+// --- what to ask ------------------------------------------------------------
+
+/// A conversation as compact text for a prompt: the newest turns that fit
+/// in `max` characters, oldest first.
+pub fn transcript(nodes: &[&ReasoningNode], max: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for node in nodes {
+        for e in &node.entries {
+            let who = match e.kind {
+                EntryKind::User => "User",
+                EntryKind::Message => "Agent",
+                EntryKind::Tool => "Tool",
+                EntryKind::Thought | EntryKind::Notice => continue,
+            };
+            let text = e.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let text = if e.kind == EntryKind::Tool {
+                text.lines().next().unwrap_or("").to_string()
+            } else {
+                clip(text, 1200)
+            };
+            lines.push(format!("{who}: {text}"));
+        }
+    }
+    let mut total = 0;
+    let mut keep = Vec::new();
+    for line in lines.into_iter().rev() {
+        if total + line.len() > max && !keep.is_empty() {
+            break;
+        }
+        total += line.len() + 1;
+        keep.push(line);
+    }
+    keep.reverse();
+    keep.join("\n")
+}
+
+pub const TITLE_SYSTEM: &str = "You name coding-agent conversations for a dashboard. \
+Reply with only a title: 3 to 6 plain words saying what the work is about, in sentence case. \
+No quotes, no punctuation at the end, no tool or function names, no underscores.";
+
+pub const BRANCH_SYSTEM: &str = "You name branches of a coding-agent conversation. A branch \
+continues the same work in a different direction. Reply with only a name: 2 to 5 plain words \
+saying what this branch does differently, in sentence case. No quotes, no punctuation at the end.";
+
+pub const SWARM_SYSTEM: &str = "You name groups of coding agents working toward one goal. \
+Reply with only a short name: 1 to 3 lowercase words joined by hyphens, like auth-rewrite.";
+
+pub const SUMMARY_SYSTEM: &str = "You keep a short status note for a coding-agent conversation. \
+Reply with 2 to 4 short plain sentences: what has been done, where it stands now, and what is \
+next or blocking. No headings, no lists, no preamble.";
+
+/// The labels prompt: pick from `vocabulary` only.
+pub fn labels_system(vocabulary: &[String]) -> String {
+    format!(
+        "You tag coding-agent conversations with status labels for a dashboard. The only labels \
+         you may use are: {}. Reply with the labels that clearly apply now, comma-separated, or \
+         with the word none. Nothing else.",
+        vocabulary.join(", ")
+    )
+}
+
+/// A one-line name from a model's answer: first line, quotes and markdown
+/// and trailing punctuation gone, `_` as spaces, at most `max_words`.
+pub fn clean_name(answer: &str, max_words: usize) -> Option<String> {
+    let line = answer
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .trim_start_matches(['#', '*', '-', ' '])
+        .trim_start_matches("Title:")
+        .trim_start_matches("Name:")
+        .trim();
+    let line = line
+        .replace('_', " ")
+        .replace(['"', '“', '”', '`', '*'], "");
+    let words: Vec<&str> = line.split_whitespace().take(max_words).collect();
+    let name = words.join(" ");
+    let name = name
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', '\''])
+        .trim();
+    (!name.is_empty() && name.chars().count() <= 60).then(|| {
+        let mut c = name.chars();
+        match c.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+            None => String::new(),
+        }
+    })
+}
+
+/// A swarm name: lowercase words joined by hyphens.
+pub fn clean_swarm_name(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let words: Vec<String> = line
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .map(String::from)
+        .collect();
+    (!words.is_empty()).then(|| words.join("-"))
+}
+
+/// The labels in an answer that are in `vocabulary` (its spelling).
+pub fn parse_labels(answer: &str, vocabulary: &[String]) -> Vec<String> {
+    let answer = answer.to_lowercase();
+    vocabulary
+        .iter()
+        .filter(|label| {
+            answer.split([',', '\n', ';']).any(|part| {
+                part.trim().trim_matches(['.', '"', '\'', '*', '-', ' ']) == label.to_lowercase()
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// A summary note from an answer (trimmed, capped).
+pub fn clean_summary(answer: &str) -> Option<String> {
+    let text = answer.trim();
+    (!text.is_empty()).then(|| clip(text, 600))
+}
+
+/// Jev's request for status labels: one yes/no question per label.
+pub fn jev_labels_request(transcript: &str, vocabulary: &[String], model: &str) -> Value {
+    let questions: serde_json::Map<String, Value> = vocabulary
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            (
+                format!("l{i}"),
+                json!({
+                    "type": "noul",
+                    "instructions": format!("Does the status label \"{label}\" clearly apply to this coding-agent conversation right now?"),
+                    "criteria": {
+                        "true": format!("\"{label}\" describes where the work stands now."),
+                        "false": format!("\"{label}\" doesn't describe it, or it's unclear."),
+                    }
+                }),
+            )
+        })
+        .collect();
+    json!({ "state": transcript, "model": model, "questions": questions })
+}
+
+/// The labels Jev is confident about (p ≥ `at`).
+pub fn jev_labels(response: &Value, vocabulary: &[String], at: f64) -> Result<Vec<String>, String> {
+    let answers = response
+        .get("answers")
+        .ok_or_else(|| format!("No answers from Jev: {}", clip(&response.to_string(), 200)))?;
+    Ok(vocabulary
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            answers[format!("l{i}")]["noul"]
+                .as_f64()
+                .is_some_and(|p| p >= at)
+        })
+        .map(|(_, l)| l.clone())
+        .collect())
+}
+
+// --- what to run ------------------------------------------------------------
+
+/// What the metadata model has done, so it neither repeats itself nor
+/// overrides people. Saved with the board.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetaState {
+    /// Named by a person (Rename…): never renamed by the model.
+    #[serde(default)]
+    pub human_named: Vec<Subject>,
+    /// Sessions titled, and how many user turns they had then.
+    #[serde(default)]
+    pub titled: Vec<(SessionId, usize)>,
+    /// Branches named.
+    #[serde(default)]
+    pub named_branches: Vec<Target>,
+    /// Swarms named.
+    #[serde(default)]
+    pub named_swarms: Vec<SwarmId>,
+    /// Sessions whose note the model keeps (a person's note isn't touched).
+    #[serde(default)]
+    pub summarized: Vec<SessionId>,
+    /// Per session: the output fingerprint labels, and the summary, last
+    /// ran on (apart: one finishing mustn't skip the other).
+    #[serde(default)]
+    pub labeled_at: Vec<(SessionId, u64)>,
+    #[serde(default)]
+    pub summarized_at: Vec<(SessionId, u64)>,
+}
+
+impl MetaState {
+    pub fn is_empty(&self) -> bool {
+        *self == MetaState::default()
+    }
+}
+
+/// One thing to ask for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    /// Title session (it has `turns` user turns now).
+    Title {
+        session: SessionId,
+        turns: usize,
+        transcript: String,
+    },
+    BranchName {
+        branch: Target,
+        transcript: String,
+    },
+    SwarmName {
+        swarm: SwarmId,
+        goal: String,
+    },
+    Labels {
+        session: SessionId,
+        print: u64,
+        transcript: String,
+    },
+    Summary {
+        session: SessionId,
+        print: u64,
+        transcript: String,
+    },
+}
+
+impl Job {
+    /// What it's about (one job per subject at a time).
+    pub fn key(&self) -> (u8, u64) {
+        match self {
+            Job::Title { session, .. } => (0, session.0),
+            Job::BranchName { branch, .. } => (1, branch.session.0 << 20 | branch.node.0),
+            Job::SwarmName { swarm, .. } => (2, swarm.0),
+            Job::Labels { session, .. } => (3, session.0),
+            Job::Summary { session, .. } => (4, session.0),
+        }
+    }
+}
+
+/// Which jobs are on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Jobs {
+    pub names: bool,
+    pub labels: bool,
+    pub summary: bool,
+}
+
+/// What's worth asking now. Only sessions whose agents are all at rest (a
+/// turn ended) are looked at, so it runs at turn ends, not mid-stream.
+pub fn meta_jobs(board: &Board, state: &MetaState, jobs: Jobs) -> Vec<Job> {
+    let mut out = Vec::new();
+    for session in &board.sessions {
+        let SessionBody::Agent(agent) = &session.body else {
+            continue;
+        };
+        if any_live(&agent.root) {
+            continue;
+        }
+        let path = active_path(&agent.root);
+        let turns = path
+            .iter()
+            .flat_map(|n| &n.entries)
+            .filter(|e| e.kind == EntryKind::User)
+            .count();
+        let replied = path
+            .iter()
+            .flat_map(|n| &n.entries)
+            .any(|e| e.kind == EntryKind::Message && !e.text.trim().is_empty());
+        if !replied {
+            continue;
+        }
+        let subject = Subject::Session(session.id);
+        if jobs.names && !state.human_named.contains(&subject) {
+            let last = state
+                .titled
+                .iter()
+                .find(|(s, _)| *s == session.id)
+                .map(|(_, t)| *t);
+            // First reply, then again as the conversation grows (2, 4, 8 … turns).
+            if last.is_none_or(|t| turns >= (t * 2).max(t + 1)) {
+                out.push(Job::Title {
+                    session: session.id,
+                    turns,
+                    transcript: transcript(&path, 6000),
+                });
+            }
+        }
+        if jobs.names {
+            // Forks with a made-up name ("Reply", "Proposal A", their prompt).
+            agent.root.walk(&mut Vec::new(), &mut |_, node| {
+                let t = Target {
+                    session: session.id,
+                    node: node.id,
+                };
+                if node.id == agent.root.id
+                    || state.named_branches.contains(&t)
+                    || state.human_named.contains(&Subject::branch(&t))
+                    || !node.entries.iter().any(|e| e.kind == EntryKind::Message)
+                {
+                    return;
+                }
+                out.push(Job::BranchName {
+                    branch: t,
+                    transcript: transcript(&[node], 3000),
+                });
+            });
+        }
+        let print = output_print(&path);
+        let at = |v: &[(SessionId, u64)]| v.iter().find(|(s, _)| *s == session.id).map(|(_, p)| *p);
+        if jobs.labels && at(&state.labeled_at) != Some(print) {
+            out.push(Job::Labels {
+                session: session.id,
+                print,
+                transcript: transcript(&path, 6000),
+            });
+        }
+        let note = board.note(subject);
+        if jobs.summary
+            && at(&state.summarized_at) != Some(print)
+            && (note.is_empty() || state.summarized.contains(&session.id))
+        {
+            out.push(Job::Summary {
+                session: session.id,
+                print,
+                transcript: transcript(&path, 8000),
+            });
+        }
+    }
+    if jobs.names {
+        for swarm in &board.swarms {
+            if state.named_swarms.contains(&swarm.id)
+                || state.human_named.contains(&Subject::Swarm(swarm.id))
+                || swarm.goal.trim().is_empty()
+                || !is_default_swarm_name(&swarm.name)
+            {
+                continue;
+            }
+            out.push(Job::SwarmName {
+                swarm: swarm.id,
+                goal: swarm.goal.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// "swarm-3": the app's placeholder name.
+pub fn is_default_swarm_name(name: &str) -> bool {
+    name.strip_prefix("swarm-")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn any_live(node: &ReasoningNode) -> bool {
+    node.status.is_live() || !node.background.is_empty() || node.forks.iter().any(any_live)
+}
+
+/// The root and the newest fork at each level: the conversation as it
+/// stands.
+fn active_path(root: &ReasoningNode) -> Vec<&ReasoningNode> {
+    let mut path = vec![root];
+    let mut at = root;
+    while let Some(next) = at.forks.iter().rev().find(|f| !f.collapsed) {
+        path.push(next);
+        at = next;
+    }
+    path
+}
+
+/// Changes whenever the conversation's text does.
+fn output_print(path: &[&ReasoningNode]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for n in path {
+        n.entries.len().hash(&mut h);
+        if let Some(last) = n.entries.last() {
+            last.text.len().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentUpdate, Entry, Placement, Status};
+
+    #[test]
+    fn names_come_out_clean() {
+        assert_eq!(
+            clean_name("\"Mcp__overhead__spawn_agent and wait.\"\n", 6).as_deref(),
+            Some("Mcp overhead spawn agent and wait")
+        );
+        assert_eq!(
+            clean_name("Title: refresh token rotation.", 6).as_deref(),
+            Some("Refresh token rotation")
+        );
+        assert_eq!(clean_name("  \n", 6), None);
+        assert_eq!(
+            clean_swarm_name("Auth Rewrite!").as_deref(),
+            Some("auth-rewrite")
+        );
+        assert!(is_default_swarm_name("swarm-12") && !is_default_swarm_name("auth-rewrite"));
+    }
+
+    #[test]
+    fn labels_only_from_the_vocabulary() {
+        let vocab: Vec<String> = ["blocked", "needs review", "done"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            parse_labels("Needs review, shipped", &vocab),
+            ["needs review"]
+        );
+        assert!(parse_labels("none", &vocab).is_empty());
+        let response =
+            json!({"answers": {"l0": {"noul": 0.9}, "l1": {"noul": 0.4}, "l2": {"noul": 0.75}}});
+        assert_eq!(
+            jev_labels(&response, &vocab, 0.7).unwrap(),
+            ["blocked", "done"]
+        );
+        let req = jev_labels_request("User: hi", &vocab, "jev-latest");
+        assert_eq!(req["questions"]["l1"]["type"], "noul");
+    }
+
+    #[test]
+    fn answers_skip_thinking_blocks() {
+        let v = json!({"content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": " Token refresh "}]});
+        assert_eq!(answer_text(&v).as_deref(), Some("Token refresh"));
+    }
+
+    #[test]
+    fn jobs_run_at_turn_ends_and_respect_people() {
+        let mut board = Board::default();
+        let t =
+            board.create_agent_session(Placement::default(), "Make the refresh single-flight", "m");
+        let jobs = Jobs {
+            names: true,
+            labels: true,
+            summary: true,
+        };
+        // Still working: nothing.
+        assert!(meta_jobs(&board, &MetaState::default(), jobs).is_empty());
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("m".into()),
+            text: "Done: one shared future per token.".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        let all = meta_jobs(&board, &MetaState::default(), jobs);
+        assert!(all.iter().any(|j| matches!(j, Job::Title { turns: 1, .. })));
+        assert!(all.iter().any(|j| matches!(j, Job::Labels { .. })));
+        assert!(all.iter().any(|j| matches!(j, Job::Summary { .. })));
+        // Titled at 1 turn: not again until 2.
+        let mut state = MetaState {
+            titled: vec![(t.session, 1)],
+            ..Default::default()
+        };
+        if let Some(Job::Labels { print, .. }) =
+            all.iter().find(|j| matches!(j, Job::Labels { .. }))
+        {
+            state.labeled_at.push((t.session, *print));
+            // Labels done; the summary still runs.
+            assert!(
+                meta_jobs(&board, &state, jobs)
+                    .iter()
+                    .any(|j| matches!(j, Job::Summary { .. }))
+            );
+            state.summarized_at.push((t.session, *print));
+        }
+        assert!(meta_jobs(&board, &state, jobs).is_empty(), "nothing new");
+        // A person's name and note stay theirs.
+        let mut state = MetaState {
+            human_named: vec![Subject::Session(t.session)],
+            ..Default::default()
+        };
+        board.set_note(Subject::Session(t.session), "mine");
+        let left = meta_jobs(&board, &state, jobs);
+        assert!(
+            !left
+                .iter()
+                .any(|j| matches!(j, Job::Title { .. } | Job::Summary { .. })),
+            "{left:?}"
+        );
+        // Unless the model wrote that note.
+        state.summarized.push(t.session);
+        assert!(
+            meta_jobs(&board, &state, jobs)
+                .iter()
+                .any(|j| matches!(j, Job::Summary { .. }))
+        );
+        // A fork with a reply gets a name once.
+        let fork = board.fork_with_prompt(&t, "try a mutex instead").unwrap();
+        board.apply(AgentUpdate::Chunk {
+            target: fork.clone(),
+            kind: EntryKind::Message,
+            id: Some("f".into()),
+            text: "Mutex version works.".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: fork.clone(),
+            status: Status::Waiting,
+        });
+        let j = meta_jobs(&board, &MetaState::default(), jobs);
+        assert!(
+            j.iter()
+                .any(|j| matches!(j, Job::BranchName { branch, .. } if *branch == fork))
+        );
+        // Swarms with a placeholder name and a goal.
+        let s = board.create_swarm("swarm-1");
+        board.update_loop(s, &crate::loops::LoopChange::Goal("Cut cold start".into()));
+        assert!(
+            meta_jobs(&board, &MetaState::default(), jobs)
+                .iter()
+                .any(|j| matches!(j, Job::SwarmName { .. }))
+        );
+        let _ = Entry::new(EntryKind::User, "");
+    }
+}
