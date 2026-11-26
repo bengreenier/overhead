@@ -1635,9 +1635,14 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let r = paint.cam.to_screen(card.rect);
     let header = LayoutConfig::default().card_header * paint.cam.zoom;
     let band = header.max(LOD_TEXT + 9.);
-    if r.w < 40. {
+    if r.w < 16. {
         return div().into_any_element();
     }
+    let size = LOD_TEXT + 2.;
+    let text_left = 8. + 7. + 6.;
+    // Too narrow for the whole title: just its star, and the title on hover.
+    let whole = text_fits(&session.title, size, r.w - text_left - 8.);
+    let group = SharedString::from(format!("session-title-{}", session.id));
     div()
         .absolute()
         .left(px(r.x))
@@ -1647,9 +1652,9 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .w(px(r.w))
         .h(px(band.min(r.h)))
         .opacity(card.opacity)
-        .overflow_hidden()
+        .group(group.clone())
         .font_family(UI_FONT)
-        .text_size(px(LOD_TEXT + 2.))
+        .text_size(px(size))
         .line_height(px(band.min(r.h)))
         .text_color(theme.text)
         // Not a flex row: gpui only ellipsizes text laid out in a block.
@@ -1660,15 +1665,65 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
                 .top(px((band.min(r.h) - 7.) / 2.))
                 .child(star_dot(session.status, 7., theme)),
         )
-        .child(
-            div()
-                .ml(px(8. + 7. + 6.))
-                .mr(px(8.))
-                .whitespace_nowrap()
-                .truncate()
-                .child(session.title.clone()),
-        )
+        .when(whole, |d| {
+            d.child(
+                div()
+                    .ml(px(text_left))
+                    .mr(px(8.))
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(session.title.clone()),
+            )
+        })
+        .when(!whole, |d| {
+            d.child(hover_label(
+                session.title.clone().into(),
+                size,
+                text_left - 6.,
+                group,
+                theme,
+            ))
+        })
         .into_any_element()
+}
+
+/// Whether `text` fits in `width` px at `size` (UI sans, estimated at
+/// 0.55em a character; errs towards "doesn't fit").
+fn text_fits(text: &str, size: f32, width: f32) -> bool {
+    text.chars().count() as f32 * size * 0.55 <= width
+}
+
+/// A cluster's on-screen width.
+fn r_w(a: Animated, cam: &Camera) -> f32 {
+    cam.to_screen(a.rect).w
+}
+
+/// A name that didn't fit, shown whole over the sky while its group is
+/// hovered (hidden otherwise).
+fn hover_label(
+    text: SharedString,
+    size: f32,
+    left: f32,
+    group: SharedString,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(-(size * 1.6 + 6.)))
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .bg(theme.surface_raised)
+        .border_1()
+        .border_color(theme.border_strong)
+        .text_size(px(size))
+        .line_height(px(size * 1.3))
+        .text_color(theme.text)
+        .whitespace_nowrap()
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .child(text)
 }
 
 /// Absolutely position a div at an animated world rect.
@@ -1795,15 +1850,21 @@ fn render_cluster(
         let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
         let band = LayoutConfig::default().cluster_header * z;
         let fits = band >= size * 1.15 + 2.;
+        let pad = (16. * z).max(6.);
+        // A name cut down to "Pr…" says nothing: when it won't fit across
+        // the cluster, hide it and show it whole on hover instead.
+        let whole = text_fits(&frame.title, size, r_w(a, cam) - 2. * pad);
+        let group = SharedString::from(format!("cluster-{:?}", frame.path));
         return placed(a, cam)
             .rounded(px(14. * z))
             // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
+            .group(group.clone())
             .children(nebula(frame, a, cam, theme))
-            .when(fits || outermost, |d| {
+            .when((fits || outermost) && whole, |d| {
                 d.child(
                     div()
-                        .px(px((16. * z).max(6.)))
+                        .px(px(pad))
                         .pt(px(((band - size * 1.15) / 2.).max(2.)))
                         .text_size(px(size))
                         .line_height(px(size * 1.15))
@@ -1813,6 +1874,9 @@ fn render_cluster(
                         .truncate()
                         .child(frame.title.clone()),
                 )
+            })
+            .when(!whole || !(fits || outermost), |d| {
+                d.child(hover_label(frame.title.clone(), size, pad, group, theme))
             })
             .into_any_element();
     }

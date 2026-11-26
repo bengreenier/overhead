@@ -45,6 +45,10 @@ project.
       beacons; settled labels say "· 4m ago" (30s redraw tick). Verified on
       the demo and with a real agent (spark burst contact sheet, beacon
       click, ages advancing).
+  - [x] Zoomed-out titles that don't fit (swarm, worktree, session) are
+        hidden instead of truncated to "Pr…", and shown whole in a small
+        label while hovered (gpui `group_hover`). Branch labels under stars
+        still truncate. (2026-11-25, user feedback.)
   - [ ] Trail length as elapsed running time (not built: needs a
         running-since timestamp).
   - [ ] Ages are known only since app start (no per-entry timestamps).
