@@ -1334,8 +1334,9 @@ impl Render for CanvasView {
                     &theme,
                     &rails,
                     paint.lod,
-                    paint.hover_titles,
-                    paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone())),
+                    paint
+                        .hover_titles
+                        .then(|| paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))),
                 ));
             }
         }
@@ -1549,8 +1550,9 @@ impl Render for CanvasView {
                                 &theme,
                                 &rails,
                                 paint.lod,
-                                paint.hover_titles,
-                                paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone())),
+                                paint.hover_titles.then(|| {
+                                    paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))
+                                }),
                             ),
                         );
                     }
@@ -1966,9 +1968,11 @@ fn render_cluster(
     theme: &Theme,
     rails: &HashMap<SwarmId, Rail>,
     lod: bool,
-    hover_titles: bool,
-    hovered: bool,
+    // Titles on hover: None when off; else whether this cluster is the one
+    // whose hidden name is shown.
+    hover: Option<bool>,
 ) -> AnyElement {
+    let (hover_titles, hovered) = (hover.is_some(), hover.unwrap_or(false));
     let z = cam.zoom;
     let rail = match frame.key {
         ClusterKey::Swarm(Some(id)) => rails.get(&id),
