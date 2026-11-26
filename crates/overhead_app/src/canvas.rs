@@ -1873,7 +1873,8 @@ fn render_card(
 
     let focused = term_view.is_some_and(|v| v.focused);
     let border = if selected || focused {
-        theme.accent
+        // Softer than the selected branch's outline inside it.
+        theme.selection.opacity(0.45)
     } else {
         theme.border
     };
@@ -2133,10 +2134,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
     let config = LayoutConfig::default();
 
     let border = if selected {
-        theme.accent
+        theme.selection
     } else if waiting {
+        // Full strength: needing the human is the loudest state on the board.
         // The workspace overlay adds a breathing ring on top.
-        status_color.opacity(0.5)
+        status_color
     } else if live {
         status_color
     } else {
@@ -2179,9 +2181,18 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         let readable = r.h >= line_h + 4. && r.w >= 48.;
         return panel
             .border_t(px(3. * z))
-            .border_color(if selected { theme.accent } else { status_color })
+            // Colour only what deserves a look (needs you, working, failed);
+            // finished and idle branches stay quiet. The status word says it.
+            .border_color(if selected {
+                theme.selection
+            } else if waiting || live || status == Status::Failed {
+                status_color
+            } else {
+                theme.border_strong
+            })
             // Too small for words: the status is the box's colour.
             .when(!readable, |d| d.bg(status_color.opacity(0.45)))
+            .when(readable && waiting, |d| d.bg(status_color.opacity(0.2)))
             .when(readable, |d| {
                 d.child(
                     div()
@@ -2226,87 +2237,97 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             .into_any_element();
     }
 
-    let header =
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6. * z))
-            .h(px(config.node_header * z))
-            .px(px(10. * z))
-            .when(!frame.collapsed, |d| d.border_b_1())
-            .border_color(theme.border)
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .child(status_dot(status, 6. * z, theme))
-            // A subagent's branch: say so, and what kind.
-            .children(frame.subagent.clone().map(|kind| {
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(6. * z))
+        .h(px(config.node_header * z))
+        .px(px(10. * z))
+        .when(!frame.collapsed, |d| d.border_b_1())
+        .border_color(theme.border)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(status_dot(status, 6. * z, theme))
+        // A subagent's branch: say so, and what kind.
+        .children(frame.subagent.clone().map(|kind| {
+            div()
+                .flex_none()
+                .px(px(4. * z))
+                .rounded(px(3. * z))
+                .bg(theme.background)
+                .text_size(px(9. * z))
+                .text_color(theme.text_muted)
+                .child(format!("SUBAGENT · {kind}"))
+        }))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(11. * z))
+                .text_color(theme.text_muted)
+                .truncate()
+                .when(frame.collapsed, |d| d.line_through())
+                .child(frame.label.clone()),
+        )
+        .when_some(frame.context, |d, fraction| {
+            let color = match crate::model::context_level(fraction) {
+                crate::model::ContextLevel::Normal => theme.text_faint,
+                crate::model::ContextLevel::High => theme.status(Status::Waiting),
+                crate::model::ContextLevel::Critical => theme.status(Status::Failed),
+            };
+            let pct = (fraction * 100.0).round() as u32;
+            d.child(
                 div()
-                    .flex_none()
-                    .px(px(4. * z))
-                    .rounded(px(3. * z))
-                    .bg(theme.background)
-                    .text_size(px(9. * z))
-                    .text_color(theme.text_muted)
-                    .child(format!("SUBAGENT · {kind}"))
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(11. * z))
-                    .text_color(theme.text_muted)
-                    .truncate()
-                    .when(frame.collapsed, |d| d.line_through())
-                    .child(frame.label.clone()),
+                    .id(SharedString::from(format!("ctx-{session}-{}", frame.id)))
+                    .tooltip(crate::tooltip::tip(format!(
+                        "Context window {pct}% full; the agent compacts it when it fills"
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(3. * z))
+                    .child(
+                        div()
+                            .w(px(24. * z))
+                            .h(px(3. * z))
+                            .rounded(px(2. * z))
+                            .bg(theme.border)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded(px(2. * z))
+                                    .w(px(24. * z * fraction.max(0.04)))
+                                    .bg(color),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9. * z))
+                            .text_color(color)
+                            .child(format!("{pct}%")),
+                    ),
             )
-            .when_some(frame.context, |d, fraction| {
-                let color = match crate::model::context_level(fraction) {
-                    crate::model::ContextLevel::Normal => theme.text_faint,
-                    crate::model::ContextLevel::High => theme.status(Status::Waiting),
-                    crate::model::ContextLevel::Critical => theme.status(Status::Failed),
-                };
-                let pct = (fraction * 100.0).round() as u32;
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("ctx-{session}-{}", frame.id)))
-                        .tooltip(crate::tooltip::tip(format!(
-                            "Context window {pct}% full; the agent compacts it when it fills"
-                        )))
-                        .flex()
-                        .items_center()
-                        .gap(px(3. * z))
-                        .child(
-                            div()
-                                .w(px(24. * z))
-                                .h(px(3. * z))
-                                .rounded(px(2. * z))
-                                .bg(theme.border)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded(px(2. * z))
-                                        .w(px(24. * z * fraction.max(0.04)))
-                                        .bg(color),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9. * z))
-                                .text_color(color)
-                                .child(format!("{pct}%")),
-                        ),
-                )
-            })
-            // While waiting on them, the status label says it instead.
-            .when(frame.background > 0 && !frame.in_background(), |d| {
-                d.child(
-                    div()
-                        .text_size(px(10. * z))
-                        .text_color(theme.text_muted)
-                        .child(format!("⧗ {} background", frame.background)),
-                )
-            })
-            .child(div().text_size(px(10. * z)).text_color(status_color).child(
-                if frame.collapsed {
+        })
+        // While waiting on them, the status label says it instead.
+        .when(frame.background > 0 && !frame.in_background(), |d| {
+            d.child(
+                div()
+                    .text_size(px(10. * z))
+                    .text_color(theme.text_muted)
+                    .child(format!("⧗ {} background", frame.background)),
+            )
+        })
+        // Waiting on the human: a tinted header and the status as a
+        // filled pill, so it outranks everything else in the box.
+        .when(waiting, |d| d.bg(status_color.opacity(0.14)))
+        .child(
+            div()
+                .text_size(px(10. * z))
+                .text_color(status_color)
+                .when(waiting, |d| {
+                    d.px(px(6. * z))
+                        .rounded(px(4. * z))
+                        .bg(status_color.opacity(0.22))
+                })
+                .child(if frame.collapsed {
                     "folded".into()
                 } else if frame.in_background() {
                     format!("⧗ {} in background", frame.background)
@@ -2319,8 +2340,8 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     "needs answer".into()
                 } else {
                     status.label().to_string()
-                },
-            ));
+                }),
+        );
 
     let line_h = config.line_height * z;
     let target = Target {
