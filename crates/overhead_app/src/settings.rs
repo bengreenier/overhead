@@ -120,6 +120,7 @@ pub enum BoolSetting {
     Notifications,
     ShowFps,
     HoverTitles,
+    IntroAnimation,
 }
 
 /// A single change to [`Settings`].
@@ -178,6 +179,8 @@ pub struct Settings {
     /// Zoomed out, names that don't fit hide and show on hover (instead of
     /// being cut short with "…").
     pub hover_titles: bool,
+    /// Opening a board: the galaxy is released from a black hole.
+    pub intro_animation: bool,
     /// Terminal text size (points at 100% zoom).
     pub terminal_font_size: f32,
 }
@@ -203,6 +206,7 @@ impl Default for Settings {
             visible_turns: 3,
             show_fps: false,
             hover_titles: true,
+            intro_animation: true,
             terminal_font_size: crate::terminal::FONT_SIZE,
         }
     }
@@ -247,6 +251,7 @@ impl Settings {
             BoolSetting::Notifications => self.notifications,
             BoolSetting::ShowFps => self.show_fps,
             BoolSetting::HoverTitles => self.hover_titles,
+            BoolSetting::IntroAnimation => self.intro_animation,
         }
     }
 
@@ -267,6 +272,7 @@ impl Settings {
                     BoolSetting::Notifications => &mut self.notifications,
                     BoolSetting::ShowFps => &mut self.show_fps,
                     BoolSetting::HoverTitles => &mut self.hover_titles,
+                    BoolSetting::IntroAnimation => &mut self.intro_animation,
                 };
                 *value = !*value;
             }
@@ -459,6 +465,12 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Titles on hover",
             description: "Zoomed out, a swarm, session or branch name that doesn't fit is hidden and shown whole when you hover it. Off: names are cut short with \"…\".",
             control: Control::Toggle(BoolSetting::HoverTitles),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Intro animation",
+            description: "Opening a board: a black hole holds while the agent starts, then releases your galaxy (a quick quarter-turn when there's no wait). Any key or click skips it.",
+            control: Control::Toggle(BoolSetting::IntroAnimation),
         },
         SettingDef {
             section: Section::Canvas,

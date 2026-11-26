@@ -61,6 +61,15 @@ project.
         (`readable_line` drops prompt-theme glyphs and bare prompts). Also:
         hover titles clear when the pointer leaves the canvas (moves stop
         arriving there, so the last label used to hang).
+  - [x] Opening animation (user-chosen from mocks, 2026-11-25): the
+        galaxy is released from a black hole (Lensing) on launch, a quick
+        quarter-turn on the demo. `Intro` / `IntroFrame` / `intro_warp` in
+        canvas.rs; the workspace calls `intro_ready(quick)` once the
+        backend leaves Starting. Gotchas: the board loads after the canvas
+        is built (don't decide "empty" in `new`), and the window shows
+        ~1s after the canvas exists (start the clock at the first frame).
+        Setting "Intro animation" (default on). Quick has no other trigger
+        yet (no in-app board switching).
   - [ ] Trail length as elapsed running time (not built: needs a
         running-since timestamp).
   - [ ] Ages are known only since app start (no per-entry timestamps).

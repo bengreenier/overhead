@@ -33,6 +33,19 @@ user's "galaxy of thoughts / neurons" brief (see PRODUCT.md). Tokens live in
   medium, branch 12, status/meta 11, nothing under 10. Every text colour is
   ≥ 5.6:1 on every surface.
 
+- **Opening: released from a black hole.** On launch a black circle inside
+  a soft, breathing ring of light (an Einstein ring; a blurred shadow, no
+  gradients in gpui) holds at the middle of the view while the agent
+  starts (at least 0.8s). Then the galaxy is released over 1.6s: stars
+  leave the ring as short lensed arcs, become themselves and unwind to
+  where they live (decelerating, nearer stars first), the hole shrinks
+  away, connection lines draw in, then swarm areas and titles. The demo
+  board (nothing to wait for) gets a 0.7s quarter-turn unwind with no hole.
+  Every star finishes exactly where it lives; any key, click or scroll
+  skips; Settings → Canvas → "Intro animation" turns it off. The black
+  hole's look was chosen by the user ("omniscient circle") over a
+  realistic edge-on accretion disk — keep it a circle.
+
 ## Not yet
 
 - Trail length as elapsed running time (a working branch's line is lit, but

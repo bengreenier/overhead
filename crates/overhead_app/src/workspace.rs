@@ -295,6 +295,12 @@ impl Workspace {
                 cx.background_executor().timer(BACKEND_POLL).await;
                 let alive = this.update(cx, |this, cx| {
                     this.publish_agent_status(cx);
+                    // The board is up and the agent answered (or gave up):
+                    // the opening black hole lets the galaxy go.
+                    if !matches!(this.backend.status(), BackendStatus::Starting) {
+                        let quick = this.backend.simulated();
+                        this.canvas.update(cx, |c, cx| c.intro_ready(quick, cx));
+                    }
                     // Pausing the demo never pauses real agents.
                     if this.backend.simulated() && !cx.global::<Settings>().simulate_activity {
                         return;
@@ -2605,6 +2611,10 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_settings))
+            // Any key skips the opening animation.
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
+                this.canvas.update(cx, |c, cx| c.skip_intro(cx));
+            }))
             .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::set_up_loop_guided))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {

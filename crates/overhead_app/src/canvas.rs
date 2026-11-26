@@ -51,6 +51,94 @@ const LOD_ZOOM: f32 = 0.45;
 const LOD_TEXT: f32 = 11.0;
 /// Below this zoom the sky is stars only: no labels under the branches.
 const FAR_ZOOM: f32 = 0.22;
+/// Which release plays when the board is ready (see `Intro`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IntroKind {
+    /// There was a wait: the black hole held, then lets the galaxy go.
+    Lensing,
+    /// No wait worth showing: a quick quarter-turn unwind, no black hole.
+    Quick,
+}
+
+impl IntroKind {
+    fn duration_ms(self) -> f32 {
+        match self {
+            IntroKind::Lensing => 1600.,
+            IntroKind::Quick => 700.,
+        }
+    }
+}
+
+/// Opening a board: a black hole holds while the agent starts, then the
+/// galaxy is released from it (DESIGN.md).
+struct Intro {
+    /// The first frame drawn (the window may appear well after the canvas
+    /// is built, so the clock starts here).
+    started: Option<Instant>,
+    /// The board and agent are ready; `Some(true)` for the quick unwind
+    /// (nothing to wait for, e.g. the demo board).
+    ready: Option<bool>,
+    release: Option<(Instant, IntroKind)>,
+}
+
+/// The black hole shows for at least this long on a cold start.
+const INTRO_MIN_HOLD_MS: f32 = 800.;
+
+/// The intro this frame.
+#[derive(Clone, Copy)]
+struct IntroFrame {
+    hold: bool,
+    kind: IntroKind,
+    /// Milliseconds since the release (0 while holding).
+    ms: f32,
+    /// How long it has been holding.
+    held_ms: f32,
+}
+
+impl IntroFrame {
+    /// Stars' overall progress (before each star's own lead).
+    fn stars(&self) -> f32 {
+        if self.hold {
+            return 0.;
+        }
+        match self.kind {
+            IntroKind::Lensing => (self.ms / 1100.).clamp(0., 1.),
+            IntroKind::Quick => (self.ms / 700.).clamp(0., 1.),
+        }
+    }
+    fn after(&self, lensing: (f32, f32), quick: (f32, f32)) -> f32 {
+        if self.hold {
+            return 0.;
+        }
+        let (from, len) = match self.kind {
+            IntroKind::Lensing => lensing,
+            IntroKind::Quick => quick,
+        };
+        ((self.ms - from) / len).clamp(0., 1.)
+    }
+    /// Connection lines draw in once the stars have landed.
+    fn edges(&self) -> f32 {
+        self.after((1000., 400.), (420., 280.))
+    }
+    /// Swarm areas (nebulae and names), then session titles.
+    fn areas(&self) -> f32 {
+        self.after((1200., 400.), (350., 350.))
+    }
+    fn labels(&self) -> f32 {
+        self.after((1250., 350.), (490., 210.))
+    }
+    /// The black hole: full while holding, fading during the release.
+    fn hole(&self) -> f32 {
+        if self.hold {
+            return if self.held_ms > 150. { 1. } else { 0. };
+        }
+        match self.kind {
+            IntroKind::Lensing => (1. - (self.ms - 300.) / 600.).clamp(0., 1.),
+            IntroKind::Quick => 0.,
+        }
+    }
+}
+
 /// Something under the pointer whose name may be shown on hover.
 #[derive(Clone, Debug, PartialEq)]
 enum HoverTitle {
@@ -346,11 +434,16 @@ pub struct CanvasView {
     /// clusters from inner to outer). Only the first whose name is hidden
     /// gets a hover label, so nested areas never stack two.
     hover_chain: Vec<HoverTitle>,
+    /// The opening animation, until it has played (or was skipped).
+    intro: Option<Intro>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl CanvasView {
     pub fn new(board: Entity<Board>, terminals: Entity<Terminals>, cx: &mut Context<Self>) -> Self {
+        // The board may still be loading here, so whether there's anything
+        // to release is decided at release time (`intro_frame`).
+        let play_intro = cx.global::<Settings>().intro_animation;
         let subscriptions = vec![
             // Terminal output repaints; it never changes layout.
             cx.observe(&terminals, |_, _, cx| cx.notify()),
@@ -429,6 +522,11 @@ impl CanvasView {
             viewport: Rc::default(),
             output_marks: HashMap::new(),
             hover_chain: Vec::new(),
+            intro: play_intro.then_some(Intro {
+                started: None,
+                ready: None,
+                release: None,
+            }),
             _subscriptions: subscriptions,
         }
     }
@@ -565,6 +663,73 @@ impl CanvasView {
         (f32::from(size.width), f32::from(size.height))
     }
 
+    /// The board and agent are ready: let the galaxy go. `quick` when there
+    /// was nothing to wait for (the demo board): the quick unwind, no black
+    /// hole. Otherwise the black hole releases it (after its minimum hold).
+    pub fn intro_ready(&mut self, quick: bool, cx: &mut Context<Self>) {
+        if let Some(intro) = &mut self.intro
+            && intro.ready.is_none()
+        {
+            intro.ready = Some(quick);
+            cx.notify();
+        }
+    }
+
+    /// Any key, click or scroll: jump to the end.
+    pub fn skip_intro(&mut self, cx: &mut Context<Self>) {
+        if self.intro.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Where the intro is this frame (and drop it once it has played).
+    fn intro_frame(&mut self) -> Option<IntroFrame> {
+        let intro = self.intro.as_mut()?;
+        let started = *intro.started.get_or_insert_with(Instant::now);
+        let held_ms = started.elapsed().as_secs_f32() * 1000.;
+        if intro.release.is_none() {
+            match intro.ready {
+                Some(true) => intro.release = Some((Instant::now(), IntroKind::Quick)),
+                Some(false) if held_ms >= INTRO_MIN_HOLD_MS => {
+                    intro.release = Some((Instant::now(), IntroKind::Lensing))
+                }
+                // Never hold forever (an agent that never reports ready).
+                _ if held_ms >= 10_000. => {
+                    intro.release = Some((Instant::now(), IntroKind::Lensing))
+                }
+                _ => {}
+            }
+        }
+        // Released onto an empty board: nothing to show (the first-run
+        // panel takes over).
+        if intro.release.is_some() && self.scene.sessions.is_empty() {
+            self.intro = None;
+            return None;
+        }
+        let frame = match intro.release {
+            None => IntroFrame {
+                hold: true,
+                kind: IntroKind::Lensing,
+                ms: 0.,
+                held_ms,
+            },
+            Some((at, kind)) => {
+                let ms = at.elapsed().as_secs_f32() * 1000.;
+                if ms >= kind.duration_ms() {
+                    self.intro = None;
+                    return None;
+                }
+                IntroFrame {
+                    hold: false,
+                    kind,
+                    ms,
+                    held_ms,
+                }
+            }
+        };
+        Some(frame)
+    }
+
     /// Record what's under the pointer for zoomed-out hover titles.
     fn track_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let camera = self.current_camera();
@@ -671,6 +836,7 @@ impl CanvasView {
     }
 
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.skip_intro(cx);
         let delta = event.delta.pixel_delta(px(16.));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         let camera = self.current_camera();
@@ -776,6 +942,7 @@ impl CanvasView {
     /// Clicking a branch targets it; clicking elsewhere on a card targets the
     /// session's active branch; clicking empty canvas clears the target.
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.skip_intro(cx);
         // A terminal's corner grip: drag to change its columns and rows.
         if event.button == MouseButton::Left
             && let Some((id, size)) = self.grip_at(event.position, cx)
@@ -1245,6 +1412,9 @@ impl Render for CanvasView {
                 })
                 .collect::<HashMap<_, _>>()
         };
+        // The opening animation this frame (see `Intro`); before `paint`
+        // borrows `self`.
+        let intro = self.intro_frame();
         let node_scroll = self.node_scroll.clone();
         let output_marks = self.output_marks.clone();
         // The innermost thing under the pointer whose name is actually
@@ -1309,6 +1479,27 @@ impl Render for CanvasView {
         // Branches needing the human that are off screen: pinned to the edge.
         let mut beacons: Vec<(Target, SharedString, f32, f32, Hsla)> = Vec::new();
         let now = Instant::now();
+        // The opening animation: stars released from a black hole at the
+        // middle of the view (see `Intro`).
+        let intro_centre = cam.to_world(vw / 2., vh / 2.);
+        let intro_reach = self
+            .scene
+            .sessions
+            .iter()
+            .flat_map(|s| {
+                s.nodes
+                    .iter()
+                    .map(move |n| n.rect.translate(s.rect.x, s.rect.y))
+            })
+            .map(|r| {
+                ((r.x + r.w / 2. - intro_centre.0).powi(2)
+                    + (r.y + r.h / 2. - intro_centre.1).powi(2))
+                .sqrt()
+            })
+            .fold(1f32, f32::max);
+        // Lensed arcs on the ring for stars just leaving it (centre, radius,
+        // angle, length, colour) — screen space.
+        let mut arcs: Vec<(f32, f32, f32, f32, f32, Hsla)> = Vec::new();
 
         self.tracks.begin();
 
@@ -1326,7 +1517,14 @@ impl Render for CanvasView {
                 a,
                 planning.is_none_or(|p| frame.path.first() == Some(&ClusterKey::Swarm(Some(p)))),
             );
-            if a.rect.intersects(&visible) {
+            let a = match intro {
+                Some(i) => Animated {
+                    opacity: a.opacity * i.areas(),
+                    ..a
+                },
+                None => a,
+            };
+            if a.rect.intersects(&visible) && a.opacity > 0.002 {
                 cluster_layer.push(render_cluster(
                     frame,
                     a,
@@ -1365,6 +1563,32 @@ impl Render for CanvasView {
                     )
                 })
                 .collect();
+            // The intro: branches (stars) unwind out of the black hole; the
+            // session's own card/title fades in once they've landed.
+            let (card, nodes) = match intro {
+                Some(i) => {
+                    let nodes = nodes
+                        .into_iter()
+                        .map(|(a, n)| {
+                            let (a, p, arc) = intro_warp(a, &i, intro_centre, intro_reach, z);
+                            if let Some((r, ang, len)) = arc {
+                                let (sx, sy) = (vw / 2., vh / 2.);
+                                arcs.push((sx, sy, r, ang, len, theme.status(n.status)));
+                            }
+                            let _ = p;
+                            (a, n)
+                        })
+                        .collect::<Vec<_>>();
+                    (
+                        Animated {
+                            opacity: card.opacity * i.labels(),
+                            ..card
+                        },
+                        nodes,
+                    )
+                }
+                None => (card, nodes),
+            };
 
             hit_cards.push((frame.id, card.rect));
             for (a, n) in &nodes {
@@ -1415,7 +1639,7 @@ impl Render for CanvasView {
                     };
                     sparks.push((start, end, t, color));
                 }
-                if n.needs_input() && !a.rect.intersects(&visible) {
+                if n.needs_input() && !a.rect.intersects(&visible) && intro.is_none() {
                     let r = cam.to_screen(a.rect);
                     beacons.push((
                         target,
@@ -1429,7 +1653,7 @@ impl Render for CanvasView {
             if !card.rect.intersects(&visible) {
                 continue;
             }
-            for (a, n) in &nodes {
+            for (a, n) in nodes.iter().filter(|_| intro.is_none()) {
                 if n.needs_input() {
                     // Zoomed out the branch is a star: the ring pulses round it.
                     let (rect, radius) = if paint.lod {
@@ -1623,7 +1847,12 @@ impl Render for CanvasView {
             cx.emit(CanvasEvent::RingsMoved);
         }
 
-        if !measured || self.tracks.is_animating() || !self.rig.is_settled() || !sparks.is_empty() {
+        if !measured
+            || self.tracks.is_animating()
+            || !self.rig.is_settled()
+            || !sparks.is_empty()
+            || intro.is_some()
+        {
             window.request_animation_frame();
         }
 
@@ -1660,11 +1889,18 @@ impl Render for CanvasView {
 
         // Connectors run between nodes, over the card background, so they
         // paint above the card layer.
+        let edge_alpha = intro.map_or(1., |i| i.edges());
         let connector_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 for (from, to, color) in connectors {
-                    paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
+                    let color = color.opacity(edge_alpha);
+                    if color.a > 0.002 {
+                        paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
+                    }
+                }
+                for (cx_, cy_, r, ang, len, color) in arcs {
+                    paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
                 }
                 for (from, to, t, color) in sparks {
                     paint_spark(bounds.origin + from, bounds.origin + to, t, color, window);
@@ -1697,6 +1933,8 @@ impl Render for CanvasView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::end_drag))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::end_drag))
             .child(background)
+            // The black hole sits just above the sky: stars leave over it.
+            .children(intro.map(|i| render_black_hole(&i, vw, vh)))
             .children(cluster_layer)
             .children(card_layer)
             .child(connector_layer)
@@ -3903,6 +4141,120 @@ fn render_beacons(
         .collect()
 }
 
+/// The intro's motion for one star (a branch's rect): it unwinds from the
+/// black hole at `centre` to where it lives, rotating outward and slowing;
+/// nearer stars lead. Returns the moved rect, its progress, and (while it's
+/// still on the ring, Lensing only) the lensed arc to draw in its place:
+/// screen radius, angle, length.
+fn intro_warp(
+    a: Animated,
+    intro: &IntroFrame,
+    centre: (f32, f32),
+    reach: f32,
+    z: f32,
+) -> (Animated, f32, Option<(f32, f32, f32)>) {
+    let (cx, cy) = (a.rect.x + a.rect.w / 2., a.rect.y + a.rect.h / 2.);
+    let (dx, dy) = (cx - centre.0, cy - centre.1);
+    let r = (dx * dx + dy * dy).sqrt();
+    let theta = dy.atan2(dx);
+    let lead = (r / reach).min(1.) * 0.35;
+    // Every star finishes when the stars do (lead < 1), so nothing jumps.
+    let raw = ((intro.stars() - lead) / (1. - lead)).clamp(0., 1.);
+    let p = 1. - (1. - raw).powi(3);
+    let (spin, r0) = match intro.kind {
+        IntroKind::Lensing => (std::f32::consts::PI * 0.6, 22. / z),
+        IntroKind::Quick => (std::f32::consts::PI * 0.5, 10. / z),
+    };
+    let rr = r0 + (r - r0) * p;
+    let th = theta - spin * (1. - p);
+    let scale = 0.15 + 0.85 * p;
+    let (w, h) = (a.rect.w * scale, a.rect.h * scale);
+    let (nx, ny) = (centre.0 + th.cos() * rr, centre.1 + th.sin() * rr);
+    // Lensing: on the ring a star is a smeared arc, then it becomes itself.
+    let lensing = intro.kind == IntroKind::Lensing;
+    let shown = if lensing {
+        ((p - 0.45) / 0.15).clamp(0., 1.)
+    } else {
+        (p * 1.4).min(1.)
+    };
+    let arc = (lensing && p > 0. && p < 0.5).then_some((rr * z, th, (0.5 - p) * 1.6));
+    (
+        Animated {
+            rect: Rect::new(nx - w / 2., ny - h / 2., w, h),
+            opacity: a.opacity * shown,
+        },
+        p,
+        arc,
+    )
+}
+
+/// A star smeared along the black hole's ring (gravitational lensing), as
+/// a short arc around the view's centre.
+#[allow(clippy::too_many_arguments)]
+fn paint_lensed_arc(
+    origin: Point<Pixels>,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    angle: f32,
+    len: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let steps = 14;
+    let mut builder = PathBuilder::stroke(px(2.));
+    for k in 0..=steps {
+        let a = angle - len / 2. + len * k as f32 / steps as f32;
+        let p = origin + point(px(cx + a.cos() * r), px(cy + a.sin() * r));
+        if k == 0 {
+            builder.move_to(p);
+        } else {
+            builder.line_to(p);
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color.opacity(0.7));
+    }
+}
+
+/// The black hole at the middle of the view: a black circle inside a soft,
+/// gently breathing ring of light (an Einstein ring).
+fn render_black_hole(intro: &IntroFrame, vw: f32, vh: f32) -> AnyElement {
+    let alpha = intro.hole();
+    if alpha <= 0.01 {
+        return div().into_any_element();
+    }
+    let t = intro.held_ms / 1000.;
+    let breathe = 1. + 0.04 * (t / 0.7).sin();
+    let size = 18. * (0.25 + 0.75 * alpha) * breathe;
+    let ring = gpui::hsla(0.6, 0.6, 0.93, 0.75 * alpha);
+    let glow = gpui::hsla(0.55, 0.9, 0.75, 0.35 * alpha);
+    div()
+        .absolute()
+        .left(px(vw / 2. - size))
+        .top(px(vh / 2. - size))
+        .size(px(size * 2.))
+        .rounded_full()
+        .bg(gpui::black().opacity(alpha))
+        .border_1()
+        .border_color(gpui::hsla(0.08, 1., 0.77, 0.35 * alpha))
+        .shadow(vec![
+            gpui::BoxShadow {
+                color: ring,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(size * 0.7),
+                spread_radius: px(size * 0.2),
+            },
+            gpui::BoxShadow {
+                color: glow,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(size * 1.6),
+                spread_radius: px(size * 0.4),
+            },
+        ])
+        .into_any_element()
+}
+
 fn paint_connector(
     from: Point<Pixels>,
     to: Point<Pixels>,
@@ -4040,6 +4392,51 @@ mod tests {
             readable_line("Compiling overhead v0.1.0"),
             Some("Compiling overhead v0.1.0".into())
         );
+    }
+
+    #[test]
+    fn the_intro_releases_stars_from_the_hole_to_where_they_live() {
+        let frame = |hold, kind, ms| IntroFrame {
+            hold,
+            kind,
+            ms,
+            held_ms: 1000.,
+        };
+        let star = Animated {
+            rect: Rect::new(390., 290., 20., 20.),
+            opacity: 1.,
+        };
+        let centre = (100., 100.);
+        // Holding: on the ring, invisible; the hole shows.
+        let hold = frame(true, IntroKind::Lensing, 0.);
+        let (a, p, _) = intro_warp(star, &hold, centre, 500., 1.);
+        assert_eq!(p, 0.);
+        assert_eq!(a.opacity, 0.);
+        assert_eq!(hold.hole(), 1.);
+        // Early in the release a star is a lensed arc on the ring.
+        let (_, p, arc) = intro_warp(
+            star,
+            &frame(false, IntroKind::Lensing, 300.),
+            centre,
+            500.,
+            1.,
+        );
+        assert!(p > 0. && p < 0.5, "{p}");
+        assert!(arc.is_some(), "smeared on the ring");
+        // At the end it's exactly where it lives, fully shown.
+        let done = frame(false, IntroKind::Lensing, 1599.);
+        let (a, p, arc) = intro_warp(star, &done, centre, 500., 1.);
+        assert!((p - 1.).abs() < 1e-4);
+        assert!(arc.is_none());
+        assert!((a.rect.x - 390.).abs() < 0.01 && (a.rect.y - 290.).abs() < 0.01);
+        assert_eq!(a.opacity, 1.);
+        // Lines, areas and labels come in after the stars; the hole is gone.
+        assert_eq!(done.edges(), 1.);
+        assert!(done.labels() > 0.99);
+        assert_eq!(done.hole(), 0.);
+        assert_eq!(frame(false, IntroKind::Lensing, 900.).edges(), 0.);
+        // The quick unwind never shows the hole.
+        assert_eq!(frame(false, IntroKind::Quick, 100.).hole(), 0.);
     }
 
     #[test]
