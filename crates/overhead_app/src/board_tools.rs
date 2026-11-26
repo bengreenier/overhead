@@ -212,6 +212,11 @@ pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
                     _ => return Err("`template` is ralph, best_of_n or implement_review.".into()),
                 },
             ),
+            "jev_pass_at" => LoopChange::JevPassAt(
+                v.as_f64()
+                    .filter(|p| (0.0..=1.0).contains(p))
+                    .ok_or("`jev_pass_at` is a probability between 0 and 1.")?,
+            ),
             "judge_with" => {
                 LoopChange::JudgeWith(match text(v, k)?.to_ascii_lowercase().as_str() {
                     "agent" => crate::loops::JudgeWith::Agent,
@@ -680,9 +685,12 @@ mod tests {
             "carry": "fork_previous",
             "model": "default",
             "judge_with": "jev",
+            "jev_pass_at": 0.8,
         }))
         .unwrap();
         assert!(changes.contains(&LoopChange::Goal("tests pass".into())));
+        assert!(changes.contains(&LoopChange::JevPassAt(0.8)));
+        assert!(loop_changes(&json!({"jev_pass_at": 2})).is_err());
         assert!(changes.contains(&LoopChange::Template(LoopTemplate::BestOfN)));
         assert!(changes.contains(&LoopChange::Workers(3)));
         assert!(changes.contains(&LoopChange::Budget(Some(2.5))));

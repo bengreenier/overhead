@@ -305,6 +305,8 @@ pub struct LoopPlan {
     pub judge_prompt: String,
     /// Who judges: an agent, or Jev.
     pub judge_with: JudgeWith,
+    /// Jev judges: pass when the probability it's achieved is at least this.
+    pub jev_pass_at: f64,
     /// A shell command checked after the agents work (empty: none).
     pub check: String,
     /// Check commands a human approved to run (exact text).
@@ -458,6 +460,7 @@ impl Default for LoopPlan {
             workers: 3,
             judge_prompt: DEFAULT_JUDGE_PROMPT.into(),
             judge_with: JudgeWith::Agent,
+            jev_pass_at: crate::jev::PASS_AT,
             check: String::new(),
             approved: Vec::new(),
             steps: Vec::new(),
@@ -479,6 +482,8 @@ pub enum LoopChange {
     Workers(u8),
     JudgePrompt(String),
     JudgeWith(JudgeWith),
+    /// Jev's pass threshold (0.05–0.99).
+    JevPassAt(f64),
     /// The check command (empty removes the check step).
     Check(String),
     /// Approve a check command ahead of time.
@@ -530,6 +535,7 @@ impl LoopPlan {
             LoopChange::Workers(n) => self.workers = (*n).clamp(2, 8),
             LoopChange::JudgePrompt(p) => self.judge_prompt = p.clone(),
             LoopChange::JudgeWith(j) => self.judge_with = *j,
+            LoopChange::JevPassAt(p) => self.jev_pass_at = p.clamp(0.05, 0.99),
             LoopChange::Check(c) => self.check = c.trim().to_string(),
             LoopChange::Approve(c) => {
                 if !self.approved.contains(c) {
@@ -1130,6 +1136,8 @@ pub enum LoopEffect {
         step: StepId,
         goal: String,
         candidates: Vec<(crate::jev::Evidence, PathBuf)>,
+        /// Pass when p(achieved) is at least this.
+        pass_at: f64,
     },
 }
 
@@ -1402,6 +1410,94 @@ fn apply_verdict(
         run.active.clear();
     }
     follow(board, swarm, step, verdict.pass, verdict.feedback, env, out);
+}
+
+/// The request for a Jev judge step.
+#[allow(clippy::too_many_arguments)]
+fn jev_effect(
+    board: &Board,
+    swarm: SwarmId,
+    iteration: u32,
+    step: StepId,
+    plan: &LoopPlan,
+    goal: &str,
+    candidates: &[&Candidate],
+    many: bool,
+    env: &LoopEnv,
+) -> LoopEffect {
+    LoopEffect::Jev {
+        swarm,
+        iteration,
+        step,
+        goal: goal.to_string(),
+        candidates: candidates
+            .iter()
+            .map(|c| {
+                (
+                    crate::jev::Evidence {
+                        n: if many { c.n } else { 0 },
+                        final_message: c.reply.clone(),
+                        check: c.check.map(|ok| (ok, String::new())),
+                        changes: String::new(),
+                    },
+                    (env.cwd_for)(board, c.target.session),
+                )
+            })
+            .collect(),
+        pass_at: plan.jev_pass_at,
+    }
+}
+
+/// Runs waiting at a Jev judge step: (swarm, iteration, step). Each should
+/// have a request in flight; one without (the app quit before Jev answered)
+/// is asked again with [`resume_jev`].
+pub fn jev_waiting(board: &Board) -> Vec<(SwarmId, u32, StepId)> {
+    board
+        .swarms
+        .iter()
+        .filter(|s| s.plan.judge_with == JudgeWith::Jev)
+        .filter_map(|s| {
+            let run = s.run.as_ref()?;
+            let step = run.step?;
+            let judging = matches!(
+                s.plan.step(step).map(|st| &st.work),
+                Some(StepWork::Judge { .. })
+            );
+            (judging
+                && matches!(run.state, RunState::Running | RunState::Paused)
+                && run.active.is_empty()
+                && run.checks.is_empty()
+                && run.awaiting_approval.is_none())
+            .then_some((s.id, run.iteration, step))
+        })
+        .collect()
+}
+
+/// Ask Jev again for a run waiting at its judge step (see [`jev_waiting`]).
+pub fn resume_jev(board: &Board, swarm: SwarmId, env: &LoopEnv) -> Option<LoopEffect> {
+    let s = board.swarm(swarm)?;
+    let run = s.run.as_ref()?;
+    let step = run.step?;
+    let eligible: Vec<&Candidate> = run
+        .candidates
+        .iter()
+        .filter(|c| c.check != Some(false))
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    let many = run.candidates.len() > 1;
+    Some(jev_effect(
+        board,
+        swarm,
+        run.iteration,
+        step,
+        &s.plan,
+        &s.goal,
+        &eligible,
+        many,
+        env,
+    ))
 }
 
 /// Jev answered (or couldn't): judge with it, or stop the run with why.
@@ -1951,27 +2047,9 @@ fn start_judge(
     let many = run.candidates.len() > 1;
     if plan.judge_with == JudgeWith::Jev {
         // No session: one request, answered through `jev_done`.
-        let candidates = candidates
-            .iter()
-            .map(|c| {
-                (
-                    crate::jev::Evidence {
-                        n: if many { c.n } else { 0 },
-                        final_message: c.reply.clone(),
-                        check: c.check.map(|ok| (ok, String::new())),
-                        changes: String::new(),
-                    },
-                    (env.cwd_for)(board, c.target.session),
-                )
-            })
-            .collect();
-        out.push(LoopEffect::Jev {
-            swarm,
-            iteration,
-            step,
-            goal: goal.to_string(),
-            candidates,
-        });
+        out.push(jev_effect(
+            board, swarm, iteration, step, plan, goal, candidates, many, env,
+        ));
         if let Some(run) = run_mut(board, swarm) {
             run.verdict = None;
             run.active.clear();
@@ -2474,6 +2552,23 @@ pub fn fields() -> Vec<LoopField> {
                             label.to_string(),
                             LoopChange::JudgeWith(j),
                             s.plan.judge_with == j,
+                        )
+                    })
+                    .into_iter()
+                    .collect()
+            }),
+            applies: LoopTemplate::judged,
+        },
+        LoopField {
+            title: "Jev passes at",
+            description: "With Jev judging: pass when its probability that the goal is achieved is at least this.",
+            control: FieldControl::Choice(|s| {
+                [0.5, 0.6, 0.7, 0.8, 0.9]
+                    .map(|p: f64| {
+                        (
+                            format!("{:.0}%", p * 100.),
+                            LoopChange::JevPassAt(p),
+                            (s.plan.jev_pass_at - p).abs() < 1e-6,
                         )
                     })
                     .into_iter()
@@ -3640,6 +3735,21 @@ mod tests {
             })
             .expect("a Jev request");
         assert_eq!(n, 3);
+        // Waiting on Jev; if that request is lost (a quit), it's rebuilt.
+        assert_eq!(jev_waiting(&board), vec![(swarm, iteration, step)]);
+        match resume_jev(&board, swarm, &e) {
+            Some(LoopEffect::Jev {
+                iteration: i,
+                step: st,
+                candidates,
+                pass_at,
+                ..
+            }) => {
+                assert_eq!((i, st, candidates.len()), (iteration, step, 3));
+                assert_eq!(pass_at, crate::jev::PASS_AT);
+            }
+            other => panic!("{other:?}"),
+        }
         // Stale answers are ignored.
         assert!(jev_done(&mut board, swarm, iteration + 1, step, Err("x".into()), &e).is_empty());
         let verdict = Verdict {
@@ -3650,6 +3760,7 @@ mod tests {
         jev_done(&mut board, swarm, iteration, step, Ok(verdict), &e);
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
         assert_eq!(run.history[0].winner, Some(2));
+        assert!(jev_waiting(&board).is_empty(), "answered");
         assert!(run.history[0].passed);
         assert_eq!(run.state, RunState::Finished(FinishReason::Completed));
     }

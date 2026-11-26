@@ -187,6 +187,8 @@ pub struct Workspace {
     bridge: Option<crate::bridge::Bridge>,
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
+    /// Jev judge requests not yet answered: (swarm, iteration, step).
+    jev_in_flight: std::collections::HashSet<(SwarmId, u32, crate::loops::StepId)>,
     /// Board tool `wait` calls not yet answered.
     board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
@@ -514,6 +516,7 @@ impl Workspace {
             board_approvals: Default::default(),
             bridge: None,
             board_waits: Vec::new(),
+            jev_in_flight: Default::default(),
             notifier: crate::notify::system(),
             notices: Default::default(),
             notice_timer: None,
@@ -601,6 +604,17 @@ impl Workspace {
             commands
         });
         self.apply_loop_effects(commands, cx);
+        // A Jev judge step with no request in flight (the app quit before
+        // Jev answered): ask again.
+        let lost: Vec<_> = crate::loops::jev_waiting(self.board.read(cx))
+            .into_iter()
+            .filter(|w| !self.jev_in_flight.contains(w))
+            .collect();
+        let resumed: Vec<_> = lost
+            .into_iter()
+            .filter_map(|(swarm, ..)| crate::loops::resume_jev(self.board.read(cx), swarm, &env))
+            .collect();
+        self.apply_loop_effects(resumed, cx);
         self.after_runs_finish(before, cx);
         self.announce_approvals(cx);
     }
@@ -644,7 +658,9 @@ impl Workspace {
                     step,
                     goal,
                     candidates,
+                    pass_at,
                 } => {
+                    self.jev_in_flight.insert((swarm, iteration, step));
                     let settings = cx.global::<Settings>();
                     let config =
                         crate::jev::JevConfig::resolve(&settings.jev_endpoint, &settings.jev_model);
@@ -672,7 +688,7 @@ impl Workspace {
                             .collect();
                         let body = crate::jev::request(&goal, &config.model, &evidence);
                         let response = crate::jev::ask(&config, &body)?;
-                        crate::jev::verdict(&response, many)
+                        crate::jev::verdict(&response, many, pass_at)
                     });
                     cx.spawn(async move |this, cx| {
                         let result = job.await;
@@ -727,6 +743,7 @@ impl Workspace {
         result: Result<crate::loops::Verdict, String>,
         cx: &mut Context<Self>,
     ) {
+        self.jev_in_flight.remove(&(swarm, iteration, step));
         if let Err(e) = &result {
             eprintln!("overhead: Jev judge: {e}");
         }

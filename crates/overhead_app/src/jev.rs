@@ -120,8 +120,8 @@ pub fn request(goal: &str, model: &str, candidates: &[Evidence]) -> Value {
     json!({ "state": state, "model": model, "questions": questions })
 }
 
-/// The verdict from a response.
-pub fn verdict(response: &Value, many: bool) -> Result<Verdict, String> {
+/// The verdict from a response: pass when p(achieved) >= `pass_at`.
+pub fn verdict(response: &Value, many: bool, pass_at: f64) -> Result<Verdict, String> {
     let answers = response.get("answers").ok_or_else(|| {
         format!(
             "No answers in the judge's response: {}",
@@ -131,10 +131,10 @@ pub fn verdict(response: &Value, many: bool) -> Result<Verdict, String> {
     let p = answers["pass"]["noul"]
         .as_f64()
         .ok_or("The judge didn't answer whether it passed.")?;
-    let pass = p >= PASS_AT;
+    let pass = p >= pass_at;
     let mut winner = None;
     let mut feedback = format!(
-        "Jev judged it {} (p(achieved) = {p:.2}).",
+        "Jev judged it {} (p(achieved) = {p:.2}; passes at {pass_at:.2}).",
         if pass { "achieved" } else { "not achieved yet" }
     );
     if many {
@@ -263,17 +263,19 @@ mod tests {
             },
             "usage": {"input_tokens": 900, "output_tokens": 0}
         });
-        let v = verdict(&response, true).unwrap();
+        let v = verdict(&response, true, PASS_AT).unwrap();
+        // A stricter loop: the same answer doesn't pass.
+        assert!(!verdict(&response, true, 0.9).unwrap().pass);
         assert!(v.pass);
         assert_eq!(v.winner, Some(2));
         assert!(v.feedback.contains("0.82") && v.feedback.contains("candidate 2"));
 
         let fail = json!({"answers": {"pass": {"type": "noul", "noul": 0.2}}});
-        let v = verdict(&fail, false).unwrap();
+        let v = verdict(&fail, false, PASS_AT).unwrap();
         assert!(!v.pass && v.winner.is_none());
         assert!(v.feedback.contains("not achieved"));
 
-        assert!(verdict(&json!({"error": "bad key"}), false).is_err());
+        assert!(verdict(&json!({"error": "bad key"}), false, PASS_AT).is_err());
     }
 
     #[test]
