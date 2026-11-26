@@ -196,6 +196,9 @@ struct Paint<'a> {
     terms: &'a HashMap<SessionId, TermView>,
     /// Branches scrolled away from their latest output.
     scroll: &'a HashMap<Target, f32>,
+    /// When each branch last produced output (as of the previous frame;
+    /// only known since the app started).
+    changed: &'a HashMap<Target, (u64, Option<Instant>)>,
 }
 
 /// The cell at an offset (px) from a terminal grid's origin: (row, col,
@@ -357,6 +360,19 @@ impl CanvasView {
                 }
             }),
         ];
+        // "4m ago" labels age even when nothing else changes: redraw now and
+        // then (cheap; the canvas is otherwise idle).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             board,
             terminals,
@@ -1165,6 +1181,7 @@ impl Render for CanvasView {
                 .collect::<HashMap<_, _>>()
         };
         let node_scroll = self.node_scroll.clone();
+        let output_marks = self.output_marks.clone();
         let paint = Paint {
             cam,
             theme: &theme,
@@ -1174,6 +1191,7 @@ impl Render for CanvasView {
             visible,
             terms: &terms,
             scroll: &node_scroll,
+            changed: &output_marks,
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -2560,19 +2578,35 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                         .rounded(px(4. * z))
                         .bg(status_color.opacity(0.22))
                 })
-                .child(if frame.collapsed {
-                    "folded".into()
-                } else if frame.in_background() {
-                    format!("⧗ {} in background", frame.background)
-                } else if status == Status::Waiting {
-                    "needs input".into()
-                } else if status == Status::Blocked
-                    && frame.question.is_some()
-                    && frame.permission.is_none()
-                {
-                    "needs answer".into()
-                } else {
-                    status.label().to_string()
+                .child({
+                    // Settled branches say how long ago they last spoke; one
+                    // waiting on you says how long it has been waiting.
+                    let since = paint
+                        .changed
+                        .get(&Target {
+                            session,
+                            node: frame.id,
+                        })
+                        .and_then(|(_, at)| *at)
+                        .filter(|_| !live && !frame.collapsed);
+                    let word: String = if frame.collapsed {
+                        "folded".into()
+                    } else if frame.in_background() {
+                        format!("⧗ {} in background", frame.background)
+                    } else if status == Status::Waiting {
+                        "needs input".into()
+                    } else if status == Status::Blocked
+                        && frame.question.is_some()
+                        && frame.permission.is_none()
+                    {
+                        "needs answer".into()
+                    } else {
+                        status.label().to_string()
+                    };
+                    match since {
+                        Some(at) => format!("{word} · {}", ago(at.elapsed())),
+                        None => word,
+                    }
                 }),
         );
 
@@ -3408,6 +3442,17 @@ fn paint_plan_edge(
     }
 }
 
+/// "just now", "4m", "2h", "3d": how long ago, at a glance.
+fn ago(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
 /// A cheap fingerprint of what a branch has produced: changes whenever it
 /// gains an entry or its last entry grows.
 fn output_print(n: &NodeFrame) -> u64 {
@@ -3660,6 +3705,15 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages_read_at_a_glance() {
+        use std::time::Duration;
+        assert_eq!(ago(Duration::from_secs(5)), "just now");
+        assert_eq!(ago(Duration::from_secs(4 * 60 + 10)), "4m ago");
+        assert_eq!(ago(Duration::from_secs(2 * 3600)), "2h ago");
+        assert_eq!(ago(Duration::from_secs(3 * 86_400)), "3d ago");
+    }
 
     #[test]
     fn zoomed_out_branches_preview_their_latest_lines() {
