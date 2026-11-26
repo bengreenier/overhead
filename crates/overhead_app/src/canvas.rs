@@ -33,7 +33,7 @@ use crate::commands::{
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
-    ClusterFrame, EntryFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame, layout,
+    ClusterFrame, EntryFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame,
 };
 use crate::loops::{LoopControl, RunState};
 use crate::model::SwarmId;
@@ -51,6 +51,15 @@ const LOD_ZOOM: f32 = 0.45;
 const LOD_TEXT: f32 = 11.0;
 /// Below this zoom the sky is stars only: no labels under the branches.
 const FAR_ZOOM: f32 = 0.22;
+/// Runs a closure when dropped (end-of-scope measurements).
+struct Deferred<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Deferred<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 /// Which release plays when the board is ready (see `Intro`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum IntroKind {
@@ -383,6 +392,10 @@ pub struct CanvasView {
     scroll_carry: f32,
     layout_config: LayoutConfig,
     measure: GpuiTextMeasure,
+    /// Unchanged sessions' frames, reused across relayouts.
+    session_cache: crate::layout::SessionCache,
+    /// The next spark frame, when sparks are all that's moving (30 fps).
+    spark_tick: Option<gpui::Task<()>>,
     scene: Scene,
     tracks: Tracks<Key>,
     rig: CameraRig,
@@ -493,6 +506,8 @@ impl CanvasView {
             scroll_carry: 0.0,
             layout_config: LayoutConfig::default(),
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
+            session_cache: Default::default(),
+            spark_tick: None,
             scene: Scene::default(),
             tracks: Tracks::default(),
             rig: CameraRig::new(0.0, 0.0, 1.0),
@@ -1202,24 +1217,41 @@ impl CanvasView {
 
     /// Recompute layout and remember what disappeared so it can fade out.
     fn relayout(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let _report = Deferred(move || crate::perf::layout_took(started.elapsed()));
         self.layout_config.axes = settings.flow.axes();
         self.layout_config.visible_turns = settings.visible_turns;
         self.layout_config.terminal_font = settings.terminal_font_size;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
-        let scene = layout(board, &clusters, &self.layout_config, &mut self.measure);
+        let scene = crate::layout::layout_with(
+            board,
+            &clusters,
+            &self.layout_config,
+            &mut self.measure,
+            Some(&mut self.session_cache),
+        );
         let previous = std::mem::replace(&mut self.scene, scene);
 
+        // What's on the board now, by key (lookups below are per previous
+        // item; scanning the scene for each was quadratic on big boards).
+        let current_clusters: HashSet<Vec<ClusterKey>> =
+            self.scene.clusters.iter().map(|c| c.path.clone()).collect();
+        let current_nodes: HashMap<SessionId, HashSet<NodeId>> = self
+            .scene
+            .sessions
+            .iter()
+            .map(|s| (s.id, s.nodes.iter().map(|n| n.id).collect()))
+            .collect();
         for frame in previous.clusters {
-            if !self.scene.clusters.iter().any(|c| c.path == frame.path) {
+            if !current_clusters.contains(&frame.path) {
                 self.ghost_clusters.insert(frame.path.clone(), frame);
             }
         }
         for frame in previous.sessions {
-            match self.scene.sessions.iter().find(|s| s.id == frame.id) {
-                Some(current) => {
+            match current_nodes.get(&frame.id) {
+                Some(live) => {
                     // Session still here: remember branches that went away.
-                    let live: HashSet<NodeId> = current.nodes.iter().map(|n| n.id).collect();
                     for node in &frame.nodes {
                         if !live.contains(&node.id) {
                             let mut ghost = node.clone();
@@ -1238,14 +1270,12 @@ impl CanvasView {
         }
         self.removed.clear();
         // Anything that came back is live again, not a ghost.
-        let scene = &self.scene;
         self.ghost_clusters
-            .retain(|path, _| !scene.clusters.iter().any(|c| &c.path == path));
+            .retain(|path, _| !current_clusters.contains(path));
         self.ghost_nodes.retain(|(id, node), _| {
-            !scene
-                .sessions
-                .iter()
-                .any(|s| s.id == *id && s.nodes.iter().any(|n| n.id == *node))
+            !current_nodes
+                .get(id)
+                .is_some_and(|nodes| nodes.contains(node))
         });
 
         // Keep the selection pointing at something that exists.
@@ -1481,6 +1511,8 @@ impl Render for CanvasView {
         // Branches needing the human that are off screen: pinned to the edge.
         let mut beacons: Vec<(Target, SharedString, f32, f32, Hsla)> = Vec::new();
         let now = Instant::now();
+        // Sparks only while someone can see them.
+        let window_active = window.is_window_active();
         // The opening animation: stars released from a black hole at the
         // middle of the view (see `Intro`).
         let intro_centre = cam.to_world(vw / 2., vh / 2.);
@@ -1620,6 +1652,7 @@ impl Render for CanvasView {
                     .map(|t| now.duration_since(t).as_secs_f32() / SPARK_SECS)
                     .filter(|p| *p < 1.0);
                 if let (Some(t), Some(parent)) = (progress, n.parent)
+                    && window_active
                     && let Some((pa, _)) = nodes.get(parent)
                     && a.rect.intersects(&visible)
                 {
@@ -1849,13 +1882,22 @@ impl Render for CanvasView {
             cx.emit(CanvasEvent::RingsMoved);
         }
 
-        if !measured
-            || self.tracks.is_animating()
-            || !self.rig.is_settled()
-            || !sparks.is_empty()
-            || intro.is_some()
-        {
+        if !measured || self.tracks.is_animating() || !self.rig.is_settled() || intro.is_some() {
             window.request_animation_frame();
+        } else if !sparks.is_empty() && self.spark_tick.is_none() {
+            // Only sparks are moving: 30 fps is plenty for a small dot, and
+            // with many agents streaming there's always one in flight, so
+            // full-rate redraws would keep the canvas busy (~45% CPU at
+            // 144 sessions in the stress test).
+            self.spark_tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(33))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.spark_tick = None;
+                    cx.notify();
+                });
+            }));
         }
 
         let viewport = self.viewport.clone();

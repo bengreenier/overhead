@@ -26,6 +26,8 @@ for _ in $(seq 1 300); do
   W=$("$OUT/winid" $P 2>/dev/null); [ -n "$W" ] && [ "$W" != "0" ] && break; sleep 0.1
 done
 T1=$(now)
+# Frontmost, like a user looking at it (sparks pause in the background).
+osascript -e "tell application \"System Events\" to tell (first process whose unix id is $P) to set frontmost to true" >/dev/null 2>&1
 sleep 6   # load, intro, zoom-to-fit settle
 # Window centre in points (the driver posts there).
 read -r CX CY < <(swift -e "

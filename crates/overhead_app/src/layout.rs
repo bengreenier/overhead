@@ -86,7 +86,7 @@ pub enum Axis {
 
 /// Tunables for layout. Everything here is in world units (1.0 == 1px at
 /// 100% zoom).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutConfig {
     /// Direction children flow in, indexed by cluster depth (0 == canvas
     /// root). Depths past the end use the last entry.
@@ -486,16 +486,48 @@ impl Scene {
     }
 }
 
+/// A full layout with no cache (tests; the canvas uses `layout_with`).
+#[cfg(test)]
 pub fn layout(
     board: &Board,
     root: &Cluster,
     config: &LayoutConfig,
     measure: &mut dyn TextMeasure,
 ) -> Scene {
+    layout_with(board, root, config, measure, None)
+}
+
+/// Each session's frame from earlier layouts, reused while the session's
+/// revision (`Board::revision`) and the layout config are unchanged. One
+/// branch streaming then re-lays-out its own session, not the whole board.
+#[derive(Default)]
+pub struct SessionCache {
+    config: Option<LayoutConfig>,
+    frames: std::collections::HashMap<SessionId, ((u64, u64), SessionFrame)>,
+}
+
+/// `layout`, reusing unchanged sessions' frames from `cache`.
+pub fn layout_with(
+    board: &Board,
+    root: &Cluster,
+    config: &LayoutConfig,
+    measure: &mut dyn TextMeasure,
+    mut cache: Option<&mut SessionCache>,
+) -> Scene {
+    if let Some(cache) = cache.as_deref_mut() {
+        if cache.config.as_ref() != Some(config) {
+            cache.frames.clear();
+            cache.config = Some(config.clone());
+        }
+        let live: std::collections::HashSet<SessionId> =
+            board.sessions.iter().map(|s| s.id).collect();
+        cache.frames.retain(|id, _| live.contains(id));
+    }
     let mut cx = LayoutCx {
         board,
         config,
         measure,
+        cache,
     };
     layout_cluster(&mut cx, root, 0, &mut Vec::new())
 }
@@ -504,6 +536,7 @@ struct LayoutCx<'a> {
     board: &'a Board,
     config: &'a LayoutConfig,
     measure: &'a mut dyn TextMeasure,
+    cache: Option<&'a mut SessionCache>,
 }
 
 /// Lay out `cluster` with its top-left at the origin.
@@ -622,6 +655,20 @@ fn layout_cluster(
 }
 
 fn layout_session(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
+    let key = cx.board.revision(id);
+    if let Some((k, frame)) = cx.cache.as_deref().and_then(|c| c.frames.get(&id))
+        && *k == key
+    {
+        return Some(frame.clone());
+    }
+    let frame = layout_session_fresh(cx, id)?;
+    if let Some(cache) = cx.cache.as_deref_mut() {
+        cache.frames.insert(id, (key, frame.clone()));
+    }
+    Some(frame)
+}
+
+fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
     let config = cx.config;
     let session = cx.board.session(id)?;
     let pad = config.card_padding;
@@ -1027,6 +1074,100 @@ mod tests {
             &LayoutConfig::default(),
             &mut FixedTextMeasure { advance: 6.5 },
         )
+    }
+
+    /// Counts the text a layout wraps.
+    struct Counting {
+        inner: FixedTextMeasure,
+        wraps: usize,
+    }
+
+    impl TextMeasure for Counting {
+        fn cell_width(&mut self, font_size: f32) -> f32 {
+            self.inner.cell_width(font_size)
+        }
+        fn wrap(&mut self, text: &str, style: TextStyle, width: f32) -> Arc<[SharedString]> {
+            self.wraps += 1;
+            self.inner.wrap(text, style, width)
+        }
+    }
+
+    #[test]
+    fn streaming_one_branch_re_lays_out_only_its_session() {
+        let mut board = mock::board();
+        let levels = [GroupKey::Swarm, GroupKey::Worktree];
+        let config = LayoutConfig::default();
+        let mut cache = SessionCache::default();
+        let mut m = Counting {
+            inner: FixedTextMeasure { advance: 6.5 },
+            wraps: 0,
+        };
+        layout_with(
+            &board,
+            &build_clusters(&board, &levels),
+            &config,
+            &mut m,
+            Some(&mut cache),
+        );
+        let full = m.wraps;
+        assert!(full > 0);
+
+        // One branch streams a chunk.
+        let target = board
+            .target_at(board.sessions[0].id, &[])
+            .expect("a branch");
+        board.apply(crate::model::AgentUpdate::AppendText {
+            target: target.clone(),
+            text: " and a little more".into(),
+        });
+        m.wraps = 0;
+        let cached = layout_with(
+            &board,
+            &build_clusters(&board, &levels),
+            &config,
+            &mut m,
+            Some(&mut cache),
+        );
+        assert!(
+            m.wraps < full,
+            "only the changed session is re-measured ({} of {full})",
+            m.wraps
+        );
+
+        // And the result is exactly what a full layout gives.
+        let fresh = layout(
+            &board,
+            &build_clusters(&board, &levels),
+            &config,
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        assert_eq!(cached.sessions.len(), fresh.sessions.len());
+        for (a, b) in cached.sessions.iter().zip(&fresh.sessions) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.rect, b.rect);
+            assert_eq!(a.nodes.len(), b.nodes.len());
+            for (x, y) in a.nodes.iter().zip(&b.nodes) {
+                assert_eq!(x.rect, y.rect);
+                assert_eq!(x.entries.len(), y.entries.len());
+                for (ex, ey) in x.entries.iter().zip(&y.entries) {
+                    assert_eq!(ex.lines, ey.lines);
+                }
+            }
+        }
+        // A config change starts over.
+        let wider = LayoutConfig {
+            node_width: 360.0,
+            ..LayoutConfig::default()
+        };
+        m.wraps = 0;
+        layout_with(
+            &board,
+            &build_clusters(&board, &levels),
+            &wider,
+            &mut m,
+            Some(&mut cache),
+        );
+        assert!(m.wraps >= full, "new config re-measures everything");
     }
 
     #[test]

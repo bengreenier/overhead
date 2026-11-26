@@ -67,20 +67,47 @@ pub trait TextMeasure {
 }
 
 /// [`TextMeasure`] backed by gpui's text system, with a cache so unchanged
-/// text isn't re-wrapped every frame.
+/// text isn't re-wrapped every layout.
+///
+/// Lookups hash the text instead of copying it (a layout looks up every
+/// entry), and the cache keeps two generations: entries used since the last
+/// turnover are promoted into the current one, so a board with more text
+/// than one generation holds keeps its working set instead of starting over.
 pub struct GpuiTextMeasure {
     text_system: Arc<TextSystem>,
-    cache: HashMap<(TextStyle, u32, String), Arc<[SharedString]>>,
+    current: HashMap<WrapKey, (Box<str>, Arc<[SharedString]>)>,
+    previous: HashMap<WrapKey, (Box<str>, Arc<[SharedString]>)>,
+}
+
+/// Style, width and a hash of the text; the text itself is kept in the
+/// value and compared on a hit, so a hash collision only costs a re-wrap.
+type WrapKey = (TextStyle, u32, u64);
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 impl GpuiTextMeasure {
-    const MAX_CACHE: usize = 8192;
+    /// Entries per generation (two are kept).
+    const GENERATION: usize = 16_384;
 
     pub fn new(text_system: Arc<TextSystem>) -> Self {
         Self {
             text_system,
-            cache: HashMap::new(),
+            current: HashMap::new(),
+            previous: HashMap::new(),
         }
+    }
+
+    fn insert(&mut self, key: WrapKey, text: &str, lines: Arc<[SharedString]>) {
+        if self.current.len() >= Self::GENERATION {
+            // Turn over: what wasn't used since the last turnover goes.
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, (text.into(), lines));
     }
 }
 
@@ -93,13 +120,17 @@ impl TextMeasure for GpuiTextMeasure {
     }
 
     fn wrap(&mut self, text: &str, style: TextStyle, width: f32) -> Arc<[SharedString]> {
-        let key = (style, width.to_bits(), text.to_owned());
-        if let Some(lines) = self.cache.get(&key) {
+        let key = (style, width.to_bits(), text_hash(text));
+        if let Some((stored, lines)) = self.current.get(&key)
+            && &**stored == text
+        {
             return lines.clone();
         }
-        if self.cache.len() >= Self::MAX_CACHE {
-            // Streaming text produces a new key per tick; drop stale entries.
-            self.cache.clear();
+        if let Some((stored, lines)) = self.previous.remove(&key)
+            && &*stored == text
+        {
+            self.insert(key, text, lines.clone());
+            return lines;
         }
 
         let mut wrapper = self
@@ -119,7 +150,7 @@ impl TextMeasure for GpuiTextMeasure {
         }
 
         let lines: Arc<[SharedString]> = lines.into();
-        self.cache.insert(key, lines.clone());
+        self.insert(key, text, lines.clone());
         lines
     }
 }
