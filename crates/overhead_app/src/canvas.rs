@@ -3463,7 +3463,7 @@ fn render_star(
     let core = 2.2 + (lines as f32).sqrt().min(12.) * 0.24;
     let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
     let mut halo = color;
-    halo.a = if bright { 0.8 } else { 0.4 };
+    halo.a = 0.8;
     let opacity = a.opacity * if frame.collapsed { 0.4 } else { 1.0 };
 
     let star = div()
@@ -3473,12 +3473,17 @@ fn render_star(
         .size(px(core * 2.))
         .rounded_full()
         .bg(color)
-        .shadow(vec![gpui::BoxShadow {
-            color: halo,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(core * if bright { 6. } else { 3.5 }),
-            spread_radius: px(core * if bright { 0.8 } else { 0.4 }),
-        }]);
+        // Only a star that wants attention glows. A dim star's halo peaked
+        // near 4% alpha, nearly invisible, yet with thousands of them at
+        // zoom-to-fit their blurred shadows were most of the GPU's work.
+        .when(bright, |d| {
+            d.shadow(vec![gpui::BoxShadow {
+                color: halo,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(core * 6.),
+                spread_radius: px(core * 0.8),
+            }])
+        });
     let ring = selected.then(|| {
         div()
             .absolute()
