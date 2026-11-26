@@ -1925,7 +1925,18 @@ impl Workspace {
         &self,
         cx: &App,
     ) -> Option<(std::path::PathBuf, crate::persist::BoardSnapshot)> {
-        let p = self.persistence.as_ref()?;
+        let _timed = crate::perf::Timed::start(crate::perf::Work::Save);
+        let Some(p) = self.persistence.as_ref() else {
+            // Perf runs on the demo board: snapshot (and throw away) as a
+            // save would, so its cost shows in the log.
+            if crate::perf::enabled() {
+                let _ = crate::persist::snapshot_board(
+                    self.board.read(cx),
+                    std::path::Path::new("/demo"),
+                );
+            }
+            return None;
+        };
         match crate::persist::snapshot_board(self.board.read(cx), &p.repo) {
             Ok(snapshot) => Some((p.path.clone(), snapshot)),
             Err(e) => {
@@ -2259,7 +2270,10 @@ impl Workspace {
             summary: settings.meta_summary,
         };
         let board = self.board.read(cx);
-        let todo = meta::meta_jobs(board, &board.meta, jobs);
+        let todo = {
+            let _timed = crate::perf::Timed::start(crate::perf::Work::Meta);
+            meta::meta_jobs(board, &board.meta, jobs)
+        };
         for job in todo {
             if self.meta_in_flight.len() >= 2 {
                 break;

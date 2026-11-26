@@ -34,6 +34,16 @@ project.
 
 ## Follow-ups
 
+- [x] Perf harness fixed (2026-11-26, plan item 6, `perf/harness`): `[perf]`
+      lines now come from a reporter thread every second with `t=` (wall
+      clock) and `save_ms` / `meta_ms` / `paths_ms`; `run.sh` picks each
+      phase's lines by time (it sliced by line count and reported another
+      phase's numbers) and samples CPU during the phase. New `perf_smoke.rs`
+      (1,024 sessions: save snapshot 154 ms, metadata scan 63 ms, full layout
+      85 ms) runs in CI with generous limits. First honest run, 1,024
+      sessions × 10% streaming: untouched 32 fps / 49% CPU, panning 79 fps;
+      relayout 25 ms × 11/s; save snapshots 23 ms/s (≈115 ms every 5 s);
+      connector paths 38–79 ms/s (~1 ms a frame zoomed out).
 - [x] Jev judges (requested 2026-11-26, `feat/jev-judges`): a loop's judge or
       review step can be answered by Jev, TypeSafe's "System One" decision
       model (typed questions → typed answers with probabilities), instead

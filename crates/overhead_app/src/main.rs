@@ -25,6 +25,8 @@ mod model;
 mod notify;
 mod palette;
 mod perf;
+#[cfg(test)]
+mod perf_smoke;
 mod persist;
 mod repo;
 mod settings;
