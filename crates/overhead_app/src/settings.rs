@@ -155,6 +155,8 @@ pub enum BoolSetting {
     AgentToolApprovals,
     /// Listen for agents outside overhead (`overhead mcp`).
     AgentBridge,
+    /// Claude Code's own subagent tool (Agent).
+    ClaudeSubagents,
     IntroAnimation,
 }
 
@@ -223,6 +225,9 @@ pub struct Settings {
     pub agent_tool_approvals: bool,
     /// Agents outside overhead may use the board tools (`overhead mcp`).
     pub agent_bridge: bool,
+    /// Claude Code's own subagents (its Agent tool); off leaves helpers to
+    /// the board tools.
+    pub claude_subagents: bool,
     /// Helpers one agent session may start (spawns and forks).
     pub agent_max_spawns: usize,
     /// How deep helpers may nest (a helper's helper is depth 2).
@@ -258,6 +263,7 @@ impl Default for Settings {
             agent_tools: AgentTools::OwnSwarm,
             agent_tool_approvals: true,
             agent_bridge: false,
+            claude_subagents: true,
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
@@ -308,6 +314,7 @@ impl Settings {
             BoolSetting::IntroAnimation => self.intro_animation,
             BoolSetting::AgentToolApprovals => self.agent_tool_approvals,
             BoolSetting::AgentBridge => self.agent_bridge,
+            BoolSetting::ClaudeSubagents => self.claude_subagents,
         }
     }
 
@@ -331,6 +338,7 @@ impl Settings {
                     BoolSetting::IntroAnimation => &mut self.intro_animation,
                     BoolSetting::AgentToolApprovals => &mut self.agent_tool_approvals,
                     BoolSetting::AgentBridge => &mut self.agent_bridge,
+                    BoolSetting::ClaudeSubagents => &mut self.claude_subagents,
                 };
                 *value = !*value;
             }
@@ -524,6 +532,12 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Let outside agents use the board",
             description: "Agents outside overhead (Claude Code in a terminal, any MCP client) get the board tools: add them with `claude mcp add overhead -- overhead mcp`. They see and act on the whole board (Read only stays read only); actions that would ask you first are refused unless approvals are off. Off by default.",
             control: Control::Toggle(BoolSetting::AgentBridge),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Claude's own subagents",
+            description: "Claude Code's Agent tool: subagents that run inside one conversation (shown as branches). Off: agents start helpers as real sessions with the board tools instead, and don't confuse the two. Applies to sessions started after the change.",
+            control: Control::Toggle(BoolSetting::ClaudeSubagents),
         },
         SettingDef {
             section: Section::General,

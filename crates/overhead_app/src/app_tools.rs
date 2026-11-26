@@ -31,11 +31,12 @@ pub struct Offer {
 }
 
 /// The board tools' names (answered by the workspace).
-/// (`fork` is queued until the caller's turn ends: forking a branch
-/// mid-turn would end that turn.)
+/// (`branch_self` is queued until the caller's turn ends: forking a
+/// branch mid-turn would end that turn. Not "fork": Claude Code's Agent tool
+/// has a fork of its own, and models mixed the two up.)
 pub const BOARD_TOOLS: [&str; 14] = [
     "board",
-    "fork",
+    "branch_self",
     "read_branch",
     "spawn_agent",
     "message",
@@ -123,7 +124,8 @@ fn instructions(offer: Offer) -> String {
     if offer.board {
         parts.push(
             "Board tools: see the overhead board (board, read_branch), start helper agents \
-             (spawn_agent), steer them (message) and collect their results (wait); make \
+             (spawn_agent), branch yourself (branch_self), steer helpers (message) and collect \
+             their results (wait); make \
              worktrees and swarms, configure and run a swarm's loop. Everything you start is a \
              real session the human can see and steer. Some actions (removing, deleting, \
              merging, approving check commands, unbounded loops) may wait for the human's \
@@ -177,8 +179,8 @@ fn board_tools() -> Vec<Value> {
             }, "required": ["branches"]}
         }),
         json!({
-            "name": "fork",
-            "description": "Fork your own conversation to try an alternative: when your current turn ends, a new branch continues from here with `prompt` (alongside this one, which stays as it is). Returns at once; end your turn to let it start.",
+            "name": "branch_self",
+            "description": "Branch your own conversation on the overhead board to try an alternative (not a subagent): when your current turn ends, a new branch of this conversation continues from here with `prompt`, alongside this one. Returns at once; end your turn to let it start.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "What the new branch should do differently."}
             }, "required": ["prompt"]}

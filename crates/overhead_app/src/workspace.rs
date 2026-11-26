@@ -185,7 +185,8 @@ pub struct Workspace {
     /// Listening for outside agents (Settings → "Let outside agents use the
     /// board"); see `bridge.rs`.
     bridge: Option<crate::bridge::Bridge>,
-    /// `fork` calls waiting for their branch's turn to end: (branch, prompt).
+    /// `branch_self` calls waiting for their branch's turn to end: (branch,
+    /// prompt).
     pending_forks: Vec<(crate::model::Target, String)>,
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
@@ -1776,6 +1777,7 @@ impl Workspace {
             model: settings.agent_model.clone(),
             verdict_tool: false,
             board_tools: settings.agent_tools != crate::settings::AgentTools::Off,
+            hide_agent_tool: !settings.claude_subagents,
         }
     }
 
@@ -2313,19 +2315,19 @@ impl Workspace {
                 self.send_text(&t, &text, &[], cx);
                 Ok(Some(format!("Sent to {}.", bt::branch_id(&t))))
             }
-            "fork" => {
+            "branch_self" => {
                 let prompt = str_arg("prompt");
                 if prompt.is_empty() {
                     return Err("`prompt` is required.".into());
                 }
                 if outside {
-                    return Err("Only agents inside overhead can fork themselves.".into());
+                    return Err("Only agents inside overhead can branch themselves.".into());
                 }
                 if self.board.read(cx).is_subagent(caller) {
                     return Err("Subagent branches can't fork.".into());
                 }
                 if self.pending_forks.iter().any(|(t, _)| t == caller) {
-                    return Err("A fork of yours is already waiting for this turn to end.".into());
+                    return Err("A branch of yours is already waiting for this turn to end.".into());
                 }
                 bt::check_live(self.board.read(cx), &settings, 1)?;
                 self.pending_forks.push((caller.clone(), prompt));
@@ -2586,7 +2588,7 @@ impl Workspace {
         }
     }
 
-    /// Fork the branches whose turn ended since they asked (`fork`).
+    /// Fork the branches whose turn ended since they asked (`branch_self`).
     fn start_pending_forks(&mut self, cx: &mut Context<Self>) {
         if self.pending_forks.is_empty() {
             return;

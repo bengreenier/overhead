@@ -237,6 +237,19 @@ struct Shared {
 /// How to answer one inner MCP request (wraps the transport's responder).
 type Respond = Box<dyn FnOnce(crate::app_tools::Reply) + Send>;
 
+/// `_meta` for a new, forked or resumed session: Claude Code options from
+/// the app (claude-agent-acp hands `_meta.claudeCode.options` to Claude
+/// Code). `None` when there's nothing to say.
+fn session_meta(defaults: &AgentDefaults) -> Option<serde_json::Map<String, serde_json::Value>> {
+    // "Task" is the Agent tool's older name.
+    defaults.hide_agent_tool.then(|| {
+        serde_json::json!({"claudeCode": {"options": {"disallowedTools": ["Agent", "Task"]}}})
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
 /// A subagent's traffic from before its branch exists.
 #[derive(Default)]
 struct PendingChild {
@@ -502,7 +515,10 @@ impl Shared {
         }
         let dormant = self.dormant.lock().unwrap().remove(target)?;
         match cx
-            .send_request(ResumeSessionRequest::new(dormant.id.clone(), dormant.cwd))
+            .send_request(
+                ResumeSessionRequest::new(dormant.id.clone(), dormant.cwd)
+                    .meta(session_meta(&dormant.defaults)),
+            )
             .block_task()
             .await
         {
@@ -1367,7 +1383,8 @@ fn dispatch(
             match cx2
                 .send_request(
                     NewSessionRequest::new(cwd)
-                        .mcp_servers(shared.app_servers_for(&target, &defaults)),
+                        .mcp_servers(shared.app_servers_for(&target, &defaults))
+                        .meta(session_meta(&defaults)),
                 )
                 .block_task()
                 .await
@@ -1417,7 +1434,8 @@ fn dispatch(
                 return Ok(());
             };
             let mut request = ForkSessionRequest::new(parent_id, cwd)
-                .mcp_servers(shared.app_servers_for(&target, &defaults));
+                .mcp_servers(shared.app_servers_for(&target, &defaults))
+                .meta(session_meta(&defaults));
             if let Some(cursor) = cursor {
                 request = request.cursor_id(CursorId::new(cursor));
             }
@@ -2244,10 +2262,10 @@ mod v2 {
         shared.bind(target, dormant.id.clone());
         shared.replaying.lock().unwrap().insert(target.clone());
         let resumed = cx
-            .send_request(s2::ResumeSessionRequest::new(
-                sid(&dormant.id),
-                cwd(dormant.cwd),
-            ))
+            .send_request(
+                s2::ResumeSessionRequest::new(sid(&dormant.id), cwd(dormant.cwd))
+                    .meta(session_meta(&dormant.defaults)),
+            )
             .block_task()
             .await;
         shared.replaying.lock().unwrap().remove(target);
@@ -2284,7 +2302,8 @@ mod v2 {
                 match cx2
                     .send_request(
                         s2::NewSessionRequest::new(cwd(dir))
-                            .mcp_servers(app_servers(&shared, &target, &defaults)),
+                            .mcp_servers(app_servers(&shared, &target, &defaults))
+                            .meta(session_meta(&defaults)),
                     )
                     .block_task()
                     .await
@@ -2335,7 +2354,8 @@ mod v2 {
                     return Ok(());
                 };
                 let mut request = s2::ForkSessionRequest::new(sid(&parent_id), cwd(dir))
-                    .mcp_servers(app_servers(&shared, &target, &defaults));
+                    .mcp_servers(app_servers(&shared, &target, &defaults))
+                    .meta(session_meta(&defaults));
                 if let Some(cursor) = cursor {
                     request = request.cursor_id(s2::CursorId::new(cursor));
                 }
@@ -2453,6 +2473,27 @@ mod tests {
         let (config, source) = resolve_agent(Some("/bin/sh")).unwrap();
         assert_eq!(config.command, PathBuf::from("/bin/sh"));
         assert_eq!(source, AgentSource::Setting);
+    }
+
+    #[test]
+    fn hiding_the_agent_tool_disallows_it_for_claude_code() {
+        let mut defaults = AgentDefaults {
+            mode: "default".into(),
+            model: "default".into(),
+            verdict_tool: false,
+            board_tools: true,
+            hide_agent_tool: false,
+        };
+        assert_eq!(session_meta(&defaults), None);
+        defaults.hide_agent_tool = true;
+        let meta = serde_json::Value::Object(session_meta(&defaults).unwrap());
+        let tools = &meta["claudeCode"]["options"]["disallowedTools"];
+        assert!(
+            tools
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("Agent"))
+        );
     }
 
     #[test]

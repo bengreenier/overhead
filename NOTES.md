@@ -99,8 +99,15 @@ project.
       `wait` through the bridge and got the helper's reply. `fork` live: the
       agent got "Queued…", ended its turn with "original", then a branch
       "Reply with just the word forked" was created from it and ran. Found: asked
-      for "your fork tool", gemma used Claude Code's built-in Agent tool;
-      name the tool fully (`mcp__overhead__fork`) in prompts.
+      for "your fork tool", gemma used Claude Code's built-in Agent tool.
+      Fixed two ways: the tool is now `branch_self` ("not a subagent"),
+      and Settings → Agents → "Claude's own subagents" (default on) can
+      take the Agent tool away. There's no env var for that: the adapter
+      passes `_meta.claudeCode.options` on session/new|fork|resume to
+      Claude Code, so we send `disallowedTools: ["Agent", "Task"]`
+      (`acp::session_meta`). New sessions only (live ones keep their
+      tools). Verified: same "list your tools" prompt on Ollama, setting
+      on → "Agent, AskUserQuestion, Bash…", off → no Agent.
 - [x] Test runs on a local model (2026-11-25): `scripts/with-ollama.sh CMD…`
       points Claude Code (and so overhead's agents via claude-agent-acp) at
       Ollama's Anthropic-compatible API (Ollama ≥0.14; here 0.40.14), maps

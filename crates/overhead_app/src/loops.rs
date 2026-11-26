@@ -2967,6 +2967,7 @@ mod tests {
                 model: "default".into(),
                 verdict_tool: false,
                 board_tools: false,
+                hide_agent_tool: false,
             },
             |_: &Board, _: SessionId| PathBuf::from("/tmp"),
         )
