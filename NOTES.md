@@ -730,6 +730,42 @@ project.
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
 
+## UX review pass (2026-11-26)
+
+`$impeccable critique` of the whole app scored 27/40 (snapshot in
+`.impeccable/critique/`). The user picked: all P1s and P2s, plain words for
+the jargon, and the minor items. Done in `fix/ux-review-pass`:
+
+- **Undo delete**: ⌘⌫ takes a session off the board but keeps it 10 s
+  (`Workspace::recently_deleted`, `UNDO_FOR`); "Deleted “X” · Undo ⌘Z" in
+  the top bar; its agent/shell stops only when time runs out (or the next
+  delete). `Board::restore_session` puts it back at its index;
+  `CanvasView::restored` drops its exit ghost.
+- **Captions under stars**: `layout::preview_of` (on `NodeFrame::preview`)
+  — the agent's last prose sentence(s) (code, fences, shell output and
+  markdown links stripped), else the tool's phrase with file names, else
+  the prompt. Pre-cut to fit (`canvas::fit_words`; gpui's ellipsis
+  misplaces centred text) and wrapped over the band's lines. Was: the last
+  *wrapped* lines ("lines)", ").await?;", "le▍").
+- **Names zoomed out**: hidden only when fewer than 10 characters would
+  show (4 for a session that needs you); otherwise truncated. Matches the
+  user's earlier "hide rather than truncate to meaninglessness".
+- **Beacons**: one pill per edge ("↓ Profile cold start needs you", "← 2
+  need you"), solid with a shadow, at the edge; goes to the nearest.
+- **⌘1** lands on the selected branch, else the nearest; **find** marks the
+  matched text in plain lines (not Markdown-rendered ones yet); **fit**
+  frames branches/terminals (node rects are already board coordinates),
+  not the layout's reserved width.
+- Words: "trunk" shows as "main line" (`model::shown_label`; stored name
+  unchanged), "Group: swarm › worktree", "Repeat until done" for Ralph,
+  "stops if stuck ×2", no "rev N"; "1 session".
+- Minor: entry hover toolbar floats on the entry's top edge; label filter
+  pill in the top bar; composer's Reply/Fork look off with nothing
+  selected; `$` hidden and the real model named when ANTHROPIC_BASE_URL is
+  not Anthropic (`backend::costs_are_estimates`, `env_model`); long paths
+  as "…/parent/name". Not changed: agent-written titles like
+  "Mcp__overhead__…" (Claude Code names them).
+
 ## Labels and notes (2026-11-26)
 
 Requested by the user: labels are custom tags shown as chips; notes are

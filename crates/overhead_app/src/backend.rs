@@ -33,6 +33,26 @@ pub struct AgentDefaults {
     pub hide_agent_tool: bool,
 }
 
+/// Agents run against something other than Anthropic's API (a local model
+/// via `ANTHROPIC_BASE_URL`, e.g. Ollama): the dollar figures Claude Code
+/// reports are list-price estimates, not what anything costs, so they're
+/// not shown.
+pub fn costs_are_estimates() -> bool {
+    static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOCAL.get_or_init(|| {
+        std::env::var("ANTHROPIC_BASE_URL")
+            .is_ok_and(|url| !url.trim().is_empty() && !url.contains("anthropic.com"))
+    })
+}
+
+/// The model agents use when none is chosen, as the environment names it
+/// (`ANTHROPIC_MODEL`, e.g. a local model), if it does.
+pub fn env_model() -> Option<String> {
+    std::env::var("ANTHROPIC_MODEL")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+}
+
 /// Something sent with a prompt besides its text.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Attachment {

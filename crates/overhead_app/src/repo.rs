@@ -336,10 +336,25 @@ fn parse_porcelain(text: &str) -> Vec<Worktree> {
 
 /// Show `$HOME` as `~` for display.
 pub fn display_path(path: &str) -> String {
-    match std::env::var("HOME") {
+    let shown = match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && path.starts_with(&home) => {
             format!("~{}", &path[home.len()..])
         }
+        _ => path.to_string(),
+    };
+    shorten_path(&shown)
+}
+
+/// A long path cut to its last two parts ("…/scratchpad/repo"): the end of
+/// a path says which one it is, its start rarely does.
+fn shorten_path(path: &str) -> String {
+    const MAX: usize = 48;
+    if path.chars().count() <= MAX {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').rsplitn(3, '/').collect();
+    match parts.as_slice() {
+        [last, parent, _] => format!("…/{parent}/{last}"),
         _ => path.to_string(),
     }
 }
@@ -347,6 +362,17 @@ pub fn display_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_paths_keep_their_end() {
+        assert_eq!(shorten_path("~/src/overhead"), "~/src/overhead");
+        assert_eq!(
+            shorten_path(
+                "/private/tmp/claude-501/-Users-someone-src-overhead/ff4794d6/scratchpad/bt/repo"
+            ),
+            "…/bt/repo"
+        );
+    }
 
     #[test]
     fn parses_porcelain_output() {

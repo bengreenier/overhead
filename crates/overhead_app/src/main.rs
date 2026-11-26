@@ -166,6 +166,7 @@ fn main() {
             KeyBinding::new("cmd-y", AllowSelected, None),
             KeyBinding::new("cmd-shift-y", RejectSelected, None),
             KeyBinding::new("cmd-backspace", DeleteSelectedSession, None),
+            KeyBinding::new("cmd-z", commands::UndoDelete, Some("Workspace")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.bind_keys(input::bindings());

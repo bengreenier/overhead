@@ -614,7 +614,8 @@ impl Render for Composer {
                 false,
             ),
             (_, None) => (
-                "Select a branch on the canvas, or start a new session".into(),
+                "Nothing selected: click a branch to reply to it, or start a new session (⌘N)"
+                    .into(),
                 false,
             ),
         };
@@ -687,12 +688,17 @@ impl Render for Composer {
                 .unwrap_or_default()
         };
 
+        // Reply and Fork need a branch: with none selected they look off.
+        let has_target = self.target(cx).is_some();
         let mode_chip = |id: &'static str,
                          label: &'static str,
                          tip: &'static str,
                          active: bool,
                          action: Box<dyn Action>| {
+            let needs_target = id != "mode-new";
+            let active = active && (has_target || !needs_target);
             div()
+                .when(needs_target && !has_target, |d| d.opacity(0.45))
                 .id(id)
                 .tooltip(crate::tooltip::tip_with_keys(tip, action.boxed_clone()))
                 .px_2()
