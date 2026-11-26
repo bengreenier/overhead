@@ -63,8 +63,14 @@ project.
         finished it "done". New files were only `?? name` in the evidence
         then, so their contents are now included. Not tried against the
         real TypeSafe API: no key here.
-      - Open: a Jev answer lost to a quit leaves the run waiting at its
-        judge step (stop/restart it); the pass threshold is fixed at 0.5.
+      - Then (same PR): a lost answer is asked again. The workspace keeps
+        the requests in flight; `loops::jev_waiting` lists runs at a Jev
+        judge step with nothing running, and any without a request in
+        flight (the app quit mid-request) get `resume_jev` on the next
+        tick. Verified live: the mock held its first answer, the app was
+        killed then, and on relaunch the second request went out at once
+        and the loop finished. The pass threshold is per loop ("Jev passes
+        at" 50–90%, `configure_loop { jev_pass_at }`).
 - [ ] Labels and notes on the work (requested 2026-11-26), in progress:
       labels are custom tags shown as chips; notes are long-form text a
       dev records alongside the work.
