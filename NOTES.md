@@ -34,6 +34,15 @@ project.
 
 ## Follow-ups
 
+- [ ] Performance plan (2026-11-26): `docs/perf/plan-2026-11-26.md`.
+      Rendering hasn't regressed since the stress report (144 sessions
+      streaming 24% CPU; 1,024 streaming 50%, 85 fps panning). Newly found:
+      the save snapshot (23–149 ms at 1,024 sessions, every 5 s while dirty)
+      and metadata job scanning (11–60 ms every 2 s when on) run on the UI
+      thread and scale with the board. Order: fix the harness (its summary
+      disagrees with its own log) → incremental, off-thread saves → reap idle
+      `claude` processes (~320 MB each) → lazy/incremental metadata jobs →
+      a per-frame relayout budget → zoom floor / grouped counts / startup.
 - [x] Jev judges (requested 2026-11-26, `feat/jev-judges`): a loop's judge or
       review step can be answered by Jev, TypeSafe's "System One" decision
       model (typed questions → typed answers with probabilities), instead
