@@ -75,8 +75,18 @@ project.
         12→10). Session cards keep their border but drop the shadow (one
         elevation). Zoomed out, the outermost group's name leads (a step
         larger, medium weight).
-  - [ ] Type scale, drop eyebrows/badges, `text_faint` contrast (P2).
-  - [ ] First-run empty state (P2, onboard).
+  - [x] Type scale, chrome, contrast (P2, typeset). Canvas roles at 100%:
+        group name 16 medium, session title 14 medium, branch label 12 (in
+        text colour, was muted 11), status/meta 11, context % 10 (nothing
+        below 10). Dropped the AGENT/TERM badges; SETTINGS, SUBAGENT and
+        plan step kinds are sentence case. `text_faint` #5f6878 → #808a9b
+        (3.1:1 → 5.0:1 on surface, 4.5:1 on raised).
+  - [x] First-run empty state (P2, onboard). An empty board (no sessions,
+        no swarms) shows a centred panel: "Nothing on the canvas yet", one
+        line on what the canvas is, and three starts — Ask an agent (⌘N),
+        Set up a loop (guided) (new `SetUpLoopGuided` action: opens the
+        palette on the wizard via `CommandPalette::enter`), Open a terminal
+        (⌘T) — each saying what will appear. Gone once anything exists.
 - Dogfooding feedback, round 1 (2026-11-25). Tried a 3-worker Best-of-N
   swarm on overhead itself and quit after ~5 minutes. What hurt:
   - [x] [P0] **Permission mode didn't reach running agents**, and the

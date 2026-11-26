@@ -144,6 +144,28 @@ impl CommandPalette {
         }
     }
 
+    /// Open the root page's sub-page titled `title` (e.g. the guided loop
+    /// setup, from a button outside the palette). No-op if there's none.
+    pub fn enter(&mut self, title: &str, cx: &mut Context<Self>) {
+        let root = self.stack.first_mut().expect("root page");
+        let Some(ix) = root.items.iter().position(|i| i.title.as_ref() == title) else {
+            return;
+        };
+        let item = &mut root.items[ix];
+        let PaletteKind::Page(items) = &mut item.kind else {
+            return;
+        };
+        let page = Page {
+            title: Some(item.title.clone()),
+            question: item.asks.clone(),
+            items: std::mem::take(items),
+            origin: Some(ix),
+        };
+        self.stack.truncate(1);
+        self.stack.push(page);
+        self.reset_query(cx);
+    }
+
     fn reset_query(&mut self, cx: &mut Context<Self>) {
         let placeholder = if self.stack.len() > 1 {
             "Filter… (⌫ to go back)"
