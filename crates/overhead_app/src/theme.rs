@@ -21,7 +21,7 @@ pub struct Theme {
     pub selection: Hsla,
     pub backdrop: Hsla,
     pub terminal_bg: Hsla,
-    /// Cluster fills, cycled by nesting depth.
+    /// Swarm nebula colours, cycled per swarm.
     pub cluster_fills: Vec<Hsla>,
 }
 
@@ -34,23 +34,30 @@ impl Theme {
             c.a = alpha;
             c
         };
+        // Long Exposure: the board is a night sky. Starlight and cool
+        // tones everywhere; amber is the one warm colour and means "needs
+        // you". Every text colour is ≥5.6:1 on every surface.
         Self {
-            background: rgb(0x0e1014).into(),
-            grid: a(0xffffff, 0.06),
-            surface: rgb(0x171a21).into(),
-            surface_raised: rgb(0x1f232c).into(),
-            border: rgb(0x2a2f3a).into(),
-            border_strong: rgb(0x3b4252).into(),
-            text: rgb(0xe6e9ef).into(),
-            text_muted: rgb(0x9aa3b2).into(),
-            text_faint: rgb(0x808a9b).into(),
-            accent: rgb(0x7aa2ff).into(),
-            selection: rgb(0xe6e9ef).into(),
-            backdrop: a(0x000000, 0.55),
-            terminal_bg: rgb(0x0a0c0f).into(),
-            // Areas, not boxes: a faint neutral lift per nesting level (they
-            // stack), no outline. Labels and spacing do the grouping.
-            cluster_fills: vec![a(0xffffff, 0.022), a(0xffffff, 0.022)],
+            background: rgb(0x070a14).into(),
+            grid: a(0xffffff, 0.55),
+            surface: rgb(0x0c1120).into(),
+            surface_raised: rgb(0x121a30).into(),
+            border: rgb(0x1d2440).into(),
+            border_strong: rgb(0x2a3256).into(),
+            text: rgb(0xeef2ff).into(),
+            text_muted: rgb(0xa3acc9).into(),
+            text_faint: rgb(0x8a93b0).into(),
+            accent: rgb(0x8fb0ff).into(),
+            selection: rgb(0xeef2ff).into(),
+            backdrop: a(0x02030a, 0.6),
+            terminal_bg: rgb(0x05070e).into(),
+            // Swarm nebulae, cycled per swarm: violet, deep blue, teal, rose.
+            cluster_fills: vec![
+                a(0x5a3fc0, 0.30),
+                a(0x2a63b0, 0.30),
+                a(0x1f8a95, 0.26),
+                a(0x9a3f7a, 0.26),
+            ],
         }
     }
 
@@ -61,11 +68,13 @@ impl Theme {
     pub fn status(&self, status: Status) -> Hsla {
         match status {
             Status::Idle => self.text_faint,
-            Status::Running => rgb(0x7aa2ff).into(),
-            Status::Waiting => rgb(0xebcb8b).into(),
-            Status::Blocked => rgb(0xd08770).into(),
-            Status::Done => rgb(0xa3be8c).into(),
-            Status::Failed => rgb(0xbf616a).into(),
+            Status::Running => rgb(0x7fd4ff).into(),
+            // Both mean "needs you": the one warm colour.
+            Status::Waiting => rgb(0xffb547).into(),
+            Status::Blocked => rgb(0xffa04d).into(),
+            // Finished is quiet starlight, not a colour.
+            Status::Done => rgb(0xcdd6f0).into(),
+            Status::Failed => rgb(0xff6b6b).into(),
         }
     }
 
@@ -73,9 +82,9 @@ impl Theme {
         match kind {
             EntryKind::User => self.text,
             EntryKind::Thought => self.text_muted,
-            EntryKind::Tool => rgb(0x88c0d0).into(),
+            EntryKind::Tool => rgb(0x9fc4e8).into(),
             EntryKind::Message => self.text,
-            EntryKind::Notice => rgb(0xd08770).into(),
+            EntryKind::Notice => rgb(0xffa04d).into(),
         }
     }
 }

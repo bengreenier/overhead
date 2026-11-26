@@ -2360,7 +2360,11 @@ impl Workspace {
     }
 
     /// An empty board: three ways to start, each saying what will appear.
-    fn render_first_run(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_first_run(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let board = self.board.read(cx);
         if !board.sessions.is_empty() || !board.swarms.is_empty() {
             return None;

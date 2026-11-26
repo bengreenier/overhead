@@ -437,8 +437,8 @@ pub fn definitions() -> Vec<SettingDef> {
         },
         SettingDef {
             section: Section::Canvas,
-            title: "Show grid",
-            description: "Dot grid behind the canvas.",
+            title: "Background stars",
+            description: "A field of faint stars behind the canvas that drifts slower than the board as you pan.",
             control: Control::Toggle(BoolSetting::ShowGrid),
         },
         SettingDef {

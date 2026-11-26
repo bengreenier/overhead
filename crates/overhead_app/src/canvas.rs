@@ -1506,11 +1506,17 @@ fn push_session(
         {
             let from = paint.cam.to_screen(pa.rect);
             let to = paint.cam.to_screen(a.rect);
-            let fade = if frame.collapsed { 0.3 } else { 0.7 };
+            let fade = if frame.collapsed { 0.3 } else { 1.0 };
+            // Faint starlight; a branch that's working lights its line.
+            let color = if frame.status.is_live() {
+                paint.theme.status(frame.status).opacity(0.85)
+            } else {
+                paint.theme.text_muted.opacity(0.35)
+            };
             connectors.push((
                 point(px(from.x + from.w / 2.0), px(from.bottom())),
                 point(px(to.x + to.w / 2.0), px(to.y)),
-                paint.theme.status(frame.status).opacity(fade * a.opacity),
+                color.opacity(fade * a.opacity),
             ));
         }
         out.push(render_node(session.id, frame, *a, paint));
@@ -1688,9 +1694,9 @@ fn render_cluster(
         let fits = band >= size * 1.15 + 2.;
         return placed(a, cam)
             .rounded(px(14. * z))
-            .bg(theme.cluster_fill(frame.depth))
-            .overflow_hidden()
+            // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
+            .children(nebula(frame, a, cam, theme))
             .when(fits || outermost, |d| {
                 d.child(
                     div()
@@ -1710,9 +1716,9 @@ fn render_cluster(
 
     placed(a, cam)
         .rounded(px(14. * z))
-        .bg(theme.cluster_fill(frame.depth))
-        .overflow_hidden()
+        // Not clipped: the nebula fades out past the cluster's edge.
         .font_family(UI_FONT)
+        .children(nebula(frame, a, cam, theme))
         .child(
             div()
                 .flex()
@@ -1811,6 +1817,79 @@ fn render_cluster(
         .into_any_element()
 }
 
+/// A swarm's nebula: a soft glow of its colour behind its sessions (only
+/// on outermost clusters; inner ones are just their label). gpui has no
+/// radial gradient, so it's a blurred shadow of an ellipse at the cluster's
+/// centre; the cluster doesn't clip, so it fades out naturally.
+fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Option<gpui::Div> {
+    if frame.path.len() != 1 {
+        return None;
+    }
+    let r = cam.to_screen(a.rect);
+    let hue = frame
+        .title
+        .bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+    let color = theme.cluster_fill(hue);
+    // A small ellipse at the centre whose wide blur is the whole glow: no
+    // solid core, so it never reads as a shape.
+    let inset_x = r.w * 0.32;
+    let inset_y = r.h * 0.34;
+    let blur = (r.w.min(r.h) * 0.42).max(8.);
+    let mut glow = color;
+    glow.a = (glow.a * 2.2).min(0.7);
+    Some(
+        div()
+            .absolute()
+            .left(px(inset_x))
+            .top(px(inset_y))
+            .w(px((r.w - 2. * inset_x).max(1.)))
+            .h(px((r.h - 2. * inset_y).max(1.)))
+            .rounded_full()
+            .shadow(vec![gpui::BoxShadow {
+                color: glow,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(blur),
+                spread_radius: px(blur * 0.35),
+            }]),
+    )
+}
+
+/// A status dot that glows like a star: the dot plus a soft halo of its
+/// colour (stronger for states that deserve a look).
+fn star_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
+    let color = theme.status(status);
+    let bright = matches!(
+        status,
+        Status::Running | Status::Waiting | Status::Blocked | Status::Failed
+    );
+    let mut halo = color;
+    halo.a = if bright { 0.75 } else { 0.35 };
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(color)
+        .shadow(vec![gpui::BoxShadow {
+            color: halo,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(size * if bright { 1.6 } else { 0.9 }),
+            spread_radius: px(0.),
+        }])
+}
+
+/// The soft light a card gives off when it deserves a look.
+fn card_glow(color: Hsla, z: f32) -> Vec<gpui::BoxShadow> {
+    let mut c = color;
+    c.a = 0.28;
+    vec![gpui::BoxShadow {
+        color: c,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px((18. * z).max(4.)),
+        spread_radius: px(0.),
+    }]
+}
+
 fn status_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
     div()
         .flex_none()
@@ -1865,6 +1944,9 @@ fn render_card(
     };
 
     let focused = term_view.is_some_and(|v| v.focused);
+    // An agent session is a constellation, not a box: its title floats over
+    // its branches, which are the cards. A terminal stays a solid card.
+    let agent = matches!(session.body, SessionBody::Agent(_));
     let border = if selected || focused {
         // Softer than the selected branch's outline inside it.
         theme.selection.opacity(0.45)
@@ -1873,9 +1955,11 @@ fn render_card(
     };
     let card = placed(a, cam)
         .rounded(px(10. * z))
-        .border(px(if selected { 2. } else { 1. }))
-        .border_color(border)
-        .bg(theme.surface)
+        .when(!agent, |d| {
+            d.border(px(if selected { 2. } else { 1. }))
+                .border_color(border)
+                .bg(theme.surface)
+        })
         .overflow_hidden()
         .font_family(UI_FONT);
 
@@ -1891,12 +1975,17 @@ fn render_card(
         .gap(px(8. * z))
         .h(px(44. * z))
         .px(px(12. * z))
-        .border_b_1()
-        .border_color(theme.border)
-        .bg(theme.surface_raised)
+        .when(!agent, |d| {
+            d.border_b_1()
+                .border_color(theme.border)
+                .bg(theme.surface_raised)
+        })
+        .when(agent && selected, |d| {
+            d.rounded(px(8. * z)).bg(theme.selection.opacity(0.06))
+        })
         .whitespace_nowrap()
         .overflow_hidden()
-        .child(status_dot(session.status, 8. * z, theme))
+        .child(star_dot(session.status, 8. * z, theme))
         .child(
             div()
                 .min_w_0()
@@ -2142,7 +2231,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
     // measured (see `layout::BORDER_ALLOWANCE`).
     .border(px((if selected || waiting { 2. } else { 1. } * z).max(0.5)))
     .border_color(border)
-    .bg(theme.background)
+    .bg(theme.surface)
+    // Working and waiting cards give off light; finished ones are quiet.
+    .when((live || waiting) && !paint.lod, |d| {
+        d.shadow(card_glow(status_color, z))
+    })
     .overflow_hidden()
     .font_family(UI_FONT);
 
@@ -2231,7 +2324,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .border_color(theme.border)
         .whitespace_nowrap()
         .overflow_hidden()
-        .child(status_dot(status, 6. * z, theme))
+        .child(star_dot(status, 6. * z, theme))
         // A subagent's branch: say so, and what kind.
         .children(frame.subagent.clone().map(|kind| {
             div()
@@ -2937,38 +3030,64 @@ fn render_rich_line(
     .children(copy)
 }
 
+/// The night sky behind the board: two parallax layers of fixed stars,
+/// deterministic per screen tile so they never shimmer. They drift slower
+/// than the board when you pan (far layer slowest), and keep a constant
+/// density at every zoom.
 fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Window) {
-    // Pick a world spacing that keeps dots >= 18px apart on screen.
-    let mut spacing = 24.0f32;
-    while spacing * cam.zoom < 18.0 {
-        spacing *= 2.0;
-    }
-    let step = spacing * cam.zoom;
-    let dot = (1.6 * cam.zoom.sqrt()).clamp(1.0, 2.0);
+    const TILE: f32 = 180.0;
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    let start_x = (-cam.x * cam.zoom).rem_euclid(step);
-    let start_y = (-cam.y * cam.zoom).rem_euclid(step);
-
-    let mut y = start_y;
-    while y < h {
-        let mut x = start_x;
-        while x < w {
-            window.paint_quad(quad(
-                Bounds::new(
-                    bounds.origin + point(px(x), px(y)),
-                    gpui::size(px(dot), px(dot)),
-                ),
-                px(dot / 2.0),
-                color,
-                px(0.),
-                gpui::transparent_black(),
-                Default::default(),
-            ));
-            x += step;
+    for (layer, (parallax, per_tile, max_size, max_alpha)) in
+        [(0.06f32, 4u32, 1.1f32, 0.45f32), (0.18, 2, 1.7, 0.8)]
+            .into_iter()
+            .enumerate()
+    {
+        // Screen-space offset of this layer: a fraction of the camera pan.
+        let ox = -cam.x * cam.zoom * parallax;
+        let oy = -cam.y * cam.zoom * parallax;
+        let tx0 = ((-ox) / TILE).floor() as i64;
+        let ty0 = ((-oy) / TILE).floor() as i64;
+        let tx1 = ((w - ox) / TILE).ceil() as i64;
+        let ty1 = ((h - oy) / TILE).ceil() as i64;
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                for i in 0..per_tile {
+                    let r = |salt: u32| star_hash(tx, ty, layer as u32 * 97 + i * 13 + salt);
+                    let x = ox + (tx as f32 + r(1)) * TILE;
+                    let y = oy + (ty as f32 + r(2)) * TILE;
+                    if x < 0. || y < 0. || x > w || y > h {
+                        continue;
+                    }
+                    let size = 0.5 + r(3) * (max_size - 0.5);
+                    let mut c = color;
+                    c.a = color.a * (0.15 + r(4) * (max_alpha - 0.15));
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            bounds.origin + point(px(x), px(y)),
+                            gpui::size(px(size), px(size)),
+                        ),
+                        px(size / 2.0),
+                        c,
+                        px(0.),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+                }
+            }
         }
-        y += step;
     }
+}
+
+/// A stable pseudo-random number in [0, 1) for a star slot.
+fn star_hash(x: i64, y: i64, salt: u32) -> f32 {
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (salt as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
 fn render_plan_step(
