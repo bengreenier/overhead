@@ -55,8 +55,161 @@ fn long_session(board: &mut Board, turns: usize) {
     }
 }
 
+/// Board size for stress tests, from `OVERHEAD_STRESS` (with `--demo`), e.g.
+/// `swarms=8,worktrees=2,sessions=3,branches=3,turns=4,live=0.1`: that many
+/// swarms, each with that many worktrees, each with that many agent
+/// sessions; each session a trunk plus `branches - 1` forks, every branch
+/// with `turns` turns; `live` is the fraction of branches that keep
+/// streaming output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StressSpec {
+    pub swarms: usize,
+    pub worktrees: usize,
+    pub sessions: usize,
+    pub branches: usize,
+    pub turns: usize,
+    pub live: f32,
+}
+
+impl StressSpec {
+    pub fn parse(spec: &str) -> Self {
+        let mut s = StressSpec {
+            swarms: 4,
+            worktrees: 2,
+            sessions: 2,
+            branches: 3,
+            turns: 3,
+            live: 0.0,
+        };
+        for part in spec.split(',') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let n = v.trim().parse::<f32>().unwrap_or(0.);
+            match k.trim() {
+                "swarms" => s.swarms = n as usize,
+                "worktrees" => s.worktrees = n.max(1.) as usize,
+                "sessions" => s.sessions = n.max(1.) as usize,
+                "branches" => s.branches = n.max(1.) as usize,
+                "turns" => s.turns = n as usize,
+                "live" => s.live = n.clamp(0., 1.),
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+/// One stress turn on a branch: a user message, a tool call with output,
+/// and a reply.
+fn stress_turn(board: &mut Board, t: &Target, i: usize) {
+    if i > 0 {
+        board.send(t, &format!("Turn {i}: keep going."));
+    }
+    board.apply(AgentUpdate::ToolCall {
+        target: t.clone(),
+        id: format!("tool-{}-{}-{i}", t.session.0, t.node),
+        title: Some(format!("cargo test case_{i}")),
+        status: Some(ToolStatus::Done),
+        detail: crate::tool_detail::ToolDetail::from_content(&serde_json::json!([{
+            "type": "content",
+            "content": {"type": "text", "text": "running 4 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 4 passed"}
+        }])),
+    });
+    board.apply(AgentUpdate::Chunk {
+        target: t.clone(),
+        kind: Message,
+        id: Some(format!("m-{}-{}-{i}", t.session.0, t.node)),
+        text: format!(
+            "Turn {i} done: **4 passed**. Next I'll look at case {}.",
+            i + 1
+        ),
+    });
+}
+
+/// A synthetic board for stress tests; returns it with the branches that
+/// should keep streaming.
+pub fn stress_board(spec: StressSpec) -> (Board, Vec<Target>) {
+    let mut board = Board::default();
+    let mut all = Vec::new();
+    for s in 0..spec.swarms {
+        let swarm = board.create_swarm(format!("swarm-{s}"));
+        for w in 0..spec.worktrees {
+            let worktree = board.add_worktree(
+                format!("~/src/repo/.worktrees/s{s}-w{w}"),
+                format!("s{s}/w{w}"),
+            );
+            for k in 0..spec.sessions {
+                let placement = Placement {
+                    swarm: Some(swarm),
+                    worktree: Some(worktree),
+                };
+                let trunk = board.create_agent_session(
+                    placement,
+                    &format!("Session {k} of s{s}/w{w}: make the tests pass"),
+                    "mock",
+                );
+                for i in 0..spec.turns {
+                    stress_turn(&mut board, &trunk, i);
+                }
+                all.push(trunk.clone());
+                for b in 1..spec.branches {
+                    if let Some(fork) = board.fork_with_prompt(&trunk, &format!("Alternative {b}"))
+                    {
+                        for i in 0..spec.turns {
+                            stress_turn(&mut board, &fork, i + 1);
+                        }
+                        all.push(fork);
+                    }
+                }
+            }
+        }
+    }
+    // Settle every branch, then pick an evenly spread `live` fraction.
+    let every = if spec.live > 0. {
+        (1. / spec.live).round().max(1.) as usize
+    } else {
+        usize::MAX
+    };
+    let mut live = Vec::new();
+    for (i, t) in all.iter().enumerate() {
+        let status = if spec.live > 0. && i % every == 0 {
+            live.push(t.clone());
+            Status::Running
+        } else if i % 7 == 3 {
+            Status::Waiting
+        } else {
+            Status::Done
+        };
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status,
+        });
+    }
+    (board, live)
+}
+
 /// The demo board plus a backend primed to keep its live branches streaming.
 pub fn seed() -> (Board, MockBackend) {
+    // Stress tests: a synthetic board of any size, its live branches
+    // streaming for as long as the test runs.
+    if let Ok(spec) = std::env::var("OVERHEAD_STRESS") {
+        let (board, live) = stress_board(StressSpec::parse(&spec));
+        let mut backend = MockBackend::default();
+        for t in live {
+            let entries: Vec<Entry> = (0..400)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        e(Tool, &format!("cargo test case_{i}"))
+                    } else {
+                        e(Message, &format!("Working through case {i}: checking the edge where the token expires mid-request."))
+                    }
+                })
+                .collect();
+            backend.script(t, entries, Status::Done);
+        }
+        return (board, backend);
+    }
     let mut board = board();
     // For measuring long branches: OVERHEAD_DEMO_TURNS=200 adds one.
     if let Some(turns) = std::env::var("OVERHEAD_DEMO_TURNS")
@@ -332,5 +485,35 @@ mod tests {
         for (session, path) in [(1, &[0][..]), (1, &[1]), (2, &[0, 0]), (4, &[])] {
             assert!(board.target_at(SessionId(session), path).is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+
+    #[test]
+    fn stress_boards_have_the_asked_for_shape() {
+        let spec =
+            StressSpec::parse("swarms=3,worktrees=2,sessions=2,branches=3,turns=2,live=0.25");
+        assert_eq!(
+            spec,
+            StressSpec {
+                swarms: 3,
+                worktrees: 2,
+                sessions: 2,
+                branches: 3,
+                turns: 2,
+                live: 0.25
+            }
+        );
+        let (board, live) = stress_board(spec);
+        assert_eq!(board.swarms.len(), 3);
+        assert_eq!(board.worktrees.len(), 6);
+        assert_eq!(board.sessions.len(), 12);
+        // 12 sessions × 3 branches, a quarter streaming.
+        assert_eq!(live.len(), 9);
+        let (_, none) = stress_board(StressSpec::parse("swarms=1,live=0"));
+        assert!(none.is_empty(), "live=0 streams nothing");
     }
 }

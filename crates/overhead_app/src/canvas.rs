@@ -1272,6 +1272,8 @@ impl gpui::EventEmitter<CanvasEvent> for CanvasView {}
 
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // OVERHEAD_PERF=1: times this frame's build (reports on drop).
+        let _perf = crate::perf::FrameTimer::start();
         let theme = cx.global::<Theme>().clone();
         let settings = cx.global::<Settings>().clone();
         if settings.show_fps

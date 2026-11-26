@@ -34,6 +34,22 @@ project.
 
 ## Follow-ups
 
+- [ ] [P1] **Stress/perf test** (2026-11-25): report in
+      docs/perf/stress-2026-11-25.md, harness `scripts/perf/run.sh` with dev
+      hooks `OVERHEAD_STRESS` (mock.rs) and `OVERHEAD_PERF` (perf.rs).
+      Rendering holds ~98–120 fps up to 1,024 sessions idle; the limits are
+      screen space (~60 sessions visible at the 10% min zoom), streaming on
+      huge boards (1,024 sessions × 410 streaming → 70 fps, 50 ms hitches)
+      and, for real agents, ~320 MB per active `claude` process, CPU for
+      builds and 4–5 GB per built Rust worktree. Fixes, in order:
+  - [ ] Incremental layout (only the session that changed).
+  - [ ] Text-wrap cache: hash instead of copying text per lookup; LRU
+        instead of clear-at-8192.
+  - [ ] Throttle spark redraws (on-screen only, ≤60 fps, none when
+        unfocused): ~45% CPU "idle" while 40+ branches stream.
+  - [ ] Min zoom 3–5% or a galaxy band; abbreviated swarm names far out.
+  - [ ] Collapse edge beacons per edge with a count; group needs-you.
+  - [ ] Reap idle `claude` processes, resume on demand.
 - [x] [P1] **Long Exposure visual world** (2026-11-25; the user's "galaxy
       of thoughts / neurons" brief, chosen from three directions shown as a
       Claude artifact). Rules in DESIGN.md. Night palette (amber = needs
