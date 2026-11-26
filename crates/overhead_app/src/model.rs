@@ -1105,6 +1105,39 @@ pub struct Board {
     epoch: Epoch,
     #[serde(skip)]
     revs: std::collections::HashMap<SessionId, u64>,
+    /// Who started which helper sessions and created which swarms with the
+    /// board tools (saved with the board).
+    #[serde(default)]
+    pub lineage: Lineage,
+}
+
+/// What agents made with the board tools.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lineage {
+    #[serde(default)]
+    pub helpers: Vec<Spawned>,
+    #[serde(default)]
+    pub swarms: Vec<OwnedSwarm>,
+}
+
+impl Lineage {
+    pub fn is_empty(&self) -> bool {
+        self.helpers.is_empty() && self.swarms.is_empty()
+    }
+}
+
+/// A helper session and the branch whose agent started it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spawned {
+    pub session: SessionId,
+    pub by: Target,
+}
+
+/// A swarm an agent session created.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnedSwarm {
+    pub swarm: SwarmId,
+    pub by: SessionId,
 }
 
 /// Revisions come from one counter so they never repeat across boards.
@@ -1147,9 +1180,63 @@ impl Board {
             latest_commands: Vec::new(),
             epoch: Epoch::default(),
             revs: Default::default(),
+            lineage: Lineage::default(),
         };
         board.assign_ids();
         board
+    }
+
+    // --- lineage (board tools) ---------------------------------------------
+
+    /// The branch that started helper session `session`, if an agent did.
+    pub fn spawned_by(&self, session: SessionId) -> Option<&Target> {
+        self.lineage
+            .helpers
+            .iter()
+            .find(|h| h.session == session)
+            .map(|h| &h.by)
+    }
+
+    /// Helpers `session` started that are still on the board.
+    pub fn helpers_of(&self, session: SessionId) -> usize {
+        self.lineage
+            .helpers
+            .iter()
+            .filter(|h| h.by.session == session && self.session(h.session).is_some())
+            .count()
+    }
+
+    /// 0 for a session a person started, 1 for its helpers, 2 for theirs…
+    pub fn spawn_depth(&self, session: SessionId) -> usize {
+        let mut depth = 0;
+        let mut at = session;
+        while let Some(by) = self.spawned_by(at) {
+            depth += 1;
+            at = by.session;
+            if depth > 64 {
+                break;
+            }
+        }
+        depth
+    }
+
+    pub fn record_spawn(&mut self, by: &Target, helper: SessionId) {
+        self.lineage.helpers.push(Spawned {
+            session: helper,
+            by: by.clone(),
+        });
+    }
+
+    pub fn record_swarm(&mut self, by: SessionId, swarm: SwarmId) {
+        self.lineage.swarms.push(OwnedSwarm { swarm, by });
+    }
+
+    /// Did `by`'s agent create swarm `swarm`?
+    pub fn created_swarm(&self, by: SessionId, swarm: SwarmId) -> bool {
+        self.lineage
+            .swarms
+            .iter()
+            .any(|o| o.by == by && o.swarm == swarm)
     }
 
     /// An empty board for a repository: one entry per git worktree.

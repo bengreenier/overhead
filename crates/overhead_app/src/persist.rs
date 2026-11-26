@@ -158,6 +158,9 @@ struct BoardFile {
     /// The sessions in `<board>.sessions/`, in board order.
     #[serde(default)]
     session_order: Vec<u64>,
+    /// Helpers and swarms agents made with the board tools.
+    #[serde(default, skip_serializing_if = "crate::model::Lineage::is_empty")]
+    lineage: crate::model::Lineage,
 }
 
 /// One session's file.
@@ -209,6 +212,7 @@ pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml:
         worktrees: board.worktrees.clone(),
         sessions: Vec::new(),
         session_order: board.sessions.iter().map(|s| s.id.0).collect(),
+        lineage: board.lineage.clone(),
     })?;
     let sessions = board
         .sessions
@@ -309,6 +313,7 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     }
     // `Board::new` assigns ids to nodes saved before ids existed.
     let mut board = Board::new(file.swarms, current, sessions);
+    board.lineage = file.lineage;
     reconcile_worktrees(&mut board, file.worktrees);
     board.settle_after_load();
     Ok(Some(board))
@@ -390,6 +395,7 @@ mod tests {
             worktrees: board.worktrees.clone(),
             sessions: board.sessions.clone(),
             session_order: Vec::new(),
+            lineage: board.lineage.clone(),
         })
     }
 
@@ -423,6 +429,27 @@ mod tests {
             board_to_toml(&loaded, repo).unwrap()
         );
         assert!(text.contains("Design token refresh"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lineage_survives_a_restart() {
+        let mut board = Board::default();
+        let lead = board.create_agent_session(Placement::default(), "lead", "m");
+        let helper = board.create_agent_session(Placement::default(), "helper", "m");
+        board.record_spawn(&lead, helper.session);
+        let swarm = board.create_swarm("made by lead");
+        board.record_swarm(lead.session, swarm);
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("lineage");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+
+        let loaded = load_board(&path, Vec::new()).unwrap().unwrap();
+        assert_eq!(loaded.spawned_by(helper.session), Some(&lead));
+        assert_eq!(loaded.helpers_of(lead.session), 1);
+        assert_eq!(loaded.spawn_depth(helper.session), 1);
+        assert!(loaded.created_swarm(lead.session, swarm));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -5,8 +5,8 @@
 //! - Loop judges get `submit_verdict`, a structured way to answer instead of
 //!   `VERDICT:` lines.
 //! - With Settings → Agents → "Agent board tools" on, every session gets the
-//!   board tools (`board`, `read_branch`, `spawn_agent`, `message`,
-//!   `wait`): agents can look at and act on the board the way a person can.
+//!   board tools (see [`BOARD_TOOLS`]: look, spawn helpers, worktrees,
+//!   swarms and loops): agents can look at and act on the board the way a person can.
 //!   Their calls are answered by the workspace (`board_tools.rs`), so here
 //!   they only route.
 //!
@@ -33,7 +33,21 @@ pub struct Offer {
 /// The board tools' names (answered by the workspace).
 /// (`fork` of the caller itself waits for a "fork when the turn ends"
 /// mechanism: forking a branch mid-turn would end it.)
-pub const BOARD_TOOLS: [&str; 5] = ["board", "read_branch", "spawn_agent", "message", "wait"];
+pub const BOARD_TOOLS: [&str; 13] = [
+    "board",
+    "read_branch",
+    "spawn_agent",
+    "message",
+    "wait",
+    "create_worktree",
+    "create_swarm",
+    "configure_loop",
+    "loop",
+    "approve_check",
+    "merge_loop",
+    "remove_worktree",
+    "delete_session",
+];
 
 /// The outcome of one inner MCP request, for [`handle_with`].
 #[derive(Debug, PartialEq)]
@@ -108,7 +122,11 @@ fn instructions(offer: Offer) -> String {
     if offer.board {
         parts.push(
             "Board tools: see the overhead board (board, read_branch), start helper agents \
-             (spawn_agent), steer them (message) and collect their results (wait). Helpers are real sessions the human can see and steer.",
+             (spawn_agent), steer them (message) and collect their results (wait); make \
+             worktrees and swarms, configure and run a swarm's loop. Everything you start is a \
+             real session the human can see and steer. Some actions (removing, deleting, \
+             merging, approving check commands, unbounded loops) may wait for the human's \
+             approval.",
         );
     }
     parts.join(" ")
@@ -117,6 +135,7 @@ fn instructions(offer: Offer) -> String {
 /// The board tools' schemas.
 fn board_tools() -> Vec<Value> {
     let branch = json!({"type": "string", "description": "A branch id like \"12:3\" (session:branch), from board or spawn_agent."});
+    let swarm = json!({"type": ["string", "integer"], "description": "A swarm id or name (from board or create_swarm)."});
     vec![
         json!({
             "name": "board",
@@ -133,9 +152,11 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "spawn_agent",
-            "description": "Start a new helper agent session (in your swarm and worktree) working on `prompt`. Returns its branch id right away; use wait to collect the result. The human sees and can steer it.",
+            "description": "Start a new helper agent session working on `prompt` (by default in your swarm and worktree). Returns its branch id right away; use wait to collect the result. The human sees and can steer it.",
             "inputSchema": {"type": "object", "properties": {
-                "prompt": {"type": "string", "description": "The helper's task, self-contained."}
+                "prompt": {"type": "string", "description": "The helper's task, self-contained."},
+                "swarm": swarm.clone(),
+                "worktree": {"type": ["string", "integer"], "description": "A worktree id or branch (from board or create_worktree) for the helper to work in."}
             }, "required": ["prompt"]}
         }),
         json!({
@@ -153,6 +174,77 @@ fn board_tools() -> Vec<Value> {
                 "branches": {"type": "array", "items": branch},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 300."}
             }, "required": ["branches"]}
+        }),
+        json!({
+            "name": "create_worktree",
+            "description": "Create a git worktree (a new branch checked out in its own directory). Returns its id and branch; pass it to spawn_agent to work there.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "Letters, digits, - and _."}
+            }, "required": ["name"]}
+        }),
+        json!({
+            "name": "create_swarm",
+            "description": "Create a swarm (a group of sessions with a goal and a loop). It counts as yours for the other tools.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "goal": {"type": "string"}
+            }, "required": ["name"]}
+        }),
+        json!({
+            "name": "configure_loop",
+            "description": "Change a swarm's loop. Pass only what to change. Templates: ralph (repeat until done), best_of_n (parallel attempts, a judge picks), implement_review. A check command only runs once a human approved it (approve_check).",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone(),
+                "goal": {"type": "string"},
+                "template": {"type": "string", "enum": ["ralph", "best_of_n", "implement_review"]},
+                "prompt": {"type": "string", "description": "Each iteration's prompt ({{goal}}, {{previous}} expand)."},
+                "workers": {"type": "integer", "minimum": 1, "maximum": 8},
+                "judge_prompt": {"type": "string"},
+                "check": {"type": "string", "description": "A shell command that passes when the goal is met (empty: none)."},
+                "carry": {"type": "string", "enum": ["fresh", "same_branch", "fork_previous"]},
+                "max_iterations": {"type": "integer", "minimum": 1},
+                "budget_usd": {"type": ["number", "null"], "description": "Spending cap for the run; null: none."},
+                "max_minutes": {"type": ["integer", "null"], "description": "Time limit; null: none."},
+                "stall_after": {"type": "integer"},
+                "check_timeout_minutes": {"type": ["integer", "null"]},
+                "model": {"type": ["string", "null"], "description": "Model alias for the loop's agents; null or default: the app setting."}
+            }, "required": ["swarm"]}
+        }),
+        json!({
+            "name": "loop",
+            "description": "Start, pause, resume or stop a swarm's loop. Starting one with no budget or time limit waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone(),
+                "action": {"type": "string", "enum": ["start", "pause", "resume", "stop"]}
+            }, "required": ["swarm", "action"]}
+        }),
+        json!({
+            "name": "approve_check",
+            "description": "Approve a swarm's check command so its loop may run it (and run it now if the loop is waiting). Waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone()
+            }, "required": ["swarm"]}
+        }),
+        json!({
+            "name": "merge_loop",
+            "description": "Merge a finished loop's winning branch into the branch it started from. Waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone()
+            }, "required": ["swarm"]}
+        }),
+        json!({
+            "name": "remove_worktree",
+            "description": "Remove a worktree's directory (never forced: refused with uncommitted changes; its branch stays). Waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "worktree": {"type": ["string", "integer"]}
+            }, "required": ["worktree"]}
+        }),
+        json!({
+            "name": "delete_session",
+            "description": "Delete a session from the board (stops its agent). Only helpers you started, unless allowed everywhere. Waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": ["string", "integer"], "description": "A session id (or any of its branch ids)."}
+            }, "required": ["session"]}
         }),
     ]
 }

@@ -85,6 +85,55 @@ const WORKTREE_RESCAN: Duration = Duration::from_secs(3);
 /// How long a status-bar message stays.
 const FLASH_FOR: Duration = Duration::from_secs(5);
 
+/// Approval card option ids for board actions.
+const BOARD_ALLOW: &str = "overhead-board-allow";
+const BOARD_DENY: &str = "overhead-board-deny";
+
+/// A board tool action that asks the human first (with approvals on).
+#[derive(Clone, Debug)]
+enum BoardAction {
+    StartLoop(SwarmId),
+    ApproveCheck(SwarmId, String),
+    Merge(SwarmId),
+    RemoveWorktree(crate::model::WorktreeId),
+    DeleteSession(SessionId),
+}
+
+impl BoardAction {
+    /// The approval card's title (shown after "Wants to:").
+    fn describe(&self, board: &Board) -> String {
+        let swarm = |id: &SwarmId| {
+            board
+                .swarm(*id)
+                .map(|s| format!("\"{}\"", s.name))
+                .unwrap_or_else(|| format!("swarm {}", id.0))
+        };
+        match self {
+            BoardAction::StartLoop(s) => {
+                format!("start {}'s loop with no budget or time limit", swarm(s))
+            }
+            BoardAction::ApproveCheck(s, check) => {
+                format!("approve {}'s check command: {check}", swarm(s))
+            }
+            BoardAction::Merge(s) => format!("merge {}'s winning branch", swarm(s)),
+            BoardAction::RemoveWorktree(w) => format!(
+                "remove worktree {}",
+                board
+                    .worktree(*w)
+                    .map(|w| w.branch.clone())
+                    .unwrap_or_default()
+            ),
+            BoardAction::DeleteSession(id) => format!(
+                "delete session \"{}\"",
+                board
+                    .session(*id)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_default()
+            ),
+        }
+    }
+}
+
 /// An agent's `wait` on branches, answered when they settle or time out.
 struct BoardWait {
     id: u64,
@@ -133,8 +182,8 @@ pub struct Workspace {
     find: Option<(Entity<crate::find::FindBar>, Subscription)>,
     find_hits: Vec<(crate::model::Target, usize)>,
     find_at: usize,
-    /// Who started which helper sessions with the board tools (this run).
-    lineage: crate::board_tools::Lineage,
+    /// Risky board actions waiting on an approval card, by the asking branch.
+    board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
     /// Board tool `wait` calls not yet answered.
     board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
@@ -441,7 +490,7 @@ impl Workspace {
             find: None,
             find_hits: Vec::new(),
             find_at: 0,
-            lineage: Default::default(),
+            board_approvals: Default::default(),
             board_waits: Vec::new(),
             notifier: crate::notify::system(),
             notices: Default::default(),
@@ -688,10 +737,22 @@ impl Workspace {
     /// Merge a finished run's winning branch into the checkout it started
     /// from. Never touches a dirty checkout; conflicts are aborted.
     fn merge_winner(&mut self, swarm: SwarmId, completed_only: bool, cx: &mut Context<Self>) {
+        let message = match self.try_merge_winner(swarm, completed_only, cx) {
+            Ok(m) | Err(m) => m,
+        };
+        self.flash(message, cx);
+    }
+
+    /// Merge a run's winner; the outcome as a sentence either way.
+    fn try_merge_winner(
+        &mut self,
+        swarm: SwarmId,
+        completed_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
         let Some(merge) = crate::loops::merge_plan(self.board.read(cx), swarm, completed_only)
         else {
-            self.flash("No winner to merge", cx);
-            return;
+            return Err("No winner to merge".into());
         };
         // The demo has no repo: record the merge without touching git.
         let result = match &self.persistence {
@@ -709,12 +770,12 @@ impl Workspace {
                         cx.notify();
                     }
                 });
-                self.flash(
-                    format!("Merged {} into {}", merge.branch, merge.into_branch),
-                    cx,
-                );
+                Ok(format!(
+                    "Merged {} into {}",
+                    merge.branch, merge.into_branch
+                ))
             }
-            Err(e) => self.flash(format!("Didn't merge {}: {e}", merge.branch), cx),
+            Err(e) => Err(format!("Didn't merge {}: {e}", merge.branch)),
         }
     }
 
@@ -763,6 +824,20 @@ impl Workspace {
     }
 
     fn control_loop(&mut self, a: &ControlLoop, _: &mut Window, cx: &mut Context<Self>) {
+        if let Err(message) = self.try_control_loop(a.0, a.1, true, cx) {
+            self.flash(message, cx);
+        }
+    }
+
+    /// Start / pause / resume / stop / approve a loop; `focus` follows the
+    /// iteration that starts (not when an agent asked).
+    fn try_control_loop(
+        &mut self,
+        swarm: SwarmId,
+        control: crate::loops::LoopControl,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
         let make_worktree = self.worktree_maker();
@@ -775,28 +850,30 @@ impl Workspace {
         };
         let before = Self::unfinished_swarms(self.board.read(cx));
         let result = self.board.update(cx, |board, cx| {
-            let result = crate::loops::control(board, a.0, a.1, &env);
+            let result = crate::loops::control(board, swarm, control, &env);
             cx.notify();
             result
         });
-        match result {
+        let outcome = match result {
             Ok(commands) => {
                 self.apply_loop_effects(commands, cx);
                 // Show the iteration that just started.
                 let active = self
                     .board
                     .read(cx)
-                    .swarm(a.0)
+                    .swarm(swarm)
                     .and_then(|s| s.run.as_ref())
                     .and_then(|r| r.active.first())
                     .map(|a| a.target.clone());
-                if let Some(target) = active {
+                if let Some(target) = active.filter(|_| focus) {
                     self.with_canvas(cx, |c, cx| c.focus(target, cx));
                 }
+                Ok(())
             }
-            Err(message) => self.flash(message, cx),
-        }
+            Err(message) => Err(message),
+        };
         self.after_runs_finish(before, cx);
+        outcome
     }
 
     fn update_loop(&mut self, a: &UpdateLoop, _: &mut Window, cx: &mut Context<Self>) {
@@ -1321,13 +1398,29 @@ impl Workspace {
     /// uncommitted changes is refused). Sessions that were there stay on the
     /// board, under the worktree marked gone.
     fn remove_worktree(&mut self, id: crate::model::WorktreeId, cx: &mut Context<Self>) {
-        let Some(repo) = self.persistence.as_ref().map(|p| p.repo.clone()) else {
+        if self.persistence.is_none() {
             return;
+        }
+        let message = match self.try_remove_worktree(id, cx) {
+            Ok(m) | Err(m) => m,
         };
+        self.flash(message, cx);
+    }
+
+    fn try_remove_worktree(
+        &mut self,
+        id: crate::model::WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
         let Some(wt) = self.board.read(cx).worktree(id).cloned() else {
-            return;
+            return Err("No such worktree".into());
         };
-        match crate::repo::remove_worktree(&repo, &wt.path) {
+        // The demo has no repo: only the board changes.
+        let removed = match self.persistence.as_ref().map(|p| p.repo.clone()) {
+            Some(repo) => crate::repo::remove_worktree(&repo, &wt.path),
+            None => Ok(()),
+        };
+        match removed {
             Ok(()) => {
                 self.board.update(cx, |board, cx| {
                     let used = board.sessions.iter().any(|s| s.worktree == Some(id));
@@ -1336,12 +1429,9 @@ impl Workspace {
                     }
                     cx.notify();
                 });
-                self.flash(
-                    format!("Removed worktree {} (its branch stays)", wt.branch),
-                    cx,
-                );
+                Ok(format!("Removed worktree {} (its branch stays)", wt.branch))
             }
-            Err(e) => self.flash(format!("Couldn't remove {}: {e}", wt.branch), cx),
+            Err(e) => Err(format!("Couldn't remove {}: {e}", wt.branch)),
         }
     }
 
@@ -2001,18 +2091,37 @@ impl Workspace {
         args: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        match self.board_call(id, caller, tool, args, cx) {
+            Ok(Some(text)) => self.board_reply(id, text, false),
+            // Answered later (`wait`, or an approval card).
+            Ok(None) => {}
+            Err(e) => self.board_reply(id, e, true),
+        }
+    }
+
+    /// One board tool call: `Ok(None)` when the answer comes later.
+    fn board_call(
+        &mut self,
+        id: u64,
+        caller: &crate::model::Target,
+        tool: &str,
+        args: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<String>, String> {
         use crate::board_tools as bt;
         let settings = cx.global::<Settings>().clone();
         let scope = settings.agent_tools;
         if scope == crate::settings::AgentTools::Off {
-            return self.board_reply(id, "Board tools are off (Settings → Agents).", true);
+            return Err("Board tools are off (Settings → Agents).".into());
         }
         let str_arg = |k: &str| {
             args.get(k)
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
+                .trim()
+                .to_string()
         };
-        // Resolve a branch argument the caller may see.
+        // A branch argument the caller may see.
         let branch = |this: &Self, raw: &str, cx: &App| -> Result<crate::model::Target, String> {
             let board = this.board.read(cx);
             let t = bt::parse_branch(board, raw)
@@ -2022,103 +2131,25 @@ impl Workspace {
             }
             Ok(t)
         };
+        // A swarm argument the caller owns.
+        let own_swarm = |this: &Self, cx: &App| -> Result<SwarmId, String> {
+            let board = this.board.read(cx);
+            let swarm = bt::parse_swarm(board, args.get("swarm"))?;
+            if !bt::owns_swarm(board, caller, Some(swarm), scope) {
+                return Err("That swarm isn't yours (your swarm, or ones you created).".into());
+            }
+            Ok(swarm)
+        };
         match tool {
-            "board" => {
-                let text = bt::summary(self.board.read(cx), caller, scope);
-                self.board_reply(id, text, false);
-            }
-            "read_branch" => match branch(self, str_arg("branch"), cx) {
-                Ok(t) => {
-                    let max = args
-                        .get("max_chars")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(4000)
-                        .clamp(200, 50_000) as usize;
-                    let text = bt::read_branch(self.board.read(cx), &t, max).unwrap_or_default();
-                    self.board_reply(id, text, false);
-                }
-                Err(e) => self.board_reply(id, e, true),
-            },
-            "spawn_agent" => {
-                let prompt = str_arg("prompt").trim().to_string();
-                if prompt.is_empty() {
-                    return self.board_reply(id, "`prompt` is required.", true);
-                }
-                if let Err(e) =
-                    bt::check_spawn(self.board.read(cx), &self.lineage, caller, &settings)
-                {
-                    return self.board_reply(id, e, true);
-                }
-                let placement = self
-                    .board
-                    .read(cx)
-                    .session(caller.session)
-                    .map(|s| Placement {
-                        swarm: s.swarm,
-                        worktree: s.worktree,
-                    })
-                    .unwrap_or_default();
-                let defaults = Self::agent_defaults(cx);
-                let model = Self::model_label(&defaults);
-                let helper = self.board.update(cx, |board, cx| {
-                    let t = board.create_agent_session(placement, &prompt, &model);
-                    cx.notify();
-                    t
-                });
-                self.lineage.record(caller, helper.session);
-                self.backend.submit(AgentCommand::Start {
-                    target: helper.clone(),
-                    prompt,
-                    attachments: Vec::new(),
-                    cwd: self.cwd_for(helper.session, cx),
-                    defaults,
-                });
-                self.board_reply(
-                    id,
-                    format!(
-                        "Started helper on branch {}. Call wait with it to get the result.",
-                        bt::branch_id(&helper)
-                    ),
-                    false,
-                );
-            }
-            "message" => {
-                if scope == crate::settings::AgentTools::ReadOnly {
-                    return self.board_reply(
-                        id,
-                        "Board tools are read-only (Settings → Agents).",
-                        true,
-                    );
-                }
-                let t = match branch(self, str_arg("branch"), cx) {
-                    Ok(t) => t,
-                    Err(e) => return self.board_reply(id, e, true),
-                };
-                let text = str_arg("text").trim().to_string();
-                if text.is_empty() {
-                    return self.board_reply(id, "`text` is required.", true);
-                }
-                if t == *caller {
-                    return self.board_reply(id, "That's your own branch.", true);
-                }
-                let mine =
-                    t.session == caller.session || self.lineage.started(caller.session, t.session);
-                if scope != crate::settings::AgentTools::Everywhere && !mine {
-                    return self.board_reply(
-                        id,
-                        "You can only message helpers you started (Settings → Agents → Everywhere allows any branch).",
-                        true,
-                    );
-                }
-                if self.board.read(cx).is_subagent(&t) {
-                    return self.board_reply(
-                        id,
-                        "That's a subagent; message its parent branch.",
-                        true,
-                    );
-                }
-                self.send_text(&t, &text, &[], cx);
-                self.board_reply(id, format!("Sent to {}.", bt::branch_id(&t)), false);
+            "board" => Ok(Some(bt::summary(self.board.read(cx), caller, scope))),
+            "read_branch" => {
+                let t = branch(self, &str_arg("branch"), cx)?;
+                let max = args
+                    .get("max_chars")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(4000)
+                    .clamp(200, 50_000) as usize;
+                Ok(bt::read_branch(self.board.read(cx), &t, max))
             }
             "wait" => {
                 let raw: Vec<String> = match args.get("branches") {
@@ -2134,17 +2165,15 @@ impl Workspace {
                     _ => Vec::new(),
                 };
                 if raw.is_empty() {
-                    return self.board_reply(id, "`branches` must list branch ids.", true);
+                    return Err("`branches` must list branch ids.".into());
                 }
                 let mut targets = Vec::new();
                 for r in &raw {
-                    match branch(self, r, cx) {
-                        Ok(t) if t == *caller => {
-                            return self.board_reply(id, "You can't wait on yourself.", true);
-                        }
-                        Ok(t) => targets.push(t),
-                        Err(e) => return self.board_reply(id, e, true),
+                    let t = branch(self, r, cx)?;
+                    if t == *caller {
+                        return Err("You can't wait on yourself.".into());
                     }
+                    targets.push(t);
                 }
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_secs(bt::wait_timeout(args));
@@ -2153,10 +2182,315 @@ impl Workspace {
                     targets,
                     deadline,
                 });
-                // Already settled: answer on this same tick.
+                // Already settled: answered on this same tick.
                 self.check_board_waits(cx);
+                Ok(None)
             }
-            other => self.board_reply(id, format!("Unknown board tool: {other}"), true),
+            // Everything below changes the board.
+            _ if scope == crate::settings::AgentTools::ReadOnly => {
+                Err("Board tools are read-only (Settings → Agents).".into())
+            }
+            "spawn_agent" => {
+                let prompt = str_arg("prompt");
+                if prompt.is_empty() {
+                    return Err("`prompt` is required.".into());
+                }
+                bt::check_spawn(self.board.read(cx), caller, &settings)?;
+                let board = self.board.read(cx);
+                let mine = board.session(caller.session);
+                let swarm = match args.get("swarm") {
+                    Some(_) => Some(own_swarm(self, cx)?),
+                    None => mine.and_then(|s| s.swarm),
+                };
+                let worktree = match args.get("worktree") {
+                    Some(arg) => Some(bt::parse_worktree(board, Some(arg))?),
+                    None => mine.and_then(|s| s.worktree),
+                };
+                let defaults = Self::agent_defaults(cx);
+                let model = Self::model_label(&defaults);
+                let helper = self.board.update(cx, |board, cx| {
+                    let t =
+                        board.create_agent_session(Placement { swarm, worktree }, &prompt, &model);
+                    board.record_spawn(caller, t.session);
+                    cx.notify();
+                    t
+                });
+                self.backend.submit(AgentCommand::Start {
+                    target: helper.clone(),
+                    prompt,
+                    attachments: Vec::new(),
+                    cwd: self.cwd_for(helper.session, cx),
+                    defaults,
+                });
+                Ok(Some(format!(
+                    "Started helper on branch {}. Call wait with it to get the result.",
+                    bt::branch_id(&helper)
+                )))
+            }
+            "message" => {
+                let t = branch(self, &str_arg("branch"), cx)?;
+                let text = str_arg("text");
+                if text.is_empty() {
+                    return Err("`text` is required.".into());
+                }
+                if t == *caller {
+                    return Err("That's your own branch.".into());
+                }
+                let board = self.board.read(cx);
+                let mine = t.session == caller.session
+                    || board
+                        .spawned_by(t.session)
+                        .is_some_and(|by| by.session == caller.session);
+                if scope != crate::settings::AgentTools::Everywhere && !mine {
+                    return Err("You can only message helpers you started (Settings → Agents → Everywhere allows any branch).".into());
+                }
+                if board.is_subagent(&t) {
+                    return Err("That's a subagent; message its parent branch.".into());
+                }
+                self.send_text(&t, &text, &[], cx);
+                Ok(Some(format!("Sent to {}.", bt::branch_id(&t))))
+            }
+            "create_worktree" => {
+                let name = worktree_name(&str_arg("name"));
+                if name.is_empty() {
+                    return Err("`name` must have letters, digits, - or _.".into());
+                }
+                let (path, branch) = (self.worktree_maker())(&name, None)
+                    .map_err(|e| format!("Couldn't create the worktree: {e}"))?;
+                let wt = self.board.update(cx, |board, cx| {
+                    let id = board.add_worktree(path.clone(), branch.clone());
+                    cx.notify();
+                    id
+                });
+                Ok(Some(format!(
+                    "Created worktree {} on branch {branch} at {path}.",
+                    wt.0
+                )))
+            }
+            "create_swarm" => {
+                let name = str_arg("name");
+                if name.is_empty() {
+                    return Err("`name` is required.".into());
+                }
+                let goal = str_arg("goal");
+                let swarm = self.board.update(cx, |board, cx| {
+                    let id = board.create_swarm(name.clone());
+                    if !goal.is_empty() {
+                        board.update_loop(id, &crate::loops::LoopChange::Goal(goal.clone()));
+                    }
+                    board.record_swarm(caller.session, id);
+                    cx.notify();
+                    id
+                });
+                Ok(Some(format!(
+                    "Created swarm {} \"{name}\". Configure its loop with configure_loop, or spawn_agent into it.",
+                    swarm.0
+                )))
+            }
+            "configure_loop" => {
+                let swarm = own_swarm(self, cx)?;
+                let changes = bt::loop_changes(args)?;
+                self.board.update(cx, |board, cx| {
+                    for change in &changes {
+                        board.update_loop(swarm, change);
+                    }
+                    cx.notify();
+                });
+                let text = bt::summary(self.board.read(cx), caller, scope);
+                let line = text
+                    .lines()
+                    .skip_while(|l| !l.starts_with(&format!("swarm {} ", swarm.0)))
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(Some(format!("Updated.\n{line}")))
+            }
+            "loop" => {
+                use crate::loops::LoopControl;
+                let swarm = own_swarm(self, cx)?;
+                let control = match str_arg("action").as_str() {
+                    "start" => LoopControl::Start,
+                    "pause" => LoopControl::Pause,
+                    "resume" => LoopControl::Resume,
+                    "stop" => LoopControl::Stop,
+                    _ => return Err("`action` is start, pause, resume or stop.".into()),
+                };
+                if matches!(control, LoopControl::Start | LoopControl::Resume) {
+                    let workers = self
+                        .board
+                        .read(cx)
+                        .swarm(swarm)
+                        .map_or(1, |s| s.plan.workers as usize);
+                    bt::check_live(self.board.read(cx), &settings, workers)?;
+                }
+                if control == LoopControl::Start
+                    && bt::loop_start_is_risky(self.board.read(cx), swarm)
+                {
+                    return self.ask_or_run(id, caller, BoardAction::StartLoop(swarm), cx);
+                }
+                self.try_control_loop(swarm, control, false, cx)?;
+                Ok(Some(
+                    match control {
+                        LoopControl::Start => "Loop started.",
+                        LoopControl::Pause => "Loop paused.",
+                        LoopControl::Resume => "Loop resumed.",
+                        _ => "Loop stopped.",
+                    }
+                    .into(),
+                ))
+            }
+            "approve_check" => {
+                let swarm = own_swarm(self, cx)?;
+                let check = self
+                    .board
+                    .read(cx)
+                    .swarm(swarm)
+                    .map(|s| s.plan.check.clone())
+                    .unwrap_or_default();
+                if check.is_empty() {
+                    return Err("That swarm's loop has no check command.".into());
+                }
+                self.ask_or_run(id, caller, BoardAction::ApproveCheck(swarm, check), cx)
+            }
+            "merge_loop" => {
+                let swarm = own_swarm(self, cx)?;
+                if crate::loops::merge_plan(self.board.read(cx), swarm, true).is_none() {
+                    return Err("No finished winner to merge.".into());
+                }
+                self.ask_or_run(id, caller, BoardAction::Merge(swarm), cx)
+            }
+            "remove_worktree" => {
+                let board = self.board.read(cx);
+                let wt = bt::parse_worktree(board, args.get("worktree"))?;
+                let foreign = board.sessions.iter().any(|s| {
+                    s.worktree == Some(wt) && !bt::owns_swarm(board, caller, s.swarm, scope)
+                });
+                if foreign {
+                    return Err("Sessions outside your swarm work in that worktree.".into());
+                }
+                if board
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == caller.session && s.worktree == Some(wt))
+                {
+                    return Err("You're working in that worktree.".into());
+                }
+                self.ask_or_run(id, caller, BoardAction::RemoveWorktree(wt), cx)
+            }
+            "delete_session" => {
+                let raw = match args.get("session") {
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    _ => return Err("`session` is required.".into()),
+                };
+                let t = branch(self, &raw, cx)?;
+                if t.session == caller.session {
+                    return Err("That's your own session.".into());
+                }
+                let started = self
+                    .board
+                    .read(cx)
+                    .spawned_by(t.session)
+                    .is_some_and(|by| by.session == caller.session);
+                if scope != crate::settings::AgentTools::Everywhere && !started {
+                    return Err("You can only delete helpers you started.".into());
+                }
+                self.ask_or_run(id, caller, BoardAction::DeleteSession(t.session), cx)
+            }
+            other => Err(format!("Unknown board tool: {other}")),
+        }
+    }
+
+    /// A risky action: with approvals on, an approval card on the caller's
+    /// branch (answered in `resolve`); headless, just do it.
+    fn ask_or_run(
+        &mut self,
+        id: u64,
+        caller: &crate::model::Target,
+        action: BoardAction,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<String>, String> {
+        if !cx.global::<Settings>().agent_tool_approvals {
+            return self.run_board_action(&action, cx).map(Some);
+        }
+        if self.board_approvals.contains_key(caller) {
+            return Err("You already have an action waiting for the human's approval.".into());
+        }
+        let title = action.describe(self.board.read(cx));
+        let choice = |id: &str, label: &str, allows| crate::model::PermissionChoice {
+            id: id.into(),
+            label: label.into(),
+            allows,
+            always: false,
+        };
+        self.board.update(cx, |board, cx| {
+            board.apply(crate::model::AgentUpdate::PermissionRequested {
+                target: caller.clone(),
+                request: crate::model::PermissionRequest {
+                    title,
+                    options: vec![
+                        choice(BOARD_ALLOW, "Allow", true),
+                        choice(BOARD_DENY, "Deny", false),
+                    ],
+                },
+            });
+            cx.notify();
+        });
+        self.board_approvals.insert(caller.clone(), (id, action));
+        Ok(None)
+    }
+
+    fn run_board_action(
+        &mut self,
+        action: &BoardAction,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        use crate::loops::{LoopChange, LoopControl};
+        match action {
+            BoardAction::StartLoop(swarm) => {
+                self.try_control_loop(*swarm, LoopControl::Start, false, cx)?;
+                Ok("Loop started.".into())
+            }
+            BoardAction::ApproveCheck(swarm, check) => {
+                self.board.update(cx, |board, cx| {
+                    board.update_loop(*swarm, &LoopChange::Approve(check.clone()));
+                    cx.notify();
+                });
+                // Run it now if the loop is waiting on it (an error just means
+                // it isn't).
+                let _ = self.try_control_loop(*swarm, LoopControl::Approve, false, cx);
+                Ok(format!("Approved check `{check}`."))
+            }
+            BoardAction::Merge(swarm) => self.try_merge_winner(*swarm, true, cx),
+            BoardAction::RemoveWorktree(wt) => self.try_remove_worktree(*wt, cx),
+            BoardAction::DeleteSession(session) => {
+                self.delete_session(*session, cx);
+                Ok(format!("Deleted session {}.", session.0))
+            }
+        }
+    }
+
+    /// Answer a permission card: the app's own (a board action) or the
+    /// agent's.
+    fn resolve(&mut self, target: crate::model::Target, option: String, cx: &mut Context<Self>) {
+        let Some((id, action)) = self.board_approvals.remove(&target) else {
+            self.backend.submit(AgentCommand::Resolve {
+                target,
+                option: Some(option),
+            });
+            return;
+        };
+        self.board.update(cx, |board, cx| {
+            board.apply(crate::model::AgentUpdate::PermissionResolved { target });
+            cx.notify();
+        });
+        if option == BOARD_ALLOW {
+            match self.run_board_action(&action, cx) {
+                Ok(text) => self.board_reply(id, text, false),
+                Err(e) => self.board_reply(id, e, true),
+            }
+        } else {
+            self.board_reply(id, "The human declined this action.", true);
         }
     }
 
@@ -2393,10 +2727,7 @@ impl Workspace {
                 .map(|o| o.id.clone())
         });
         if let Some(option) = option {
-            self.backend.submit(AgentCommand::Resolve {
-                target,
-                option: Some(option),
-            });
+            self.resolve(target, option, cx);
         }
     }
 
@@ -2407,6 +2738,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(target) = self.canvas.read(cx).selected().cloned() {
+            // A board action waiting on its card goes with the turn.
+            if self.board_approvals.contains_key(&target) {
+                self.resolve(target.clone(), BOARD_DENY.into(), cx);
+            }
             self.backend.submit(AgentCommand::Interrupt { target });
         }
     }
@@ -2478,6 +2813,10 @@ impl Workspace {
         let Some(id) = self.canvas.read(cx).selected_session() else {
             return;
         };
+        self.delete_session(id, cx);
+    }
+
+    fn delete_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.backend.submit(AgentCommand::Close { session: id });
         self.terminals.update(cx, |t, cx| t.close(id, cx));
         self.board.update(cx, |board, cx| {
@@ -2974,11 +3313,8 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &RejectSelected, _, cx| this.answer_selected(false, cx)),
             )
-            .on_action(cx.listener(|this, a: &ResolvePermission, _, _| {
-                this.backend.submit(AgentCommand::Resolve {
-                    target: a.0.clone(),
-                    option: Some(a.1.clone()),
-                });
+            .on_action(cx.listener(|this, a: &ResolvePermission, _, cx| {
+                this.resolve(a.0.clone(), a.1.clone(), cx);
             }))
             .on_action(cx.listener(Self::pick_answer))
             .on_action(cx.listener(|this, a: &crate::commands::CopyText, _, cx| {
