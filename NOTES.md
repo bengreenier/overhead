@@ -34,6 +34,19 @@ project.
 
 ## Follow-ups
 
+- [x] Idle agents sleep (2026-11-26, plan item 2, `perf/reap-idle-agents`):
+      after `agent_sleep_after_min` (settings.toml, default 10, 0 = never)
+      of no change to a session (its `Board::revision`), and when
+      `Board::can_sleep` allows it, the workspace sends `AgentCommand::Sleep`.
+      The backend closes the ACP session (its `claude` process exits, about
+      300 MB each) and keeps it dormant, so the next message or fork resumes
+      it via `session/resume`. Spike on Ollama: the process exited at the
+      idle mark, a later message brought it back, and the agent still
+      remembered the earlier turn. Found along the way: `settle_helpers`
+      took every helper's node mutably every tick, bumping its revision ~11
+      times a second (constant re-saves and relayouts, and helpers never
+      looked idle). It now looks before it writes. Sleep is file-only (no
+      settings UI row yet).
 - [x] Incremental, off-thread saves (2026-11-26, plan item 1,
       `perf/incremental-save`): `persist::changes_since` compares each
       session's `Board::revision` with its revision at the last save and

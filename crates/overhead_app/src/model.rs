@@ -1566,6 +1566,13 @@ impl Board {
             .collect();
         let mut changed = false;
         for t in targets {
+            // Look before taking it mutably: that bumps the session's
+            // revision (a relayout, a save, never idle).
+            if !self.node(&t).is_some_and(|n| {
+                n.status == Status::Waiting && n.background.is_empty() && n.question.is_none()
+            }) {
+                continue;
+            }
             let Some(node) = self.node_mut(&t) else {
                 continue;
             };
@@ -1877,6 +1884,36 @@ impl Board {
 
     pub fn worktree(&self, id: WorktreeId) -> Option<&Worktree> {
         self.worktrees.iter().find(|w| w.id == id)
+    }
+
+    /// Whether session `id`'s agent may be put to sleep (its process closed,
+    /// resumed on the next message): an agent session where nothing is
+    /// running or waiting on an answer, with no background tasks or
+    /// subagents (they live in its process), outside any running loop.
+    pub fn can_sleep(&self, id: SessionId) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        let SessionBody::Agent(agent) = &session.body else {
+            return false;
+        };
+        let in_running_loop = session
+            .swarm
+            .and_then(|s| self.swarms.iter().find(|w| w.id == s))
+            .and_then(|w| w.run.as_ref())
+            .is_some_and(|r| !matches!(r.state, crate::loops::RunState::Finished(_)));
+        if in_running_loop {
+            return false;
+        }
+        let mut busy = false;
+        agent.root.walk(&mut Vec::new(), &mut |_, n| {
+            busy |= matches!(n.status, Status::Running | Status::Blocked)
+                || n.permission.is_some()
+                || n.question.is_some()
+                || !n.background.is_empty()
+                || n.subagent.is_some();
+        });
+        !busy
     }
 
     pub fn session(&self, id: SessionId) -> Option<&Session> {
@@ -2935,6 +2972,49 @@ impl gpui::EventEmitter<BoardEvent> for Board {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settling_helpers_leaves_quiet_sessions_alone() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "helper", "m");
+        board.lineage.helpers.push(crate::model::Spawned {
+            session: t.session,
+            node: None,
+            by: Target {
+                session: SessionId(99),
+                node: NodeId(0),
+            },
+        });
+        board.node_mut(&t).unwrap().status = Status::Done;
+        let rev = board.revision(t.session);
+        assert!(!board.settle_helpers());
+        assert_eq!(
+            board.revision(t.session),
+            rev,
+            "nothing changed, same revision"
+        );
+    }
+
+    #[test]
+    fn only_quiet_agent_sessions_can_sleep() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "a", "m");
+        board.node_mut(&t).unwrap().status = Status::Running;
+        assert!(!board.can_sleep(t.session), "running");
+        board.node_mut(&t).unwrap().status = Status::Waiting;
+        assert!(
+            board.can_sleep(t.session),
+            "waiting on the human, nothing in flight"
+        );
+        board.node_mut(&t).unwrap().background.push("task".into());
+        assert!(
+            !board.can_sleep(t.session),
+            "background task lives in the process"
+        );
+        board.node_mut(&t).unwrap().background.clear();
+        let term = board.create_terminal_session(Placement::default(), "sh".into());
+        assert!(!board.can_sleep(term), "terminals have no agent");
+    }
 
     #[test]
     fn model_labels_stay_apart_and_people_win() {

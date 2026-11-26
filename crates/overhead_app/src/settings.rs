@@ -259,6 +259,9 @@ pub struct Settings {
     pub agent_max_depth: usize,
     /// Agent sessions working at once before spawns are refused.
     pub agent_max_live: usize,
+    /// Minutes an agent session sits quiet before its process is closed
+    /// (resumed on the next message, as after a restart). 0 keeps them all.
+    pub agent_sleep_after_min: u32,
     /// Terminal text size (points at 100% zoom).
     pub terminal_font_size: f32,
 }
@@ -304,6 +307,7 @@ impl Default for Settings {
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
+            agent_sleep_after_min: 10,
             terminal_font_size: crate::terminal::FONT_SIZE,
         }
     }

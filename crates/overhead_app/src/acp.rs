@@ -39,7 +39,7 @@ use crate::backend::{AgentBackend, AgentCommand, AgentDefaults, Attachment, Back
 use crate::forms;
 use crate::model::{
     AgentUpdate, EntryKind, FormResponse, PermissionChoice, PermissionRequest, QuestionForm,
-    Status, Target, ToolStatus, Usage,
+    SessionId, Status, Target, ToolStatus, Usage,
 };
 
 /// How to launch the agent process.
@@ -565,6 +565,49 @@ impl Shared {
 
     /// A session id to fork from: live or dormant (forking reads the stored
     /// transcript, so the parent needn't be resumed).
+    /// Put session `session`'s bound agent sessions to sleep: each becomes
+    /// dormant (resumed on demand, as after a restart) and the ones to close
+    /// are returned. Not while it has subagents (they run in its process).
+    fn sleep(
+        &self,
+        session: SessionId,
+        cwd: &std::path::Path,
+        defaults: &AgentDefaults,
+    ) -> Vec<AcpSessionId> {
+        let bound: Vec<(Target, AcpSessionId)> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| t.session == session)
+            .map(|(t, id)| (t.clone(), id.clone()))
+            .collect();
+        let children = self.children.lock().unwrap().clone();
+        // Subagents live in their parent's process: leave it running.
+        if bound
+            .iter()
+            .any(|(_, id)| children.contains(&id.to_string()))
+        {
+            return Vec::new();
+        }
+        let mut close = Vec::new();
+        for (target, id) in bound {
+            self.withdraw(&target);
+            self.sessions.lock().unwrap().remove(&target);
+            self.targets.lock().unwrap().remove(&id.to_string());
+            self.dormant.lock().unwrap().insert(
+                target,
+                Dormant {
+                    id: id.clone(),
+                    cwd: cwd.to_path_buf(),
+                    defaults: defaults.clone(),
+                },
+            );
+            close.push(id);
+        }
+        close
+    }
+
     fn forkable_session(&self, target: &Target) -> Option<AcpSessionId> {
         self.session_of(target).or_else(|| {
             self.dormant
@@ -1559,6 +1602,23 @@ fn dispatch(
             }
             Ok(())
         }
+        AgentCommand::Sleep {
+            session,
+            cwd,
+            defaults,
+        } => {
+            for id in shared.sleep(session, &cwd, &defaults) {
+                let cx3 = cx.clone();
+                cx.spawn(async move {
+                    let _ = cx3
+                        .send_request(CloseSessionRequest::new(id))
+                        .block_task()
+                        .await;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2408,6 +2468,23 @@ mod v2 {
                     shared.withdraw(&target);
                     shared.sessions.lock().unwrap().remove(&target);
                     shared.targets.lock().unwrap().remove(&id.to_string());
+                    let cx3 = cx.clone();
+                    cx.spawn(async move {
+                        let _ = cx3
+                            .send_request(s2::CloseSessionRequest::new(sid(&id)))
+                            .block_task()
+                            .await;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }
+            AgentCommand::Sleep {
+                session,
+                cwd,
+                defaults,
+            } => {
+                for id in shared.sleep(session, &cwd, &defaults) {
                     let cx3 = cx.clone();
                     cx.spawn(async move {
                         let _ = cx3
