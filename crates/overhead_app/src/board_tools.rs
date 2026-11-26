@@ -327,8 +327,12 @@ pub fn summary(board: &Board, caller: &Target, scope: AgentTools) -> String {
             if let Some(wt) = session.worktree.and_then(|w| board.worktree(w)) {
                 out.push_str(&format!(" [worktree {} {}]", wt.id.0, wt.branch));
             }
-            if let Some(by) = board.spawned_by(session.id) {
-                out.push_str(&format!(" (started by {})", branch_id(by)));
+            match board.spawned_by(session.id) {
+                Some(by) if *by == crate::bridge::OUTSIDE => {
+                    out.push_str(" (started by an outside agent)")
+                }
+                Some(by) => out.push_str(&format!(" (started by {})", branch_id(by))),
+                None => {}
             }
             out.push('\n');
             if let SessionBody::Agent(agent) = &session.body {

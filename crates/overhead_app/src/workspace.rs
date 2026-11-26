@@ -182,6 +182,11 @@ pub struct Workspace {
     find: Option<(Entity<crate::find::FindBar>, Subscription)>,
     find_hits: Vec<(crate::model::Target, usize)>,
     find_at: usize,
+    /// Listening for outside agents (Settings → "Let outside agents use the
+    /// board"); see `bridge.rs`.
+    bridge: Option<crate::bridge::Bridge>,
+    /// `fork` calls waiting for their branch's turn to end: (branch, prompt).
+    pending_forks: Vec<(crate::model::Target, String)>,
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
     /// Board tool `wait` calls not yet answered.
@@ -397,7 +402,19 @@ impl Workspace {
                             this.board_request(id, &caller, &tool, &args, cx);
                         }
                     }
+                    this.sync_bridge(cx);
+                    let outside = this.bridge.as_ref().map(|b| b.poll()).unwrap_or_default();
+                    for call in outside {
+                        this.board_request(
+                            call.id,
+                            &crate::bridge::OUTSIDE,
+                            &call.tool,
+                            &call.args,
+                            cx,
+                        );
+                    }
                     this.check_board_waits(cx);
+                    this.start_pending_forks(cx);
                     this.run_loops(cx);
                 });
                 if alive.is_err() {
@@ -491,6 +508,8 @@ impl Workspace {
             find_hits: Vec::new(),
             find_at: 0,
             board_approvals: Default::default(),
+            pending_forks: Vec::new(),
+            bridge: None,
             board_waits: Vec::new(),
             notifier: crate::notify::system(),
             notices: Default::default(),
@@ -2074,7 +2093,42 @@ impl Workspace {
 
     // --- board tools (agents acting on the board) ---------------------------
 
+    /// Listen for outside agents while the setting is on (real repos only).
+    fn sync_bridge(&mut self, cx: &mut Context<Self>) {
+        let want = cx.global::<Settings>().agent_bridge && self.persistence.is_some();
+        match (&self.bridge, want) {
+            (None, true) => {
+                let Some(dir) = crate::persist::data_dir() else {
+                    return;
+                };
+                match crate::bridge::Bridge::start(crate::bridge::socket_path(&dir)) {
+                    Ok(bridge) => {
+                        eprintln!(
+                            "overhead: outside agents can connect (overhead mcp) at {}",
+                            bridge.path().display()
+                        );
+                        self.bridge = Some(bridge);
+                    }
+                    Err(e) => {
+                        eprintln!("overhead: not listening for outside agents: {e}");
+                        // Don't retry every tick.
+                        cx.update_global::<Settings, _>(|s, _| s.agent_bridge = false);
+                        self.flash(format!("Outside agents can't connect: {e}"), cx);
+                    }
+                }
+            }
+            (Some(_), false) => self.bridge = None,
+            _ => {}
+        }
+    }
+
     fn board_reply(&mut self, id: u64, text: impl Into<String>, is_error: bool) {
+        if id >= crate::bridge::FIRST_ID {
+            if let Some(bridge) = &self.bridge {
+                bridge.answer(id, &text.into(), is_error);
+            }
+            return;
+        }
         self.backend.submit(AgentCommand::BoardReply {
             id,
             text: text.into(),
@@ -2110,7 +2164,14 @@ impl Workspace {
     ) -> Result<Option<String>, String> {
         use crate::board_tools as bt;
         let settings = cx.global::<Settings>().clone();
-        let scope = settings.agent_tools;
+        let outside = *caller == crate::bridge::OUTSIDE;
+        let scope = match settings.agent_tools {
+            // Outside agents have no swarm of their own: the whole board.
+            crate::settings::AgentTools::OwnSwarm if outside => {
+                crate::settings::AgentTools::Everywhere
+            }
+            scope => scope,
+        };
         if scope == crate::settings::AgentTools::Off {
             return Err("Board tools are off (Settings → Agents).".into());
         }
@@ -2204,6 +2265,8 @@ impl Workspace {
                 };
                 let worktree = match args.get("worktree") {
                     Some(arg) => Some(bt::parse_worktree(board, Some(arg))?),
+                    // Outside agents have no worktree: the main one.
+                    None if outside => board.worktrees.first().map(|w| w.id),
                     None => mine.and_then(|s| s.worktree),
                 };
                 let defaults = Self::agent_defaults(cx);
@@ -2249,6 +2312,28 @@ impl Workspace {
                 }
                 self.send_text(&t, &text, &[], cx);
                 Ok(Some(format!("Sent to {}.", bt::branch_id(&t))))
+            }
+            "fork" => {
+                let prompt = str_arg("prompt");
+                if prompt.is_empty() {
+                    return Err("`prompt` is required.".into());
+                }
+                if outside {
+                    return Err("Only agents inside overhead can fork themselves.".into());
+                }
+                if self.board.read(cx).is_subagent(caller) {
+                    return Err("Subagent branches can't fork.".into());
+                }
+                if self.pending_forks.iter().any(|(t, _)| t == caller) {
+                    return Err("A fork of yours is already waiting for this turn to end.".into());
+                }
+                bt::check_live(self.board.read(cx), &settings, 1)?;
+                self.pending_forks.push((caller.clone(), prompt));
+                Ok(Some(
+                    "Queued: when this turn ends, your conversation forks into a new branch that \
+                     continues with that prompt (the human sees it). End your turn to let it start."
+                        .into(),
+                ))
             }
             "create_worktree" => {
                 let name = worktree_name(&str_arg("name"));
@@ -2413,6 +2498,13 @@ impl Workspace {
         if !cx.global::<Settings>().agent_tool_approvals {
             return self.run_board_action(&action, cx).map(Some);
         }
+        if *caller == crate::bridge::OUTSIDE {
+            return Err(format!(
+                "This needs the human's approval ({}), and outside agents have no branch to ask on. \
+                 Ask them to do it in overhead, or to turn off \"Ask before risky agent actions\".",
+                action.describe(self.board.read(cx))
+            ));
+        }
         if self.board_approvals.contains_key(caller) {
             return Err("You already have an action waiting for the human's approval.".into());
         }
@@ -2494,6 +2586,27 @@ impl Workspace {
         }
     }
 
+    /// Fork the branches whose turn ended since they asked (`fork`).
+    fn start_pending_forks(&mut self, cx: &mut Context<Self>) {
+        if self.pending_forks.is_empty() {
+            return;
+        }
+        let board = self.board.read(cx);
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_forks)
+            .into_iter()
+            .partition(|(t, _)| match board.node(t) {
+                // Gone: dropped below.
+                None => true,
+                Some(n) => !n.status.is_live() && n.permission.is_none(),
+            });
+        self.pending_forks = waiting;
+        for (target, prompt) in ready {
+            if self.board.read(cx).node(&target).is_some() {
+                self.fork_text(&target, &prompt, &[], cx);
+            }
+        }
+    }
+
     /// Answer `wait`s whose branches settled or whose time ran out.
     fn check_board_waits(&mut self, cx: &mut Context<Self>) {
         if self.board_waits.is_empty() {
@@ -2523,25 +2636,36 @@ impl Workspace {
         if self.refuse_subagent(target, cx) {
             return;
         }
+        if let Some(fork) = self.fork_text(target, text, attachments, cx) {
+            self.with_canvas(cx, |c, cx| c.focus(fork, cx));
+        }
+    }
+
+    /// Fork `target` into a new branch that continues with `text`.
+    fn fork_text(
+        &mut self,
+        target: &crate::model::Target,
+        text: &str,
+        attachments: &[Attachment],
+        cx: &mut Context<Self>,
+    ) -> Option<crate::model::Target> {
         let shown = Attachment::annotate(text, attachments);
-        let Some(fork) = self.board.update(cx, |board, cx| {
+        let fork = self.board.update(cx, |board, cx| {
             let t = board.fork_with_prompt(target, &shown);
             cx.notify();
             t
-        }) else {
-            return;
-        };
+        })?;
         self.attach_images(&fork, attachments, cx);
         self.backend.submit(AgentCommand::Fork {
             source: self.board.read(cx).fork_source(target),
             parent: target.clone(),
             target: fork.clone(),
-            prompt: Some(text.clone()),
-            attachments: attachments.clone(),
+            prompt: Some(text.to_string()),
+            attachments: attachments.to_vec(),
             cwd: self.cwd_for(target.session, cx),
             defaults: Self::agent_defaults(cx),
         });
-        self.with_canvas(cx, |c, cx| c.focus(fork, cx));
+        Some(fork)
     }
 
     fn start_session(&mut self, action: &StartSession, _: &mut Window, cx: &mut Context<Self>) {

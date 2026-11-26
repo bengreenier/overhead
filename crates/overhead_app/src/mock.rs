@@ -461,7 +461,7 @@ pub fn board() -> Board {
         }),
     };
 
-    Board::new(
+    let mut board = Board::new(
         swarms,
         worktrees,
         vec![
@@ -472,7 +472,17 @@ pub fn board() -> Board {
             perf_terminal,
             loose_terminal,
         ],
-    )
+    );
+    // The token-refresh agent started the reviewer with the board tools
+    // (a lineage arc on the canvas).
+    if let Some(SessionBody::Agent(agent)) = board.session(SessionId(1)).map(|s| &s.body) {
+        let by = Target {
+            session: SessionId(1),
+            node: agent.root.id,
+        };
+        board.record_spawn(&by, SessionId(3));
+    }
+    board
 }
 
 #[cfg(test)]

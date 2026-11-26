@@ -31,10 +31,11 @@ pub struct Offer {
 }
 
 /// The board tools' names (answered by the workspace).
-/// (`fork` of the caller itself waits for a "fork when the turn ends"
-/// mechanism: forking a branch mid-turn would end it.)
-pub const BOARD_TOOLS: [&str; 13] = [
+/// (`fork` is queued until the caller's turn ends: forking a branch
+/// mid-turn would end that turn.)
+pub const BOARD_TOOLS: [&str; 14] = [
     "board",
+    "fork",
     "read_branch",
     "spawn_agent",
     "message",
@@ -174,6 +175,13 @@ fn board_tools() -> Vec<Value> {
                 "branches": {"type": "array", "items": branch},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 300."}
             }, "required": ["branches"]}
+        }),
+        json!({
+            "name": "fork",
+            "description": "Fork your own conversation to try an alternative: when your current turn ends, a new branch continues from here with `prompt` (alongside this one, which stays as it is). Returns at once; end your turn to let it start.",
+            "inputSchema": {"type": "object", "properties": {
+                "prompt": {"type": "string", "description": "What the new branch should do differently."}
+            }, "required": ["prompt"]}
         }),
         json!({
             "name": "create_worktree",

@@ -6,6 +6,7 @@ mod anim;
 mod app_tools;
 mod backend;
 mod board_tools;
+mod bridge;
 mod canvas;
 mod commands;
 mod composer;
@@ -83,7 +84,9 @@ fn parse_args() -> Launch {
         match arg.as_str() {
             "--demo" => demo = true,
             "-h" | "--help" => {
-                println!("usage: overhead_app [--demo] [repo-dir]");
+                println!(
+                    "usage: overhead_app [--demo] [repo-dir]\n       overhead_app mcp   (stdio MCP relay for outside agents)"
+                );
                 std::process::exit(0);
             }
             path => dir = Some(std::path::PathBuf::from(path)),
@@ -99,6 +102,10 @@ fn parse_args() -> Launch {
 }
 
 fn main() {
+    // `overhead mcp`: relay an outside agent's MCP to the running app.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        bridge::run_client();
+    }
     let launch = parse_args();
     Application::new().run(move |cx: &mut App| {
         cx.set_global(Theme::dark());

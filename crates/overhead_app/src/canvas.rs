@@ -1873,6 +1873,44 @@ impl Render for CanvasView {
             .retain(|id, _| tracks.contains(&Key::Session(*id)));
         self.ghost_nodes
             .retain(|(id, node), _| tracks.contains(&Key::Node(*id, *node)));
+        // Lineage: a dashed arc from the branch whose agent started a
+        // helper (board tools' spawn_agent) to the helper's trunk.
+        let mut lineage: Vec<(Point<Pixels>, Point<Pixels>, Hsla)> = Vec::new();
+        let board = self.board.read(cx);
+        if intro.is_none() && !board.lineage.helpers.is_empty() {
+            let at: HashMap<&Target, Rect> = hit_nodes.iter().map(|(t, r)| (t, *r)).collect();
+            for spawned in &board.lineage.helpers {
+                let Some(session) = board.session(spawned.session) else {
+                    continue;
+                };
+                let SessionBody::Agent(agent) = &session.body else {
+                    continue;
+                };
+                let trunk = Target {
+                    session: session.id,
+                    node: agent.root.id,
+                };
+                let (Some(from), Some(to)) = (at.get(&spawned.by), at.get(&trunk)) else {
+                    continue;
+                };
+                let (from, to) = (cam.to_screen(*from), cam.to_screen(*to));
+                // Both ends off the same side: the arc can't cross the view.
+                if from.right() < 0. && to.right() < 0.
+                    || from.x > vw && to.x > vw
+                    || from.bottom() < 0. && to.bottom() < 0.
+                    || from.y > vh && to.y > vh
+                {
+                    continue;
+                }
+                let (start, end) = lineage_ends(from, to, paint.lod, z);
+                let alpha = if agent.root.status.is_live() {
+                    0.85
+                } else {
+                    0.45
+                };
+                lineage.push((start, end, theme.accent.opacity(alpha)));
+            }
+        }
         self.hit_cards = hit_cards;
         self.hit_nodes = hit_nodes;
         // The overlay that paints the rings lives in the workspace and only
@@ -1942,6 +1980,9 @@ impl Render for CanvasView {
                     if color.a > 0.002 {
                         paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
                     }
+                }
+                for (from, to, color) in lineage {
+                    paint_lineage(bounds.origin + from, bounds.origin + to, color, z, window);
                 }
                 for (cx_, cy_, r, ang, len, color) in arcs {
                     paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
@@ -4297,6 +4338,64 @@ fn render_black_hole(intro: &IntroFrame, vw: f32, vh: f32) -> AnyElement {
             },
         ])
         .into_any_element()
+}
+
+/// Where a lineage arc leaves the spawning branch and meets the helper:
+/// star to star zoomed out, else the facing sides of the two headers.
+fn lineage_ends(from: Rect, to: Rect, lod: bool, zoom: f32) -> (Point<Pixels>, Point<Pixels>) {
+    if lod {
+        let (fx, fy) = star_point(from);
+        let (tx, ty) = star_point(to);
+        return (point(px(fx), px(fy)), point(px(tx), px(ty)));
+    }
+    let header = 14. * zoom;
+    if to.x >= from.x + from.w / 2. {
+        (
+            point(px(from.right()), px(from.y + header)),
+            point(px(to.x), px(to.y + header)),
+        )
+    } else {
+        (
+            point(px(from.x), px(from.y + header)),
+            point(px(to.right()), px(to.y + header)),
+        )
+    }
+}
+
+/// A dashed arc between sessions: who started whom (see `lineage_ends`).
+fn paint_lineage(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    color: Hsla,
+    zoom: f32,
+    window: &mut Window,
+) {
+    let (x0, y0) = (f32::from(from.x), f32::from(from.y));
+    let (x3, y3) = (f32::from(to.x), f32::from(to.y));
+    let dir = if x3 >= x0 { 1. } else { -1. };
+    let pull = ((x3 - x0).abs() * 0.5).max(40. * zoom);
+    // Bowed upward, so it reads as a link rather than a rule.
+    let bow = ((x3 - x0).abs() * 0.18).min(90. * zoom.max(0.3));
+    let (x1, y1, x2, y2) = (x0 + pull * dir, y0 - bow, x3 - pull * dir, y3 - bow);
+    let at = |t: f32| {
+        let u = 1. - t;
+        let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+        point(
+            px(a * x0 + b * x1 + c * x2 + d * x3),
+            px(a * y0 + b * y1 + c * y2 + d * y3),
+        )
+    };
+    let length = ((x3 - x0).powi(2) + (y3 - y0).powi(2)).sqrt() + pull;
+    let dash = (7. * zoom).max(4.);
+    let pieces = ((length / dash).ceil() as usize).clamp(2, 600);
+    let mut builder = PathBuilder::stroke(px((1.5 * zoom).clamp(1., 2.5)));
+    for i in (0..pieces).step_by(2) {
+        builder.move_to(at(i as f32 / pieces as f32));
+        builder.line_to(at((i + 1) as f32 / pieces as f32));
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn paint_connector(
