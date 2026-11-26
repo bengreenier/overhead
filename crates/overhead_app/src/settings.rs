@@ -801,9 +801,10 @@ impl Render for SettingsOverlay {
                 div()
                     .px_2()
                     .pb_2()
-                    .text_xs()
-                    .text_color(theme.text_faint)
-                    .child("SETTINGS"),
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Settings"),
             )
             .children(Section::ALL.into_iter().map(|section| {
                 let active = section == self.section;

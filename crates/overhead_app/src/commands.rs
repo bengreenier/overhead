@@ -56,8 +56,13 @@ actions!(
         AllowSelected,
         /// Reject the selected branch's pending request.
         RejectSelected,
+        /// Open the palette on the guided loop setup.
+        SetUpLoopGuided,
     ]
 );
+
+/// Title of the guided loop setup's palette page.
+pub const LOOP_WIZARD_TITLE: &str = "Set up a loop (guided)…";
 
 /// Open the composer to branch from just before user message `.1` of `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -347,7 +352,7 @@ pub fn loop_wizard() -> PaletteItem {
     let approach_q = "Is there one obvious approach, or several worth trying?";
     PaletteItem::page(
         "Loop",
-        "Set up a loop (guided)…",
+        LOOP_WIZARD_TITLE,
         vec![
             PaletteItem::page(
                 "Loop",

@@ -43,7 +43,7 @@ impl Theme {
             border_strong: rgb(0x3b4252).into(),
             text: rgb(0xe6e9ef).into(),
             text_muted: rgb(0x9aa3b2).into(),
-            text_faint: rgb(0x5f6878).into(),
+            text_faint: rgb(0x808a9b).into(),
             accent: rgb(0x7aa2ff).into(),
             selection: rgb(0xe6e9ef).into(),
             backdrop: a(0x000000, 0.55),

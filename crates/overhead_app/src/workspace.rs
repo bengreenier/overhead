@@ -23,7 +23,7 @@ use crate::commands::{
     InterruptSelected, MergeWinner, MoveSelectedToNewSwarm, MoveSelectedToSwarm, NewSwarm,
     NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal,
     ResolvePermission, RespondToForm, RestartSelectedTerminal, SelectPlanStep, SendMessage,
-    SetUpLoop, StartSession, TerminalPaste, ToggleCommandPalette, TogglePlanning,
+    SetUpLoop, SetUpLoopGuided, StartSession, TerminalPaste, ToggleCommandPalette, TogglePlanning,
     TogglePlanningSelected, ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
@@ -1538,6 +1538,29 @@ impl Workspace {
         if matches!(self.overlay, Some(Overlay::Palette(..))) {
             return self.close_overlay(window, cx);
         }
+        self.open_palette(window, cx);
+    }
+
+    /// The palette, open on the guided loop setup (the empty board's
+    /// "Set up a loop" button).
+    fn set_up_loop_guided(
+        &mut self,
+        _: &SetUpLoopGuided,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        let palette = self.open_palette(window, cx);
+        palette.update(cx, |p, cx| p.enter(commands::LOOP_WIZARD_TITLE, cx));
+    }
+
+    fn open_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommandPalette> {
         let items = commands::palette_items(&CommandContext {
             board: self.board.read(cx),
             settings: cx.global::<Settings>(),
@@ -1560,8 +1583,9 @@ impl Workspace {
             },
         );
         palette.focus_handle(cx).focus(window);
-        self.overlay = Some(Overlay::Palette(palette, sub));
+        self.overlay = Some(Overlay::Palette(palette.clone(), sub));
         cx.notify();
+        palette
     }
 
     // --- helpers -----------------------------------------------------------
@@ -2335,6 +2359,108 @@ impl Workspace {
         .size_full()
     }
 
+    /// An empty board: three ways to start, each saying what will appear.
+    fn render_first_run(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let board = self.board.read(cx);
+        if !board.sessions.is_empty() || !board.swarms.is_empty() {
+            return None;
+        }
+        let theme = cx.global::<Theme>().clone();
+        let option = |id: &'static str,
+                      title: &'static str,
+                      what: &'static str,
+                      action: Box<dyn gpui::Action>| {
+            let keys = crate::tooltip::shortcut(window, action.as_ref());
+            div()
+                .id(id)
+                .flex()
+                .items_start()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.surface_raised))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_sm().text_color(theme.text).child(title))
+                        .child(div().text_xs().text_color(theme.text_muted).child(what)),
+                )
+                .children(keys.map(|k| {
+                    div()
+                        .flex_none()
+                        .pt(px(1.))
+                        .text_xs()
+                        .text_color(theme.text_faint)
+                        .child(k)
+                }))
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_4()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.surface)
+                        .font_family(crate::text::UI_FONT)
+                        .child(
+                            div()
+                                .px_3()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("Nothing on the canvas yet"),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .pb_2()
+                                .text_sm()
+                                .text_color(theme.text_muted)
+                                .child(
+                                    "Each agent conversation becomes a tree of branches \
+                                     you can fork, compare, and pick a winner from.",
+                                ),
+                        )
+                        .child(option(
+                            "first-agent",
+                            "Ask an agent",
+                            "Type what you want; the conversation appears as a box here.",
+                            Box::new(ComposeNewSession),
+                        ))
+                        .child(option(
+                            "first-loop",
+                            "Set up a loop (guided)",
+                            "Three questions pick a loop that works toward a goal, with limits.",
+                            Box::new(SetUpLoopGuided),
+                        ))
+                        .child(option(
+                            "first-terminal",
+                            "Open a terminal",
+                            "A real shell in this repository, on the canvas.",
+                            Box::new(NewTerminalSession),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
         let settings = cx.global::<Settings>();
@@ -2476,6 +2602,7 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_settings))
             .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::set_up_loop_guided))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.with_canvas(cx, |c, cx| c.zoom_by(ZOOM_STEP, cx))
             }))
@@ -2742,6 +2869,7 @@ impl Render for Workspace {
                                     .cached(gpui::StyleRefinement::default().size_full()),
                             )
                             .child(self.render_pulse_rings(cx))
+                            .children(self.render_first_run(window, cx))
                             .children(self.terminal_input_layer(window, cx))
                             .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
                             .when(cx.global::<Settings>().show_fps, |d| {
