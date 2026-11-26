@@ -5,6 +5,7 @@ mod acp;
 mod anim;
 mod app_tools;
 mod backend;
+mod board_tools;
 mod canvas;
 mod commands;
 mod composer;

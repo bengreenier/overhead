@@ -1036,6 +1036,14 @@ pub enum AgentUpdate {
         target: Target,
         path: String,
     },
+    /// An agent called a board tool (`board`, `spawn_agent`, …); the
+    /// workspace answers with `AgentCommand::BoardReply { id, .. }`.
+    BoardRequest {
+        id: u64,
+        caller: Target,
+        tool: String,
+        args: serde_json::Value,
+    },
     /// A loop judge submitted its verdict with the app's tool.
     Verdict {
         target: Target,
@@ -2153,6 +2161,8 @@ impl Board {
                 Some(id) => self.move_session_to_worktree(target.session, id),
                 None => false,
             },
+            // Answered by the workspace, never stored on the board.
+            AgentUpdate::BoardRequest { .. } => false,
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
                 let Some(run) = self

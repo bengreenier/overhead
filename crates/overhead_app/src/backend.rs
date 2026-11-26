@@ -26,6 +26,8 @@ pub struct AgentDefaults {
     /// Offer the app's `submit_verdict` MCP tool (loop judges), when the
     /// agent supports MCP over ACP.
     pub verdict_tool: bool,
+    /// Offer the board tools (Settings → Agents → "Agent board tools").
+    pub board_tools: bool,
 }
 
 /// Something sent with a prompt besides its text.
@@ -131,6 +133,12 @@ pub enum AgentCommand {
         agent_session: String,
         cwd: PathBuf,
         defaults: AgentDefaults,
+    },
+    /// The workspace's answer to a board tool call (`AgentUpdate::BoardRequest`).
+    BoardReply {
+        id: u64,
+        text: String,
+        is_error: bool,
     },
     /// The permission mode or model changed in Settings: apply it to the
     /// session's live (and dormant) agent sessions.
@@ -474,6 +482,7 @@ impl AgentBackend for MockBackend {
             AgentCommand::Cancel { target } => self.scripts.retain(|s| s.target != target),
             AgentCommand::Resolve { .. }
             | AgentCommand::Reconfigure { .. }
+            | AgentCommand::BoardReply { .. }
             | AgentCommand::Attach { .. }
             | AgentCommand::BindSubagent { .. } => {}
             AgentCommand::Answer { target, response } => {
@@ -574,6 +583,7 @@ mod tests {
             mode: "default".into(),
             model: "default".into(),
             verdict_tool: false,
+            board_tools: false,
         }
     }
 

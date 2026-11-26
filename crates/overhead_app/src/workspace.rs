@@ -85,6 +85,13 @@ const WORKTREE_RESCAN: Duration = Duration::from_secs(3);
 /// How long a status-bar message stays.
 const FLASH_FOR: Duration = Duration::from_secs(5);
 
+/// An agent's `wait` on branches, answered when they settle or time out.
+struct BoardWait {
+    id: u64,
+    targets: Vec<crate::model::Target>,
+    deadline: std::time::Instant,
+}
+
 pub struct Workspace {
     focus_handle: FocusHandle,
     /// A short message in the status bar (e.g. why a loop couldn't start).
@@ -126,6 +133,10 @@ pub struct Workspace {
     find: Option<(Entity<crate::find::FindBar>, Subscription)>,
     find_hits: Vec<(crate::model::Target, usize)>,
     find_at: usize,
+    /// Who started which helper sessions with the board tools (this run).
+    lineage: crate::board_tools::Lineage,
+    /// Board tool `wait` calls not yet answered.
+    board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
     notifier: Box<dyn crate::notify::Notifier>,
     notices: crate::notify::Rules,
@@ -305,7 +316,10 @@ impl Workspace {
                     if this.backend.simulated() && !cx.global::<Settings>().simulate_activity {
                         return;
                     }
-                    let updates = this.backend.poll();
+                    let (requests, updates): (Vec<_>, Vec<_>) =
+                        this.backend.poll().into_iter().partition(|u| {
+                            matches!(u, crate::model::AgentUpdate::BoardRequest { .. })
+                        });
                     if !updates.is_empty() {
                         let binds = this.board.update(cx, |board, cx| {
                             let mut changed = false;
@@ -323,6 +337,18 @@ impl Workspace {
                                 .submit(AgentCommand::BindSubagent { target, child });
                         }
                     }
+                    for request in requests {
+                        if let crate::model::AgentUpdate::BoardRequest {
+                            id,
+                            caller,
+                            tool,
+                            args,
+                        } = request
+                        {
+                            this.board_request(id, &caller, &tool, &args, cx);
+                        }
+                    }
+                    this.check_board_waits(cx);
                     this.run_loops(cx);
                 });
                 if alive.is_err() {
@@ -415,6 +441,8 @@ impl Workspace {
             find: None,
             find_hits: Vec::new(),
             find_at: 0,
+            lineage: Default::default(),
+            board_waits: Vec::new(),
             notifier: crate::notify::system(),
             notices: Default::default(),
             notice_timer: None,
@@ -1638,6 +1666,7 @@ impl Workspace {
             mode: settings.agent_mode.acp_id().into(),
             model: settings.agent_model.clone(),
             verdict_tool: false,
+            board_tools: settings.agent_tools != crate::settings::AgentTools::Off,
         }
     }
 
@@ -1912,6 +1941,17 @@ impl Workspace {
         if self.refuse_subagent(target, cx) {
             return;
         }
+        self.send_text(target, text, attachments, cx);
+    }
+
+    /// Send a message on a branch (forking if it already has forks).
+    fn send_text(
+        &mut self,
+        target: &crate::model::Target,
+        text: &str,
+        attachments: &[Attachment],
+        cx: &mut Context<Self>,
+    ) {
         let shown = Attachment::annotate(text, attachments);
         let Some(reply_on) = self.board.update(cx, |board, cx| {
             let t = board.send(target, &shown);
@@ -1924,8 +1964,8 @@ impl Workspace {
         if &reply_on == target {
             self.backend.submit(AgentCommand::Send {
                 target: reply_on,
-                text: text.clone(),
-                attachments: attachments.clone(),
+                text: text.to_string(),
+                attachments: attachments.to_vec(),
             });
         } else {
             // Replying to a branch that already forked starts a new fork; follow it.
@@ -1933,12 +1973,209 @@ impl Workspace {
                 source: self.board.read(cx).fork_source(target),
                 parent: target.clone(),
                 target: reply_on.clone(),
-                prompt: Some(text.clone()),
-                attachments: attachments.clone(),
+                prompt: Some(text.to_string()),
+                attachments: attachments.to_vec(),
                 cwd: self.cwd_for(target.session, cx),
                 defaults: Self::agent_defaults(cx),
             });
             self.with_canvas(cx, |c, cx| c.focus(reply_on, cx));
+        }
+    }
+
+    // --- board tools (agents acting on the board) ---------------------------
+
+    fn board_reply(&mut self, id: u64, text: impl Into<String>, is_error: bool) {
+        self.backend.submit(AgentCommand::BoardReply {
+            id,
+            text: text.into(),
+            is_error,
+        });
+    }
+
+    /// Answer an agent's board tool call (see `board_tools.rs`).
+    fn board_request(
+        &mut self,
+        id: u64,
+        caller: &crate::model::Target,
+        tool: &str,
+        args: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::board_tools as bt;
+        let settings = cx.global::<Settings>().clone();
+        let scope = settings.agent_tools;
+        if scope == crate::settings::AgentTools::Off {
+            return self.board_reply(id, "Board tools are off (Settings → Agents).", true);
+        }
+        let str_arg = |k: &str| {
+            args.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
+        // Resolve a branch argument the caller may see.
+        let branch = |this: &Self, raw: &str, cx: &App| -> Result<crate::model::Target, String> {
+            let board = this.board.read(cx);
+            let t = bt::parse_branch(board, raw)
+                .ok_or_else(|| format!("No branch \"{raw}\". Use board to list branch ids."))?;
+            if !bt::can_see(board, caller, &t, scope) {
+                return Err(format!("Branch {raw} is outside your swarm."));
+            }
+            Ok(t)
+        };
+        match tool {
+            "board" => {
+                let text = bt::summary(self.board.read(cx), caller, scope);
+                self.board_reply(id, text, false);
+            }
+            "read_branch" => match branch(self, str_arg("branch"), cx) {
+                Ok(t) => {
+                    let max = args
+                        .get("max_chars")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(4000)
+                        .clamp(200, 50_000) as usize;
+                    let text = bt::read_branch(self.board.read(cx), &t, max).unwrap_or_default();
+                    self.board_reply(id, text, false);
+                }
+                Err(e) => self.board_reply(id, e, true),
+            },
+            "spawn_agent" => {
+                let prompt = str_arg("prompt").trim().to_string();
+                if prompt.is_empty() {
+                    return self.board_reply(id, "`prompt` is required.", true);
+                }
+                if let Err(e) =
+                    bt::check_spawn(self.board.read(cx), &self.lineage, caller, &settings)
+                {
+                    return self.board_reply(id, e, true);
+                }
+                let placement = self
+                    .board
+                    .read(cx)
+                    .session(caller.session)
+                    .map(|s| Placement {
+                        swarm: s.swarm,
+                        worktree: s.worktree,
+                    })
+                    .unwrap_or_default();
+                let defaults = Self::agent_defaults(cx);
+                let model = Self::model_label(&defaults);
+                let helper = self.board.update(cx, |board, cx| {
+                    let t = board.create_agent_session(placement, &prompt, &model);
+                    cx.notify();
+                    t
+                });
+                self.lineage.record(caller, helper.session);
+                self.backend.submit(AgentCommand::Start {
+                    target: helper.clone(),
+                    prompt,
+                    attachments: Vec::new(),
+                    cwd: self.cwd_for(helper.session, cx),
+                    defaults,
+                });
+                self.board_reply(
+                    id,
+                    format!(
+                        "Started helper on branch {}. Call wait with it to get the result.",
+                        bt::branch_id(&helper)
+                    ),
+                    false,
+                );
+            }
+            "message" => {
+                if scope == crate::settings::AgentTools::ReadOnly {
+                    return self.board_reply(
+                        id,
+                        "Board tools are read-only (Settings → Agents).",
+                        true,
+                    );
+                }
+                let t = match branch(self, str_arg("branch"), cx) {
+                    Ok(t) => t,
+                    Err(e) => return self.board_reply(id, e, true),
+                };
+                let text = str_arg("text").trim().to_string();
+                if text.is_empty() {
+                    return self.board_reply(id, "`text` is required.", true);
+                }
+                if t == *caller {
+                    return self.board_reply(id, "That's your own branch.", true);
+                }
+                let mine =
+                    t.session == caller.session || self.lineage.started(caller.session, t.session);
+                if scope != crate::settings::AgentTools::Everywhere && !mine {
+                    return self.board_reply(
+                        id,
+                        "You can only message helpers you started (Settings → Agents → Everywhere allows any branch).",
+                        true,
+                    );
+                }
+                if self.board.read(cx).is_subagent(&t) {
+                    return self.board_reply(
+                        id,
+                        "That's a subagent; message its parent branch.",
+                        true,
+                    );
+                }
+                self.send_text(&t, &text, &[], cx);
+                self.board_reply(id, format!("Sent to {}.", bt::branch_id(&t)), false);
+            }
+            "wait" => {
+                let raw: Vec<String> = match args.get("branches") {
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(String::from)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .collect(),
+                    Some(serde_json::Value::String(one)) => vec![one.clone()],
+                    _ => Vec::new(),
+                };
+                if raw.is_empty() {
+                    return self.board_reply(id, "`branches` must list branch ids.", true);
+                }
+                let mut targets = Vec::new();
+                for r in &raw {
+                    match branch(self, r, cx) {
+                        Ok(t) if t == *caller => {
+                            return self.board_reply(id, "You can't wait on yourself.", true);
+                        }
+                        Ok(t) => targets.push(t),
+                        Err(e) => return self.board_reply(id, e, true),
+                    }
+                }
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs(bt::wait_timeout(args));
+                self.board_waits.push(BoardWait {
+                    id,
+                    targets,
+                    deadline,
+                });
+                // Already settled: answer on this same tick.
+                self.check_board_waits(cx);
+            }
+            other => self.board_reply(id, format!("Unknown board tool: {other}"), true),
+        }
+    }
+
+    /// Answer `wait`s whose branches settled or whose time ran out.
+    fn check_board_waits(&mut self, cx: &mut Context<Self>) {
+        if self.board_waits.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let waits = std::mem::take(&mut self.board_waits);
+        for w in waits {
+            let board = self.board.read(cx);
+            let settled = crate::board_tools::settled(board, &w.targets);
+            if settled || now >= w.deadline {
+                let text = crate::board_tools::wait_report(board, &w.targets, !settled);
+                self.board_reply(w.id, text, false);
+            } else {
+                self.board_waits.push(w);
+            }
         }
     }
 

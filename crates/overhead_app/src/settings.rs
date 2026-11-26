@@ -63,6 +63,37 @@ impl ClusterFlow {
     }
 }
 
+/// What agents may do to the board through the app's board tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentTools {
+    /// No board tools.
+    Off,
+    /// Look only: `board`, `read_branch`, `wait`.
+    ReadOnly,
+    /// Look anywhere in their own swarm; start, fork and steer helpers there.
+    OwnSwarm,
+    /// Look and act across the whole board.
+    Everywhere,
+}
+
+impl AgentTools {
+    pub const ALL: [AgentTools; 4] = [
+        AgentTools::Off,
+        AgentTools::ReadOnly,
+        AgentTools::OwnSwarm,
+        AgentTools::Everywhere,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentTools::Off => "Off",
+            AgentTools::ReadOnly => "Read only",
+            AgentTools::OwnSwarm => "Own swarm",
+            AgentTools::Everywhere => "Everywhere",
+        }
+    }
+}
+
 /// How much an agent may do before asking. Maps to ACP session mode ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentMode {
@@ -120,6 +151,8 @@ pub enum BoolSetting {
     Notifications,
     ShowFps,
     HoverTitles,
+    /// Ask the human before agents take risky board actions (off: headless).
+    AgentToolApprovals,
     IntroAnimation,
 }
 
@@ -138,6 +171,7 @@ pub enum SettingChange {
     TerminalFontSize(f32),
     AgentMode(AgentMode),
     AgentModel(&'static str),
+    AgentTools(AgentTools),
     /// The ACP agent to run (`None`: find it automatically).
     AgentCommand(Option<String>),
 }
@@ -181,6 +215,16 @@ pub struct Settings {
     pub hover_titles: bool,
     /// Opening a board: the galaxy is released from a black hole.
     pub intro_animation: bool,
+    /// What agents may do to the board (the app's board tools).
+    pub agent_tools: AgentTools,
+    /// Ask before risky agent board actions; off runs headless.
+    pub agent_tool_approvals: bool,
+    /// Helpers one agent session may start (spawns and forks).
+    pub agent_max_spawns: usize,
+    /// How deep helpers may nest (a helper's helper is depth 2).
+    pub agent_max_depth: usize,
+    /// Agent sessions working at once before spawns are refused.
+    pub agent_max_live: usize,
     /// Terminal text size (points at 100% zoom).
     pub terminal_font_size: f32,
 }
@@ -207,6 +251,11 @@ impl Default for Settings {
             show_fps: false,
             hover_titles: true,
             intro_animation: true,
+            agent_tools: AgentTools::OwnSwarm,
+            agent_tool_approvals: true,
+            agent_max_spawns: 4,
+            agent_max_depth: 2,
+            agent_max_live: 12,
             terminal_font_size: crate::terminal::FONT_SIZE,
         }
     }
@@ -252,6 +301,7 @@ impl Settings {
             BoolSetting::ShowFps => self.show_fps,
             BoolSetting::HoverTitles => self.hover_titles,
             BoolSetting::IntroAnimation => self.intro_animation,
+            BoolSetting::AgentToolApprovals => self.agent_tool_approvals,
         }
     }
 
@@ -273,6 +323,7 @@ impl Settings {
                     BoolSetting::ShowFps => &mut self.show_fps,
                     BoolSetting::HoverTitles => &mut self.hover_titles,
                     BoolSetting::IntroAnimation => &mut self.intro_animation,
+                    BoolSetting::AgentToolApprovals => &mut self.agent_tool_approvals,
                 };
                 *value = !*value;
             }
@@ -291,6 +342,7 @@ impl Settings {
             SettingChange::VisibleTurns(n) => self.visible_turns = n,
             SettingChange::TerminalFontSize(v) => self.terminal_font_size = v,
             SettingChange::AgentMode(m) => self.agent_mode = m,
+            SettingChange::AgentTools(t) => self.agent_tools = t,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
             SettingChange::AgentCommand(c) => {
                 self.agent_command = c.filter(|c| !c.trim().is_empty());
@@ -312,6 +364,7 @@ impl Settings {
             SettingChange::VisibleTurns(n) => self.visible_turns == n,
             SettingChange::TerminalFontSize(v) => eq(self.terminal_font_size, v),
             SettingChange::AgentMode(m) => self.agent_mode == m,
+            SettingChange::AgentTools(t) => self.agent_tools == t,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
         }
@@ -441,6 +494,23 @@ pub fn definitions() -> Vec<SettingDef> {
                     .map(|(label, id)| ((*label).into(), SettingChange::AgentModel(id)))
                     .collect()
             }),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Agent board tools",
+            description: "What agents may do to the board: see it, start helper agents (real sessions you can steer), fork themselves, message and wait for their helpers. Own swarm keeps them inside the swarm they work in. Caps: 4 helpers per agent, 2 levels deep, 12 agents working at once (agent_max_* in settings.toml).",
+            control: Control::Choice(|| {
+                AgentTools::ALL
+                    .into_iter()
+                    .map(|t| (t.label().into(), SettingChange::AgentTools(t)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Ask before risky agent actions",
+            description: "Agents ask you (an approval card on their branch) before deleting, merging, removing worktrees or starting loops past budget with the board tools. Off: they just do it — headless, for when you know what you're doing. Caps still apply.",
+            control: Control::Toggle(BoolSetting::AgentToolApprovals),
         },
         SettingDef {
             section: Section::General,

@@ -78,6 +78,13 @@ release keeps up.
   prompts tiny and explicit ("Use your Bash tool to run: … Then reply with
   just: done"). Use the real API only when a test is about Claude's own
   behavior (and say so); then follow the cost discipline below.
+  **Auto mode doesn't work on Ollama**: Claude Code's Auto permission mode
+  needs Anthropic's server-side classifier, so every tool call is refused
+  ("Auto mode is unavailable"). Auto is the app default, so seed the
+  scratch data dir first: `printf 'agent_mode = "AcceptEdits"\n' >
+  $SCRATCH/data/settings.toml`. gemma4 sometimes ignores a first prompt
+  ("I'm ready to assist"); a short follow-up ("Call your X tool now…")
+  gets it going.
 - Keep permission mode at "Ask first" (default) and approve only reads.
 - **Cost discipline (real API only):** switch the model to Sonnet first
   (⌘K → "model" → Sonnet), use tiny deterministic prompts ("Reply with just:

@@ -34,6 +34,30 @@ project.
 
 ## Follow-ups
 
+- [x] Agent board tools, phase 1 (2026-11-25, `feat/agent-board-tools`):
+      agents act on the board through the app's MCP-over-ACP server
+      ("overhead", which already carried `submit_verdict`). Tools: `board`,
+      `read_branch`, `spawn_agent` (new session in the caller's swarm and
+      worktree), `message`, `wait`. Calls are forwarded as
+      `AgentUpdate::BoardRequest` and answered with
+      `AgentCommand::BoardReply`; the transport keeps the responder, so a
+      `wait` holds only its own reply (up to 30 min), never the connection.
+      Settings → Agents: "Agent board tools" (Off / Read only / Own swarm
+      (default) / Everywhere) and "Ask before risky agent actions" (default
+      on; off = headless). Caps in settings.toml (`agent_max_spawns` 4,
+      `agent_max_depth` 2, `agent_max_live` 12) hold even headless: each
+      agent is a ~320 MB process. Our own tools skip the agent's MCP
+      permission prompt; policy lives in the workspace. Verified on Ollama:
+      the lead spawned "Pong", its first `wait` used a wrong argument, it
+      read the error and retried, `wait` returned "latest reply: pong".
+      Decided: `fork` of the caller is left out (forking a branch mid-turn
+      ends its turn; needs "fork when the turn ends"). Lineage (who spawned
+      whom, spawn counts) is in memory only for now: lost on restart.
+- [ ] Board tools phase 2: `create_worktree`, `create_swarm`,
+      `configure_loop`, loop start/pause/stop, plus the approval cards for
+      risky ones (delete, merge, remove worktree, loops past budget) that
+      the "Ask before risky agent actions" setting gates. Then phase 3:
+      lineage lines on the canvas, persisted lineage, optional socket bridge.
 - [x] Test runs on a local model (2026-11-25): `scripts/with-ollama.sh CMD…`
       points Claude Code (and so overhead's agents via claude-agent-acp) at
       Ollama's Anthropic-compatible API (Ollama ≥0.14; here 0.40.14), maps

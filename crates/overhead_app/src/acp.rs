@@ -224,10 +224,18 @@ struct Shared {
     /// task starts and wake-ups (the v1 heuristic) is off.
     #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
     lists_background: AtomicBool,
-    /// Our MCP-over-ACP server ids → the branch each was offered to.
-    app_servers: Mutex<HashMap<String, Target>>,
+    /// Our MCP-over-ACP server ids → the branch each was offered to, and
+    /// which tools it offers.
+    app_servers: Mutex<HashMap<String, (Target, crate::app_tools::Offer)>>,
     next_server: AtomicU64,
+    /// Board tool calls waiting on the workspace: request id → how to
+    /// answer the agent (the transport's responder, wrapped).
+    board_replies: Mutex<HashMap<u64, Respond>>,
+    next_board: AtomicU64,
 }
+
+/// How to answer one inner MCP request (wraps the transport's responder).
+type Respond = Box<dyn FnOnce(crate::app_tools::Reply) + Send>;
 
 /// A subagent's traffic from before its branch exists.
 #[derive(Default)]
@@ -317,10 +325,15 @@ impl Shared {
     }
 
     /// Register the app's MCP server for a new or forked session, returning
-    /// its id: the verdict tool for loop judges, if the agent can take it.
-    /// Each transport wraps the id in its own `McpServer::Acp`.
+    /// its id: the verdict tool for loop judges and/or the board tools, if
+    /// the agent can take them. Each transport wraps the id in its own
+    /// `McpServer::Acp`.
     fn offer_app_server(&self, target: &Target, defaults: &AgentDefaults) -> Option<String> {
-        if !defaults.verdict_tool || !self.mcp_over_acp.load(Ordering::Relaxed) {
+        let offer = crate::app_tools::Offer {
+            verdict: defaults.verdict_tool,
+            board: defaults.board_tools,
+        };
+        if !(offer.verdict || offer.board) || !self.mcp_over_acp.load(Ordering::Relaxed) {
             return None;
         }
         // Ids are never reused on a connection.
@@ -331,7 +344,7 @@ impl Shared {
         self.app_servers
             .lock()
             .unwrap()
-            .insert(id.clone(), target.clone());
+            .insert(id.clone(), (target.clone(), offer));
         Some(id)
     }
 
@@ -351,50 +364,85 @@ impl Shared {
             .lock()
             .unwrap()
             .values()
-            .any(|t| t == target);
+            .any(|(t, _)| t == target);
         if !offered {
             return false;
         }
-        let tool = crate::app_tools::VERDICT_TOOL;
-        let full = format!("mcp__{}__{tool}", crate::app_tools::SERVER_NAME);
-        let shown = format!("{}: {tool}", crate::app_tools::SERVER_NAME);
-        title == Some(shown.as_str()) || tool_call_json.contains(&full)
+        // Any of our tools: their own policy (caps, approval cards) applies
+        // in the workspace, not the agent's generic MCP prompt.
+        let server = crate::app_tools::SERVER_NAME;
+        let full = format!("mcp__{server}__");
+        let shown = format!("{server}: ");
+        title.is_some_and(|t| t.starts_with(&shown)) || tool_call_json.contains(&full)
     }
 
     /// One inner MCP request from the agent to an app server, either
-    /// transport. `None` server: not one of ours.
+    /// transport, answered through `respond`: now, or (a board tool call)
+    /// once the workspace replies (`answer_board`). The connection never
+    /// blocks on it, so a `wait` can outlive many other messages.
     fn handle_mcp(
         &self,
         server_id: &str,
         method: &str,
         params: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> crate::app_tools::Reply {
-        let target = self.app_servers.lock().unwrap().get(server_id).cloned();
-        let Some(target) = target else {
-            return crate::app_tools::Reply::Error(-32001, "Unknown server".into());
+        respond: Respond,
+    ) {
+        use crate::app_tools::{Outcome, Reply};
+        let server = self.app_servers.lock().unwrap().get(server_id).cloned();
+        let Some((target, offer)) = server else {
+            return respond(Reply::Error(-32001, "Unknown server".into()));
         };
-        let (reply, verdict) = crate::app_tools::handle(method, params);
+        let outcome = crate::app_tools::handle_with(method, params, offer);
         if std::env::var_os("OVERHEAD_DEBUG_MCP").is_some() {
-            eprintln!("[mcp] {method} {params:?} -> {reply:?}");
+            eprintln!("[mcp] {method} {params:?} -> {outcome:?}");
         }
-        if let Some(verdict) = verdict {
-            self.send(AgentUpdate::Verdict { target, verdict });
+        match outcome {
+            Outcome::Reply(reply) => respond(reply),
+            Outcome::Verdict(reply, verdict) => {
+                self.send(AgentUpdate::Verdict { target, verdict });
+                respond(reply);
+            }
+            Outcome::Board(tool, args) => {
+                let id = self.next_board.fetch_add(1, Ordering::Relaxed);
+                self.board_replies.lock().unwrap().insert(id, respond);
+                self.send(AgentUpdate::BoardRequest {
+                    id,
+                    caller: target,
+                    tool,
+                    args,
+                });
+            }
         }
-        reply
+    }
+
+    /// The workspace answered board tool call `id`.
+    fn answer_board(&self, id: u64, text: &str, is_error: bool) {
+        if let Some(respond) = self.board_replies.lock().unwrap().remove(&id) {
+            respond(crate::app_tools::Reply::Result(
+                crate::app_tools::tool_text(text, is_error),
+            ));
+        }
     }
 
     /// v1 `mcp/message`.
-    fn on_mcp_message(&self, request: MessageMcpRequest) -> MessageMcpResponse {
-        match self.handle_mcp(
+    fn on_mcp_message(
+        &self,
+        request: MessageMcpRequest,
+        respond: impl FnOnce(MessageMcpResponse) + Send + 'static,
+    ) {
+        self.handle_mcp(
             &request.server_id.0,
             &request.method,
             request.params.as_ref(),
-        ) {
-            crate::app_tools::Reply::Result(value) => MessageMcpResponse::success(value),
-            crate::app_tools::Reply::Error(code, message) => {
-                MessageMcpResponse::error(McpError::new(code, message))
-            }
-        }
+            Box::new(move |reply| {
+                respond(match reply {
+                    crate::app_tools::Reply::Result(value) => MessageMcpResponse::success(value),
+                    crate::app_tools::Reply::Error(code, message) => {
+                        MessageMcpResponse::error(McpError::new(code, message))
+                    }
+                })
+            }),
+        );
     }
 
     fn error(&self, target: &Target, message: impl std::fmt::Display) {
@@ -419,6 +467,8 @@ impl Shared {
             lists_background: AtomicBool::new(false),
             app_servers: Mutex::default(),
             next_server: AtomicU64::new(0),
+            board_replies: Mutex::default(),
+            next_board: AtomicU64::new(1),
             pending_children: Mutex::default(),
             children: Mutex::default(),
             prompting: Mutex::default(),
@@ -1226,7 +1276,9 @@ fn run(
             )
             .on_receive_request(
                 async move |request: MessageMcpRequest, responder, _cx| {
-                    let _ = responder.respond(mcp.on_mcp_message(request));
+                    mcp.on_mcp_message(request, move |response| {
+                        let _ = responder.respond(response);
+                    });
                     Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -1404,6 +1456,10 @@ fn dispatch(
         }
         AgentCommand::Answer { target, response } => {
             shared.answer_form(&target, response);
+            Ok(())
+        }
+        AgentCommand::BoardReply { id, text, is_error } => {
+            shared.answer_board(id, &text, is_error);
             Ok(())
         }
         AgentCommand::BindSubagent { target, child } => {
@@ -2005,19 +2061,23 @@ mod v2 {
                 )
                 .on_receive_request(
                     async move |request: s2::MessageMcpRequest, responder, _cx| {
-                        let reply = mcp.handle_mcp(
+                        mcp.handle_mcp(
                             &request.server_id.0,
                             &request.method,
                             request.params.as_ref(),
+                            Box::new(move |reply| {
+                                let _ = responder.respond(match reply {
+                                    crate::app_tools::Reply::Result(value) => {
+                                        s2::MessageMcpResponse::success(value)
+                                    }
+                                    crate::app_tools::Reply::Error(code, message) => {
+                                        s2::MessageMcpResponse::error(s2::McpError::new(
+                                            code, message,
+                                        ))
+                                    }
+                                });
+                            }),
                         );
-                        let _ = responder.respond(match reply {
-                            crate::app_tools::Reply::Result(value) => {
-                                s2::MessageMcpResponse::success(value)
-                            }
-                            crate::app_tools::Reply::Error(code, message) => {
-                                s2::MessageMcpResponse::error(s2::McpError::new(code, message))
-                            }
-                        });
                         Ok(())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -2341,6 +2401,7 @@ mod v2 {
             // Bookkeeping is the same as v1.
             other @ (AgentCommand::Resolve { .. }
             | AgentCommand::Answer { .. }
+            | AgentCommand::BoardReply { .. }
             | AgentCommand::Attach { .. }
             | AgentCommand::BindSubagent { .. }) => local(&shared, other),
         }
@@ -2351,6 +2412,9 @@ mod v2 {
         match command {
             AgentCommand::Resolve { target, option } => shared.resolve(&target, option),
             AgentCommand::Answer { target, response } => shared.answer_form(&target, response),
+            AgentCommand::BoardReply { id, text, is_error } => {
+                shared.answer_board(id, &text, is_error)
+            }
             AgentCommand::Attach {
                 target,
                 agent_session,
