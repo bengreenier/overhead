@@ -34,6 +34,16 @@ project.
 
 ## Follow-ups
 
+- [x] Big boards and startup (2026-11-26, plan items 5 and 7,
+      `perf/big-boards`): minimum zoom defaults to 4% (presets 3/4/10/25/50%),
+      enough for ~500 sessions on screen; swarm names truncate instead of
+      hiding while 10 characters fit. On big boards (20+ waiting, 2+ swarms)
+      the top bar shows the three swarms with the most waiting branches;
+      each chip jumps to its next one (`NextNeedsInputIn`). Startup: loading
+      1,024 sessions × 20 turns took 480 ms parsing one TOML file at a time;
+      now on up to 8 threads, 95 ms (`perf_smoke_startup_load`).
+- [ ] At 4% the outermost swarm name overlaps its first star (the header
+      band is thinner than the text); place it beside the cluster instead.
 - [x] Animations (2026-11-26, plan item 8, `perf/animations`):
       8.2 connectors are batched into one path per color, skipped when
       entirely off screen, and straight when zoomed out; lineage arcs use

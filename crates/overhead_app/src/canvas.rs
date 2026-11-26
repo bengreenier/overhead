@@ -2421,14 +2421,18 @@ fn text_fits(text: &str, size: f32, width: f32) -> bool {
     text.chars().count() as f32 * size * 0.55 <= width
 }
 
-/// Zoomed out, does a cluster's name not fit across it (so it's hidden)?
+/// Zoomed out, is a cluster's name hidden (shown on hover)? Only when not
+/// even a meaningful start of it fits across the cluster; otherwise it's
+/// shortened ("Review auth/to…"), as session names are.
 fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
     let outermost = frame.path.len() == 1;
     let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
     let band = LayoutConfig::default().cluster_header * z;
     let fits = band >= size * 1.15 + 2.;
     let pad = (16. * z).max(6.);
-    !(fits || outermost) || !text_fits(&frame.title, size, width - 2. * pad)
+    let room = width - 2. * pad;
+    !(fits || outermost)
+        || (!text_fits(&frame.title, size, room) && chars_fitting(size, room) < MEANINGFUL_CHARS)
 }
 
 /// Characters of a name that must show for a truncated name to still say
