@@ -40,6 +40,8 @@ pub enum ComposerMode {
     Labels(crate::model::Subject),
     /// Write a session's or swarm's note (multi-line).
     Note(crate::model::Subject),
+    /// Rename a session, branch or swarm.
+    Rename(crate::model::Subject),
 }
 
 pub enum ComposerEvent {
@@ -387,6 +389,7 @@ impl Composer {
                 self.board.read(cx).swarm(*id).map(|s| field.value(s))
             }
             ComposerMode::Note(subject) => Some(self.board.read(cx).note(*subject).to_string()),
+            ComposerMode::Rename(subject) => Some(current_name(self.board.read(cx), *subject)),
             _ => None,
         };
         if let Some(text) = prefill {
@@ -494,6 +497,9 @@ impl Composer {
             ComposerMode::NewWorktree => Box::new(crate::commands::CreateWorktree(text)),
             ComposerMode::Labels(subject) => Box::new(crate::commands::AddLabels(subject, text)),
             ComposerMode::Note(subject) => Box::new(crate::commands::SetNote(subject, text)),
+            ComposerMode::Rename(subject) => {
+                Box::new(crate::commands::RenameSubject(subject, text))
+            }
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
@@ -561,6 +567,13 @@ impl Render for Composer {
                 }
                 (aim, true)
             }
+            (ComposerMode::Rename(subject), _) => (
+                format!(
+                    "Rename {} · names you give aren't changed by the metadata model",
+                    subject_name(board, subject)
+                ),
+                true,
+            ),
             (ComposerMode::Note(subject), _) => (
                 format!(
                     "Note on {} · ⇧↵ new line, ↵ save, empty removes it",
@@ -642,6 +655,7 @@ impl Render for Composer {
             ComposerMode::NewSession(_) => "What should the new agent work on?",
             ComposerMode::NewWorktree => "feature-name",
             ComposerMode::Labels(_) => "blocked, needs review",
+            ComposerMode::Rename(_) => "A short name",
             ComposerMode::Note(_) => "What you want to remember about this work…",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
             ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {
@@ -889,6 +903,18 @@ impl Render for Composer {
                     .child(self.input.clone()),
             )
     }
+}
+
+/// What a session, branch or swarm is called now (to start a rename from).
+fn current_name(board: &Board, subject: crate::model::Subject) -> String {
+    match subject {
+        crate::model::Subject::Session(id) => board.session(id).map(|s| s.title.clone()),
+        crate::model::Subject::Swarm(id) => board.swarm(id).map(|s| s.name.clone()),
+        crate::model::Subject::Branch(session, node) => board
+            .node(&crate::model::Target { session, node })
+            .map(|n| n.label.clone()),
+    }
+    .unwrap_or_default()
 }
 
 /// A session's title or a swarm's name, for the composer's prompt.

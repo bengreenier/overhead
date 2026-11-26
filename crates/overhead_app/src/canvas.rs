@@ -3047,13 +3047,27 @@ fn render_card(
 /// Label chips (the first few, then "+n") and ✎ when there's a note.
 fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui::Div {
     const SHOWN: usize = 3;
-    let more = a.labels.len().saturating_sub(SHOWN);
+    // A person's labels first, then the metadata model's (fainter).
+    let all: Vec<(&String, bool)> = a
+        .labels
+        .iter()
+        .map(|l| (l, false))
+        .chain(a.auto_labels.iter().map(|l| (l, true)))
+        .collect();
+    let more = all.len().saturating_sub(SHOWN);
     div()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(4. * z))
-        .children(a.labels.iter().take(SHOWN).map(|l| label_chip(l, z)))
+        .children(all.into_iter().take(SHOWN).map(|(l, auto)| {
+            let chip = label_chip(l, z);
+            if auto {
+                chip.opacity(0.6).italic()
+            } else {
+                chip
+            }
+        }))
         .when(more > 0, |d| {
             d.child(
                 div()

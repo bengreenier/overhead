@@ -101,6 +101,16 @@ pub struct ControlLoop(pub SwarmId, pub crate::loops::LoopControl);
 #[action(namespace = overhead, no_json)]
 pub struct ComposeLabels(pub crate::model::Subject);
 
+/// Rename `.0` in the composer (starts from its current name).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeRename(pub crate::model::Subject);
+
+/// Rename `.0` to `.1` (a person's name: the metadata model leaves it).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RenameSubject(pub crate::model::Subject, pub String);
+
 /// Write `.0`'s note in the composer (starts from the current one).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -900,6 +910,10 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 "Branch" => "branch",
                 _ => "session",
             };
+            items.push(
+                PaletteItem::run(category, format!("Rename {what}…"), ComposeRename(subject))
+                    .detail(name.clone()),
+            );
             items.push(
                 PaletteItem::run(
                     category,

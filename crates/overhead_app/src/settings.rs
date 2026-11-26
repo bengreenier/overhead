@@ -157,6 +157,10 @@ pub enum BoolSetting {
     AgentBridge,
     /// Claude Code's own subagent tool (Agent).
     ClaudeSubagents,
+    /// The metadata model's jobs.
+    MetaNames,
+    MetaLabels,
+    MetaSummary,
     IntroAnimation,
 }
 
@@ -176,6 +180,8 @@ pub enum SettingChange {
     AgentMode(AgentMode),
     AgentModel(&'static str),
     AgentTools(AgentTools),
+    MetaProvider(crate::meta::Provider),
+    LabelPicker(crate::meta::LabelPicker),
     /// The ACP agent to run (`None`: find it automatically).
     AgentCommand(Option<String>),
 }
@@ -228,6 +234,20 @@ pub struct Settings {
     /// Claude Code's own subagents (its Agent tool); off leaves helpers to
     /// the board tools.
     pub claude_subagents: bool,
+    /// Who keeps names, labels and summaries up to date: the agents, or a
+    /// metadata model (`meta.rs`). Model and endpoint: per provider
+    /// defaults when empty; the key from `OVERHEAD_META_API_KEY`.
+    pub meta_provider: crate::meta::Provider,
+    pub meta_model: String,
+    pub meta_endpoint: String,
+    /// Its jobs.
+    pub meta_names: bool,
+    pub meta_labels: bool,
+    pub meta_summary: bool,
+    /// Who picks status labels.
+    pub label_picker: crate::meta::LabelPicker,
+    /// The status labels it may apply.
+    pub label_vocabulary: Vec<String>,
     /// Jev judges (`jev.rs`): a Jev-compatible endpoint and model. The key
     /// comes from the environment only (`TYPESAFE_API_KEY`/`JEV_API_KEY`);
     /// `JEV_ENDPOINT` / `JEV_MODEL` override these.
@@ -269,6 +289,16 @@ impl Default for Settings {
             agent_tool_approvals: true,
             agent_bridge: false,
             claude_subagents: false,
+            meta_provider: crate::meta::Provider::Agent,
+            meta_model: String::new(),
+            meta_endpoint: String::new(),
+            meta_names: true,
+            meta_labels: true,
+            meta_summary: true,
+            label_picker: crate::meta::LabelPicker::Jev,
+            label_vocabulary: ["blocked", "needs review", "done", "risky"]
+                .map(String::from)
+                .to_vec(),
             jev_endpoint: crate::jev::DEFAULT_ENDPOINT.into(),
             jev_model: crate::jev::DEFAULT_MODEL.into(),
             agent_max_spawns: 4,
@@ -322,6 +352,9 @@ impl Settings {
             BoolSetting::AgentToolApprovals => self.agent_tool_approvals,
             BoolSetting::AgentBridge => self.agent_bridge,
             BoolSetting::ClaudeSubagents => self.claude_subagents,
+            BoolSetting::MetaNames => self.meta_names,
+            BoolSetting::MetaLabels => self.meta_labels,
+            BoolSetting::MetaSummary => self.meta_summary,
         }
     }
 
@@ -346,6 +379,9 @@ impl Settings {
                     BoolSetting::AgentToolApprovals => &mut self.agent_tool_approvals,
                     BoolSetting::AgentBridge => &mut self.agent_bridge,
                     BoolSetting::ClaudeSubagents => &mut self.claude_subagents,
+                    BoolSetting::MetaNames => &mut self.meta_names,
+                    BoolSetting::MetaLabels => &mut self.meta_labels,
+                    BoolSetting::MetaSummary => &mut self.meta_summary,
                 };
                 *value = !*value;
             }
@@ -365,6 +401,8 @@ impl Settings {
             SettingChange::TerminalFontSize(v) => self.terminal_font_size = v,
             SettingChange::AgentMode(m) => self.agent_mode = m,
             SettingChange::AgentTools(t) => self.agent_tools = t,
+            SettingChange::MetaProvider(p) => self.meta_provider = p,
+            SettingChange::LabelPicker(p) => self.label_picker = p,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
             SettingChange::AgentCommand(c) => {
                 self.agent_command = c.filter(|c| !c.trim().is_empty());
@@ -387,6 +425,8 @@ impl Settings {
             SettingChange::TerminalFontSize(v) => eq(self.terminal_font_size, v),
             SettingChange::AgentMode(m) => self.agent_mode == m,
             SettingChange::AgentTools(t) => self.agent_tools == t,
+            SettingChange::MetaProvider(p) => self.meta_provider == p,
+            SettingChange::LabelPicker(p) => self.label_picker == p,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
         }
@@ -539,6 +579,46 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Let outside agents use the board",
             description: "Agents outside overhead (Claude Code in a terminal, any MCP client) get the board tools: add them with `claude mcp add overhead -- overhead mcp`. They see and act on the whole board (Read only stays read only); actions that would ask you first are refused unless approvals are off. Off by default.",
             control: Control::Toggle(BoolSetting::AgentBridge),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Names and labels by",
+            description: "Who keeps session titles, branch and swarm names, status labels and summary notes up to date. A metadata model runs at turn ends (so the agents can be Claude while a local model does the naming); anything you name, label or write yourself is left alone. Model/endpoint: meta_model / meta_endpoint in settings.toml (Ollama: gemma4:latest; Anthropic: claude-haiku-5-5); key: OVERHEAD_META_API_KEY (or ANTHROPIC_API_KEY).",
+            control: Control::Choice(|| {
+                crate::meta::Provider::ALL
+                    .into_iter()
+                    .map(|p| (p.label().into(), SettingChange::MetaProvider(p)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Keep names up to date",
+            description: "With a metadata model: session titles (after the first reply, then as the conversation grows), names for forks, and names for swarms still called swarm-N.",
+            control: Control::Toggle(BoolSetting::MetaNames),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Keep status labels up to date",
+            description: "At each turn end, apply the status labels that fit, chosen only from label_vocabulary in settings.toml (default: blocked, needs review, done, risky). Shown fainter than yours; yours are never touched.",
+            control: Control::Toggle(BoolSetting::MetaLabels),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Status labels picked by",
+            description: "Jev answers yes/no per label with a probability, so only confident labels go on (needs TYPESAFE_API_KEY or JEV_API_KEY). Or the metadata model itself.",
+            control: Control::Choice(|| {
+                crate::meta::LabelPicker::ALL
+                    .into_iter()
+                    .map(|p| (p.label().into(), SettingChange::LabelPicker(p)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Keep a summary note",
+            description: "A short \"where this stands\" note on each session, updated at turn ends. Only on sessions without a note of yours.",
+            control: Control::Toggle(BoolSetting::MetaSummary),
         },
         SettingDef {
             section: Section::Agents,

@@ -730,6 +730,47 @@ project.
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
 
+## Metadata model (2026-11-26)
+
+Asked for by the user: a second, configurable model that keeps names,
+labels and notes up to date, so Claude can do the dev work while a local
+model handles metadata. Claude Code titles sessions with its own small
+model through the same endpoint as everything else (on the Ollama setup
+gemma wrote "Mcp__overhead__spawn_agent…"), so this can't be split inside
+Claude Code: the app makes its own calls (`meta.rs`).
+
+- Protocol: Anthropic Messages (`POST <base>/v1/messages`), which
+  Anthropic, Ollama ≥ 0.14 and gateways serve. `thinking: disabled` is
+  sent: gemma4 otherwise spent the whole budget thinking and answered
+  nothing (verified with curl; both honor it).
+- Settings → Agents: "Names and labels by" (The agents (default, i.e.
+  off) / Local model (Ollama) / Anthropic / Custom endpoint), job toggles
+  (names, status labels, summary note), "Status labels picked by" (Jev
+  (default) / the metadata model), `label_vocabulary` (blocked, needs
+  review, done, risky) and `meta_model` / `meta_endpoint` in settings.toml.
+  Key: `OVERHEAD_META_API_KEY`, else `ANTHROPIC_API_KEY` for Anthropic.
+- Jobs (`meta::meta_jobs`, pure), only for sessions at rest (a turn
+  ended): session titles (first reply, then at 2×/4×/… user turns), fork
+  names (once a fork has replied), swarm names (still "swarm-N" with a
+  goal), status labels (vocabulary only; Jev asks yes/no per label and
+  keeps p ≥ 0.7), and a 2–4 sentence summary note. Labels and summary
+  each remember the output fingerprint they last ran on (separately: one
+  shared marker skipped the summary — found live).
+- People win: "Rename…" (⌘K, for session/branch/swarm) marks a name as a
+  person's (`MetaState::human_named`); model labels live in
+  `Annotation::auto_labels` (fainter, italic chips; replaced each look; a
+  person adding the same label takes it over, removing works on both); a
+  person's note is never replaced. Claude Code's titles are dropped while
+  a metadata model does names.
+- Runs: every 2 s at most, two requests in flight, a minute's rest and a
+  status-bar message after an error. State (`Board::meta`) is saved with
+  the board.
+- Verified live (Ollama agent, gemma4 as the local metadata model, Jev
+  labels via the local mock): "swarm-1" → "startup-optimization"; the
+  title → "Creating a haiku about refresh tokens"; Jev applied "needs
+  review"; the summary note arrived once thinking was disabled. Fork
+  naming is covered by unit tests only.
+
 ## UX review pass (2026-11-26)
 
 `$impeccable critique` of the whole app scored 27/40 (snapshot in

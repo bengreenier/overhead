@@ -1112,6 +1112,9 @@ pub struct Board {
     /// Labels and notes on sessions and swarms (saved with the board).
     #[serde(default)]
     pub annotations: Vec<Annotation>,
+    /// What the metadata model has named and labeled (saved with the board).
+    #[serde(default)]
+    pub meta: crate::meta::MetaState,
 }
 
 /// What a label or note is on.
@@ -1138,6 +1141,10 @@ pub struct Annotation {
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Labels the metadata model applied (shown apart from a person's, and
+    /// replaced each time it looks again).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_labels: Vec<String>,
 }
 
 /// "1 session", "3 sessions".
@@ -1244,6 +1251,7 @@ impl Board {
             revs: Default::default(),
             lineage: Lineage::default(),
             annotations: Vec::new(),
+            meta: Default::default(),
         };
         board.assign_ids();
         board
@@ -1285,13 +1293,14 @@ impl Board {
                     subject,
                     labels: Vec::new(),
                     note: String::new(),
+                    auto_labels: Vec::new(),
                 });
                 self.annotations.len() - 1
             }
         };
         let changed = f(&mut self.annotations[ix]);
         let a = &self.annotations[ix];
-        if a.labels.is_empty() && a.note.is_empty() {
+        if a.labels.is_empty() && a.note.is_empty() && a.auto_labels.is_empty() {
             self.annotations.remove(ix);
         }
         if changed {
@@ -1326,6 +1335,8 @@ impl Board {
         self.annotate(subject, |a| {
             let mut changed = false;
             for label in new {
+                // A person's label: no longer the model's.
+                a.auto_labels.retain(|l| !l.eq_ignore_ascii_case(&label));
                 if !a.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
                     a.labels.push(label);
                     changed = true;
@@ -1338,10 +1349,81 @@ impl Board {
     pub fn remove_label(&mut self, subject: Subject, label: &str) -> bool {
         let label = clean_label(label);
         self.annotate(subject, |a| {
-            let before = a.labels.len();
+            let before = a.labels.len() + a.auto_labels.len();
             a.labels.retain(|l| !l.eq_ignore_ascii_case(&label));
-            a.labels.len() != before
+            a.auto_labels.retain(|l| !l.eq_ignore_ascii_case(&label));
+            a.labels.len() + a.auto_labels.len() != before
         })
+    }
+
+    /// The metadata model's labels for `subject` (replacing its last ones;
+    /// a person's labels are left alone and not duplicated).
+    pub fn set_auto_labels(&mut self, subject: Subject, labels: &[String]) -> bool {
+        let labels: Vec<String> = labels
+            .iter()
+            .map(|l| clean_label(l))
+            .filter(|l| !l.is_empty())
+            .collect();
+        self.annotate(subject, |a| {
+            let next: Vec<String> = labels
+                .iter()
+                .filter(|l| !a.labels.iter().any(|m| m.eq_ignore_ascii_case(l)))
+                .cloned()
+                .collect();
+            let changed = a.auto_labels != next;
+            a.auto_labels = next;
+            changed
+        })
+    }
+
+    /// Rename a session, branch or swarm (a person's name; the metadata
+    /// model won't change it again).
+    pub fn rename(&mut self, subject: Subject, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let changed = match subject {
+            Subject::Session(id) => self.retitle(id, name.to_string()),
+            Subject::Branch(session, node) => self.rename_branch(&Target { session, node }, name),
+            Subject::Swarm(id) => self.rename_swarm(id, name),
+        };
+        if !self.meta.human_named.contains(&subject) {
+            self.meta.human_named.push(subject);
+        }
+        changed
+    }
+
+    pub fn rename_branch(&mut self, target: &Target, name: &str) -> bool {
+        match self.node_mut(target) {
+            Some(n) if n.label != name => {
+                n.label = name.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn rename_swarm(&mut self, id: SwarmId, name: &str) -> bool {
+        let changed = match self.swarm_mut(id) {
+            Some(s) if s.name != name => {
+                s.name = name.to_string();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            let ids: Vec<SessionId> = self
+                .sessions
+                .iter()
+                .filter(|s| s.swarm == Some(id))
+                .map(|s| s.id)
+                .collect();
+            for id in ids {
+                self.session_mut(id);
+            }
+        }
+        changed
     }
 
     /// Replace the note (trimmed; empty removes it).
@@ -1363,14 +1445,22 @@ impl Board {
                 Subject::Session(s) | Subject::Branch(s, _) => s == id,
                 Subject::Swarm(s) => Some(s) == swarm,
             };
-            mine && a.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+            mine && a
+                .labels
+                .iter()
+                .chain(&a.auto_labels)
+                .any(|l| l.eq_ignore_ascii_case(label))
         })
     }
 
     /// Every label on the board, for suggestions (most used first).
     pub fn all_labels(&self) -> Vec<String> {
         let mut counts: Vec<(String, usize)> = Vec::new();
-        for label in self.annotations.iter().flat_map(|a| &a.labels) {
+        for label in self
+            .annotations
+            .iter()
+            .flat_map(|a| a.labels.iter().chain(&a.auto_labels))
+        {
             match counts
                 .iter_mut()
                 .find(|(l, _)| l.eq_ignore_ascii_case(label))
@@ -2845,6 +2935,42 @@ impl gpui::EventEmitter<BoardEvent> for Board {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_labels_stay_apart_and_people_win() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "work", "m");
+        let s = Subject::Session(t.session);
+        board.add_labels(s, "blocked");
+        let auto = ["blocked", "needs review"].map(String::from);
+        assert!(board.set_auto_labels(s, &auto));
+        let a = board.annotation(s).unwrap();
+        assert_eq!(a.labels, ["blocked"]);
+        assert_eq!(
+            a.auto_labels,
+            ["needs review"],
+            "a person's label isn't duplicated"
+        );
+        assert!(board.session_has_label(t.session, "needs review"));
+        // Each look replaces the last; a person adding one takes it over.
+        board.set_auto_labels(s, &["done".to_string()]);
+        board.add_labels(s, "done");
+        let a = board.annotation(s).unwrap();
+        assert_eq!((a.labels.len(), a.auto_labels.len()), (2, 0));
+        // Removing works on either kind.
+        board.set_auto_labels(s, &["risky".to_string()]);
+        assert!(board.remove_label(s, "risky"));
+        // A person's rename sticks: the model leaves that name alone.
+        assert!(board.rename(s, "Single-flight refresh"));
+        assert_eq!(
+            board.session(t.session).unwrap().title,
+            "Single-flight refresh"
+        );
+        assert!(board.meta.human_named.contains(&s));
+        let sw = board.create_swarm("swarm-1");
+        assert!(board.rename(Subject::Swarm(sw), "auth"));
+        assert_eq!(board.swarm(sw).unwrap().name, "auth");
+    }
 
     #[test]
     fn labels_are_cleaned_deduped_and_annotations_vanish_when_empty() {

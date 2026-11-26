@@ -85,6 +85,12 @@ const WORKTREE_RESCAN: Duration = Duration::from_secs(3);
 /// How long a status-bar message stays.
 const FLASH_FOR: Duration = Duration::from_secs(5);
 
+/// What a metadata model job produced.
+enum MetaOut {
+    Text(String),
+    Labels(Vec<String>),
+}
+
 /// How long a deleted session can be brought back with ⌘Z.
 const UNDO_FOR: Duration = Duration::from_secs(10);
 
@@ -195,6 +201,11 @@ pub struct Workspace {
     /// Listening for outside agents (Settings → "Let outside agents use the
     /// board"); see `bridge.rs`.
     bridge: Option<crate::bridge::Bridge>,
+    /// Metadata model jobs in flight (`meta::Job::key`), when it last looked
+    /// for work, and until when it rests after an error.
+    meta_in_flight: std::collections::HashSet<(u8, u64)>,
+    meta_checked: std::time::Instant,
+    meta_resting: Option<std::time::Instant>,
     /// The last deleted session, until ⌘Z brings it back or time runs out.
     recently_deleted: Option<Deleted>,
     /// Risky board actions waiting on an approval card, by the asking branch.
@@ -382,10 +393,20 @@ impl Workspace {
                     if this.backend.simulated() && !cx.global::<Settings>().simulate_activity {
                         return;
                     }
-                    let (requests, updates): (Vec<_>, Vec<_>) =
-                        this.backend.poll().into_iter().partition(|u| {
-                            matches!(u, crate::model::AgentUpdate::BoardRequest { .. })
-                        });
+                    // With a metadata model naming things, the agents'
+                    // own titles are dropped.
+                    let own_titles = {
+                        let s = cx.global::<Settings>();
+                        s.meta_provider == crate::meta::Provider::Agent || !s.meta_names
+                    };
+                    let (requests, updates): (Vec<_>, Vec<_>) = this
+                        .backend
+                        .poll()
+                        .into_iter()
+                        .filter(|u| {
+                            own_titles || !matches!(u, crate::model::AgentUpdate::Title { .. })
+                        })
+                        .partition(|u| matches!(u, crate::model::AgentUpdate::BoardRequest { .. }));
                     if !updates.is_empty() {
                         let binds = this.board.update(cx, |board, cx| {
                             let mut changed = false;
@@ -433,6 +454,7 @@ impl Workspace {
                         );
                     }
                     this.check_board_waits(cx);
+                    this.run_meta(cx);
                     this.run_loops(cx);
                 });
                 if alive.is_err() {
@@ -527,6 +549,9 @@ impl Workspace {
             find_at: 0,
             board_approvals: Default::default(),
             recently_deleted: None,
+            meta_in_flight: Default::default(),
+            meta_checked: std::time::Instant::now(),
+            meta_resting: None,
             bridge: None,
             board_waits: Vec::new(),
             jev_in_flight: Default::default(),
@@ -2208,6 +2233,178 @@ impl Workspace {
 
     // --- board tools (agents acting on the board) ---------------------------
 
+    // --- the metadata model (names, labels, summaries; `meta.rs`) -----------
+
+    /// Start what the metadata model should do now (at most two at once).
+    fn run_meta(&mut self, cx: &mut Context<Self>) {
+        use crate::meta;
+        let settings = cx.global::<Settings>().clone();
+        let Some(config) = meta::MetaConfig::resolve(
+            settings.meta_provider,
+            &settings.meta_endpoint,
+            &settings.meta_model,
+        ) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self.meta_resting.is_some_and(|until| now < until)
+            || now.duration_since(self.meta_checked) < Duration::from_secs(2)
+        {
+            return;
+        }
+        self.meta_checked = now;
+        let jobs = meta::Jobs {
+            names: settings.meta_names,
+            labels: settings.meta_labels && !settings.label_vocabulary.is_empty(),
+            summary: settings.meta_summary,
+        };
+        let board = self.board.read(cx);
+        let todo = meta::meta_jobs(board, &board.meta, jobs);
+        for job in todo {
+            if self.meta_in_flight.len() >= 2 {
+                break;
+            }
+            if !self.meta_in_flight.insert(job.key()) {
+                continue;
+            }
+            let config = config.clone();
+            let picker = settings.label_picker;
+            let vocabulary = settings.label_vocabulary.clone();
+            let jev = crate::jev::JevConfig::resolve(&settings.jev_endpoint, &settings.jev_model);
+            let ask_job = job.clone();
+            let task = cx.background_executor().spawn(async move {
+                use meta::Job;
+                let named = |a: String, words: usize| {
+                    meta::clean_name(&a, words).ok_or_else(|| "no usable name".to_string())
+                };
+                match ask_job {
+                    Job::Title { transcript, .. } => {
+                        meta::ask(&config, meta::TITLE_SYSTEM, &transcript, 60)
+                            .and_then(|a| named(a, 6))
+                            .map(MetaOut::Text)
+                    }
+                    Job::BranchName { transcript, .. } => {
+                        meta::ask(&config, meta::BRANCH_SYSTEM, &transcript, 40)
+                            .and_then(|a| named(a, 5))
+                            .map(MetaOut::Text)
+                    }
+                    Job::SwarmName { goal, .. } => {
+                        meta::ask(&config, meta::SWARM_SYSTEM, &goal, 30)
+                            .and_then(|a| {
+                                meta::clean_swarm_name(&a)
+                                    .ok_or_else(|| "no usable name".to_string())
+                            })
+                            .map(MetaOut::Text)
+                    }
+                    Job::Labels { transcript, .. } => match picker {
+                        meta::LabelPicker::Jev => {
+                            if jev.api_key.is_none() {
+                                return Err("status labels by Jev need TYPESAFE_API_KEY (or \
+                                            JEV_API_KEY); or pick the metadata model in \
+                                            Settings → Agents"
+                                    .to_string());
+                            }
+                            let body =
+                                meta::jev_labels_request(&transcript, &vocabulary, &jev.model);
+                            let response = crate::jev::ask(&jev, &body)?;
+                            meta::jev_labels(&response, &vocabulary, 0.7).map(MetaOut::Labels)
+                        }
+                        meta::LabelPicker::MetadataModel => {
+                            meta::ask(&config, &meta::labels_system(&vocabulary), &transcript, 40)
+                                .map(|a| MetaOut::Labels(meta::parse_labels(&a, &vocabulary)))
+                        }
+                    },
+                    Job::Summary { transcript, .. } => {
+                        meta::ask(&config, meta::SUMMARY_SYSTEM, &transcript, 220)
+                            .and_then(|a| {
+                                meta::clean_summary(&a).ok_or_else(|| "empty summary".to_string())
+                            })
+                            .map(MetaOut::Text)
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| this.on_meta_done(job, result, cx));
+            })
+            .detach();
+        }
+    }
+
+    /// Apply what the metadata model said, unless a person got there first.
+    fn on_meta_done(
+        &mut self,
+        job: crate::meta::Job,
+        result: Result<MetaOut, String>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::meta::Job;
+        use crate::model::Subject;
+        self.meta_in_flight.remove(&job.key());
+        let out = match result {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("overhead: metadata model: {e}");
+                self.meta_resting = Some(std::time::Instant::now() + Duration::from_secs(60));
+                self.flash(format!("Metadata model: {e}"), cx);
+                return;
+            }
+        };
+        self.board.update(cx, |board, cx| {
+            fn upsert(v: &mut Vec<(SessionId, u64)>, s: SessionId, p: u64) {
+                match v.iter_mut().find(|(x, _)| *x == s) {
+                    Some(e) => e.1 = p,
+                    None => v.push((s, p)),
+                }
+            }
+            match (job, out) {
+                (Job::Title { session, turns, .. }, MetaOut::Text(title)) => {
+                    if !board.meta.human_named.contains(&Subject::Session(session))
+                        && let Some(root) = board.root_target(session)
+                    {
+                        board.apply(crate::model::AgentUpdate::Title {
+                            target: root,
+                            title,
+                        });
+                    }
+                    match board.meta.titled.iter_mut().find(|(s, _)| *s == session) {
+                        Some(e) => e.1 = turns,
+                        None => board.meta.titled.push((session, turns)),
+                    }
+                }
+                (Job::BranchName { branch, .. }, MetaOut::Text(name)) => {
+                    if !board.meta.human_named.contains(&Subject::branch(&branch)) {
+                        board.rename_branch(&branch, &name);
+                    }
+                    board.meta.named_branches.push(branch);
+                }
+                (Job::SwarmName { swarm, .. }, MetaOut::Text(name)) => {
+                    if !board.meta.human_named.contains(&Subject::Swarm(swarm)) {
+                        board.rename_swarm(swarm, &name);
+                    }
+                    board.meta.named_swarms.push(swarm);
+                }
+                (Job::Labels { session, print, .. }, MetaOut::Labels(labels)) => {
+                    board.set_auto_labels(Subject::Session(session), &labels);
+                    upsert(&mut board.meta.labeled_at, session, print);
+                }
+                (Job::Summary { session, print, .. }, MetaOut::Text(text)) => {
+                    let subject = Subject::Session(session);
+                    // A note a person wrote meanwhile stays theirs.
+                    if board.note(subject).is_empty() || board.meta.summarized.contains(&session) {
+                        board.set_note(subject, &text);
+                        if !board.meta.summarized.contains(&session) {
+                            board.meta.summarized.push(session);
+                        }
+                    }
+                    upsert(&mut board.meta.summarized_at, session, print);
+                }
+                _ => {}
+            }
+            cx.notify();
+        });
+    }
+
     /// Listen for outside agents while the setting is on (real repos only).
     fn sync_bridge(&mut self, cx: &mut Context<Self>) {
         let want = cx.global::<Settings>().agent_bridge && self.persistence.is_some();
@@ -3666,6 +3863,20 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, a: &crate::commands::ComposeNote, window, cx| {
                     this.compose(ComposerMode::Note(a.0), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ComposeRename, window, cx| {
+                    this.compose(ComposerMode::Rename(a.0), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::RenameSubject, _, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if board.rename(a.0, &a.1) {
+                            cx.notify();
+                        }
+                    });
                 }),
             )
             .on_action(cx.listener(|this, a: &crate::commands::AddLabels, _, cx| {

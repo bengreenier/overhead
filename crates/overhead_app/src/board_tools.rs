@@ -406,6 +406,12 @@ fn annotation_line(board: &Board, subject: crate::model::Subject) -> String {
     if !labels.is_empty() {
         out.push_str(&format!(" [labels: {}]", labels.join(", ")));
     }
+    let auto = board
+        .annotation(subject)
+        .map_or(&[][..], |a| &a.auto_labels[..]);
+    if !auto.is_empty() {
+        out.push_str(&format!(" [status: {}]", auto.join(", ")));
+    }
     let note = board.note(subject);
     if !note.is_empty() {
         let first = note.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
