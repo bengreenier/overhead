@@ -401,6 +401,9 @@ pub struct PaletteItem {
     pub note: Option<SharedString>,
     /// For a page: the question its page asks, shown above its rows.
     pub asks: Option<SharedString>,
+    /// Listed only once the user types (e.g. "Permissions: Auto", a
+    /// shortcut into a choice page).
+    pub search_only: bool,
     pub kind: PaletteKind,
 }
 
@@ -419,6 +422,7 @@ impl PaletteItem {
             checked: false,
             note: None,
             asks: None,
+            search_only: false,
             kind: PaletteKind::Run(Box::new(action)),
         }
     }
@@ -435,6 +439,7 @@ impl PaletteItem {
             checked: false,
             note: None,
             asks: None,
+            search_only: false,
             kind: PaletteKind::Page(items),
         }
     }
@@ -886,6 +891,19 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                     .iter()
                     .find(|(_, c)| cx.settings.is_current(c))
                     .map(|(label, _)| label.clone());
+                // Each value is also reachable by searching for it.
+                for (label, change) in &options {
+                    let mut direct = PaletteItem::run(
+                        "Settings",
+                        format!("{}: {label}", def.title),
+                        UpdateSetting(change.clone()),
+                    );
+                    direct.search_only = true;
+                    if cx.settings.is_current(change) {
+                        direct = direct.detail("current");
+                    }
+                    items.push(direct);
+                }
                 let page = options
                     .into_iter()
                     .map(|(label, change)| {
@@ -1131,8 +1149,43 @@ mod tests {
             settings: &settings,
             selected: None,
         });
-        let settings_items = items.iter().filter(|i| i.category == "Settings").count();
+        let settings_items = items
+            .iter()
+            .filter(|i| i.category == "Settings" && !i.search_only)
+            .count();
         assert_eq!(settings_items, settings::definitions().len());
+    }
+
+    #[test]
+    fn searching_a_setting_value_finds_it_directly() {
+        let board = crate::mock::board();
+        let settings = Settings::default();
+        let items = palette_items(&CommandContext {
+            board: &board,
+            settings: &settings,
+            selected: None,
+        });
+        let hits: Vec<_> = items
+            .iter()
+            .filter(|i| fuzzy_score("auto", &i.search_text()).is_some())
+            .map(|i| i.title.to_string())
+            .collect();
+        assert!(hits.contains(&"Permissions: Auto".to_string()), "{hits:?}");
+        let auto = items
+            .iter()
+            .find(|i| i.title.as_ref() == "Permissions: Auto")
+            .unwrap();
+        assert!(auto.search_only, "hidden until the user types");
+        assert_eq!(auto.detail.as_ref().map(|d| d.as_ref()), Some("current"));
+        let PaletteKind::Run(action) = &auto.kind else {
+            panic!("runs directly")
+        };
+        assert_eq!(
+            action.as_any().downcast_ref::<UpdateSetting>(),
+            Some(&UpdateSetting(SettingChange::AgentMode(
+                settings::AgentMode::Auto
+            )))
+        );
     }
 
     #[test]

@@ -75,12 +75,18 @@ project.
         approval is waiting. Verified live in Ask-first mode: "yes" ran the
         command with no stray message; "no, keep the file…" rejected `rm`
         and the agent got the reason.
-  - [ ] [P2] Settings → General "Simulate live activity" also pauses *real*
-        agent output (it gates backend polling). Rename it or ungate the
-        real backend. (Cost a verify run: the agent answered and nothing
-        showed.)
-  - [ ] [P2] The palette has no permission-mode entries ("auto" finds
-        nothing).
+  - [x] [P2] Settings → General "Simulate live activity" also paused *real*
+        agent output (it gated backend polling). Now only a backend that
+        says `AgentBackend::simulated()` (the mock) pauses, and the setting
+        is "Animate the demo" ("Demo board only… Real agents always
+        stream."). The TOML key stays `simulate_activity`. Verified live:
+        off, a real agent's output still streamed.
+  - [x] [P2] The palette had no permission-mode entries ("auto" found
+        nothing). Every choice setting's values are now also
+        search-only rows ("Permissions: Auto", "Model: Opus", …; the
+        current one says "current"); they're hidden on an empty query.
+        Verified live: ⌘K "auto" → Enter switched mode, and the next Bash
+        call ran without asking.
 
 - [ ] [P2] **Replace the prebuilt Claude ACP adapter with our own Rust adapter.**
       We currently run the standalone `claude-agent-acp` binary (Bun-compiled,

@@ -295,7 +295,8 @@ impl Workspace {
                 cx.background_executor().timer(BACKEND_POLL).await;
                 let alive = this.update(cx, |this, cx| {
                     this.publish_agent_status(cx);
-                    if !cx.global::<Settings>().simulate_activity {
+                    // Pausing the demo never pauses real agents.
+                    if this.backend.simulated() && !cx.global::<Settings>().simulate_activity {
                         return;
                     }
                     let updates = this.backend.poll();

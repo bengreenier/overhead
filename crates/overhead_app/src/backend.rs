@@ -155,6 +155,11 @@ pub trait AgentBackend {
     /// Output produced since the last poll.
     fn poll(&mut self) -> Vec<AgentUpdate>;
     fn status(&self) -> BackendStatus;
+    /// A scripted stand-in (the demo), not a real agent. Only its output
+    /// pauses when "Animate the demo" is off.
+    fn simulated(&self) -> bool {
+        false
+    }
 }
 
 /// A scripted branch: entries streamed a few characters per poll, then a final
@@ -337,6 +342,10 @@ fn excerpt(text: &str) -> String {
 }
 
 impl AgentBackend for MockBackend {
+    fn simulated(&self) -> bool {
+        true
+    }
+
     fn submit(&mut self, command: AgentCommand) {
         use EntryKind::*;
         // Loop iterations (any way they arrive) get a scripted iteration.
