@@ -34,6 +34,40 @@ project.
 
 ## Follow-ups
 
+- [x] Jev judges (requested 2026-11-26, `feat/jev-judges`): a loop's judge or
+      review step can be answered by Jev, TypeSafe's "System One" decision
+      model (typed questions → typed answers with probabilities), instead
+      of an agent session. Loop field "Judge with": Agent (default) / Jev;
+      board tools `configure_loop { judge_with }`.
+      - API: `POST https://api.typesafe.ai/v1/systemone` with
+        `{state, model, questions}` → `{model, answers, usage}`. "Jev-
+        compatible" = that contract at another endpoint (jev-cli's custom
+        provider). settings.toml `jev_endpoint` / `jev_model` (default
+        jev-latest), overridden by `JEV_ENDPOINT` / `JEV_MODEL`; the key
+        only from the environment (`TYPESAFE_API_KEY`, else
+        `JEV_API_KEY`). $0.042 per million input tokens; 64k-token
+        requests, 32k per question.
+      - Questions: `pass` (noul; pass at p >= 0.5) and, with several
+        candidates, `winner` (choice). Jev can't open files, so the state
+        is the goal, each candidate's final message, its check result and
+        its git changes (`repo::changes`: status, diff vs HEAD, last 3
+        commits with patches, small new files), ~100k chars max.
+      - Engine: `LoopEffect::Jev` → the app asks off the UI thread →
+        `loops::jev_done` (stale answers ignored; an error stops the run
+        with why). Verdicts go through `apply_verdict`, shared with agent
+        judges. The demo fakes it.
+      - Verified: unit tests, and live: a real implement → review loop
+        (gemma on Ollama implementing) judged through a local
+        Jev-compatible mock via JEV_ENDPOINT: one request, bearer key, the
+        goal, final message and git changes in state; the mock's p=0.87
+        finished it "done". New files were only `?? name` in the evidence
+        then, so their contents are now included. Not tried against the
+        real TypeSafe API: no key here.
+      - Open: a Jev answer lost to a quit leaves the run waiting at its
+        judge step (stop/restart it); the pass threshold is fixed at 0.5.
+- [ ] Labels and notes on the work (requested 2026-11-26), in progress:
+      labels are custom tags shown as chips; notes are long-form text a
+      dev records alongside the work.
 - [x] Agent board tools, phase 1 (2026-11-25, `feat/agent-board-tools`):
       agents act on the board through the app's MCP-over-ACP server
       ("overhead", which already carried `submit_verdict`). Tools: `board`,
