@@ -95,6 +95,36 @@ pub struct UpdateLoop(pub SwarmId, pub crate::loops::LoopChange);
 #[action(namespace = overhead, no_json)]
 pub struct ControlLoop(pub SwarmId, pub crate::loops::LoopControl);
 
+/// Type labels for `.0` in the composer (comma-separated).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeLabels(pub crate::model::Subject);
+
+/// Write `.0`'s note in the composer (starts from the current one).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeNote(pub crate::model::Subject);
+
+/// Show `.0`'s note over the canvas, or hide it if it's showing.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ToggleNote(pub crate::model::Subject);
+
+/// Add labels (comma-separated) to `.0`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct AddLabels(pub crate::model::Subject, pub String);
+
+/// Remove label `.1` from `.0`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RemoveLabel(pub crate::model::Subject, pub String);
+
+/// Replace `.0`'s note (empty removes it).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SetNote(pub crate::model::Subject, pub String);
+
 /// Edit one of swarm `.0`'s text fields (goal, prompt, marker) in the
 /// composer.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -807,6 +837,75 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     }
 
     if let Some(selected) = cx.selected.and_then(|t| cx.board.session(t.session)) {
+        // Labels and notes: on the session, and on its swarm.
+        let mut subjects = vec![(
+            crate::model::Subject::Session(selected.id),
+            "Session",
+            selected.title.clone(),
+        )];
+        if let Some(swarm) = selected.swarm.and_then(|id| cx.board.swarm(id)) {
+            subjects.push((
+                crate::model::Subject::Swarm(swarm.id),
+                "Swarm",
+                swarm.name.clone(),
+            ));
+        }
+        for (subject, category, name) in subjects {
+            let what = if category == "Swarm" {
+                "swarm"
+            } else {
+                "session"
+            };
+            items.push(
+                PaletteItem::run(
+                    category,
+                    format!("Add label to {what}…"),
+                    ComposeLabels(subject),
+                )
+                .detail(name.clone()),
+            );
+            let labels = cx.board.labels(subject);
+            if !labels.is_empty() {
+                items.push(
+                    PaletteItem::page(
+                        category,
+                        format!("Remove {what} label…"),
+                        labels
+                            .iter()
+                            .map(|l| {
+                                PaletteItem::run(
+                                    category,
+                                    l.clone(),
+                                    RemoveLabel(subject, l.clone()),
+                                )
+                            })
+                            .collect(),
+                    )
+                    .detail(labels.join(", ")),
+                );
+            }
+            let note = cx.board.note(subject);
+            let verb = if note.is_empty() { "Add" } else { "Edit" };
+            items.push(
+                PaletteItem::run(
+                    category,
+                    format!("{verb} {what} note…"),
+                    ComposeNote(subject),
+                )
+                .detail(name),
+            );
+            if !note.is_empty() {
+                items.push(
+                    PaletteItem::run(category, format!("Show {what} note"), ToggleNote(subject))
+                        .detail(note.lines().next().unwrap_or_default().to_string()),
+                );
+                items.push(PaletteItem::run(
+                    category,
+                    format!("Remove {what} note"),
+                    SetNote(subject, String::new()),
+                ));
+            }
+        }
         let mut swarms: Vec<PaletteItem> = cx
             .board
             .swarms

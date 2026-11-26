@@ -308,6 +308,14 @@ struct Paint<'a> {
     hover_titles: bool,
     /// The one item whose hidden name is shown right now (pointer over it).
     hovered: Option<&'a HoverTitle>,
+    /// Labels and notes on sessions and swarms.
+    annotations: &'a [crate::model::Annotation],
+}
+
+impl Paint<'_> {
+    fn annotation(&self, subject: crate::model::Subject) -> Option<&crate::model::Annotation> {
+        self.annotations.iter().find(|a| a.subject == subject)
+    }
 }
 
 /// The cell at an offset (px) from a terminal grid's origin: (row, col,
@@ -371,6 +379,8 @@ type GridAt = std::rc::Rc<std::cell::RefCell<HashMap<SessionId, (Point<Pixels>, 
 
 pub struct CanvasView {
     board: Entity<Board>,
+    /// The note shown over the canvas (✎ on a card or swarm header).
+    open_note: Option<crate::model::Subject>,
     /// Terminal grids as last painted (mouse selection maps through these).
     grids: GridAt,
     /// The terminal being selected with the mouse.
@@ -453,6 +463,18 @@ pub struct CanvasView {
 }
 
 impl CanvasView {
+    /// Show `subject`'s note (or hide it if it's the one showing).
+    pub fn toggle_note(&mut self, subject: crate::model::Subject, cx: &mut Context<Self>) {
+        self.open_note = (self.open_note != Some(subject)).then_some(subject);
+        cx.notify();
+    }
+
+    /// Show `subject`'s note.
+    pub fn show_note(&mut self, subject: crate::model::Subject, cx: &mut Context<Self>) {
+        self.open_note = Some(subject);
+        cx.notify();
+    }
+
     pub fn new(board: Entity<Board>, terminals: Entity<Terminals>, cx: &mut Context<Self>) -> Self {
         // The board may still be loading here, so whether there's anything
         // to release is decided at release time (`intro_frame`).
@@ -517,6 +539,7 @@ impl CanvasView {
             ghost_nodes: HashMap::new(),
             hit_cards: Vec::new(),
             hit_nodes: Vec::new(),
+            open_note: None,
             node_scroll: HashMap::new(),
             selected: None,
             pending_focus: None,
@@ -1484,7 +1507,9 @@ impl Render for CanvasView {
             })
             .flatten()
             .cloned();
+        let annotations = self.board.read(cx).annotations.clone();
         let paint = Paint {
+            annotations: &annotations,
             cam,
             theme: &theme,
             lod: settings.level_of_detail && z < LOD_ZOOM,
@@ -1569,6 +1594,7 @@ impl Render for CanvasView {
                     paint
                         .hover_titles
                         .then(|| paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))),
+                    paint.annotations,
                 ));
             }
         }
@@ -1812,6 +1838,7 @@ impl Render for CanvasView {
                                 paint.hover_titles.then(|| {
                                     paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))
                                 }),
+                                paint.annotations,
                             ),
                         );
                     }
@@ -1911,6 +1938,31 @@ impl Render for CanvasView {
                     0.45
                 };
                 lineage.push((start, end, theme.accent.opacity(alpha)));
+            }
+        }
+        // The open note, over everything (not zoomed out, not once empty).
+        let mut popovers: Vec<AnyElement> = Vec::new();
+        if let Some(subject) = self.open_note
+            && !paint.lod
+            && intro.is_none()
+            && let Some(note) = paint
+                .annotation(subject)
+                .map(|a| a.note.as_str())
+                .filter(|n| !n.is_empty())
+        {
+            let anchor = match subject {
+                crate::model::Subject::Session(id) => card_rects
+                    .get(&id)
+                    .map(|a| (cam.to_screen(a.rect), 44. * z)),
+                crate::model::Subject::Swarm(id) => self
+                    .scene
+                    .clusters
+                    .iter()
+                    .find(|c| c.path.as_slice() == [ClusterKey::Swarm(Some(id))])
+                    .map(|c| (cam.to_screen(c.rect), 40. * z)),
+            };
+            if let Some((r, header)) = anchor {
+                popovers.push(note_panel(subject, note, r, header, z, &theme));
             }
         }
         self.hit_cards = hit_cards;
@@ -2026,6 +2078,7 @@ impl Render for CanvasView {
             .children(card_layer)
             .child(connector_layer)
             .child(plan_edge_layer)
+            .children(popovers)
             .children(render_beacons(beacons, self.viewport.get(), &theme))
     }
 }
@@ -2041,6 +2094,7 @@ fn push_session(
     connectors: &mut Vec<(Point<Pixels>, Point<Pixels>, Hsla)>,
 ) {
     let selected = paint.selected.is_some_and(|t| t.session == session.id);
+    let annotation = paint.annotation(crate::model::Subject::Session(session.id));
     out.push(render_card(
         session,
         card,
@@ -2049,7 +2103,9 @@ fn push_session(
         &paint.cam,
         paint.theme,
         paint.terms.get(&session.id),
+        annotation,
     ));
+
     for (a, frame) in nodes {
         if let Some(parent) = frame.parent
             && let Some((pa, _)) = nodes.get(parent)
@@ -2294,6 +2350,7 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_cluster(
     frame: &ClusterFrame,
     a: Animated,
@@ -2304,6 +2361,7 @@ fn render_cluster(
     // Titles on hover: None when off; else whether this cluster is the one
     // whose hidden name is shown.
     hover: Option<bool>,
+    annotations: &[crate::model::Annotation],
 ) -> AnyElement {
     let (hover_titles, hovered) = (hover.is_some(), hover.unwrap_or(false));
     let z = cam.zoom;
@@ -2370,6 +2428,16 @@ fn render_cluster(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(frame.title.clone()),
+                )
+                // A swarm's labels (and a mark if it has a note).
+                .children(
+                    match frame.path.as_slice() {
+                        [ClusterKey::Swarm(Some(id))] => annotations
+                            .iter()
+                            .find(|a| a.subject == crate::model::Subject::Swarm(*id)),
+                        _ => None,
+                    }
+                    .map(|a| annotation_marks(a, z, theme)),
                 )
                 .child(
                     div()
@@ -2526,6 +2594,7 @@ fn card_glow(color: Hsla, z: f32) -> Vec<gpui::BoxShadow> {
     }]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_card(
     session: &Session,
     a: Animated,
@@ -2534,6 +2603,7 @@ fn render_card(
     cam: &Camera,
     theme: &Theme,
     term_view: Option<&TermView>,
+    annotation: Option<&crate::model::Annotation>,
 ) -> AnyElement {
     let z = cam.zoom;
     let (detail, cost) = match &session.body {
@@ -2724,6 +2794,7 @@ fn render_card(
                 .text_color(theme.text)
                 .child(session.title.clone()),
         )
+        .children(annotation.map(|a| annotation_marks(a, z, theme)))
         // No kind badge: the body (branches or a terminal) says what it is.
         .child(
             div()
@@ -2752,6 +2823,165 @@ fn render_card(
         // Agent nodes are positioned separately (see `render_node`).
         SessionBody::Agent(_) => card.into_any_element(),
     }
+}
+
+/// Label chips (the first few, then "+n") and ✎ when there's a note.
+fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui::Div {
+    const SHOWN: usize = 3;
+    let more = a.labels.len().saturating_sub(SHOWN);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4. * z))
+        .children(a.labels.iter().take(SHOWN).map(|l| label_chip(l, z)))
+        .when(more > 0, |d| {
+            d.child(
+                div()
+                    .text_size(px(10. * z))
+                    .text_color(theme.text_faint)
+                    .child(format!("+{more}")),
+            )
+        })
+        .when(!a.note.is_empty(), |d| {
+            let subject = a.subject;
+            d.child(
+                div()
+                    .id(SharedString::from(format!("note-{subject:?}")))
+                    .px(px(3. * z))
+                    .rounded(px(3. * z))
+                    .text_size(px(11. * z))
+                    .text_color(theme.text_muted)
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(theme.text).bg(theme.surface_raised))
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(crate::commands::ToggleNote(subject)), cx)
+                    })
+                    .child("✎"),
+            )
+        })
+}
+
+/// One label as a chip, in its own steady hue.
+fn label_chip(label: &str, z: f32) -> gpui::Div {
+    let hue = label_hue(label);
+    div()
+        .flex_none()
+        .px(px(6. * z))
+        .h(px(18. * z))
+        .flex()
+        .items_center()
+        .rounded(px(9. * z))
+        .border_1()
+        .border_color(gpui::hsla(hue, 0.55, 0.62, 0.35))
+        .bg(gpui::hsla(hue, 0.55, 0.55, 0.14))
+        .text_size(px(10.5 * z))
+        .text_color(gpui::hsla(hue, 0.6, 0.78, 1.))
+        .whitespace_nowrap()
+        .child(label.to_string())
+}
+
+/// A label's hue: picked from a few muted ones by its text, so the same
+/// label is always the same colour.
+fn label_hue(label: &str) -> f32 {
+    const HUES: [f32; 8] = [0.58, 0.75, 0.92, 0.03, 0.11, 0.30, 0.47, 0.66];
+    let h = label
+        .to_lowercase()
+        .bytes()
+        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    HUES[(h % HUES.len() as u32) as usize]
+}
+
+/// An open note, over everything, under the header of what it's on
+/// (screen rect `r`, header height `header`).
+fn note_panel(
+    subject: crate::model::Subject,
+    note: &str,
+    r: Rect,
+    header: f32,
+    z: f32,
+    theme: &Theme,
+) -> AnyElement {
+    let width = (360. * z).min(r.w.max(260. * z));
+    let button = |id: &str, label: &'static str, action: Box<dyn Action>| {
+        div()
+            .id(SharedString::from(format!("{id}-{subject:?}")))
+            .px(px(6. * z))
+            .rounded(px(4. * z))
+            .text_size(px(11. * z))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(|d| d.text_color(theme.text).bg(theme.surface))
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .child(label)
+    };
+    div()
+        .absolute()
+        .left(px(r.x + 12. * z))
+        .top(px(r.y + header))
+        .w(px(width))
+        .max_h(px(420. * z))
+        .overflow_hidden()
+        .shadow(vec![gpui::BoxShadow {
+            color: gpui::hsla(0., 0., 0., 0.45),
+            offset: point(px(0.), px(6. * z)),
+            blur_radius: px(24. * z),
+            spread_radius: px(0.),
+        }])
+        .flex()
+        .flex_col()
+        .gap(px(6. * z))
+        .p(px(12. * z))
+        .pl(px(15. * z))
+        .rounded(px(8. * z))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_raised)
+        .font_family(UI_FONT)
+        // The accent edge (one border side can't take its own colour).
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(3. * z))
+                .bg(theme.accent.opacity(0.8)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10. * z))
+                        .text_color(theme.text_faint)
+                        .child("NOTE"),
+                )
+                .child(button(
+                    "note-edit",
+                    "Edit",
+                    Box::new(crate::commands::ComposeNote(subject)),
+                ))
+                .child(button(
+                    "note-close",
+                    "✕",
+                    Box::new(crate::commands::ToggleNote(subject)),
+                )),
+        )
+        .children(note.lines().map(|line| {
+            // A blank line is a paragraph break, not a whole empty line.
+            if line.trim().is_empty() {
+                return div().h(px(2. * z));
+            }
+            div()
+                .text_size(px(12.5 * z))
+                .line_height(px(18. * z))
+                .text_color(theme.text)
+                .child(line.to_string())
+        }))
+        .into_any_element()
 }
 
 fn render_terminal(

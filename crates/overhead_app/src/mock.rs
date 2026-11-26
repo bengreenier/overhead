@@ -473,6 +473,18 @@ pub fn board() -> Board {
             loose_terminal,
         ],
     );
+    // Labels and a note, as a dev would leave them.
+    {
+        use crate::model::Subject;
+        board.add_labels(Subject::Session(SessionId(1)), "needs review, auth");
+        board.set_note(
+            Subject::Session(SessionId(1)),
+            "Refresh must be single-flight: two tabs refreshing at once \
+             invalidated each other's tokens in staging.\n\nAsk the API team \
+             whether rotation can be made idempotent before we ship.",
+        );
+        board.add_labels(Subject::Swarm(SwarmId(1)), "q3");
+    }
     // The token-refresh agent started the reviewer with the board tools
     // (a lineage arc on the canvas).
     if let Some(SessionBody::Agent(agent)) = board.session(SessionId(1)).map(|s| &s.body) {

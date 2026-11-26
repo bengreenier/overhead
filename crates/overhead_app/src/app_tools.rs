@@ -33,8 +33,9 @@ pub struct Offer {
 /// The board tools' names (answered by the workspace).
 /// (Not "fork" for `branch_self`: Claude Code's Agent tool has a fork of
 /// its own, and models mixed the two up.)
-pub const BOARD_TOOLS: [&str; 14] = [
+pub const BOARD_TOOLS: [&str; 15] = [
     "board",
+    "annotate",
     "branch_self",
     "read_branch",
     "spawn_agent",
@@ -183,6 +184,17 @@ fn board_tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "What the new branch should do differently."}
             }, "required": ["prompt"]}
+        }),
+        json!({
+            "name": "annotate",
+            "description": "Read or change the labels (short tags shown as chips) and note (long-form text) on a session or swarm. Pass only `session` or `swarm` to read them. Use labels for state others should see at a glance (\"blocked\", \"needs review\"), and the note for what's worth remembering about the work.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": ["string", "integer"], "description": "A session id (or a branch id in it)."},
+                "swarm": swarm.clone(),
+                "add_labels": {"type": "array", "items": {"type": "string"}},
+                "remove_labels": {"type": "array", "items": {"type": "string"}},
+                "note": {"type": "string", "description": "Replaces the note; empty removes it."}
+            }}
         }),
         json!({
             "name": "create_worktree",

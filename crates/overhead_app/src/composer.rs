@@ -36,6 +36,10 @@ pub enum ComposerMode {
     LoopText(crate::model::SwarmId, crate::loops::TextField),
     /// Name a new worktree (and its branch).
     NewWorktree,
+    /// Add labels to a session or swarm (comma-separated).
+    Labels(crate::model::Subject),
+    /// Write a session's or swarm's note (multi-line).
+    Note(crate::model::Subject),
 }
 
 pub enum ComposerEvent {
@@ -382,6 +386,7 @@ impl Composer {
             ComposerMode::LoopText(id, field) => {
                 self.board.read(cx).swarm(*id).map(|s| field.value(s))
             }
+            ComposerMode::Note(subject) => Some(self.board.read(cx).note(*subject).to_string()),
             _ => None,
         };
         if let Some(text) = prefill {
@@ -487,6 +492,8 @@ impl Composer {
                 Box::new(crate::commands::UpdateLoop(id, field.change(text)))
             }
             ComposerMode::NewWorktree => Box::new(crate::commands::CreateWorktree(text)),
+            ComposerMode::Labels(subject) => Box::new(crate::commands::AddLabels(subject, text)),
+            ComposerMode::Note(subject) => Box::new(crate::commands::SetNote(subject, text)),
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
@@ -540,6 +547,27 @@ impl Render for Composer {
                     true,
                 )
             }
+            (ComposerMode::Labels(subject), _) => {
+                let known = board.all_labels();
+                let mut aim = format!(
+                    "Labels for {} (comma-separated)",
+                    subject_name(board, subject)
+                );
+                if !known.is_empty() {
+                    aim.push_str(&format!(
+                        " · used: {}",
+                        known.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                (aim, true)
+            }
+            (ComposerMode::Note(subject), _) => (
+                format!(
+                    "Note on {} · ⇧↵ new line, ↵ save, empty removes it",
+                    subject_name(board, subject)
+                ),
+                true,
+            ),
             (ComposerMode::NewWorktree, _) => (
                 "New worktree: name its branch (overhead/<name>, in .claude/worktrees/)".into(),
                 true,
@@ -612,6 +640,8 @@ impl Render for Composer {
             ComposerMode::Fork if ready => "Describe the alternative to explore…",
             ComposerMode::NewSession(_) => "What should the new agent work on?",
             ComposerMode::NewWorktree => "feature-name",
+            ComposerMode::Labels(_) => "blocked, needs review",
+            ComposerMode::Note(_) => "What you want to remember about this work…",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
             ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {
                 "What should this swarm achieve?"
@@ -852,6 +882,18 @@ impl Render for Composer {
                     .when(!ready, |d| d.opacity(0.6))
                     .child(self.input.clone()),
             )
+    }
+}
+
+/// A session's title or a swarm's name, for the composer's prompt.
+fn subject_name(board: &Board, subject: crate::model::Subject) -> String {
+    match subject {
+        crate::model::Subject::Session(id) => board
+            .session(id)
+            .map_or("the session".into(), |s| format!("\"{}\"", s.title)),
+        crate::model::Subject::Swarm(id) => board
+            .swarm(id)
+            .map_or("the swarm".into(), |s| format!("swarm {}", s.name)),
     }
 }
 
