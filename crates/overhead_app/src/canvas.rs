@@ -51,6 +51,14 @@ const LOD_ZOOM: f32 = 0.45;
 const LOD_TEXT: f32 = 11.0;
 /// Below this zoom the sky is stars only: no labels under the branches.
 const FAR_ZOOM: f32 = 0.22;
+/// Something under the pointer whose name may be shown on hover.
+#[derive(Clone, Debug, PartialEq)]
+enum HoverTitle {
+    Branch(Target),
+    Session(SessionId),
+    Cluster(Vec<ClusterKey>),
+}
+
 /// How long a spark takes to run down a connection.
 const SPARK_SECS: f32 = 0.7;
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
@@ -201,6 +209,8 @@ struct Paint<'a> {
     changed: &'a HashMap<Target, (u64, Option<Instant>)>,
     /// Zoomed-out names that don't fit: hide and show on hover (else "…").
     hover_titles: bool,
+    /// The one item whose hidden name is shown right now (pointer over it).
+    hovered: Option<&'a HoverTitle>,
 }
 
 /// The cell at an offset (px) from a terminal grid's origin: (row, col,
@@ -332,6 +342,10 @@ pub struct CanvasView {
     /// Per branch: a fingerprint of its output and when it last changed,
     /// for the spark that runs down its connection when it does.
     output_marks: HashMap<Target, (u64, Option<Instant>)>,
+    /// What's under the pointer, innermost first (branch, session, then
+    /// clusters from inner to outer). Only the first whose name is hidden
+    /// gets a hover label, so nested areas never stack two.
+    hover_chain: Vec<HoverTitle>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -414,6 +428,7 @@ impl CanvasView {
             layout_dirty: true,
             viewport: Rc::default(),
             output_marks: HashMap::new(),
+            hover_chain: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -548,6 +563,53 @@ impl CanvasView {
     fn viewport_size(&self) -> (f32, f32) {
         let size = self.viewport.get().size;
         (f32::from(size.width), f32::from(size.height))
+    }
+
+    /// Record what's under the pointer for zoomed-out hover titles.
+    fn track_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let camera = self.current_camera();
+        let settings = cx.global::<Settings>();
+        let lod = settings.level_of_detail && camera.zoom < LOD_ZOOM;
+        let mut chain = Vec::new();
+        if lod && settings.hover_titles {
+            let (x, y) = self.local(position);
+            let (wx, wy) = camera.to_world(x, y);
+            if let Some((t, _)) = self
+                .hit_nodes
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains_point(wx, wy))
+            {
+                chain.push(HoverTitle::Branch(t.clone()));
+            }
+            // A session's area includes its title band, which can rise above
+            // the card when zoomed out (see `lod_title`).
+            let header = LayoutConfig::default().card_header * camera.zoom;
+            let band = header.max(LOD_TEXT + 9.);
+            if let Some((id, _)) = self.hit_cards.iter().rev().find(|(_, r)| {
+                let s = camera.to_screen(*r);
+                let top = s.y + header - band;
+                x >= s.x && x <= s.x + s.w && y >= top.min(s.y) && y <= s.y + s.h
+            }) {
+                chain.push(HoverTitle::Session(*id));
+            }
+            let mut clusters: Vec<&ClusterFrame> = self
+                .scene
+                .clusters
+                .iter()
+                .filter(|c| c.rect.contains_point(wx, wy))
+                .collect();
+            clusters.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+            chain.extend(
+                clusters
+                    .into_iter()
+                    .map(|c| HoverTitle::Cluster(c.path.clone())),
+            );
+        }
+        if chain != self.hover_chain {
+            self.hover_chain = chain;
+            cx.notify();
+        }
     }
 
     fn local(&self, position: Point<Pixels>) -> (f32, f32) {
@@ -875,6 +937,7 @@ impl CanvasView {
             }
             return;
         }
+        self.track_hover(event.position, cx);
         let Some(last) = self.drag_last else { return };
         if event.pressed_button.is_none() {
             self.drag_last = None;
@@ -1184,6 +1247,41 @@ impl Render for CanvasView {
         };
         let node_scroll = self.node_scroll.clone();
         let output_marks = self.output_marks.clone();
+        // The innermost thing under the pointer whose name is actually
+        // hidden: the only hover label drawn this frame.
+        let lod_now = settings.level_of_detail && z < LOD_ZOOM;
+        let hovered: Option<HoverTitle> = (lod_now && settings.hover_titles)
+            .then(|| {
+                self.hover_chain.iter().find(|h| match h {
+                    HoverTitle::Branch(t) => self
+                        .scene
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == t.session)
+                        .and_then(|s| {
+                            let n = s.nodes.iter().find(|n| n.id == t.node)?;
+                            Some(branch_name_hidden(&n.label, n.rect.w * z, z))
+                        })
+                        .unwrap_or(false),
+                    HoverTitle::Session(id) => self
+                        .scene
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .zip(board.session(*id))
+                        .is_some_and(|(f, s)| {
+                            z >= FAR_ZOOM && session_title_hidden(&s.title, f.rect.w * z)
+                        }),
+                    HoverTitle::Cluster(path) => self
+                        .scene
+                        .clusters
+                        .iter()
+                        .find(|c| &c.path == path)
+                        .is_some_and(|c| cluster_title_hidden(c, c.rect.w * z, z)),
+                })
+            })
+            .flatten()
+            .cloned();
         let paint = Paint {
             cam,
             theme: &theme,
@@ -1195,6 +1293,7 @@ impl Render for CanvasView {
             scroll: &node_scroll,
             changed: &output_marks,
             hover_titles: settings.hover_titles,
+            hovered: hovered.as_ref(),
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -1236,6 +1335,7 @@ impl Render for CanvasView {
                     &rails,
                     paint.lod,
                     paint.hover_titles,
+                    paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone())),
                 ));
             }
         }
@@ -1450,6 +1550,7 @@ impl Render for CanvasView {
                                 &rails,
                                 paint.lod,
                                 paint.hover_titles,
+                                paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone())),
                             ),
                         );
                     }
@@ -1662,8 +1763,8 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let size = LOD_TEXT + 2.;
     let text_left = 8. + 7. + 6.;
     // Too narrow for the whole title: just its star, and the title on hover.
-    let whole = !paint.hover_titles || text_fits(&session.title, size, r.w - text_left - 8.);
-    let group = SharedString::from(format!("session-title-{}", session.id));
+    let whole = !paint.hover_titles || !session_title_hidden(&session.title, r.w);
+    let hovered = paint.hovered == Some(&HoverTitle::Session(session.id));
     div()
         .absolute()
         .left(px(r.x))
@@ -1673,7 +1774,6 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .w(px(r.w))
         .h(px(band.min(r.h)))
         .opacity(card.opacity)
-        .group(group.clone())
         .font_family(UI_FONT)
         .text_size(px(size))
         .line_height(px(band.min(r.h)))
@@ -1696,12 +1796,11 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
                     .child(session.title.clone()),
             )
         })
-        .when(!whole, |d| {
+        .when(!whole && hovered, |d| {
             d.child(hover_label(
                 session.title.clone().into(),
                 size,
                 text_left - 6.,
-                group,
                 theme,
             ))
         })
@@ -1714,20 +1813,34 @@ fn text_fits(text: &str, size: f32, width: f32) -> bool {
     text.chars().count() as f32 * size * 0.55 <= width
 }
 
+/// Zoomed out, does a cluster's name not fit across it (so it's hidden)?
+fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
+    let outermost = frame.path.len() == 1;
+    let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
+    let band = LayoutConfig::default().cluster_header * z;
+    let fits = band >= size * 1.15 + 2.;
+    let pad = (16. * z).max(6.);
+    !(fits || outermost) || !text_fits(&frame.title, size, width - 2. * pad)
+}
+
+/// Zoomed out, does a session's title not fit beside its star?
+fn session_title_hidden(title: &str, width: f32) -> bool {
+    !text_fits(title, LOD_TEXT + 2., width - (8. + 7. + 6.) - 8.)
+}
+
+/// In the middle band, does a branch's name not fit under its star?
+fn branch_name_hidden(label: &str, width: f32, z: f32) -> bool {
+    z >= FAR_ZOOM && width >= 48. && !text_fits(label, LOD_TEXT, width.max(60.))
+}
+
 /// A cluster's on-screen width.
 fn r_w(a: Animated, cam: &Camera) -> f32 {
     cam.to_screen(a.rect).w
 }
 
-/// A name that didn't fit, shown whole over the sky while its group is
-/// hovered (hidden otherwise).
-fn hover_label(
-    text: SharedString,
-    size: f32,
-    left: f32,
-    group: SharedString,
-    theme: &Theme,
-) -> gpui::Div {
+/// A name that didn't fit, shown whole over the sky while it's the
+/// innermost hovered thing (see `HoverTitle`).
+fn hover_label(text: SharedString, size: f32, left: f32, theme: &Theme) -> gpui::Div {
     div()
         .absolute()
         .left(px(left))
@@ -1742,8 +1855,6 @@ fn hover_label(
         .line_height(px(size * 1.3))
         .text_color(theme.text)
         .whitespace_nowrap()
-        .opacity(0.)
-        .group_hover(group, |s| s.opacity(1.))
         .child(text)
 }
 
@@ -1856,6 +1967,7 @@ fn render_cluster(
     rails: &HashMap<SwarmId, Rail>,
     lod: bool,
     hover_titles: bool,
+    hovered: bool,
 ) -> AnyElement {
     let z = cam.zoom;
     let rail = match frame.key {
@@ -1875,15 +1987,13 @@ fn render_cluster(
         let pad = (16. * z).max(6.);
         // A name cut down to "Pr…" says nothing: when it won't fit across
         // the cluster, hide it and show it whole on hover instead.
-        let whole = !hover_titles || text_fits(&frame.title, size, r_w(a, cam) - 2. * pad);
-        let group = SharedString::from(format!("cluster-{:?}", frame.path));
+        let hidden = hover_titles && cluster_title_hidden(frame, r_w(a, cam), z);
         return placed(a, cam)
             .rounded(px(14. * z))
             // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
-            .group(group.clone())
             .children(nebula(frame, a, cam, theme))
-            .when((fits || outermost) && whole, |d| {
+            .when((fits || outermost) && !hidden, |d| {
                 d.child(
                     div()
                         .px(px(pad))
@@ -1897,8 +2007,8 @@ fn render_cluster(
                         .child(frame.title.clone()),
                 )
             })
-            .when(hover_titles && (!whole || !(fits || outermost)), |d| {
-                d.child(hover_label(frame.title.clone(), size, pad, group, theme))
+            .when(hidden && hovered, |d| {
+                d.child(hover_label(frame.title.clone(), size, pad, theme))
             })
             .into_any_element();
     }
@@ -2443,7 +2553,7 @@ fn render_star(
         let line_h = LOD_TEXT + 4.;
         let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
         let width = r.w.max(60.);
-        let whole = !paint.hover_titles || text_fits(&frame.label, LOD_TEXT, width);
+        let whole = !paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom);
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -2487,27 +2597,22 @@ fn render_star(
     });
 
     // A name that didn't fit under its star: shown whole, just above the
-    // star, while the branch's area is hovered.
+    // star, while the pointer is on this branch (and nothing inside it).
     let hidden_name = (paint.hover_titles
-        && paint.cam.zoom >= FAR_ZOOM
-        && r.w >= 48.
-        && !text_fits(&frame.label, LOD_TEXT, r.w.max(60.)))
+        && matches!(paint.hovered, Some(HoverTitle::Branch(t)) if t.node == frame.id)
+        && branch_name_hidden(&frame.label, r.w, paint.cam.zoom))
     .then(|| {
-        let group = SharedString::from(format!("branch-name-{}-{}", frame.id, r.x as i32));
         let est = frame.label.chars().count() as f32 * LOD_TEXT * 0.55 + 16.;
         div()
             .absolute()
             .left(px(r.x))
             .top(px(r.y))
             .w(px(r.w))
-            .h(px(r.h))
-            .group(group.clone())
             .font_family(UI_FONT)
             .child(hover_label(
                 frame.label.clone(),
                 LOD_TEXT,
                 r.w / 2. - est / 2.,
-                group,
                 theme,
             ))
     });
