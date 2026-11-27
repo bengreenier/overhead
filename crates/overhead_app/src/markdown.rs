@@ -408,18 +408,32 @@ pub fn layout(blocks: &[Block], measure: &mut dyn TextMeasure, width: f32) -> Ve
         let mut cursor = 0usize;
         for (n, line) in wrapped.iter().enumerate() {
             // Wrapped lines are substrings of `plain` (trailing spaces cut,
-            // a newline between hard-broken lines).
+            // a newline between hard-broken lines), except that wrapped
+            // code continues with a hanging indent: find the code without
+            // it, then put it back in front.
+            let (hang, line) = if block.kind == BlockKind::Code && n > 0 {
+                let rest = line.trim_start_matches(' ');
+                (line.len() - rest.len(), rest)
+            } else {
+                (0, line.as_ref())
+            };
             let at = plain[cursor..]
-                .find(line.as_ref())
+                .find(line)
                 .map_or(cursor, |off| cursor + off);
             let end = at + line.len();
+            let mut runs = slice_runs(&block.runs, at, end);
+            if hang > 0
+                && let Some(first) = runs.first().map(|(_, style)| style.clone())
+            {
+                runs.insert(0, (" ".repeat(hang).into(), first));
+            }
             out.push(RichLine {
                 kind: block.kind,
                 indent,
                 marker: (n == 0)
                     .then(|| block.marker.clone().map(Into::into))
                     .flatten(),
-                runs: slice_runs(&block.runs, at, end),
+                runs,
                 copy: (n == 0 && block.kind == BlockKind::Code).then(|| {
                     block
                         .runs

@@ -748,10 +748,18 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         ));
     }
 
+    // The selected branch's own actions, moved to the top below: with a
+    // branch selected, ⌘K opens on what you can do to it, not on "Zoom in".
+    let branch_start = items.len();
     if let Some(target) = cx.selected
         && let Some(SessionBody::Agent(_)) = cx.board.session(target.session).map(|s| &s.body)
     {
-        let label = target_label(cx.board, target);
+        // Just the branch's own name: these rows now lead the list, and the
+        // session › branch path, the same on each, ran out of room.
+        let label = match cx.board.describe(target) {
+            Some((_, Some(branch))) | Some((branch, None)) => branch,
+            None => "?".into(),
+        };
         items.push(
             PaletteItem::run("Agent", "Reply to selected branch", ComposeReply)
                 .detail(label.clone()),
@@ -858,6 +866,10 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
             }
         }
     }
+
+    let mut branch: Vec<PaletteItem> = items.drain(branch_start..).collect();
+    // What it's waiting on comes first.
+    branch.sort_by_key(|i| !i.title.starts_with("Answer"));
 
     // Filter the board by a label (everything else dims).
     let labels = cx.board.all_labels();
@@ -1089,6 +1101,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     }
 
     items.push(PaletteItem::run("App", "Quit", Quit));
+    items.splice(0..0, branch);
     items
 }
 
@@ -1304,6 +1317,36 @@ mod tests {
                 .iter()
                 .filter(|r| r.attempts > 1)
                 .all(|r| r.template() == LoopTemplate::BestOfN)
+        );
+    }
+
+    #[test]
+    fn a_selected_branch_opens_the_palette_on_its_own_actions() {
+        let board = crate::mock::board();
+        let settings = Settings::default();
+        let titles = |selected| {
+            palette_items(&CommandContext {
+                board: &board,
+                settings: &settings,
+                selected,
+                label_filter: None,
+            })
+            .into_iter()
+            .map(|i| i.title.to_string())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(None)[0], "Open settings");
+        let target = board.active_target(board.sessions[0].id).unwrap();
+        let with = titles(Some(&target));
+        let reply = with
+            .iter()
+            .position(|t| t == "Reply to selected branch")
+            .unwrap();
+        let settings_at = with.iter().position(|t| t == "Open settings").unwrap();
+        assert!(reply < settings_at, "{with:?}");
+        assert!(
+            with[0] == "Reply to selected branch" || with[0].starts_with("Answer"),
+            "{with:?}"
         );
     }
 
