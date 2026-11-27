@@ -1421,3 +1421,18 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Outside-eye review (2026-11-26)
+
+Demo walk-through written up the way an r/dev commenter would see it. Open
+points worth fixing (not started):
+- Grouped by worktree, a branch's name now shows three times (worktree
+  header, git icon label on each session's first card). Hide the first-card
+  label when the group already names the worktree.
+- The git logo is red-orange next to red "failed" text; reads as an error.
+- Zoom-to-fit leaves the last swarm under the composer and big empty gaps
+  between swarms; ⌘J lands at 90% with the swarm header clipped off the left.
+- ⌘K with a branch selected opens on "Open settings / Zoom in", not on the
+  branch's own actions (reply, allow, fork).
+- Code in narrow cards wraps mid-expression (`).await?;` on its own line).
+- "demo" and "Group: swarm › worktree" in the status bar need context.
