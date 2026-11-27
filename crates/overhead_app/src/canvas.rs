@@ -1862,11 +1862,14 @@ impl Render for CanvasView {
                     node: n.id,
                 };
                 let print = output_print(n);
-                let mark = self.output_marks.entry(target.clone()).or_insert(OutputMark {
-                    print,
-                    changed: None,
-                    spark: None,
-                });
+                let mark = self
+                    .output_marks
+                    .entry(target.clone())
+                    .or_insert(OutputMark {
+                        print,
+                        changed: None,
+                        spark: None,
+                    });
                 if mark.print != print {
                     mark.print = print;
                     mark.changed = Some(now);
@@ -2253,7 +2256,14 @@ impl Render for CanvasView {
                     paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
                 }
                 for (from, to, t, color) in sparks {
-                    paint_spark(bounds.origin + from, bounds.origin + to, t, straight, color, window);
+                    paint_spark(
+                        bounds.origin + from,
+                        bounds.origin + to,
+                        t,
+                        straight,
+                        color,
+                        window,
+                    );
                 }
             },
         )
@@ -4757,7 +4767,10 @@ fn paint_spark(
         let mut c = color;
         c.a = a;
         window.paint_quad(quad(
-            Bounds::new(point(px(x - r), px(y - r)), gpui::size(px(r * 2.), px(r * 2.))),
+            Bounds::new(
+                point(px(x - r), px(y - r)),
+                gpui::size(px(r * 2.), px(r * 2.)),
+            ),
             px(r),
             c,
             px(0.),
