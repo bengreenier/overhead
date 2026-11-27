@@ -1506,3 +1506,13 @@ New Canvas setting "Swarm glow" (`swarm_glow`, default on): the coloured
 glow behind each swarm. With it and "Background stars" off, the canvas is a
 plain dark background. Both descriptions say so, so either one found in ⌘K
 leads to the other.
+
+## Perf smoke fairness check, relative (2026-11-26)
+
+CI on main (#87–#97) failed `perf_smoke_relayout_while_streaming`: "a
+streaming session starved: 34 frames" against a fixed ≤ 30. Nothing
+regressed (10 frames before and after locally); the whole runner was slow
+that run (full layout 164 ms vs 96, startup 858 vs 498). The relayout budget
+is wall-clock, so frames-behind scales with machine speed. Now: stream 80
+frames (was 40) and require stalest ≤ catch-up frames + 8, both measured in
+the same run.

@@ -173,7 +173,7 @@ fn perf_smoke_relayout_while_streaming() {
     let on_screen: std::collections::HashSet<_> =
         board.sessions.iter().take(100).map(|s| s.id).collect();
     let (mut worst, mut total, mut frames) = (Duration::ZERO, Duration::ZERO, 0u32);
-    for _ in 0..40 {
+    for _ in 0..80 {
         for t in &streaming {
             board.apply(AgentUpdate::Chunk {
                 target: t.clone(),
@@ -208,10 +208,6 @@ fn perf_smoke_relayout_while_streaming() {
         .max()
         .unwrap();
     println!("perf_smoke: stalest streaming session: {stalest} frames behind");
-    assert!(
-        stalest <= 30,
-        "a streaming session starved: {stalest} frames"
-    );
     // Once streaming stops, the deferred sessions catch up in a few frames.
     let mut catch_up = 0;
     loop {
@@ -234,6 +230,16 @@ fn perf_smoke_relayout_while_streaming() {
         assert!(catch_up < 100, "never caught up");
     }
     println!("perf_smoke: relayout caught up in {catch_up} frames after streaming stopped");
+    // Fair, measured against this machine: the budget is wall-clock time,
+    // so a slower runner needs more frames both to go round every streaming
+    // session and to catch up afterwards (10 and 10 on a Mac; 22 and 21,
+    // then 34, on CI). A starved session would sit at all 80 streaming
+    // frames while catch-up stayed short. A fixed "≤ 30" failed on a slow runner.
+    assert!(
+        stalest <= catch_up + 8,
+        "a streaming session starved: {stalest} frames behind; one pass over every changed \
+         session takes {catch_up}"
+    );
     report(
         "relayout while 10% streams (avg), 1,024 sessions",
         total / frames,
