@@ -1516,3 +1516,10 @@ that run (full layout 164 ms vs 96, startup 858 vs 498). The relayout budget
 is wall-clock, so frames-behind scales with machine speed. Now: stream 80
 frames (was 40) and require stalest ≤ catch-up frames + 8, both measured in
 the same run.
+
+Then, per the user: CI perf numbers aren't to be taken seriously (shared
+runners are unstable). CI runs perf smoke with `OVERHEAD_PERF_SLACK=10`
+(every limit ×10, fairness margin too) and `continue-on-error: true`, as
+"Perf smoke (release, informational)": it prints the numbers and only a
+catastrophe shows, never failing the build. Judge performance on a quiet Mac
+at slack 1.

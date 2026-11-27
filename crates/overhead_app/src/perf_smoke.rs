@@ -3,9 +3,11 @@
 //! `cargo test --release -p overhead_app -- --ignored perf_smoke`.
 //!
 //! The limits are generous (several times what they measure today), to catch
-//! regressions, not machine noise. CI's Linux runner measures 2-5x slower
-//! than a Mac, so each limit sits well above CI's number too. Today's
-//! numbers are in docs/perf/plan-2026-11-26.md.
+//! regressions, not machine noise. Run them on a quiet Mac to judge
+//! performance. CI's shared runners swing 2x from run to run, so CI runs
+//! them with `OVERHEAD_PERF_SLACK=10` (every limit ×10) and doesn't fail the
+//! build on them: there they only catch something catastrophic and print
+//! the numbers. Today's numbers are in docs/perf/plan-2026-11-26.md.
 
 use std::time::{Duration, Instant};
 
@@ -33,7 +35,18 @@ fn time(n: u32, mut f: impl FnMut()) -> Duration {
     start.elapsed() / n
 }
 
+/// How much looser every limit is here: `OVERHEAD_PERF_SLACK` (CI sets 10),
+/// else 1.
+fn slack() -> f64 {
+    std::env::var("OVERHEAD_PERF_SLACK")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| *s >= 1.0)
+        .unwrap_or(1.0)
+}
+
 fn report(what: &str, took: Duration, limit: Duration) {
+    let limit = limit.mul_f64(slack());
     println!(
         "perf_smoke: {what}: {:.2} ms (limit {:.0} ms)",
         took.as_secs_f64() * 1e3,
@@ -227,7 +240,7 @@ fn perf_smoke_relayout_while_streaming() {
         if !more {
             break;
         }
-        assert!(catch_up < 100, "never caught up");
+        assert!((catch_up as f64) < 100.0 * slack(), "never caught up");
     }
     println!("perf_smoke: relayout caught up in {catch_up} frames after streaming stopped");
     // Fair, measured against this machine: the budget is wall-clock time,
@@ -236,7 +249,7 @@ fn perf_smoke_relayout_while_streaming() {
     // then 34, on CI). A starved session would sit at all 80 streaming
     // frames while catch-up stayed short. A fixed "≤ 30" failed on a slow runner.
     assert!(
-        stalest <= catch_up + 8,
+        stalest as f64 <= (catch_up + 8) as f64 * slack(),
         "a streaming session starved: {stalest} frames behind; one pass over every changed \
          session takes {catch_up}"
     );
