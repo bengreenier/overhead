@@ -1595,3 +1595,28 @@ board packs tighter (demo: 1,789 → 1,378 tall).
 - README: permission default corrected to Auto; skills table lists
   `overhead-loops`. `loops.rs`'s module doc no longer says "phase 1, Ralph
   only".
+
+## Proposed: fully custom loop shapes (2026-11-27, plan; not started)
+
+Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
+
+- Limits today (`loops.rs`): one current step (`LoopRun.step`); only
+  pass/fail edges; an iteration ends on any edge to an earlier *list index*
+  (`follow`), so step order is semantic and inner retries can't have their
+  own cap; one shared result slot (`candidates`/`head`/`feedback`, prompts
+  see only `{{goal}} {{iteration}} {{previous}}`); three step kinds, plan-wide
+  model/mode; `AddStep { after }` + one-row diagram; `configure_loop` knows
+  only the three templates.
+- Target: `LoopGraph` of nodes with named outcomes, edges `{ from, outcome,
+  to, max, then }`, rounds = entering the entry node, per-node results usable
+  as `{{slug.reply}}`, tokens for parallel Split/Join, Human and Merge nodes,
+  per-node overrides; templates become saved graphs.
+- Phases: 0 graph core (same behavior, migration, layered diagram) ·
+  1 named outcomes + capped retries · 2 step results in prompts · 3 Human /
+  Merge nodes, per-step settings · 4 parallel branches · 5 save/share
+  templates, `configure_loop` takes a graph · 6 drag-to-connect editor +
+  dry run.
+- Open decisions (recommendations in the plan): parallel branches in scope
+  (yes, phase 4); iteration = entering the entry node; authoring = inspector,
+  then TOML, then drag editor, no DSL; saved loops in data dir with an
+  opt-in repo `.overhead/loops/`; templates become read-only saved graphs.
