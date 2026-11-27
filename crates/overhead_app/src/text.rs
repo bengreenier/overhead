@@ -133,6 +133,18 @@ impl TextMeasure for GpuiTextMeasure {
             return lines;
         }
 
+        if style == TextStyle::Mono {
+            let advance = self.cell_width(style.size()).max(1.0);
+            let per_line = ((width / advance).floor() as usize).max(8);
+            let lines: Arc<[SharedString]> = text
+                .split('\n')
+                .flat_map(|paragraph| wrap_code(paragraph, per_line))
+                .map(SharedString::from)
+                .collect();
+            self.insert(key, text, lines.clone());
+            return lines;
+        }
+
         let mut wrapper = self
             .text_system
             .line_wrapper(style.font(), px(style.size()));
@@ -153,6 +165,63 @@ impl TextMeasure for GpuiTextMeasure {
         self.insert(key, text, lines.clone());
         lines
     }
+}
+
+/// Wraps one line of code to `per_line` monospace columns the way a person
+/// would: at a space, else before a `.` or after a `,` or `(`, and only as
+/// a last resort mid-token, so `self.refresh.shared().await?;` never ends
+/// up as a lone `).await?;`. Continuation lines get a hanging indent (the
+/// line's own indent, past any diff marker, plus two) so they read as one
+/// statement.
+pub fn wrap_code(line: &str, per_line: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= per_line {
+        return vec![line.to_owned()];
+    }
+    let marker = usize::from(matches!(chars.first(), Some('+' | '-' | '>')));
+    let indent = marker
+        + chars[marker..]
+            .iter()
+            .take_while(|c| c.is_whitespace())
+            .count();
+    // A hanging indent that leaves at least half the width for code.
+    let hang = (indent + 2).min(per_line / 2);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut first = true;
+    while start < chars.len() {
+        let room = if first { per_line } else { per_line - hang };
+        let rest = &chars[start..];
+        if rest.len() <= room {
+            out.push(cont(first, hang, rest));
+            break;
+        }
+        // Don't leave a scrap: break no earlier than a third of the way.
+        let min = room / 3;
+        let window = &rest[..=room];
+        let at_space = (min..=room).rev().find(|&i| window[i] == ' ');
+        let at_punct = || {
+            (min.max(1)..=room)
+                .rev()
+                .find(|&i| window[i] == '.' || matches!(window[i - 1], ',' | '(' | '[' | '{'))
+        };
+        let (cut, skip) = match at_space {
+            Some(i) => (i, 1),
+            None => (at_punct().unwrap_or(room), 0),
+        };
+        let piece: String = cont(first, hang, &rest[..cut]);
+        out.push(piece.trim_end().to_owned());
+        start += cut + skip;
+        first = false;
+    }
+    out
+}
+
+fn cont(first: bool, hang: usize, chars: &[char]) -> String {
+    let pad = if first { 0 } else { hang };
+    std::iter::repeat_n(' ', pad)
+        .chain(chars.iter().copied())
+        .collect()
 }
 
 /// Fixed-advance measurer for tests: every char is `advance` wide and lines
@@ -189,5 +258,36 @@ impl TextMeasure for FixedTextMeasure {
             lines.push(SharedString::from(line));
         }
         lines.into()
+    }
+}
+
+#[cfg(test)]
+mod code_wrap_tests {
+    use super::wrap_code;
+
+    #[test]
+    fn code_breaks_between_tokens_with_a_hanging_indent() {
+        let lines = wrap_code("+ let token = self.refresh.shared().await?;", 40);
+        assert_eq!(
+            lines,
+            ["+ let token =", "    self.refresh.shared().await?;"]
+        );
+    }
+
+    #[test]
+    fn code_without_spaces_breaks_before_a_dot() {
+        let lines = wrap_code("self.refresh.shared().await?.into_inner();", 30);
+        assert_eq!(lines[0], "self.refresh.shared().await?");
+        assert_eq!(lines[1], "  .into_inner();");
+        assert!(lines.iter().all(|l| l.chars().count() <= 30), "{lines:?}");
+    }
+
+    #[test]
+    fn short_lines_and_endless_tokens_still_fit() {
+        assert_eq!(wrap_code("ok", 10), ["ok"]);
+        let long = "x".repeat(25);
+        let lines = wrap_code(&long, 10);
+        assert!(lines.iter().all(|l| l.chars().count() <= 10), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), long);
     }
 }

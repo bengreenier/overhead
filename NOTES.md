@@ -1473,3 +1473,11 @@ when it's waiting, then reply, fork, explore, interrupt, choose), then the
 usual list. Their detail is the branch's own name, not the session › branch
 path repeated on every row. Palette details are left-aligned: gpui cut
 right-aligned text mid-letter at the left instead of ending it with "…".
+## Code wraps between tokens (review point 6, 2026-11-26)
+
+Monospace text (tool output, diffs, code blocks) no longer goes through
+gpui's prose wrapper, which cut `self.refresh.shared().await?;` before its
+`)`. `text::wrap_code` breaks at a space, else before a `.` or after `,`/`(`,
+mid-token only as a last resort, and indents continuation lines (past a diff
+marker, plus two). Markdown finds a wrapped code line without that indent
+and puts it back as a leading run.
