@@ -1422,6 +1422,25 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
 
+## Outside-eye review (2026-11-26)
+
+Demo walk-through written up the way an r/dev commenter would see it. Every
+point gets its own PR (fix, or a setting where it's a matter of taste):
+1. Grouped by worktree, a branch's name shows three times (worktree header,
+   then the git-logo label on each session's first card).
+2. The git logo is red-orange next to red "failed" text; reads as an error.
+3. Zoom-to-fit leaves the last swarm under the composer, with big empty gaps
+   between swarms.
+4. ⌘J lands at 90% with the swarm header clipped off the left.
+5. ⌘K with a branch selected opens on "Open settings / Zoom in", not on the
+   branch's own actions (reply, allow, fork).
+6. Code in narrow cards wraps mid-expression (`).await?;` on its own line).
+7. "demo" and "Group: swarm › worktree" in the status bar don't explain
+   themselves.
+8. The README leads with "infinite canvas"; loops (Best-of-N in worktrees,
+   judge picks) are what tmux can't do and should lead.
+9. "macOS only": say what Linux support actually is.
+10. The starfield background is a lot for some; offer a plain one.
 ## Worktree named once (review point 1, 2026-11-26)
 
 Grouped by worktree, the group header already says "auth/tokens"; the first
