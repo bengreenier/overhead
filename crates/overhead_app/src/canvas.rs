@@ -3096,9 +3096,6 @@ fn render_card(
                 .border_color(theme.border)
                 .bg(theme.surface_raised)
         })
-        .when(agent && selected, |d| {
-            d.rounded(px(8. * z)).bg(theme.selection.opacity(0.06))
-        })
         .whitespace_nowrap()
         .overflow_hidden()
         .child(star_dot(session.status, 8. * z, theme))
