@@ -356,6 +356,7 @@ impl Shared {
         let offer = crate::app_tools::Offer {
             verdict: defaults.verdict_tool,
             board: defaults.board_tools,
+            outcomes: defaults.verdict_outcomes.clone(),
         };
         if !(offer.verdict || offer.board) || !self.mcp_over_acp.load(Ordering::Relaxed) {
             return None;
@@ -416,7 +417,7 @@ impl Shared {
         let Some((target, offer)) = server else {
             return respond(Reply::Error(-32001, "Unknown server".into()));
         };
-        let outcome = crate::app_tools::handle_with(method, params, offer);
+        let outcome = crate::app_tools::handle_with(method, params, &offer);
         if std::env::var_os("OVERHEAD_DEBUG_MCP").is_some() {
             eprintln!("[mcp] {method} {params:?} -> {outcome:?}");
         }
@@ -2569,6 +2570,7 @@ mod tests {
             mode: "default".into(),
             model: "default".into(),
             verdict_tool: false,
+            verdict_outcomes: Vec::new(),
             board_tools: true,
             hide_agent_tool: false,
         };

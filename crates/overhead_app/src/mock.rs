@@ -288,7 +288,7 @@ pub fn seed() -> (Board, MockBackend) {
 
 /// A custom loop for the demo: measure, check the number, and either
 /// review it or optimize and check again (two branches after the check).
-fn perf_plan() -> crate::loops::LoopPlan {
+pub(crate) fn perf_plan() -> crate::loops::LoopPlan {
     use crate::loops::{LoopChange as C, LoopPlan, NewStep, Next, Outcome, StepChange as S};
     let mut plan = LoopPlan::default();
     let measure = plan.steps[0].id;
@@ -323,10 +323,21 @@ fn perf_plan() -> crate::loops::LoopPlan {
         ),
     ));
     plan.apply(&C::Step(review, S::Exit(Outcome::Pass, Next::Finish)));
+    // A three-way review: approved, changes requested (back to Measure, a
+    // new round), or "flaky numbers": run the check once more, then start
+    // over.
+    let flaky = Outcome::Named("flaky numbers".into());
+    plan.apply(&C::Step(review, S::Options(vec!["flaky numbers".into()])));
+    plan.apply(&C::Step(review, S::Exit(flaky.clone(), Next::Step(check))));
+    plan.apply(&C::Step(review, S::Max(flaky.clone(), Some(1))));
+    plan.apply(&C::Step(review, S::Then(flaky, Next::Step(measure))));
+    // A capped retry: a failing check gets 3 optimize passes per round,
+    // then the run stops.
     plan.apply(&C::Step(
         check,
         S::Exit(Outcome::Fail, Next::Step(optimize)),
     ));
+    plan.apply(&C::Step(check, S::Max(Outcome::Fail, Some(3))));
     plan.apply(&C::Step(
         optimize,
         S::Exit(Outcome::Pass, Next::Step(check)),
@@ -558,6 +569,15 @@ mod tests {
         assert!(plan.problems().is_empty(), "{:?}", plan.problems());
         let titles: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Measure", "Check", "Review", "Optimize"]);
+        let review = &plan.steps[2];
+        assert_eq!(review.outcomes().len(), 3, "a three-way review");
+        let flaky = review
+            .exit(&crate::loops::Outcome::Named("flaky numbers".into()))
+            .unwrap();
+        assert_eq!(flaky.max, Some(1));
+        let check = plan.steps[1].exit(&crate::loops::Outcome::Fail).unwrap();
+        assert_eq!(check.max, Some(3));
+        assert_eq!(check.fallback(), Some(crate::loops::Next::Finish));
     }
 
     #[test]

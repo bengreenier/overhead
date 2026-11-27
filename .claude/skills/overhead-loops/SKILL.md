@@ -34,14 +34,25 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
   - `Custom`: any step edit in planning mode switches to this; it is never
     regenerated from template parameters again.
 - **Steps** form a graph: `Step { work, exits }`, where each `Exit` maps an
-  `Outcome` (`Pass` / `Fail`) to `Next::Step(id)` or `Next::Finish`
-  (`step.next(&outcome)`, `step.outcomes()`). The **first step is the
+  `Outcome` (`Pass` / `Fail` / `Named(String)`, saved as a plain string) to
+  `Next::Step(id)` or `Next::Finish` (`step.exit(&outcome)`,
+  `step.outcomes()`). An exit's optional `max` caps how often it's taken
+  **per round** (`run.taken`, cleared in `advance`); after that the outcome
+  goes to `then` (`exit.fallback()`, Done when unset; a fail that ends there
+  is "“Check” still fails after 3 retries"). A cap on an exit back to the
+  entry never applies, and `problems()` says so. The **first step is the
   entry**: going back to it (or finishing) ends a round; any other exit,
   even to an earlier step, stays in the round. List order is display only.
   Plans saved with `on_pass` / `on_fail` are migrated by `normalize`.
   - `Agent { prompt, workers, carry, decides }`: `carry` is Fresh / Same
     conversation / Fork previous; `decides` makes the marker the pass test.
-  - `Judge { prompt }`: reviews the latest work (agent or Jev).
+  - `Judge { prompt, options }`: reviews the latest work (agent or Jev).
+    `options` are named outcomes ("needs tests"): the judge's prompt gets a
+    line listing them, `submit_verdict`'s `verdict` enum includes them
+    (`AgentDefaults.verdict_outcomes` → `app_tools::Offer.outcomes`), and
+    `parse_verdict` keeps any other `VERDICT: <word>` in `Verdict.outcome`.
+    The engine matches it loosely (`same_name`); an unknown name is a fail.
+    Jev can only pass or fail.
   - `Check { command }`: shell command, exit 0 passes; needs the user's
     approval before it first runs (`LoopControl::Approve`).
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
@@ -89,7 +100,9 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
 ⌘⇧L or "✎ Plan" turns a swarm into its loop's flow diagram
 (`LoopPlan::graph` → `PlanGraph`) with an inspector. The inspector and the
 ⌘K loop items are generated from **one table each**: `fields()` (plan-level
-`LoopField`s) and `step_fields()` (the selected step's editor). Add a loop
+`LoopField`s) and `step_fields()` (the selected step's editor; "Where it
+goes" is `StepControl::Exits` → one `ExitRow` per outcome: destination,
+limit, then, and `LoopChange::InsertStep` to put a step on that path). Add a loop
 parameter there, not in the UI, and both surfaces get it. `problems()`
 lists what would stop a plan from starting (unwired outcomes, missing
 steps, a judge that's the entry or has no agent upstream, no pass path to

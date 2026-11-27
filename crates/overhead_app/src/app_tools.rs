@@ -22,12 +22,14 @@ pub const SERVER_NAME: &str = "overhead";
 pub const VERDICT_TOOL: &str = "submit_verdict";
 
 /// What a session's server offers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Offer {
     /// `submit_verdict` (loop judges).
     pub verdict: bool,
     /// The board tools.
     pub board: bool,
+    /// The judge's named outcomes: verdicts it can give besides pass / fail.
+    pub outcomes: Vec<String>,
 }
 
 /// The board tools' names (answered by the workspace).
@@ -75,12 +77,12 @@ pub enum Reply {
 }
 
 /// Answer one inner MCP request for a server offering `offer`.
-pub fn handle_with(method: &str, params: Option<&Map<String, Value>>, offer: Offer) -> Outcome {
+pub fn handle_with(method: &str, params: Option<&Map<String, Value>>, offer: &Offer) -> Outcome {
     match method {
         "tools/list" => {
             let mut tools = Vec::new();
             if offer.verdict {
-                tools.push(verdict_tool());
+                tools.push(verdict_tool(&offer.outcomes));
             }
             if offer.board {
                 tools.extend(board_tools());
@@ -107,16 +109,16 @@ pub fn handle_with(method: &str, params: Option<&Map<String, Value>>, offer: Off
             if !offer.verdict && name == VERDICT_TOOL {
                 return Outcome::Reply(Reply::Error(-32602, format!("Unknown tool: {name}")));
             }
-            match handle(method, params) {
+            match handle_judge(method, params, &offer.outcomes) {
                 (reply, Some(verdict)) => Outcome::Verdict(reply, verdict),
                 (reply, None) => Outcome::Reply(reply),
             }
         }
-        _ => Outcome::Reply(handle(method, params).0),
+        _ => Outcome::Reply(handle_judge(method, params, &offer.outcomes).0),
     }
 }
 
-fn instructions(offer: Offer) -> String {
+fn instructions(offer: &Offer) -> String {
     let mut parts = Vec::new();
     if offer.verdict {
         parts.push("Judges: call submit_verdict once with your verdict.");
@@ -275,7 +277,17 @@ fn board_tools() -> Vec<Value> {
 
 /// Answer one inner MCP request (verdict server only). Returns the verdict
 /// when it was a valid `submit_verdict` call.
+#[cfg(test)]
 pub fn handle(method: &str, params: Option<&Map<String, Value>>) -> (Reply, Option<Verdict>) {
+    handle_judge(method, params, &[])
+}
+
+/// [`handle`] for a judge with named outcomes.
+fn handle_judge(
+    method: &str,
+    params: Option<&Map<String, Value>>,
+    outcomes: &[String],
+) -> (Reply, Option<Verdict>) {
     let reply = match method {
         "initialize" => Reply::Result(json!({
             "protocolVersion": params
@@ -292,7 +304,7 @@ pub fn handle(method: &str, params: Option<&Map<String, Value>>) -> (Reply, Opti
             "instructions": "overhead's loop tools. Judges: call submit_verdict once with your verdict.",
         })),
         "ping" => Reply::Result(json!({})),
-        "tools/list" => Reply::Result(json!({ "tools": [verdict_tool()] })),
+        "tools/list" => Reply::Result(json!({ "tools": [verdict_tool(outcomes)] })),
         "tools/call" => {
             let name = params.and_then(|p| p.get("name")).and_then(Value::as_str);
             if name != Some(VERDICT_TOOL) {
@@ -304,11 +316,15 @@ pub fn handle(method: &str, params: Option<&Map<String, Value>>) -> (Reply, Opti
             let args = params
                 .and_then(|p| p.get("arguments"))
                 .and_then(Value::as_object);
-            return match parse_args(args) {
+            return match parse_args(args, outcomes) {
                 Ok(verdict) => {
                     let text = format!(
                         "Verdict recorded: {}{}. Nothing else is needed; you can stop here.",
-                        if verdict.pass { "PASS" } else { "FAIL" },
+                        match (&verdict.outcome, verdict.pass) {
+                            (Some(name), _) => name.clone(),
+                            (None, true) => "PASS".into(),
+                            (None, false) => "FAIL".into(),
+                        },
                         verdict
                             .winner
                             .map(|n| format!(", winner {n}"))
@@ -331,7 +347,18 @@ pub fn tool_text(text: &str, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
-fn verdict_tool() -> Value {
+fn verdict_tool(outcomes: &[String]) -> Value {
+    let verdicts: Vec<&str> = ["pass", "fail"]
+        .into_iter()
+        .chain(outcomes.iter().map(String::as_str))
+        .collect();
+    let about = if outcomes.is_empty() {
+        "pass only if the goal is fully achieved.".to_string()
+    } else {
+        "pass only if the goal is fully achieved; one of the other outcomes when it fits \
+         better than fail."
+            .to_string()
+    };
     json!({
         "name": VERDICT_TOOL,
         "description": "Submit your verdict on the work you reviewed. Call this once, \
@@ -341,8 +368,8 @@ fn verdict_tool() -> Value {
             "properties": {
                 "verdict": {
                     "type": "string",
-                    "enum": ["pass", "fail"],
-                    "description": "pass only if the goal is fully achieved."
+                    "enum": verdicts,
+                    "description": about
                 },
                 "winner": {
                     "type": "integer",
@@ -359,16 +386,24 @@ fn verdict_tool() -> Value {
     })
 }
 
-fn parse_args(args: Option<&Map<String, Value>>) -> Result<Verdict, String> {
+fn parse_args(args: Option<&Map<String, Value>>, outcomes: &[String]) -> Result<Verdict, String> {
     let args = args.ok_or("Missing arguments.")?;
-    let pass = match args
-        .get("verdict")
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase)
-    {
-        Some(v) if v == "pass" => true,
-        Some(v) if v == "fail" => false,
-        _ => return Err("`verdict` must be \"pass\" or \"fail\".".into()),
+    let given = args.get("verdict").and_then(Value::as_str).unwrap_or("");
+    let named = outcomes
+        .iter()
+        .find(|o| crate::loops::same_name(o, given))
+        .cloned();
+    let pass = match given.to_ascii_lowercase() {
+        v if v == "pass" => true,
+        v if v == "fail" => false,
+        _ if named.is_some() => false,
+        _ if outcomes.is_empty() => return Err("`verdict` must be \"pass\" or \"fail\".".into()),
+        _ => {
+            return Err(format!(
+                "`verdict` must be \"pass\", \"fail\" or one of: {}.",
+                outcomes.join(", ")
+            ));
+        }
     };
     let winner = match args.get("winner") {
         None | Some(Value::Null) => None,
@@ -389,6 +424,7 @@ fn parse_args(args: Option<&Map<String, Value>>) -> Result<Verdict, String> {
         pass,
         winner,
         feedback,
+        outcome: named,
     })
 }
 
@@ -401,8 +437,9 @@ mod tests {
         let both = Offer {
             verdict: true,
             board: true,
+            outcomes: Vec::new(),
         };
-        let Outcome::Reply(Reply::Result(list)) = handle_with("tools/list", None, both) else {
+        let Outcome::Reply(Reply::Result(list)) = handle_with("tools/list", None, &both) else {
             panic!()
         };
         let names: Vec<_> = list["tools"]
@@ -418,8 +455,9 @@ mod tests {
         let board_only = Offer {
             verdict: false,
             board: true,
+            outcomes: Vec::new(),
         };
-        let Outcome::Reply(Reply::Result(list)) = handle_with("tools/list", None, board_only)
+        let Outcome::Reply(Reply::Result(list)) = handle_with("tools/list", None, &board_only)
         else {
             panic!()
         };
@@ -427,27 +465,28 @@ mod tests {
 
         let call = obj(json!({"name": "spawn_agent", "arguments": {"prompt": "hi"}}));
         assert_eq!(
-            handle_with("tools/call", Some(&call), board_only),
+            handle_with("tools/call", Some(&call), &board_only),
             Outcome::Board("spawn_agent".into(), json!({"prompt": "hi"}))
         );
         // Not offered: an unknown tool.
         let judge = Offer {
             verdict: true,
             board: false,
+            outcomes: Vec::new(),
         };
         assert!(matches!(
-            handle_with("tools/call", Some(&call), judge),
+            handle_with("tools/call", Some(&call), &judge),
             Outcome::Reply(Reply::Error(..))
         ));
         let verdict = obj(
             json!({"name": "submit_verdict", "arguments": {"verdict": "pass", "feedback": "ok"}}),
         );
         assert!(matches!(
-            handle_with("tools/call", Some(&verdict), board_only),
+            handle_with("tools/call", Some(&verdict), &board_only),
             Outcome::Reply(Reply::Error(..))
         ));
         assert!(matches!(
-            handle_with("tools/call", Some(&verdict), judge),
+            handle_with("tools/call", Some(&verdict), &judge),
             Outcome::Verdict(..)
         ));
     }
@@ -505,8 +544,45 @@ mod tests {
             Some(Verdict {
                 pass: true,
                 winner: Some(2),
-                feedback: "ship it".into()
+                feedback: "ship it".into(),
+                outcome: None,
             })
+        );
+    }
+
+    #[test]
+    fn a_judge_with_named_outcomes_can_give_one() {
+        let judge = Offer {
+            verdict: true,
+            board: false,
+            outcomes: vec!["needs tests".into()],
+        };
+        let Outcome::Reply(Reply::Result(list)) = handle_with("tools/list", None, &judge) else {
+            panic!()
+        };
+        assert_eq!(
+            list["tools"][0]["inputSchema"]["properties"]["verdict"]["enum"],
+            json!(["pass", "fail", "needs tests"])
+        );
+        let call = |verdict: &str| {
+            obj(json!({"name": VERDICT_TOOL, "arguments": {"verdict": verdict, "feedback": "f"}}))
+        };
+        let Outcome::Verdict(_, v) = handle_with("tools/call", Some(&call("Needs_Tests")), &judge)
+        else {
+            panic!()
+        };
+        assert_eq!((v.pass, v.outcome.as_deref()), (false, Some("needs tests")));
+        let Outcome::Reply(Reply::Result(r)) =
+            handle_with("tools/call", Some(&call("maybe")), &judge)
+        else {
+            panic!()
+        };
+        assert_eq!(r["isError"], true);
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("needs tests")
         );
     }
 

@@ -177,8 +177,9 @@ fn serve(
         let offer = Offer {
             verdict: false,
             board: true,
+            outcomes: Vec::new(),
         };
-        match crate::app_tools::handle_with(method, params, offer) {
+        match crate::app_tools::handle_with(method, params, &offer) {
             Outcome::Reply(reply) | Outcome::Verdict(reply, _) => respond(reply),
             Outcome::Board(tool, args) => {
                 let id = next.fetch_add(1, Ordering::Relaxed);

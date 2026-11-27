@@ -1660,3 +1660,33 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   graph problems, DFS loop-backs, plan columns/rows, no-overlap layout, demo
   plan valid), perf smoke, planning mode screenshots of both demo swarms
   (the default plan draws as before).
+
+## Custom loops, phase 1: named outcomes and capped retries (2026-11-27)
+
+- Landed #106 (plan) and #107 (phase 0); main verified (234 / 235).
+- `Outcome::Named(String)` (serde as a plain string, so old saves load
+  unchanged). Judges get `options`; the judge prompt is appended a line
+  naming them (works with edited prompts), `submit_verdict`'s verdict enum
+  includes them, `VERDICT: <name>` text works too. Unknown names = fail.
+  Jev judges can't give them (a plan problem says so).
+- `Exit { max, then }`: **counted per round**, not per run as the plan page
+  said: an inner retry ("fix up to 3×") should get fresh tries each round,
+  and rounds already have `max_iterations`. So a cap on an exit back to the
+  entry is meaningless and reported as a problem. Uncapped `then` = stop
+  (error "“X” still fails after N retries"; Completed if it was a pass).
+- Inspector: "Other outcomes" (text) and "Where it goes": a row per outcome
+  with Go to / Up to / Then / Insert (+ Agent/Judge/Check on that path,
+  `LoopChange::InsertStep`).
+- Diagram: one edge per destination (shared outcomes joined with " / "),
+  "≤3" on capped edges, "…, then stop" instead of an edge to Done, a
+  separate "X again" edge for an explicit fallback.
+- Demo perf-sweep: Check fails → Optimize ≤3, then stop; Review is
+  three-way: approved / changes requested (→ Measure) / "flaky numbers"
+  (→ Check ≤1, then → Measure). The mock judge gives its first named
+  outcome in round 1, so the demo run is: flaky → recheck → flaky again →
+  round 2 → approved (test `mock_backend_completes_the_demo_custom_loop`).
+- Deferred: named outcomes for checks (by exit code) — needs `run_check`
+  to return the code; Human / Merge steps are phase 3.
+- Verified: 245 / 246 tests, clippy both feature sets, perf smoke 6/6,
+  release demo planning mode (diagram + Review inspector) captured with
+  the neutral prompt.
