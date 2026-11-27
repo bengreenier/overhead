@@ -50,6 +50,7 @@ on PATH → `target/agents/claude-agent-acp/<newest>/` relative to the exe. Sets
 | interrupt / losing sibling | `session/cancel` |
 | permission card | `session/request_permission` held until the user picks an option |
 | after restart | `AgentCommand::Attach` registers dormant sessions; first use → `session/resume` |
+| idle (`agent_sleep_after_min`, default 10) | `AgentCommand::Sleep`: `session/close` (the `claude` process exits, ~300 MB) and the session goes dormant as after a restart. Only when `Board::can_sleep` (nothing running/blocked/asking, no background tasks or subagents, not in a running loop). Any later revision change wakes eligibility again |
 | delete session | cancel + `session/close` for all its branches |
 
 Forks carry `source: (agent_session, Option<cursor>)` from the board

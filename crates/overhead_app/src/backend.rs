@@ -171,6 +171,14 @@ pub enum AgentCommand {
     },
     /// The session was deleted; drop any in-flight work.
     Close { session: SessionId },
+    /// The session has been idle a while: close its agent sessions (their
+    /// processes exit) but keep them resumable, as after a restart. The next
+    /// message or fork resumes them (`cwd`/`defaults` for that).
+    Sleep {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+        defaults: AgentDefaults,
+    },
 }
 
 /// Whether the backend can take work.
@@ -537,6 +545,7 @@ impl AgentBackend for MockBackend {
             AgentCommand::Close { session } => {
                 self.scripts.retain(|s| s.target.session != session);
             }
+            AgentCommand::Sleep { .. } => {}
         }
     }
 

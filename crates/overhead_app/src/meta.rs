@@ -446,11 +446,105 @@ pub struct Jobs {
     pub summary: bool,
 }
 
-/// What's worth asking now. Only sessions whose agents are all at rest (a
-/// turn ended) are looked at, so it runs at turn ends, not mid-stream.
+/// What's worth asking now (every job; the app takes a few at a time with
+/// [`next_jobs`]). Only sessions whose agents are all at rest (a turn ended)
+/// are looked at, so it runs at turn ends, not mid-stream.
+#[cfg(test)]
 pub fn meta_jobs(board: &Board, state: &MetaState, jobs: Jobs) -> Vec<Job> {
+    next_jobs(board, state, jobs, usize::MAX, &|_| false)
+}
+
+/// Up to `limit` jobs to start now, skipping subjects `busy` says are in
+/// flight. Cheap enough for the UI thread on any board: finding work only
+/// counts and hashes; transcripts are built for the jobs returned.
+pub fn next_jobs(
+    board: &Board,
+    state: &MetaState,
+    jobs: Jobs,
+    limit: usize,
+    busy: &dyn Fn((u8, u64)) -> bool,
+) -> Vec<Job> {
+    let mut out = find_jobs(board, state, jobs, limit, busy);
+    for job in &mut out {
+        fill_transcript(board, job);
+    }
+    out
+}
+
+/// The transcript a job sends (left empty while finding work).
+fn fill_transcript(board: &Board, job: &mut Job) {
+    let root = |session: SessionId| match &board.session(session)?.body {
+        SessionBody::Agent(agent) => Some(&agent.root),
+        SessionBody::Terminal(_) => None,
+    };
+    match job {
+        Job::Title {
+            session,
+            transcript,
+            ..
+        } => {
+            if let Some(root) = root(*session) {
+                *transcript = self::transcript(&active_path(root), 6000);
+            }
+        }
+        Job::BranchName { branch, transcript } => {
+            if let Some(node) = root(branch.session).and_then(|r| r.find(branch.node)) {
+                *transcript = self::transcript(&[node], 3000);
+            }
+        }
+        Job::Labels {
+            session,
+            transcript,
+            ..
+        } => {
+            if let Some(root) = root(*session) {
+                *transcript = self::transcript(&active_path(root), 6000);
+            }
+        }
+        Job::Summary {
+            session,
+            transcript,
+            ..
+        } => {
+            if let Some(root) = root(*session) {
+                *transcript = self::transcript(&active_path(root), 8000);
+            }
+        }
+        Job::SwarmName { .. } => {}
+    }
+}
+
+fn find_jobs(
+    board: &Board,
+    state: &MetaState,
+    jobs: Jobs,
+    limit: usize,
+    busy: &dyn Fn((u8, u64)) -> bool,
+) -> Vec<Job> {
+    use std::collections::{HashMap, HashSet};
+    // Look-ups by id (the state's lists grow with the board).
+    let human_named: HashSet<&Subject> = state.human_named.iter().collect();
+    let titled: HashMap<SessionId, usize> = state.titled.iter().copied().collect();
+    let named_branches: HashSet<&Target> = state.named_branches.iter().collect();
+    let summarized: HashSet<SessionId> = state.summarized.iter().copied().collect();
+    let labeled_at: HashMap<SessionId, u64> = state.labeled_at.iter().copied().collect();
+    let summarized_at: HashMap<SessionId, u64> = state.summarized_at.iter().copied().collect();
+    let noted: HashSet<Subject> = board
+        .annotations
+        .iter()
+        .filter(|a| !a.note.is_empty())
+        .map(|a| a.subject)
+        .collect();
     let mut out = Vec::new();
+    let push = |out: &mut Vec<Job>, job: Job| {
+        if out.len() < limit && !busy(job.key()) {
+            out.push(job);
+        }
+    };
     for session in &board.sessions {
+        if out.len() >= limit {
+            return out;
+        }
         let SessionBody::Agent(agent) = &session.body else {
             continue;
         };
@@ -471,19 +565,18 @@ pub fn meta_jobs(board: &Board, state: &MetaState, jobs: Jobs) -> Vec<Job> {
             continue;
         }
         let subject = Subject::Session(session.id);
-        if jobs.names && !state.human_named.contains(&subject) {
-            let last = state
-                .titled
-                .iter()
-                .find(|(s, _)| *s == session.id)
-                .map(|(_, t)| *t);
+        if jobs.names && !human_named.contains(&subject) {
+            let last = titled.get(&session.id).copied();
             // First reply, then again as the conversation grows (2, 4, 8 … turns).
             if last.is_none_or(|t| turns >= (t * 2).max(t + 1)) {
-                out.push(Job::Title {
-                    session: session.id,
-                    turns,
-                    transcript: transcript(&path, 6000),
-                });
+                push(
+                    &mut out,
+                    Job::Title {
+                        session: session.id,
+                        turns,
+                        transcript: String::new(),
+                    },
+                );
             }
         }
         if jobs.names {
@@ -494,52 +587,62 @@ pub fn meta_jobs(board: &Board, state: &MetaState, jobs: Jobs) -> Vec<Job> {
                     node: node.id,
                 };
                 if node.id == agent.root.id
-                    || state.named_branches.contains(&t)
-                    || state.human_named.contains(&Subject::branch(&t))
+                    || named_branches.contains(&t)
+                    || human_named.contains(&Subject::branch(&t))
                     || !node.entries.iter().any(|e| e.kind == EntryKind::Message)
                 {
                     return;
                 }
-                out.push(Job::BranchName {
-                    branch: t,
-                    transcript: transcript(&[node], 3000),
-                });
+                push(
+                    &mut out,
+                    Job::BranchName {
+                        branch: t,
+                        transcript: String::new(),
+                    },
+                );
             });
         }
         let print = output_print(&path);
-        let at = |v: &[(SessionId, u64)]| v.iter().find(|(s, _)| *s == session.id).map(|(_, p)| *p);
-        if jobs.labels && at(&state.labeled_at) != Some(print) {
-            out.push(Job::Labels {
-                session: session.id,
-                print,
-                transcript: transcript(&path, 6000),
-            });
+        if jobs.labels && labeled_at.get(&session.id) != Some(&print) {
+            push(
+                &mut out,
+                Job::Labels {
+                    session: session.id,
+                    print,
+                    transcript: String::new(),
+                },
+            );
         }
-        let note = board.note(subject);
         if jobs.summary
-            && at(&state.summarized_at) != Some(print)
-            && (note.is_empty() || state.summarized.contains(&session.id))
+            && summarized_at.get(&session.id) != Some(&print)
+            && (!noted.contains(&subject) || summarized.contains(&session.id))
         {
-            out.push(Job::Summary {
-                session: session.id,
-                print,
-                transcript: transcript(&path, 8000),
-            });
+            push(
+                &mut out,
+                Job::Summary {
+                    session: session.id,
+                    print,
+                    transcript: String::new(),
+                },
+            );
         }
     }
     if jobs.names {
         for swarm in &board.swarms {
             if state.named_swarms.contains(&swarm.id)
-                || state.human_named.contains(&Subject::Swarm(swarm.id))
+                || human_named.contains(&Subject::Swarm(swarm.id))
                 || swarm.goal.trim().is_empty()
                 || !is_default_swarm_name(&swarm.name)
             {
                 continue;
             }
-            out.push(Job::SwarmName {
-                swarm: swarm.id,
-                goal: swarm.goal.clone(),
-            });
+            push(
+                &mut out,
+                Job::SwarmName {
+                    swarm: swarm.id,
+                    goal: swarm.goal.clone(),
+                },
+            );
         }
     }
     out
@@ -662,6 +765,15 @@ mod tests {
         });
         let all = meta_jobs(&board, &MetaState::default(), jobs);
         assert!(all.iter().any(|j| matches!(j, Job::Title { turns: 1, .. })));
+        // The app takes what it has room for, skipping what's in flight,
+        // with the same transcripts.
+        let next = next_jobs(&board, &MetaState::default(), jobs, 1, &|k| {
+            k == all[0].key()
+        });
+        assert_eq!(next, vec![all[1].clone()]);
+        assert!(
+            matches!(&next[0], Job::Labels { transcript, .. } | Job::Summary { transcript, .. } | Job::Title { transcript, .. } if !transcript.is_empty())
+        );
         assert!(all.iter().any(|j| matches!(j, Job::Labels { .. })));
         assert!(all.iter().any(|j| matches!(j, Job::Summary { .. })));
         // Titled at 1 turn: not again until 2.

@@ -259,6 +259,9 @@ pub struct Settings {
     pub agent_max_depth: usize,
     /// Agent sessions working at once before spawns are refused.
     pub agent_max_live: usize,
+    /// Minutes an agent session sits quiet before its process is closed
+    /// (resumed on the next message, as after a restart). 0 keeps them all.
+    pub agent_sleep_after_min: u32,
     /// Terminal text size (points at 100% zoom).
     pub terminal_font_size: f32,
 }
@@ -272,7 +275,8 @@ impl Default for Settings {
             simulate_activity: true,
             level_of_detail: true,
             zoom_sensitivity: 1.0,
-            min_zoom: 0.1,
+            // Far enough out that a board of a few hundred sessions fits.
+            min_zoom: 0.04,
             max_zoom: 2.0,
             animation_duration: 0.35,
             agent_mode: AgentMode::Auto,
@@ -304,6 +308,7 @@ impl Default for Settings {
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
+            agent_sleep_after_min: 10,
             terminal_font_size: crate::terminal::FONT_SIZE,
         }
     }
@@ -672,7 +677,7 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Minimum zoom",
             description: "Furthest you can zoom out.",
             control: Control::Choice(|| {
-                percent_options(&[0.05, 0.1, 0.25, 0.5], SettingChange::MinZoom)
+                percent_options(&[0.03, 0.04, 0.1, 0.25, 0.5], SettingChange::MinZoom)
             }),
         },
         SettingDef {
