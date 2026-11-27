@@ -1524,3 +1524,21 @@ runners are unstable). CI runs perf smoke with `OVERHEAD_PERF_SLACK=10`
 "Perf smoke (release, informational)": it prints the numbers and only a
 catastrophe shows, never failing the build. Judge performance on a quiet Mac
 at slack 1.
+## Compact when zoomed out (2026-11-26)
+
+The bands between swarms at zoom-to-fit were full cards' room (branches up
+to 420 world px) that a star doesn't use. New setting "Compact when zoomed
+out" (`compact_far`, default on): once the camera is headed below LOD_ZOOM,
+layout caps each branch and terminal grid at `COMPACT_HEIGHT` (200), so the
+board packs tighter (demo: 1,789 → 1,378 tall).
+- The mode follows the camera's target zoom and flips where a zoom is set
+  (scroll-zoom, ⌘=/⌘-, ⌘1, focus jumps) plus a per-frame fallback. Each mode
+  keeps its own `SessionCache`, swapped on a flip.
+- A flip doesn't move the camera: the new layout is offset (`scene_offset`,
+  applied to every layout) so the branch under the pointer (scroll-zoom),
+  the focused session (jumps) or the one nearest the view's centre stays
+  where it is; the rest animates around it.
+- Zoom-to-fit fits the full layout; if that lands below LOD_ZOOM it fits the
+  compact one instead, capped at 0.98 × LOD_ZOOM, so fit and layout agree
+  and can't oscillate. Tried first: centring stars in the full cards' room;
+  trees went uneven and the gaps barely shrank.

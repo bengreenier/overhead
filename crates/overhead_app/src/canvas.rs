@@ -476,6 +476,12 @@ pub struct CanvasView {
     measure: GpuiTextMeasure,
     /// Unchanged sessions' frames, reused across relayouts.
     session_cache: crate::layout::SessionCache,
+    /// The other layout mode's cache (full vs compact zoomed-out), swapped
+    /// in when the mode flips, so crossing back and forth stays cheap.
+    other_cache: crate::layout::SessionCache,
+    /// Added to every layout: flipping layout modes shifts the board so the
+    /// session under the pointer (or the view's centre) stays put.
+    scene_offset: (f32, f32),
     /// The next spark frame, when sparks are all that's moving.
     spark_tick: Option<gpui::Task<()>>,
     /// The last relayout left off-screen sessions with old frames (over
@@ -632,6 +638,8 @@ impl CanvasView {
             layout_config: LayoutConfig::default(),
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
             session_cache: Default::default(),
+            other_cache: Default::default(),
+            scene_offset: (0.0, 0.0),
             spark_tick: None,
             layout_backlog: false,
             backlog_tick: None,
@@ -786,9 +794,9 @@ impl CanvasView {
     }
 
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let zoom = cx
-            .global::<Settings>()
-            .clamp_zoom(self.rig.zoom_target() * factor);
+        let settings = cx.global::<Settings>().clone();
+        let zoom = settings.clamp_zoom(self.rig.zoom_target() * factor);
+        self.use_layout_for(zoom, None, None, true, &settings, cx);
         self.rig.set_zoom_target(zoom);
         cx.notify();
     }
@@ -796,12 +804,22 @@ impl CanvasView {
     /// 100%, landing on something: the selected branch, else the branch
     /// nearest the middle of the view (not whatever sky was there).
     pub fn actual_size(&mut self, cx: &mut Context<Self>) {
-        let zoom = cx.global::<Settings>().clamp_zoom(1.0);
-        let selected = self
-            .selected
-            .as_ref()
-            .and_then(|t| self.hit_nodes.iter().find(|(h, _)| h == t))
-            .map(|(_, r)| *r);
+        let settings = cx.global::<Settings>().clone();
+        let zoom = settings.clamp_zoom(1.0);
+        // Full-size cards first, so the landing spot is where they are.
+        let keep = self.selected.as_ref().map(|t| t.session);
+        self.use_layout_for(zoom, None, keep, true, &settings, cx);
+        let nodes = || {
+            self.scene
+                .sessions
+                .iter()
+                .flat_map(|s| s.nodes.iter().map(move |n| (s.id, n)))
+        };
+        let selected = self.selected.as_ref().and_then(|t| {
+            nodes()
+                .find(|(id, n)| *id == t.session && n.id == t.node)
+                .map(|(_, n)| n.rect)
+        });
         let nearest = || {
             let (vw, vh) = self.viewport_size();
             let (mx, my) = self
@@ -809,10 +827,9 @@ impl CanvasView {
                 .camera(vw.max(1.), vh.max(1.))
                 .to_world(vw / 2., vh / 2.);
             let d = |r: &Rect| (r.x + r.w / 2. - mx).powi(2) + (r.y + r.h / 2. - my).powi(2);
-            self.hit_nodes
-                .iter()
-                .map(|(_, r)| *r)
-                .chain(self.hit_cards.iter().map(|(_, r)| *r))
+            nodes()
+                .map(|(_, n)| n.rect)
+                .chain(self.scene.sessions.iter().map(|s| s.rect))
                 .min_by(|a, b| d(a).total_cmp(&d(b)))
         };
         match selected.or_else(nearest) {
@@ -835,6 +852,122 @@ impl CanvasView {
     fn viewport_size(&self) -> (f32, f32) {
         let size = self.viewport.get().size;
         (f32::from(size.width), f32::from(size.height))
+    }
+
+    /// The layout mode a camera headed for `zoom` wants: compact once
+    /// branches are stars (Settings → Compact when zoomed out), else full.
+    fn compact_for(zoom: f32, settings: &Settings) -> Option<f32> {
+        (settings.compact_far && settings.level_of_detail && zoom < LOD_ZOOM)
+            .then_some(crate::layout::COMPACT_HEIGHT)
+    }
+
+    /// Switch to the layout `zoom` wants, now, if it isn't the current one.
+    /// The board shifts so what's at screen point `at` (default: the view's
+    /// centre), or session `keep` when given, stays where it is on screen;
+    /// everything else animates to its new place around it. `at: None,
+    /// keep: None` with `anchored: false` switches without shifting (for a
+    /// camera target computed against the new mode already).
+    fn use_layout_for(
+        &mut self,
+        zoom: f32,
+        at: Option<(f32, f32)>,
+        keep: Option<SessionId>,
+        anchored: bool,
+        settings: &Settings,
+        cx: &mut Context<Self>,
+    ) {
+        let compact = Self::compact_for(zoom, settings);
+        if compact == self.layout_config.compact {
+            return;
+        }
+        let (vw, vh) = self.viewport_size();
+        let (sx, sy) = at.unwrap_or((vw / 2., vh / 2.));
+        let (wx, wy) = self.current_camera().to_world(sx, sy);
+        // The session to hold still: the one asked for, else the one under
+        // the point, else the nearest; and where on it the point is.
+        let anchor = anchored
+            .then(|| {
+                let d = |r: &Rect| {
+                    let cx = wx.clamp(r.x, r.right());
+                    let cy = wy.clamp(r.y, r.bottom());
+                    (cx - wx).powi(2) + (cy - wy).powi(2)
+                };
+                match keep {
+                    Some(id) => self
+                        .scene
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| ((s.id, None), s.rect)),
+                    // The nearest branch (or terminal): finer than its
+                    // session, whose inside re-packs too.
+                    None => anchors(&self.scene).min_by(|a, b| d(&a.1).total_cmp(&d(&b.1))),
+                }
+            })
+            .flatten()
+            .map(|(key, r)| {
+                let fx = ((wx - r.x) / r.w.max(1.)).clamp(0., 1.);
+                let fy = ((wy - r.y) / r.h.max(1.)).clamp(0., 1.);
+                // Past the rect's edge the point keeps its plain offset.
+                let rest = (wx - (r.x + fx * r.w), wy - (r.y + fy * r.h));
+                (key, fx, fy, rest)
+            });
+        std::mem::swap(&mut self.session_cache, &mut self.other_cache);
+        self.layout_config.compact = compact;
+        self.relayout(settings, cx);
+        self.layout_dirty = false;
+        if let Some((key, fx, fy, rest)) = anchor
+            && let Some(r) = match key.1 {
+                None => self
+                    .scene
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == key.0)
+                    .map(|s| s.rect),
+                Some(_) => anchors(&self.scene)
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, r)| r),
+            }
+        {
+            let dx = wx - (r.x + fx * r.w + rest.0);
+            let dy = wy - (r.y + fy * r.h + rest.1);
+            self.scene.translate(dx, dy);
+            self.scene_offset.0 += dx;
+            self.scene_offset.1 += dy;
+        }
+        cx.notify();
+    }
+
+    /// What `drawn_bounds` would be in layout mode `compact` (laid out now
+    /// if it isn't the current mode, into that mode's cache).
+    fn bounds_in_mode(
+        &mut self,
+        compact: Option<f32>,
+        settings: &Settings,
+        cx: &mut Context<Self>,
+    ) -> Rect {
+        if compact == self.layout_config.compact {
+            return drawn_bounds(&self.scene);
+        }
+        let mut config = self.layout_config.clone();
+        config.compact = compact;
+        let board = self.board.read(cx);
+        let clusters = build_clusters(board, settings.grouping_levels());
+        // Everything, now: a fit needs the whole board's bounds.
+        let everything = crate::layout::Budget {
+            until: Instant::now() + std::time::Duration::from_secs(10),
+            urgent: Default::default(),
+        };
+        let (mut scene, _) = crate::layout::layout_budgeted(
+            board,
+            &clusters,
+            &config,
+            &mut self.measure,
+            &mut self.other_cache,
+            &everything,
+        );
+        scene.translate(self.scene_offset.0, self.scene_offset.1);
+        drawn_bounds(&scene)
     }
 
     /// The board and agent are ready: let the galaxy go. `quick` when there
@@ -1105,6 +1238,10 @@ impl CanvasView {
             let factor = (dy * 0.0025 * settings.zoom_sensitivity).exp();
             let zoom = settings.clamp_zoom(camera.zoom * factor);
             let (ax, ay) = self.local(event.position);
+            // Crossing into (or out of) stars re-packs the board around
+            // what's under the pointer; the camera doesn't move.
+            let settings = settings.clone();
+            self.use_layout_for(zoom, Some((ax, ay)), None, true, &settings, cx);
             let (wx, wy) = camera.to_world(ax, ay);
             let (w, h) = self.viewport_size();
             self.rig
@@ -1415,6 +1552,8 @@ impl CanvasView {
             &budget,
         );
         self.layout_backlog = deferred;
+        let mut scene = scene;
+        scene.translate(self.scene_offset.0, self.scene_offset.1);
         let previous = std::mem::replace(&mut self.scene, scene);
 
         // What's on the board now, by key (lookups below are per previous
@@ -1505,6 +1644,18 @@ impl Render for CanvasView {
         self.tracks.step(dt, omega);
         self.rig.step(dt, omega);
 
+        // The layout mode follows where the camera is headed. A jump to a
+        // branch keeps that branch's session still; anything else keeps
+        // the view's centre (fits switch modes themselves, below).
+        if let Some(id) = self.pending_focus.as_ref().map(|t| t.session) {
+            let zoom = self.rig.zoom_target().max(1.0);
+            self.use_layout_for(zoom, None, Some(id), true, &settings, cx);
+        } else if self.pending_swarm.is_some() {
+            self.use_layout_for(1.0, None, None, true, &settings, cx);
+        } else if self.pending_fit.is_none() {
+            let zoom = self.rig.zoom_target();
+            self.use_layout_for(zoom, None, None, true, &settings, cx);
+        }
         if std::mem::take(&mut self.layout_dirty) {
             self.relayout(&settings, cx);
             // Off-screen sessions left over: catch up a little later (the
@@ -1559,34 +1710,19 @@ impl Render for CanvasView {
                 self.pending_fit = Some(false);
             }
             if let Some(snap) = self.pending_fit.take() {
-                // What's drawn (branches, terminals, swarm headers), not the
-                // layout's reserved width, so a small window isn't lopsided.
-                let drawn = self
-                    .scene
-                    .sessions
-                    .iter()
-                    .flat_map(|s| {
-                        // Node rects are already in board coordinates.
-                        let nodes: Vec<Rect> = s.nodes.iter().map(|n| n.rect).collect();
-                        if nodes.is_empty() {
-                            vec![s.rect]
-                        } else {
-                            nodes
-                        }
-                    })
-                    .chain(
-                        self.scene
-                            .clusters
-                            .iter()
-                            .map(|c| Rect::new(c.rect.x, c.rect.y, 1., 1.)),
-                    )
-                    .reduce(|a, b| {
-                        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-                        let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
-                        Rect::new(x0, y0, x1 - x0, y1 - y0)
-                    })
-                    .unwrap_or(self.scene.bounds);
-                let (x, y, z) = self.frame_rect(drawn, &settings, 1.0);
+                // Fit the full layout; if that lands where branches are
+                // stars, fit the compact one instead (stopping short of
+                // where stars turn back into cards), so the fit and the
+                // layout it frames agree and it can't flip back and forth.
+                let full = self.bounds_in_mode(None, &settings, cx);
+                let (mut x, mut y, mut z) = self.frame_rect(full, &settings, 1.0);
+                if let Some(compact) = Self::compact_for(z, &settings) {
+                    let bounds = self.bounds_in_mode(Some(compact), &settings, cx);
+                    let (fx, fy, fz) = self.frame_rect(bounds, &settings, 1.0);
+                    (x, y, z) = (fx, fy, settings.clamp_zoom(fz.min(LOD_ZOOM * 0.98)));
+                }
+                // Targets were computed in that mode: switch without a shift.
+                self.use_layout_for(z, None, None, false, &settings, cx);
                 if snap {
                     self.rig.snap_to(x, y, z);
                 } else {
@@ -3561,6 +3697,48 @@ fn readable_line(text: &str) -> Option<String> {
 
 /// Where a zoomed-out branch's star sits in its (screen) rect: centred,
 /// near the top, so a label fits beneath it.
+/// Things a layout flip can hold still: each branch, keyed by (session,
+/// branch), and each terminal (a session without branches), by (session,
+/// None).
+fn anchors(scene: &Scene) -> impl Iterator<Item = ((SessionId, Option<NodeId>), Rect)> + '_ {
+    scene.sessions.iter().flat_map(|s| {
+        let whole = s.nodes.is_empty().then_some(((s.id, None), s.rect));
+        whole
+            .into_iter()
+            .chain(s.nodes.iter().map(move |n| ((s.id, Some(n.id)), n.rect)))
+    })
+}
+
+/// What's drawn (branches, terminals, swarm headers), not the layout's
+/// reserved width, so a small window isn't lopsided: what zoom-to-fit
+/// frames.
+fn drawn_bounds(scene: &Scene) -> Rect {
+    scene
+        .sessions
+        .iter()
+        .flat_map(|s| {
+            // Node rects are already in board coordinates.
+            let nodes: Vec<Rect> = s.nodes.iter().map(|n| n.rect).collect();
+            if nodes.is_empty() {
+                vec![s.rect]
+            } else {
+                nodes
+            }
+        })
+        .chain(
+            scene
+                .clusters
+                .iter()
+                .map(|c| Rect::new(c.rect.x, c.rect.y, 1., 1.)),
+        )
+        .reduce(|a, b| {
+            let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+            let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        })
+        .unwrap_or(scene.bounds)
+}
+
 /// The Git logo, `size` square: marks a branch named for its worktree.
 /// Muted, not Git's orange: on a canvas where colour means state, an
 /// orange-red mark read as "failed".

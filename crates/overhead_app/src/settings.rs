@@ -146,6 +146,8 @@ pub enum BoolSetting {
     ShowGrid,
     /// The coloured glow behind each swarm.
     SwarmGlow,
+    /// Re-pack the board tightly when zoomed out to stars.
+    CompactFar,
     SimulateActivity,
     LevelOfDetail,
     CleanupWorktrees,
@@ -197,6 +199,9 @@ pub struct Settings {
     /// Each swarm's coloured glow on the canvas (off, with `show_grid`
     /// off: a plain background).
     pub swarm_glow: bool,
+    /// Zoomed out to stars, sessions re-pack into the room a star needs
+    /// instead of keeping their full cards' room.
+    pub compact_far: bool,
     pub simulate_activity: bool,
     /// Collapse cards to outlines when zoomed far out.
     pub level_of_detail: bool,
@@ -278,6 +283,7 @@ impl Default for Settings {
             flow: ClusterFlow::Rows,
             show_grid: true,
             swarm_glow: true,
+            compact_far: true,
             simulate_activity: true,
             level_of_detail: true,
             zoom_sensitivity: 1.0,
@@ -353,6 +359,7 @@ impl Settings {
         match field {
             BoolSetting::ShowGrid => self.show_grid,
             BoolSetting::SwarmGlow => self.swarm_glow,
+            BoolSetting::CompactFar => self.compact_far,
             BoolSetting::SimulateActivity => self.simulate_activity,
             BoolSetting::LevelOfDetail => self.level_of_detail,
             BoolSetting::CleanupWorktrees => self.cleanup_worktrees,
@@ -381,6 +388,7 @@ impl Settings {
                 let value = match field {
                     BoolSetting::ShowGrid => &mut self.show_grid,
                     BoolSetting::SwarmGlow => &mut self.swarm_glow,
+                    BoolSetting::CompactFar => &mut self.compact_far,
                     BoolSetting::SimulateActivity => &mut self.simulate_activity,
                     BoolSetting::LevelOfDetail => &mut self.level_of_detail,
                     BoolSetting::CleanupWorktrees => &mut self.cleanup_worktrees,
@@ -662,6 +670,12 @@ pub fn definitions() -> Vec<SettingDef> {
             title: "Level of detail",
             description: "Zoomed out, branches become stars (with their name, state and latest line in the middle range) instead of shrinking cards.",
             control: Control::Toggle(BoolSetting::LevelOfDetail),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Compact when zoomed out",
+            description: "Once branches become stars, sessions pack into the room a star needs instead of keeping their full cards' room, so there are no wide empty bands between swarms. The board re-packs as you cross that zoom, keeping what's under the pointer in place.",
+            control: Control::Toggle(BoolSetting::CompactFar),
         },
         SettingDef {
             section: Section::Canvas,
