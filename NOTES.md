@@ -1494,3 +1494,9 @@ judge, Implement ↔ Review, Ralph) and ⌘J's queue of agents waiting on you;
 the canvas is last in the feature list. Seen while capturing it: the plan
 inspector's subtitle repeats the template ("Repeat until done · Repeat until
 done · not started"). Follow-up.
+## Platforms, stated (review point 9, 2026-11-26)
+
+README has a Platforms table instead of "macOS only so far": macOS is daily
+use; Linux builds, lints and passes every test (perf smoke too) in CI on
+Ubuntu but hasn't been run on a Linux desktop, has silent notifications and
+no installer; Windows isn't built. Lists the apt packages CI installs.
