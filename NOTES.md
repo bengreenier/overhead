@@ -52,8 +52,14 @@ project.
         zoom to 5% steps → 5.8 ms: about half the extra is text shaped and
         rasterized again at each new size (gpui caches by size, last two
         frames only).
-- [ ] Cheaper glows at fit: one shared blurred sprite per status color, or
-      no blur below a zoom, would halve GPU time there.
+- [x] Cheaper glows at fit (2026-11-26, `perf/cheap-glows`): only bright
+      branch stars (running, waiting, failed) glow. Pan at fit, same
+      session: GPU 3.5 → 3.1 ms/frame avg, p95 8.6 → 7.3 ms; whole frame
+      6.8 → 6.45 ms. Tried first: pre-blurred glow sprites (`paint_image`
+      per star, cropped to what shows): GPU 2.9 / p95 6.3 ms, but each
+      `paint_image` costs CPU (atlas lookup + scene insert), so whole frames
+      went to 7.5 ms and idle CPU up; dropped. Dim halos peaked near 4%
+      alpha and are invisible at normal size (checked magnified).
 - [x] Big boards and startup (2026-11-26, plan items 5 and 7,
       `perf/big-boards`): minimum zoom defaults to 4% (presets 3/4/10/25/50%),
       enough for ~500 sessions on screen; swarm names truncate instead of
