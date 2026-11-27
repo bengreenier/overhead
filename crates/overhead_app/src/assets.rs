@@ -12,9 +12,6 @@ const ICONS: &[(&str, &[u8])] = &[("icons/git.svg", include_bytes!("../assets/ic
 /// The Git logo, for `svg().path(..)`.
 pub const GIT_ICON: &str = "icons/git.svg";
 
-/// Git's orange (`#f03c2e`); svg() draws icons in one colour.
-pub const GIT_ORANGE: u32 = 0xf03c2e;
-
 pub struct Assets;
 
 impl AssetSource for Assets {
