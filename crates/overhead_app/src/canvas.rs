@@ -300,6 +300,12 @@ impl CameraRig {
     fn is_settled(&self) -> bool {
         self.cx.is_settled() && self.cy.is_settled() && self.log_zoom.is_settled()
     }
+
+    /// Where the camera is headed (centre, log zoom), exactly as set: equal
+    /// to an earlier reading only if nothing has moved it since.
+    fn target(&self) -> (f32, f32, f32) {
+        (self.cx.target, self.cy.target, self.log_zoom.target)
+    }
 }
 
 struct GhostSession {
@@ -500,6 +506,11 @@ pub struct CanvasView {
     /// Viewport size last frame; planning re-frames when it changes (the
     /// inspector docks beside the canvas and narrows it).
     last_viewport: (f32, f32),
+    /// The camera target the last zoom-to-fit set, and the board bounds it
+    /// framed. While the camera is still there, a board that grows (agents
+    /// streaming, the demo filling in) or a resized window fits again, so
+    /// "fit" keeps meaning everything, not what existed at the time.
+    fitted: Option<((f32, f32, f32), Rect)>,
     drag_last: Option<Point<Pixels>>,
     /// Fit the whole board on the next frame; `snap` skips the animation.
     pending_fit: Option<bool>,
@@ -635,6 +646,7 @@ impl CanvasView {
             frame_log: None,
             pending_swarm: None,
             last_viewport: (0.0, 0.0),
+            fitted: None,
             plan_step: None,
             last_plan_size: None,
             drag_last: None,
@@ -1522,13 +1534,21 @@ impl Render for CanvasView {
 
         let (vw, vh) = self.viewport_size();
         let measured = vw > 0.0 && vh > 0.0;
-        if (vw, vh) != self.last_viewport {
+        let viewport_changed = (vw, vh) != self.last_viewport;
+        if viewport_changed {
             self.last_viewport = (vw, vh);
             if let Some(id) = self.layout_config.planning {
                 self.pending_swarm = Some(id);
             }
         }
         if measured {
+            if self.pending_fit.is_none()
+                && let Some((target, bounds)) = self.fitted
+                && target == self.rig.target()
+                && (bounds != self.scene.bounds || viewport_changed)
+            {
+                self.pending_fit = Some(false);
+            }
             if let Some(snap) = self.pending_fit.take() {
                 // What's drawn (branches, terminals, swarm headers), not the
                 // layout's reserved width, so a small window isn't lopsided.
@@ -1563,6 +1583,7 @@ impl Render for CanvasView {
                 } else {
                     self.rig.animate_to(x, y, z);
                 }
+                self.fitted = Some((self.rig.target(), self.scene.bounds));
             }
             if let Some(target) = self.pending_focus.take()
                 && let Some(frame) = self.scene.sessions.iter().find(|s| s.id == target.session)

@@ -1421,3 +1421,13 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Fit keeps fitting (review point 3, 2026-11-26)
+
+The launch fit framed the board before it finished growing (demo: 1,555
+world px tall at the first frame, 1,789 a moment later), so the last swarm
+sat under the composer. The canvas now remembers the camera target a fit set
+and the bounds it framed; while nothing has moved the camera, a board that
+grows or a resized window fits again. The empty bands between swarms at
+zoom-to-fit are the full cards' room (kept so zooming in doesn't reshuffle
+the board); not changed.
