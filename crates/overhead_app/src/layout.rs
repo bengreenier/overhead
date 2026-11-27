@@ -901,6 +901,15 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
         SessionBody::Agent(agent) => {
             let mut nodes = Vec::new();
             let (w, h) = layout_node(cx, &agent.root, pad, config.card_header, None, &mut nodes);
+            // The first branch is named for the worktree it works in ("⎇
+            // auth/tokens"), not a generic "main line" (kept when it has
+            // none). Long names truncate where they're drawn.
+            if agent.root.label == "trunk"
+                && let Some(wt) = session.worktree.and_then(|w| cx.board.worktree(w))
+                && let Some(root) = nodes.first_mut()
+            {
+                root.label = format!("⎇ {}", wt.branch).into();
+            }
             SessionFrame {
                 id,
                 rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header + h + pad),
@@ -1306,6 +1315,31 @@ mod tests {
         assert_eq!(preview_of(&n), "Tokens expire every 15m.");
         assert_eq!(crate::model::shown_label("trunk"), "main line");
         assert_eq!(crate::model::shown_label("Proposal A"), "Proposal A");
+    }
+
+    #[test]
+    fn first_branch_is_named_for_its_worktree() {
+        let board = mock::board();
+        let scene = layout(
+            &board,
+            &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
+            &LayoutConfig::default(),
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        let root_of = |title: &str| {
+            let s = board.sessions.iter().find(|s| s.title == title).unwrap();
+            let f = scene.sessions.iter().find(|f| f.id == s.id).unwrap();
+            f.nodes[0].label.to_string()
+        };
+        assert_eq!(root_of("Design token refresh"), "⎇ auth/tokens");
+        // Later branches keep their own names.
+        let s = board
+            .sessions
+            .iter()
+            .find(|s| s.title == "Design token refresh")
+            .unwrap();
+        let f = scene.sessions.iter().find(|f| f.id == s.id).unwrap();
+        assert!(f.nodes[1..].iter().all(|n| !n.label.starts_with('⎇')));
     }
     use crate::grouping::{GroupKey, build_clusters};
     use crate::mock;

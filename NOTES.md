@@ -1373,3 +1373,14 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
 - Not re-measured on the stress board: with many sparks the 30 fps path
   is the same as before, but each spark now paints 15 quads plus a
   shadow instead of 3 quads.
+
+## First branch named for its worktree (2026-11-26)
+
+- A session's first branch was labelled "main line". It now shows its
+  worktree's branch, after a branch glyph: "⎇ auth/tokens". This is set
+  in `layout_session_fresh`.
+- A session with no worktree keeps "main line".
+- Long names use the existing truncation: an ellipsis in the card
+  header, and hide-then-show-on-hover for star labels when zoomed out.
+- The glyph is U+2387 from the system font fallback; there's no icon set
+  yet.
