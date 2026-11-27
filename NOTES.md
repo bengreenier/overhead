@@ -1549,3 +1549,13 @@ board packs tighter (demo: 1,789 → 1,378 tall).
   (compact far layout). Main verified locally: fmt, clippy both feature sets,
   222 / 223 tests (default / acp-v2). CI dispatched on main (run 46035916101);
   its perf step can no longer fail the build.
+## Flashier README (2026-11-27)
+
+- README now opens with a centred hero (tagline "Mission control for coding
+  agents.", badges, a 71% canvas shot) and a "See it" grid: zoom GIF, ⌘J GIF,
+  planning mode, ⌘K palette. Media lives in `docs/media/` (~8 MB, GIFs at
+  960 px / 15 fps). Reference sections below are unchanged.
+- Captured from `--demo` with a scratch `HOME`/`ZDOTDIR` so the demo
+  terminals show a neutral prompt, never the real user/host/branch. Clips are
+  recorded per window with ScreenCaptureKit (no other windows, no cursor).
+  Re-shoot after visible UI changes.

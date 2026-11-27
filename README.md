@@ -1,20 +1,87 @@
+<div align="center">
+
 # overhead
 
-Run coding agents in loops until the work is done, and see all of them at
-once. overhead is a native desktop app (Rust, [gpui](https://gpui.rs), no
-Electron, no Node) for running swarms of Claude Code agents:
+### Mission control for coding agents.
 
-- give a swarm a goal and a loop: **Best-of-N** runs parallel attempts in
-  their own git worktrees and a judge picks the winner; **Implement ↔
-  Review** goes until a reviewer approves; **Ralph** repeats one agent until
-  it says it's done; each bounded by iterations, budget, time and stalls;
-- **⌘J** takes you to the next agent waiting on you (a permission, a
-  question), wherever it is;
-- every session is a tree you can fork, explore and fold, laid out on a
-  zoomable canvas grouped by swarm and worktree.
+**Run swarms of agents in loops until the work is done, and watch every one of them at once.**
+
+[![Rust](https://img.shields.io/badge/Rust-2024-000?logo=rust)](https://www.rust-lang.org)
+[![gpui](https://img.shields.io/badge/UI-gpui%20%C2%B7%20native%20GPU-6e56cf)](https://gpui.rs)
+[![No Node](https://img.shields.io/badge/Node-not%20required-3c873a?logo=nodedotjs&logoColor=white)](#quick-start)
+[![ACP](https://img.shields.io/badge/agents-ACP-f97316)](https://agentclientprotocol.com)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
+
+<img src="docs/media/hero.png" alt="overhead: a swarm's branching agent sessions laid out on a dark canvas, one card glowing because it needs input" width="900">
+
+*Native. GPU-drawn. No Electron, no Node, no browser tab.*
+
+</div>
+
+---
+
+You've got five agents in five terminals and one of them has been waiting on
+a permission prompt for twenty minutes. **overhead** puts all of them on one
+zoomable canvas, runs them in loops toward a goal, and takes you straight to
+whichever one needs you.
+
+- 🔁 **Loops, not babysitting.** Give a swarm a goal and a loop:
+  **Best-of-N** runs parallel attempts in their own git worktrees and a judge
+  picks the winner; **Implement ↔ Review** goes until a reviewer approves;
+  **Ralph** repeats one agent until it says it's done. Bounded by iterations,
+  budget, time and stalls.
+- ⌘J **Next agent that needs you.** A permission, a question: one key takes
+  you there, wherever it is on the board.
+- 🌳 **Every session is a tree.** Fork, explore alternatives in parallel,
+  pick a winner and fold the rest.
+- 🔭 **One canvas for everything.** Grouped by swarm and worktree, from a
+  starfield of hundreds of sessions down to the diff in one reply.
 
 Agents are reached over the [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP), with Claude Code as the first agent.
+
+## See it
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Zoom from the whole fleet to one diff.** Far out, every swarm is a
+constellation of status dots; scroll in and they become full cards with
+markdown, code and tool calls.
+
+<img src="docs/media/zoom.gif" alt="Scrolling in from the zoomed-out board to readable session cards and back">
+
+</td>
+<td width="50%" valign="top">
+
+**⌘J: next agent waiting on you.** The camera flies to it, the composer is
+already aimed at it. Answer, ⌘J again.
+
+<img src="docs/media/needs-input.gif" alt="Pressing ⌘J twice jumps the camera to each session that needs input">
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Plan the loop, then press Start.** ⌘⇧L turns a swarm into its loop's flow
+diagram, with every guard (iterations, dollars, minutes, stalls) one click
+away.
+
+<img src="docs/media/plan.png" alt="Planning mode: Goal, Agent iteration and Done steps with the loop's guards, and an inspector panel">
+
+</td>
+<td width="50%" valign="top">
+
+**Everything is a command.** ⌘K reaches every action and setting; menus,
+keys, buttons and the composer all dispatch the same actions.
+
+<img src="docs/media/palette.png" alt="The ⌘K command palette over the canvas">
+
+</td>
+</tr>
+</table>
 
 ## Features
 
