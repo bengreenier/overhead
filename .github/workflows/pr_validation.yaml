@@ -55,7 +55,12 @@ jobs:
       - name: Test (all features)
         run: cargo test --workspace --all-features
 
-      # UI-thread work that must not grow back into stalls (generous limits;
-      # see crates/overhead_app/src/perf_smoke.rs).
-      - name: Perf smoke (release)
+      # UI-thread timings, for information only: shared runners swing 2x
+      # between runs, so limits are 10x looser here and a miss never fails
+      # the build. Judge performance on a quiet Mac (see
+      # crates/overhead_app/src/perf_smoke.rs).
+      - name: Perf smoke (release, informational)
+        continue-on-error: true
+        env:
+          OVERHEAD_PERF_SLACK: "10"
         run: cargo test --release -p overhead_app -- --ignored perf_smoke --nocapture
