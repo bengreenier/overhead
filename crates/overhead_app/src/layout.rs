@@ -241,7 +241,16 @@ pub struct LayoutConfig {
     pub thumbnail: f32,
     /// Terminal text size (canvas units).
     pub terminal_font: f32,
+    /// Zoomed out, where branches are stars: the most room a branch or a
+    /// terminal's grid takes (`None`: full size). Full-size cards reserve
+    /// up to `max_entries_height` that a star with its caption doesn't use,
+    /// which left wide empty bands between swarms.
+    pub compact: Option<f32>,
 }
+
+/// A branch's (or terminal grid's) height in the compact zoomed-out layout:
+/// room for its star and a caption of a few lines below it.
+pub const COMPACT_HEIGHT: f32 = 200.0;
 
 impl Default for LayoutConfig {
     fn default() -> Self {
@@ -270,6 +279,7 @@ impl Default for LayoutConfig {
             visible_turns: 3,
             thumbnail: 72.0,
             terminal_font: crate::terminal::FONT_SIZE,
+            compact: None,
         }
     }
 }
@@ -577,7 +587,7 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
 }
 
 impl Scene {
-    fn translate(&mut self, dx: f32, dy: f32) {
+    pub fn translate(&mut self, dx: f32, dy: f32) {
         for c in &mut self.clusters {
             c.rect = c.rect.translate(dx, dy);
         }
@@ -929,6 +939,7 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             let w = f32::from(term.cols) * cell_width + inset;
             let h =
                 f32::from(term.rows) * crate::terminal::line_height(config.terminal_font) + inset;
+            let h = config.compact.map_or(h, |c| h.min(c));
             SessionFrame {
                 id,
                 rect: Rect::new(0.0, 0.0, w, config.card_header + h),
@@ -1217,6 +1228,7 @@ fn layout_node(
         &entries,
         &card_heights(config, permission.as_ref(), question.as_ref()),
     );
+    let node_h = config.compact.map_or(node_h, |c| node_h.min(c));
 
     // The node first (its x is set once its children's width is known),
     // then its children left to right from 0, shifted under it after: each
@@ -1320,6 +1332,52 @@ mod tests {
         assert_eq!(preview_of(&n), "Tokens expire every 15m.");
         assert_eq!(crate::model::shown_label("trunk"), "main line");
         assert_eq!(crate::model::shown_label("Proposal A"), "Proposal A");
+    }
+
+    #[test]
+    fn compact_layout_packs_branches_into_a_stars_room() {
+        let board = mock::board();
+        let clusters = build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]);
+        let mut measure = FixedTextMeasure { advance: 7.0 };
+        let full = layout_with(
+            &board,
+            &clusters,
+            &LayoutConfig::default(),
+            &mut measure,
+            None,
+        );
+        let config = LayoutConfig {
+            compact: Some(COMPACT_HEIGHT),
+            ..LayoutConfig::default()
+        };
+        let compact = layout_with(&board, &clusters, &config, &mut measure, None);
+        // No branch or terminal takes more than a star's room...
+        for s in &compact.sessions {
+            for n in &s.nodes {
+                assert!(n.rect.h <= COMPACT_HEIGHT, "{:?}", n.rect);
+            }
+            if s.nodes.is_empty() {
+                assert!(
+                    s.rect.h <= config.card_header + COMPACT_HEIGHT,
+                    "{:?}",
+                    s.rect
+                );
+            }
+        }
+        // ...so the board is shorter, and nothing else changes: same
+        // sessions, same branches, same widths.
+        assert!(
+            compact.bounds.h + 150.0 < full.bounds.h,
+            "{:?} vs {:?}",
+            compact.bounds,
+            full.bounds
+        );
+        assert_eq!(compact.sessions.len(), full.sessions.len());
+        for (c, f) in compact.sessions.iter().zip(&full.sessions) {
+            assert_eq!(c.id, f.id);
+            assert_eq!(c.nodes.len(), f.nodes.len());
+            assert_eq!(c.rect.w, f.rect.w);
+        }
     }
 
     #[test]
