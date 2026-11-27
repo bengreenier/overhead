@@ -46,16 +46,29 @@ fn report(what: &str, took: Duration, limit: Duration) {
 
 #[test]
 #[ignore]
-fn perf_smoke_save_snapshot() {
-    let board = big_board(20);
-    let took = time(3, || {
-        let _ = crate::persist::snapshot_board(&board, std::path::Path::new("/r")).unwrap();
+fn perf_smoke_save_on_the_ui_thread() {
+    use crate::model::{AgentUpdate, EntryKind};
+    let mut board = big_board(20);
+    let repo = std::path::Path::new("/r");
+    let mut saved = crate::persist::SavedRevisions::new();
+    let _ = crate::persist::changes_since(&board, repo, &mut saved);
+    // One branch streams; a save takes what changed (serializing happens off
+    // the UI thread). Was 154 ms: every session serialized every save.
+    let target = board.active_target(board.sessions[0].id).unwrap();
+    let took = time(10, || {
+        board.apply(AgentUpdate::Chunk {
+            target: target.clone(),
+            kind: EntryKind::Message,
+            id: Some("m".into()),
+            text: "more".into(),
+        });
+        let changes = crate::persist::changes_since(&board, repo, &mut saved);
+        assert_eq!(changes.changed(), 1);
     });
-    // 149 ms before incremental saves; the UI thread budget for a save.
     report(
-        "save snapshot, 1,024 sessions x 20 turns",
+        "save on the UI thread, 1,024 sessions x 20 turns, one changed",
         took,
-        Duration::from_millis(400),
+        Duration::from_millis(10),
     );
 }
 

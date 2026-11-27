@@ -188,6 +188,9 @@ pub struct Workspace {
     board_dirty: bool,
     /// What the saves so far wrote, so unchanged sessions aren't rewritten.
     written: std::sync::Arc<std::sync::Mutex<crate::persist::Written>>,
+    /// Each session's revision at the last save (only changed ones are
+    /// serialized and written).
+    saved_revisions: crate::persist::SavedRevisions,
     started: std::time::Instant,
     /// Rings breathe until this instant; set when a new branch starts waiting.
     pulse_until: std::time::Instant,
@@ -540,6 +543,7 @@ impl Workspace {
             persistence,
             board_dirty: false,
             written: Default::default(),
+            saved_revisions: Default::default(),
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
@@ -1921,29 +1925,29 @@ impl Workspace {
 
     // --- persistence -------------------------------------------------------
 
-    fn board_snapshot(
-        &self,
+    /// What changed since the last save (cheap: no serializing on the UI
+    /// thread; `persist::save_changes` does that in the background).
+    fn board_changes(
+        &mut self,
         cx: &App,
-    ) -> Option<(std::path::PathBuf, crate::persist::BoardSnapshot)> {
+    ) -> Option<(std::path::PathBuf, crate::persist::BoardChanges)> {
         let _timed = crate::perf::Timed::start(crate::perf::Work::Save);
         let Some(p) = self.persistence.as_ref() else {
-            // Perf runs on the demo board: snapshot (and throw away) as a
-            // save would, so its cost shows in the log.
+            // Perf runs on the demo board: take the changes as a save
+            // would, so its cost shows in the log.
             if crate::perf::enabled() {
-                let _ = crate::persist::snapshot_board(
+                let _ = crate::persist::changes_since(
                     self.board.read(cx),
                     std::path::Path::new("/demo"),
+                    &mut self.saved_revisions,
                 );
             }
             return None;
         };
-        match crate::persist::snapshot_board(self.board.read(cx), &p.repo) {
-            Ok(snapshot) => Some((p.path.clone(), snapshot)),
-            Err(e) => {
-                eprintln!("overhead: couldn't serialize board: {e}");
-                None
-            }
-        }
+        let (path, repo) = (p.path.clone(), p.repo.clone());
+        let changes =
+            crate::persist::changes_since(self.board.read(cx), &repo, &mut self.saved_revisions);
+        Some((path, changes))
     }
 
     /// Serialize now (cheap) and write on a background thread; only changed
@@ -1952,12 +1956,12 @@ impl Workspace {
         if !std::mem::take(&mut self.board_dirty) || self.read_only() {
             return;
         }
-        if let Some((path, snapshot)) = self.board_snapshot(cx) {
+        if let Some((path, changes)) = self.board_changes(cx) {
             let written = self.written.clone();
             cx.background_executor()
                 .spawn(async move {
                     let mut written = written.lock().unwrap();
-                    if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
+                    if let Err(e) = crate::persist::save_changes(&path, &changes, &mut written) {
                         eprintln!("overhead: couldn't save {}: {e}", path.display());
                     }
                 })
@@ -2188,9 +2192,9 @@ impl Workspace {
             return;
         }
         self.save_scrollbacks(true, cx);
-        if let Some((path, snapshot)) = self.board_snapshot(cx) {
+        if let Some((path, changes)) = self.board_changes(cx) {
             let mut written = self.written.lock().unwrap();
-            if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
+            if let Err(e) = crate::persist::save_changes(&path, &changes, &mut written) {
                 eprintln!("overhead: couldn't save {}: {e}", path.display());
             }
         }

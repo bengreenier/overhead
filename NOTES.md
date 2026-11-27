@@ -34,6 +34,16 @@ project.
 
 ## Follow-ups
 
+- [x] Incremental, off-thread saves (2026-11-26, plan item 1,
+      `perf/incremental-save`): `persist::changes_since` compares each
+      session's `Board::revision` with its revision at the last save and
+      clones only changed sessions; `persist::save_changes` serializes and
+      writes them (and the index) in the background. UI-thread save cost
+      on 1,024 sessions × 20 turns with one session changed: 154 ms →
+      0.15 ms; on the 1,024 × 10%-streaming board 24 → 2 ms per second. The
+      full `snapshot_board`/`save_board` stay for tests. Verified: a change
+      survives a restart; a test checks incremental saves load identical to
+      a full save after output, a rename, a label and a removal.
 - [x] Perf harness fixed (2026-11-26, plan item 6, `perf/harness`): `[perf]`
       lines now come from a reporter thread every second with `t=` (wall
       clock) and `save_ms` / `meta_ms` / `paths_ms`; `run.sh` picks each
