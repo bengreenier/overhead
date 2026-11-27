@@ -1542,3 +1542,10 @@ board packs tighter (demo: 1,789 → 1,378 tall).
   compact one instead, capped at 0.98 × LOD_ZOOM, so fit and layout agree
   and can't oscillate. Tried first: centring stars in the full cards' room;
   trees went uneven and the gaps barely shrank.
+
+## Landed #98–#100 (2026-11-27)
+
+- Merged in order #100 (CI perf informational), #98 (plan subtitle), #99
+  (compact far layout). Main verified locally: fmt, clippy both feature sets,
+  222 / 223 tests (default / acp-v2). CI dispatched on main (run 46035916101);
+  its perf step can no longer fail the build.
