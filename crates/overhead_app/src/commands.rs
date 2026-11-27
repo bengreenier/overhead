@@ -335,6 +335,11 @@ pub struct UpdateSetting(pub SettingChange);
 #[action(namespace = overhead, no_json)]
 pub struct FocusSession(pub SessionId);
 
+/// The next branch waiting on you in one swarm (`None` = outside swarms).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct NextNeedsInputIn(pub Option<SwarmId>);
+
 /// Move the selected session to a swarm (`None` = no swarm).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

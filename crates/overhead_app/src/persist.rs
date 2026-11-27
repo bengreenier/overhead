@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Board, Session, Swarm, Worktree, WorktreeId};
+use crate::model::{Board, Session, SessionId, Swarm, Worktree, WorktreeId};
 use crate::settings::Settings;
 
 /// Bump when the board format changes incompatibly.
@@ -176,6 +176,7 @@ struct SessionFile {
 }
 
 /// A board serialized for saving: the index plus one TOML text per session.
+#[cfg(test)]
 pub struct BoardSnapshot {
     index: String,
     sessions: Vec<(u64, String)>,
@@ -208,8 +209,9 @@ pub fn load_scrollback(board_path: &Path, session: u64) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
-/// Serialize a board for `repo` (cheap enough for the UI thread; the
-/// writing happens in [`save_board`]).
+/// Serialize a whole board for `repo` (every session: for tests and
+/// exports; the app saves incrementally with [`changes_since`]).
+#[cfg(test)]
 pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml::ser::Error> {
     let index = toml::to_string(&BoardFile {
         version: BOARD_VERSION,
@@ -230,12 +232,106 @@ pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml:
     Ok(BoardSnapshot { index, sessions })
 }
 
+/// What a save needs, taken on the UI thread without serializing anything:
+/// the index's parts and clones of the sessions that changed since the last
+/// save. [`save_changes`] serializes and writes it in the background.
+pub struct BoardChanges {
+    file: BoardFile,
+    changed: Vec<Session>,
+    live: Vec<u64>,
+}
+
+impl BoardChanges {
+    /// Sessions in this save (for tests).
+    #[cfg(test)]
+    pub fn changed(&self) -> usize {
+        self.changed.len()
+    }
+}
+
+/// Each session's revision when it was last handed to a save.
+pub type SavedRevisions = HashMap<SessionId, (u64, u64)>;
+
+/// What changed since the last save (per `saved`, which is updated). Cheap:
+/// compares revisions and clones only changed sessions (usually one or two).
+pub fn changes_since(board: &Board, repo: &Path, saved: &mut SavedRevisions) -> BoardChanges {
+    let mut changed = Vec::new();
+    for s in &board.sessions {
+        let rev = board.revision(s.id);
+        if saved.get(&s.id) != Some(&rev) {
+            changed.push(s.clone());
+            saved.insert(s.id, rev);
+        }
+    }
+    saved.retain(|id, _| board.session(*id).is_some());
+    BoardChanges {
+        file: BoardFile {
+            version: BOARD_VERSION,
+            repo: repo.display().to_string(),
+            swarms: board.swarms.clone(),
+            worktrees: board.worktrees.clone(),
+            sessions: Vec::new(),
+            session_order: board.sessions.iter().map(|s| s.id.0).collect(),
+            lineage: board.lineage.clone(),
+            annotations: board.annotations.clone(),
+            meta: board.meta.clone(),
+        },
+        live: board.sessions.iter().map(|s| s.id.0).collect(),
+        changed,
+    }
+}
+
+/// Serialize and write [`changes_since`]'s result (off the UI thread): the
+/// changed sessions' files, then the index, then remove files of sessions
+/// that are gone.
+pub fn save_changes(path: &Path, changes: &BoardChanges, written: &mut Written) -> io::Result<()> {
+    let index = toml::to_string(&changes.file).map_err(io::Error::other)?;
+    let dir = sessions_dir(path);
+    std::fs::create_dir_all(&dir)?;
+    for session in &changes.changed {
+        let text = toml::to_string(&SessionFile {
+            session: session.clone(),
+        })
+        .map_err(io::Error::other)?;
+        let id = session.id.0;
+        let hash = stable_hash(text.as_bytes());
+        if written.get(&id) != Some(&hash) {
+            write_atomic(&dir.join(format!("{id}.toml")), &text)?;
+            written.insert(id, hash);
+        }
+    }
+    write_atomic(path, &index)?;
+    let live: std::collections::HashSet<u64> = changes.live.iter().copied().collect();
+    written.retain(|id, _| live.contains(id));
+    remove_stale(&dir, &live)
+}
+
+/// Remove files of sessions that are gone (and their terminal histories).
+fn remove_stale(dir: &Path, live: &std::collections::HashSet<u64>) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        let stale = name
+            .to_str()
+            .and_then(|n| {
+                n.strip_suffix(".toml")
+                    .or_else(|| n.strip_suffix(".scrollback"))
+            })
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|id| !live.contains(&id));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 /// What's on disk, so unchanged sessions aren't rewritten: session id →
 /// hash of the text last written.
 pub type Written = HashMap<u64, u64>;
 
 /// Write a snapshot: the index, sessions whose text changed since the last
 /// save (per `written`), and remove files of sessions that are gone.
+#[cfg(test)]
 pub fn save_board(path: &Path, snapshot: &BoardSnapshot, written: &mut Written) -> io::Result<()> {
     let dir = sessions_dir(path);
     std::fs::create_dir_all(&dir)?;
@@ -251,22 +347,7 @@ pub fn save_board(path: &Path, snapshot: &BoardSnapshot, written: &mut Written) 
     let live: std::collections::HashSet<u64> =
         snapshot.sessions.iter().map(|(id, _)| *id).collect();
     written.retain(|id, _| live.contains(id));
-    for entry in std::fs::read_dir(&dir)?.flatten() {
-        let name = entry.file_name();
-        // A removed session's file, and its terminal history.
-        let stale = name
-            .to_str()
-            .and_then(|n| {
-                n.strip_suffix(".toml")
-                    .or_else(|| n.strip_suffix(".scrollback"))
-            })
-            .and_then(|n| n.parse::<u64>().ok())
-            .is_some_and(|id| !live.contains(&id));
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-    Ok(())
+    remove_stale(&dir, &live)
 }
 
 /// Load the saved board for a repository and reconcile it with the worktrees
@@ -294,6 +375,11 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     // without `session_order`) are loaded too, after the listed ones, so
     // switching builds can't hide sessions.
     let mut order = file.session_order;
+    let listed: std::collections::HashSet<u64> = order
+        .iter()
+        .copied()
+        .chain(sessions.iter().map(|s| s.id.0))
+        .collect();
     let mut unlisted: Vec<u64> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -305,18 +391,38 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
                 .parse::<u64>()
                 .ok()
         })
-        .filter(|id| !order.contains(id) && !sessions.iter().any(|s| s.id.0 == *id))
+        .filter(|id| !listed.contains(id))
         .collect();
     unlisted.sort_unstable();
     order.extend(unlisted);
-    for id in order {
+    // Parsed on several threads (a 1,024-session board took ~480 ms on one),
+    // kept in order.
+    let read = |id: &u64| {
         let path = dir.join(format!("{id}.toml"));
-        match std::fs::read_to_string(&path)
+        std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| toml::from_str::<SessionFile>(&t).map_err(|e| e.to_string()))
-        {
-            Ok(f) => sessions.push(f.session),
-            Err(e) => eprintln!("overhead: skipping {}: {e}", path.display()),
+            .map(|f| f.session)
+            .map_err(|e| format!("skipping {}: {e}", path.display()))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    let chunk = order.len().div_ceil(threads).max(16);
+    let parsed: Vec<Result<Session, String>> = std::thread::scope(|scope| {
+        let parts: Vec<_> = order
+            .chunks(chunk)
+            .map(|ids| scope.spawn(move || ids.iter().map(read).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    });
+    for result in parsed {
+        match result {
+            Ok(session) => sessions.push(session),
+            Err(e) => eprintln!("overhead: {e}"),
         }
     }
     // `Board::new` assigns ids to nodes saved before ids existed.
@@ -474,6 +580,57 @@ mod tests {
         assert_eq!(loaded.annotation(session).unwrap().auto_labels, ["risky"]);
         assert_eq!(loaded.meta.titled, [(t.session, 2)]);
         assert!(loaded.meta.human_named.contains(&Subject::Swarm(swarm)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incremental_saves_write_only_changes_and_load_like_a_full_save() {
+        use crate::model::{EntryKind, Subject};
+        let mut board = Board::default();
+        let a = board.create_agent_session(Placement::default(), "first", "m");
+        let b = board.create_agent_session(Placement::default(), "second", "m");
+        let c = board.create_agent_session(Placement::default(), "third", "m");
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("incremental");
+        let path = board_path(&dir, repo);
+        let mut saved = SavedRevisions::new();
+        let mut written = Written::new();
+
+        // The first save has everything.
+        let changes = changes_since(&board, repo, &mut saved);
+        assert_eq!(changes.changed(), 3);
+        save_changes(&path, &changes, &mut written).unwrap();
+        // Nothing changed: nothing to serialize.
+        assert_eq!(changes_since(&board, repo, &mut saved).changed(), 0);
+
+        // Output streams into one; another is renamed and labeled; one goes.
+        board.apply(AgentUpdate::Chunk {
+            target: a.clone(),
+            kind: EntryKind::Message,
+            id: Some("m".into()),
+            text: "streamed".into(),
+        });
+        board.rename(Subject::Session(b.session), "Renamed");
+        board.add_labels(Subject::Session(b.session), "blocked");
+        board.remove_session(c.session);
+        let changes = changes_since(&board, repo, &mut saved);
+        assert_eq!(changes.changed(), 2, "only the two that changed");
+        save_changes(&path, &changes, &mut written).unwrap();
+        assert!(
+            !sessions_dir(&path)
+                .join(format!("{}.toml", c.session.0))
+                .exists(),
+            "a removed session's file goes"
+        );
+
+        // What loads is what a full save would have written.
+        let loaded = load_board(&path, Vec::new()).unwrap().unwrap();
+        let mut settled = board.clone();
+        settled.settle_after_load();
+        assert_eq!(
+            board_to_toml(&settled, repo).unwrap(),
+            board_to_toml(&loaded, repo).unwrap()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -34,7 +34,7 @@ project.
 
 ## Follow-ups
 
-- [ ] Performance plan (2026-11-26): `docs/perf/plan-2026-11-26.md`.
+- [x] Performance plan (2026-11-26; done in #74–#81): `docs/perf/plan-2026-11-26.md`.
       Rendering hasn't regressed since the stress report (144 sessions
       streaming 24% CPU; 1,024 streaming 50%, 85 fps panning). Newly found:
       the save snapshot (23–149 ms at 1,024 sessions, every 5 s while dirty)
@@ -47,6 +47,121 @@ project.
       counts / startup. Shaders: gpui 0.2.2 has none (fixed Metal
       primitives); a fork would buy effects (lensing, bloom), not speed, since
       frame time is CPU-side.
+- [x] Is gpui the limit? Tested 2026-11-26 (temporary probes, reverted):
+      - Pan fps is capped by input cadence: a 2-session board with 1 ms
+        frames pans at 96-98 fps, like the 1,024-session board. The "110
+        fps" target is unreachable with `drive` (120 Hz events); judge by
+        frame time instead. 144 sessions: 97 fps, frames 1-2 ms avg.
+      - Panning rebuilds everything on screen every frame: static board,
+        0 relayouts, still 1.7 ms render + 3.3 ms gpui layout/paint per
+        frame (62% CPU) at fit. gpui has no subtree transforms (only SVG
+        sprites take one) and `cached()` views replay only when not
+        notified, so panning can't reuse last frame's elements.
+      - GPU: all glows off → 3.5 → 1.7 ms/frame, p95 8.6 → 3.2 ms; the
+        nebula alone off → no change. The cost is the many star/card glows
+        (gpui's shadow shader: 4 samples/pixel over size + 6× blur), not
+        the nebula.
+      - Zooming: 8.1 ms frames vs 3.7 panning, same render cost. Snapping
+        zoom to 5% steps → 5.8 ms: about half the extra is text shaped and
+        rasterized again at each new size (gpui caches by size, last two
+        frames only).
+- [x] Cheaper glows at fit (2026-11-26, `perf/cheap-glows`): only bright
+      branch stars (running, waiting, failed) glow. Pan at fit, same
+      session: GPU 3.5 → 3.1 ms/frame avg, p95 8.6 → 7.3 ms; whole frame
+      6.8 → 6.45 ms. Tried first: pre-blurred glow sprites (`paint_image`
+      per star, cropped to what shows): GPU 2.9 / p95 6.3 ms, but each
+      `paint_image` costs CPU (atlas lookup + scene insert), so whole frames
+      went to 7.5 ms and idle CPU up; dropped. Dim halos peaked near 4%
+      alpha and are invisible at normal size (checked magnified).
+- [x] Big boards and startup (2026-11-26, plan items 5 and 7,
+      `perf/big-boards`): minimum zoom defaults to 4% (presets 3/4/10/25/50%),
+      enough for ~500 sessions on screen; swarm names truncate instead of
+      hiding while 10 characters fit. On big boards (20+ waiting, 2+ swarms)
+      the top bar shows the three swarms with the most waiting branches;
+      each chip jumps to its next one (`NextNeedsInputIn`). Startup: loading
+      1,024 sessions × 20 turns took 480 ms parsing one TOML file at a time;
+      now on up to 8 threads, 95 ms (`perf_smoke_startup_load`).
+- [ ] At 4% the outermost swarm name overlaps its first star (the header
+      band is thinner than the text); place it beside the cluster instead.
+- [x] Animations (2026-11-26, plan item 8, `perf/animations`):
+      8.2 connectors are batched into one path per color, skipped when
+      entirely off screen, and straight when zoomed out; lineage arcs use
+      at most 48 dashes (was 600). Paths at fit: 92 → 7 ms/s; CPU untouched
+      42 → 34-38%, pan@fit 68 → 53%. 8.1: the harness now measures whole
+      frames (`frame_*`: render through paint) and dropped frames
+      mid-animation (`anim_gap`), and has a ⌘1 phase. The ⌘1 zoom from fit:
+      worst frame 19 ms, worst gap mid-animation 20 ms (target: no frame
+      > 25 ms). Earlier "55-100 ms gaps" were quiet stretches, not stalls
+      (the harness counted each phase's idle tail). 8.3: Metal System Trace
+      (pan at fit, 1,024 sessions): GPU busy 32%, 4.3 ms/frame avg, p95
+      9.6 ms (over 120 Hz's 8.3 ms), mostly fragment work.
+- [ ] GPU at fit: p95 9.6 ms a frame. Suspect blurred glows (stars, card
+      shadows) and the nebula; cut blur/shadow counts when zoomed out and
+      re-trace (`xcrun xctrace record --template 'Metal System Trace'
+      --attach PID`; export `metal-gpu-intervals`).
+- [x] Relayout budget (2026-11-26, plan item 4 part 1, `perf/relayout`):
+      `layout::layout_budgeted` always lays out changed sessions on or near
+      screen (2× the view), then gives off-screen changed sessions 2 ms,
+      stalest first (`SessionCache::fresh_at`); the rest keep their old
+      frame. A 250 ms timer comes back for leftovers. Per-frame catch-up
+      (tried first) kept a streaming board redrawing nonstop: 88% CPU.
+      Smoke test: 33 → 6.9 ms per relayout while 10% streams, no session
+      more than 16 frames behind. Harness (1,024 × 10%): untouched 33→36 fps,
+      47→42% CPU, max frame 29→22 ms; pan@fit 79→91 fps, max 28→17 ms;
+      pan@100% 79→87 fps, relayout 26→5.7 ms.
+- [x] Each branch measured once (2026-11-26, `perf/relayout`): layout
+      measured every fork's subtree, then laid it out (measuring again), so
+      a branch was measured once per level above it. `layout_node` now lays
+      children out from x = 0 and shifts them under the parent. Full layout
+      91 → 55 ms; pan@fit max frame 14.9 ms (< 16 target), 93 fps.
+- [ ] Plan item 4 part 2: per-branch relayout. At zoom-to-fit everything
+      is on screen, so the budget can't help (relayout still 11–14 ms
+      there); the plan's targets (pan ≥ 110 fps, max < 16 ms, untouched ≤
+      30% CPU) aren't met yet. Also: the worst gap between frames stays
+      ~55 ms in every phase while builds max out at 22 ms, so something
+      else on the UI thread (probably applying the stream itself) stalls.
+- [x] Lazy metadata jobs (2026-11-26, plan item 3, `perf/lazy-meta-jobs`):
+      `meta::next_jobs(board, state, jobs, room, busy)` returns only the jobs
+      the app has room for (2 at once), skipping subjects in flight. Finding
+      work only counts and hashes; transcripts are built for the returned
+      jobs, and `MetaState`'s lists are indexed once per scan (they were
+      searched linearly per session, O(n²)). 1,024 sessions × 20 turns:
+      63 ms → 0.03 ms with work waiting, 2.1 → 0.5 ms with nothing to do.
+      `meta_jobs` (all jobs) is test-only. Verified live: Ollama retitled a
+      session.
+- [x] Idle agents sleep (2026-11-26, plan item 2, `perf/reap-idle-agents`):
+      after `agent_sleep_after_min` (settings.toml, default 10, 0 = never)
+      of no change to a session (its `Board::revision`), and when
+      `Board::can_sleep` allows it, the workspace sends `AgentCommand::Sleep`.
+      The backend closes the ACP session (its `claude` process exits, about
+      300 MB each) and keeps it dormant, so the next message or fork resumes
+      it via `session/resume`. Spike on Ollama: the process exited at the
+      idle mark, a later message brought it back, and the agent still
+      remembered the earlier turn. Found along the way: `settle_helpers`
+      took every helper's node mutably every tick, bumping its revision ~11
+      times a second (constant re-saves and relayouts, and helpers never
+      looked idle). It now looks before it writes. Sleep is file-only (no
+      settings UI row yet).
+- [x] Incremental, off-thread saves (2026-11-26, plan item 1,
+      `perf/incremental-save`): `persist::changes_since` compares each
+      session's `Board::revision` with its revision at the last save and
+      clones only changed sessions; `persist::save_changes` serializes and
+      writes them (and the index) in the background. UI-thread save cost
+      on 1,024 sessions × 20 turns with one session changed: 154 ms →
+      0.15 ms; on the 1,024 × 10%-streaming board 24 → 2 ms per second. The
+      full `snapshot_board`/`save_board` stay for tests. Verified: a change
+      survives a restart; a test checks incremental saves load identical to
+      a full save after output, a rename, a label and a removal.
+- [x] Perf harness fixed (2026-11-26, plan item 6, `perf/harness`): `[perf]`
+      lines now come from a reporter thread every second with `t=` (wall
+      clock) and `save_ms` / `meta_ms` / `paths_ms`; `run.sh` picks each
+      phase's lines by time (it sliced by line count and reported another
+      phase's numbers) and samples CPU during the phase. New `perf_smoke.rs`
+      (1,024 sessions: save snapshot 154 ms, metadata scan 63 ms, full layout
+      85 ms) runs in CI with generous limits. First honest run, 1,024
+      sessions × 10% streaming: untouched 32 fps / 49% CPU, panning 79 fps;
+      relayout 25 ms × 11/s; save snapshots 23 ms/s (≈115 ms every 5 s);
+      connector paths 38–79 ms/s (~1 ms a frame zoomed out).
 - [x] Jev judges (requested 2026-11-26, `feat/jev-judges`): a loop's judge or
       review step can be answered by Jev, TypeSafe's "System One" decision
       model (typed questions → typed answers with probabilities), instead
@@ -1249,3 +1364,39 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CPU in release).
 - **Metal shaders compiled at runtime** (`runtime-shaders` feature, default)
   because the Xcode Metal Toolchain isn't installed here.
+
+## Sparks that run the whole line (2026-11-26)
+
+- The spark down a connection restarted on every chunk of output, so on
+  a streaming branch it never got past the top third of the line. It
+  flickered there as a three-ring bullseye at 30 fps. The user said it
+  "looks like shit".
+- Now:
+  - A spark in flight keeps going. The next one leaves 0.35 s after it
+    lands, so a streaming branch sends a steady trickle down the line.
+  - The last-change time ("just now") is tracked separately
+    (`OutputMark`).
+  - Each spark eases in and out over 0.9 s and fades in and out at the
+    ends.
+  - It's drawn as a small head with a soft shadow glow and a tapered
+    tail sampled along its path.
+  - It follows the straight connectors drawn when zoomed out (#80).
+  - Sparks redraw at 60 fps when 12 or fewer are in flight, and stay at
+    30 beyond that (the stress-test CPU reason).
+- Not re-measured on the stress board: with many sparks the 30 fps path
+  is the same as before, but each spark now paints 15 quads plus a
+  shadow instead of 3 quads.
+
+## First branch named for its worktree (2026-11-26)
+
+- A session's first branch was labelled "main line". It now shows its
+  worktree's branch after the Git logo (orange): "[git] auth/tokens".
+  This is set in `layout_session_fresh` (`NodeFrame::worktree`).
+- A session with no worktree keeps "main line".
+- The user asked for the real logo, as vector art, not a text glyph.
+  It's `crates/overhead_app/assets/icons/git.svg` (Git logo by Jason
+  Long, CC BY 3.0), served by `assets::Assets`, the app's first
+  `AssetSource`. gpui's `svg()` draws it in one colour, Git orange.
+- Truncation: on cards, the existing "…". Zoomed out, the name is
+  shortened by estimate (`shorten`), because gpui only adds "…" to text
+  of a fixed width and the logo-plus-name row is centred.

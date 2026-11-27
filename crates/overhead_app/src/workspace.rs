@@ -157,6 +157,26 @@ struct BoardWait {
     deadline: std::time::Instant,
 }
 
+/// Idle agent sessions (see `Workspace::sleep_idle_agents`).
+struct IdleAgents {
+    checked: std::time::Instant,
+    /// Each session's revision and when it last changed.
+    seen: std::collections::HashMap<crate::model::SessionId, ((u64, u64), std::time::Instant)>,
+    /// Sessions put to sleep, at the revision they slept at (any change, such
+    /// as a message, resumes them and makes them eligible again).
+    asleep: std::collections::HashMap<crate::model::SessionId, (u64, u64)>,
+}
+
+impl Default for IdleAgents {
+    fn default() -> Self {
+        Self {
+            checked: std::time::Instant::now(),
+            seen: Default::default(),
+            asleep: Default::default(),
+        }
+    }
+}
+
 pub struct Workspace {
     focus_handle: FocusHandle,
     /// A short message in the status bar (e.g. why a loop couldn't start).
@@ -188,6 +208,11 @@ pub struct Workspace {
     board_dirty: bool,
     /// What the saves so far wrote, so unchanged sessions aren't rewritten.
     written: std::sync::Arc<std::sync::Mutex<crate::persist::Written>>,
+    /// Each session's revision at the last save (only changed ones are
+    /// serialized and written).
+    saved_revisions: crate::persist::SavedRevisions,
+    /// Which agent sessions have been quiet, and which were put to sleep.
+    idle: IdleAgents,
     started: std::time::Instant,
     /// Rings breathe until this instant; set when a new branch starts waiting.
     pulse_until: std::time::Instant,
@@ -382,6 +407,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(BACKEND_POLL).await;
                 let alive = this.update(cx, |this, cx| {
+                    let _timed = crate::perf::Timed::start(crate::perf::Work::Poll);
                     this.publish_agent_status(cx);
                     // The board is up and the agent answered (or gave up):
                     // the opening black hole lets the galaxy go.
@@ -456,6 +482,7 @@ impl Workspace {
                     this.check_board_waits(cx);
                     this.run_meta(cx);
                     this.run_loops(cx);
+                    this.sleep_idle_agents(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -540,6 +567,8 @@ impl Workspace {
             persistence,
             board_dirty: false,
             written: Default::default(),
+            saved_revisions: Default::default(),
+            idle: IdleAgents::default(),
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
@@ -613,6 +642,52 @@ impl Workspace {
     }
 
     /// Advance running loops (finished iterations, guards, next iteration).
+    /// Close the agent processes of sessions quiet for
+    /// `agent_sleep_after_min` (each Claude process holds ~100–300 MB). The
+    /// backend keeps them resumable; the next message or fork resumes them.
+    /// Checked every 30 s.
+    fn sleep_idle_agents(&mut self, cx: &mut Context<Self>) {
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        if self.read_only() || now.duration_since(self.idle.checked) < CHECK_EVERY {
+            return;
+        }
+        self.idle.checked = now;
+        let after = cx.global::<Settings>().agent_sleep_after_min;
+        let board = self.board.read(cx);
+        let quiet_for = std::time::Duration::from_secs(after as u64 * 60);
+        let mut sleep = Vec::new();
+        for s in &board.sessions {
+            let rev = board.revision(s.id);
+            let seen = self.idle.seen.entry(s.id).or_insert((rev, now));
+            if seen.0 != rev {
+                *seen = (rev, now);
+            }
+            if after == 0
+                || self.idle.asleep.get(&s.id) == Some(&rev)
+                || now.duration_since(seen.1) < quiet_for
+                || !board.can_sleep(s.id)
+            {
+                continue;
+            }
+            self.idle.asleep.insert(s.id, rev);
+            sleep.push(s.id);
+        }
+        self.idle.seen.retain(|id, _| board.session(*id).is_some());
+        self.idle
+            .asleep
+            .retain(|id, _| board.session(*id).is_some());
+        let defaults = Self::agent_defaults(cx);
+        for session in sleep {
+            let cwd = self.cwd_for(session, cx);
+            self.backend.submit(AgentCommand::Sleep {
+                session,
+                cwd,
+                defaults: defaults.clone(),
+            });
+        }
+    }
+
     fn run_loops(&mut self, cx: &mut Context<Self>) {
         let any = self.board.read(cx).swarms.iter().any(|s| {
             s.run
@@ -1921,18 +1996,29 @@ impl Workspace {
 
     // --- persistence -------------------------------------------------------
 
-    fn board_snapshot(
-        &self,
+    /// What changed since the last save (cheap: no serializing on the UI
+    /// thread; `persist::save_changes` does that in the background).
+    fn board_changes(
+        &mut self,
         cx: &App,
-    ) -> Option<(std::path::PathBuf, crate::persist::BoardSnapshot)> {
-        let p = self.persistence.as_ref()?;
-        match crate::persist::snapshot_board(self.board.read(cx), &p.repo) {
-            Ok(snapshot) => Some((p.path.clone(), snapshot)),
-            Err(e) => {
-                eprintln!("overhead: couldn't serialize board: {e}");
-                None
+    ) -> Option<(std::path::PathBuf, crate::persist::BoardChanges)> {
+        let _timed = crate::perf::Timed::start(crate::perf::Work::Save);
+        let Some(p) = self.persistence.as_ref() else {
+            // Perf runs on the demo board: take the changes as a save
+            // would, so its cost shows in the log.
+            if crate::perf::enabled() {
+                let _ = crate::persist::changes_since(
+                    self.board.read(cx),
+                    std::path::Path::new("/demo"),
+                    &mut self.saved_revisions,
+                );
             }
-        }
+            return None;
+        };
+        let (path, repo) = (p.path.clone(), p.repo.clone());
+        let changes =
+            crate::persist::changes_since(self.board.read(cx), &repo, &mut self.saved_revisions);
+        Some((path, changes))
     }
 
     /// Serialize now (cheap) and write on a background thread; only changed
@@ -1941,12 +2027,12 @@ impl Workspace {
         if !std::mem::take(&mut self.board_dirty) || self.read_only() {
             return;
         }
-        if let Some((path, snapshot)) = self.board_snapshot(cx) {
+        if let Some((path, changes)) = self.board_changes(cx) {
             let written = self.written.clone();
             cx.background_executor()
                 .spawn(async move {
                     let mut written = written.lock().unwrap();
-                    if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
+                    if let Err(e) = crate::persist::save_changes(&path, &changes, &mut written) {
                         eprintln!("overhead: couldn't save {}: {e}", path.display());
                     }
                 })
@@ -2177,9 +2263,9 @@ impl Workspace {
             return;
         }
         self.save_scrollbacks(true, cx);
-        if let Some((path, snapshot)) = self.board_snapshot(cx) {
+        if let Some((path, changes)) = self.board_changes(cx) {
             let mut written = self.written.lock().unwrap();
-            if let Err(e) = crate::persist::save_board(&path, &snapshot, &mut written) {
+            if let Err(e) = crate::persist::save_changes(&path, &changes, &mut written) {
                 eprintln!("overhead: couldn't save {}: {e}", path.display());
             }
         }
@@ -2258,10 +2344,21 @@ impl Workspace {
             labels: settings.meta_labels && !settings.label_vocabulary.is_empty(),
             summary: settings.meta_summary,
         };
+        const AT_ONCE: usize = 2;
+        let room = AT_ONCE.saturating_sub(self.meta_in_flight.len());
+        if room == 0 {
+            return;
+        }
         let board = self.board.read(cx);
-        let todo = meta::meta_jobs(board, &board.meta, jobs);
+        let todo = {
+            let _timed = crate::perf::Timed::start(crate::perf::Work::Meta);
+            let in_flight = &self.meta_in_flight;
+            meta::next_jobs(board, &board.meta, jobs, room, &|key| {
+                in_flight.contains(&key)
+            })
+        };
         for job in todo {
-            if self.meta_in_flight.len() >= 2 {
+            if self.meta_in_flight.len() >= AT_ONCE {
                 break;
             }
             if !self.meta_in_flight.insert(job.key()) {
@@ -3308,6 +3405,31 @@ impl Workspace {
         self.compose(ComposerMode::Reply, window, cx);
     }
 
+    /// The next waiting branch in one swarm (the top bar's per-swarm counts).
+    fn next_needs_input_in(
+        &mut self,
+        action: &crate::commands::NextNeedsInputIn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let board = self.board.read(cx);
+        let waiting: Vec<Target> = board
+            .waiting_targets()
+            .into_iter()
+            .filter(|t| board.session(t.session).and_then(|s| s.swarm) == action.0)
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let current = self.canvas.read(cx).selected();
+        let next = current
+            .and_then(|t| waiting.iter().position(|w| w == t))
+            .map_or(0, |i| (i + 1) % waiting.len());
+        let target = waiting[next].clone();
+        self.with_canvas(cx, |c, cx| c.focus(target, cx));
+        self.compose(ComposerMode::Reply, window, cx);
+    }
+
     // --- session actions ---------------------------------------------------
 
     fn new_terminal(
@@ -3630,6 +3752,17 @@ impl Workspace {
             })
             .sum();
         let waiting = board.waiting_targets().len();
+        // "585 need input" isn't actionable: on a big board, say where.
+        let by_swarm = if waiting >= 20 {
+            board.waiting_by_swarm()
+        } else {
+            Vec::new()
+        };
+        let by_swarm = if by_swarm.len() > 1 {
+            by_swarm
+        } else {
+            Vec::new()
+        };
         let zoom = self.canvas.read(cx).zoom();
         let palette_keys = window.keystroke_text_for(&ToggleCommandPalette);
         let next_keys = window.keystroke_text_for(&NextNeedsInput);
@@ -3674,6 +3807,32 @@ impl Workspace {
                         Box::new(NextNeedsInput),
                     )
                     .text_color(color),
+                )
+            })
+            // A big board: which swarms they're in (the busiest three; each
+            // jumps to its next one).
+            .children(by_swarm.iter().take(3).enumerate().map(|(i, (swarm, n))| {
+                let name = swarm
+                    .and_then(|id| board.swarm(id))
+                    .map_or("no swarm".to_string(), |s| s.name.clone());
+                let short: String = if name.chars().count() > 18 {
+                    format!("{}…", name.chars().take(17).collect::<String>())
+                } else {
+                    name.clone()
+                };
+                pill(
+                    ["needs-in-0", "needs-in-1", "needs-in-2"][i],
+                    format!("{short} {n}"),
+                    "Jump to the next branch waiting on you in this swarm",
+                    Box::new(crate::commands::NextNeedsInputIn(*swarm)),
+                )
+                .text_color(theme.status(crate::model::Status::Waiting).opacity(0.8))
+            }))
+            .when(by_swarm.len() > 3, |d| {
+                d.child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child(format!("+{} more swarms", by_swarm.len() - 3)),
                 )
             })
             // The label filter, and a way out of it.
@@ -4077,6 +4236,7 @@ impl Render for Workspace {
                 cx.listener(|this, a: &RespondToForm, _, cx| this.respond_to_form(&a.0, a.1, cx)),
             )
             .on_action(cx.listener(Self::next_needs_input))
+            .on_action(cx.listener(Self::next_needs_input_in))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::delete_selected))
             .on_action(

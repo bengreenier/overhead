@@ -157,7 +157,20 @@ enum HoverTitle {
 }
 
 /// How long a spark takes to run down a connection.
-const SPARK_SECS: f32 = 0.7;
+const SPARK_SECS: f32 = 0.9;
+/// The pause after a spark lands before a streaming branch sends the next.
+const SPARK_GAP: f32 = 0.35;
+
+/// A branch's output, as the canvas last saw it.
+#[derive(Clone, Copy)]
+struct OutputMark {
+    /// Fingerprint of its output (`output_print`).
+    print: u64,
+    /// When the output last changed ("just now").
+    changed: Option<Instant>,
+    /// When the spark now running down its connection set off.
+    spark: Option<Instant>,
+}
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
@@ -209,6 +222,12 @@ impl Camera {
         Rect::new(self.x, self.y, w / self.zoom, h / self.zoom)
     }
 }
+
+/// Layout time one frame may spend on off-screen sessions that changed
+/// (on-screen ones are always laid out); the rest waits for the next frame.
+const RELAYOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+/// How soon a relayout comes back for off-screen sessions it left over.
+const BACKLOG_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Camera as springs on (world center, zoom), so animated zooms stay centered.
 ///
@@ -303,7 +322,7 @@ struct Paint<'a> {
     scroll: &'a HashMap<Target, f32>,
     /// When each branch last produced output (as of the previous frame;
     /// only known since the app started).
-    changed: &'a HashMap<Target, (u64, Option<Instant>)>,
+    changed: &'a HashMap<Target, OutputMark>,
     /// Zoomed-out names that don't fit: hide and show on hover (else "…").
     hover_titles: bool,
     /// The one item whose hidden name is shown right now (pointer over it).
@@ -442,8 +461,12 @@ pub struct CanvasView {
     measure: GpuiTextMeasure,
     /// Unchanged sessions' frames, reused across relayouts.
     session_cache: crate::layout::SessionCache,
-    /// The next spark frame, when sparks are all that's moving (30 fps).
+    /// The next spark frame, when sparks are all that's moving.
     spark_tick: Option<gpui::Task<()>>,
+    /// The last relayout left off-screen sessions with old frames (over
+    /// budget), and the timer that comes back for them.
+    layout_backlog: bool,
+    backlog_tick: Option<gpui::Task<()>>,
     scene: Scene,
     tracks: Tracks<Key>,
     rig: CameraRig,
@@ -488,9 +511,9 @@ pub struct CanvasView {
     layout_dirty: bool,
     /// Canvas bounds in window coordinates, captured during prepaint.
     viewport: Rc<Cell<Bounds<Pixels>>>,
-    /// Per branch: a fingerprint of its output and when it last changed,
-    /// for the spark that runs down its connection when it does.
-    output_marks: HashMap<Target, (u64, Option<Instant>)>,
+    /// Per branch: its output and when it last changed, for "just now"
+    /// and the spark that runs down its connection when it does.
+    output_marks: HashMap<Target, OutputMark>,
     /// What's under the pointer, innermost first (branch, session, then
     /// clusters from inner to outer). Only the first whose name is hidden
     /// gets a hover label, so nested areas never stack two.
@@ -590,6 +613,8 @@ impl CanvasView {
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
             session_cache: Default::default(),
             spark_tick: None,
+            layout_backlog: false,
+            backlog_tick: None,
             scene: Scene::default(),
             tracks: Tracks::default(),
             rig: CameraRig::new(0.0, 0.0, 1.0),
@@ -1337,13 +1362,38 @@ impl CanvasView {
         self.layout_config.terminal_font = settings.terminal_font_size;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
-        let scene = crate::layout::layout_with(
+        // On-screen sessions (and a margin) are always laid out fresh;
+        // off-screen changes wait once this frame's budget is spent.
+        let (vw, vh) = self.viewport_size();
+        let view = self
+            .rig
+            .camera(vw.max(1.0), vh.max(1.0))
+            .visible(vw.max(1.0), vh.max(1.0));
+        let near = Rect::new(
+            view.x - view.w * 0.5,
+            view.y - view.h * 0.5,
+            view.w * 2.0,
+            view.h * 2.0,
+        );
+        let budget = crate::layout::Budget {
+            until: started + RELAYOUT_BUDGET,
+            urgent: self
+                .scene
+                .sessions
+                .iter()
+                .filter(|s| s.rect.intersects(&near))
+                .map(|s| s.id)
+                .collect(),
+        };
+        let (scene, deferred) = crate::layout::layout_budgeted(
             board,
             &clusters,
             &self.layout_config,
             &mut self.measure,
-            Some(&mut self.session_cache),
+            &mut self.session_cache,
+            &budget,
         );
+        self.layout_backlog = deferred;
         let previous = std::mem::replace(&mut self.scene, scene);
 
         // What's on the board now, by key (lookups below are per previous
@@ -1436,6 +1486,21 @@ impl Render for CanvasView {
 
         if std::mem::take(&mut self.layout_dirty) {
             self.relayout(&settings, cx);
+            // Off-screen sessions left over: catch up a little later (the
+            // next change usually comes first and takes another slice). Not
+            // every frame: that kept a busy board redrawing nonstop.
+            if self.layout_backlog && self.backlog_tick.is_none() {
+                self.backlog_tick = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(BACKLOG_EVERY).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.backlog_tick = None;
+                        if this.layout_backlog {
+                            this.layout_dirty = true;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
             // Editing a plan resizes its diagram: keep all of it in view.
             if let Some(id) = self.layout_config.planning {
                 let size = self
@@ -1797,15 +1862,27 @@ impl Render for CanvasView {
                     node: n.id,
                 };
                 let print = output_print(n);
-                let mark = self
-                    .output_marks
-                    .entry(target.clone())
-                    .or_insert((print, None));
-                if mark.0 != print {
-                    *mark = (print, Some(now));
+                let mark = self.output_marks.entry(target.clone()).or_insert(OutputMark {
+                    print,
+                    changed: None,
+                    spark: None,
+                });
+                if mark.print != print {
+                    mark.print = print;
+                    mark.changed = Some(now);
+                    // A spark on its way keeps going: restarting it on every
+                    // chunk of a stream left it flickering near the top of
+                    // the line. The next one leaves after this one lands, so
+                    // a streaming branch sends a steady trickle.
+                    let landed = mark.spark.is_none_or(|t| {
+                        now.duration_since(t).as_secs_f32() >= SPARK_SECS + SPARK_GAP
+                    });
+                    if landed {
+                        mark.spark = Some(now);
+                    }
                 }
                 let progress = mark
-                    .1
+                    .spark
                     .map(|t| now.duration_since(t).as_secs_f32() / SPARK_SECS)
                     .filter(|p| *p < 1.0);
                 if let (Some(t), Some(parent)) = (progress, n.parent)
@@ -2111,14 +2188,16 @@ impl Render for CanvasView {
 
         if !measured || self.tracks.is_animating() || !self.rig.is_settled() || intro.is_some() {
             window.request_animation_frame();
+            crate::perf::wants_next();
         } else if !sparks.is_empty() && self.spark_tick.is_none() {
-            // Only sparks are moving: 30 fps is plenty for a small dot, and
-            // with many agents streaming there's always one in flight, so
-            // full-rate redraws would keep the canvas busy (~45% CPU at
-            // 144 sessions in the stress test).
+            // Only sparks are moving. A few move at 60 fps (at 30 a moving
+            // dot visibly steps). With many agents streaming there's always
+            // one in flight, and full-rate redraws kept the canvas busy
+            // (~45% CPU at 144 sessions in the stress test): those get 30.
+            let every = if sparks.len() <= 12 { 16 } else { 33 };
             self.spark_tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(33))
+                    .timer(std::time::Duration::from_millis(every))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.spark_tick = None;
@@ -2161,15 +2240,12 @@ impl Render for CanvasView {
         // Connectors run between nodes, over the card background, so they
         // paint above the card layer.
         let edge_alpha = intro.map_or(1., |i| i.edges());
+        let straight = settings.level_of_detail && z < LOD_ZOOM;
         let connector_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for (from, to, color) in connectors {
-                    let color = color.opacity(edge_alpha);
-                    if color.a > 0.002 {
-                        paint_connector(bounds.origin + from, bounds.origin + to, color, z, window);
-                    }
-                }
+                let _timed = crate::perf::Timed::start(crate::perf::Work::Paths);
+                paint_connectors(&connectors, edge_alpha, straight, bounds, z, window);
                 for (from, to, color) in lineage {
                     paint_lineage(bounds.origin + from, bounds.origin + to, color, z, window);
                 }
@@ -2177,7 +2253,7 @@ impl Render for CanvasView {
                     paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
                 }
                 for (from, to, t, color) in sparks {
-                    paint_spark(bounds.origin + from, bounds.origin + to, t, color, window);
+                    paint_spark(bounds.origin + from, bounds.origin + to, t, straight, color, window);
                 }
             },
         )
@@ -2215,6 +2291,12 @@ impl Render for CanvasView {
             .child(plan_edge_layer)
             .children(popovers)
             .children(render_beacons(beacons, self.viewport.get(), &theme))
+            // Last painted: when the whole frame is done (OVERHEAD_PERF).
+            .child(
+                canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted())
+                    .absolute()
+                    .size_0(),
+            )
     }
 }
 
@@ -2365,14 +2447,18 @@ fn text_fits(text: &str, size: f32, width: f32) -> bool {
     text.chars().count() as f32 * size * 0.55 <= width
 }
 
-/// Zoomed out, does a cluster's name not fit across it (so it's hidden)?
+/// Zoomed out, is a cluster's name hidden (shown on hover)? Only when not
+/// even a meaningful start of it fits across the cluster; otherwise it's
+/// shortened ("Review auth/to…"), as session names are.
 fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
     let outermost = frame.path.len() == 1;
     let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
     let band = LayoutConfig::default().cluster_header * z;
     let fits = band >= size * 1.15 + 2.;
     let pad = (16. * z).max(6.);
-    !(fits || outermost) || !text_fits(&frame.title, size, width - 2. * pad)
+    let room = width - 2. * pad;
+    !(fits || outermost)
+        || (!text_fits(&frame.title, size, room) && chars_fitting(size, room) < MEANINGFUL_CHARS)
 }
 
 /// Characters of a name that must show for a truncated name to still say
@@ -2384,6 +2470,18 @@ const URGENT_CHARS: f32 = 4.;
 /// How many characters of text at `size` fit in `width` (estimated).
 fn chars_fitting(size: f32, width: f32) -> f32 {
     width / (size * 0.55)
+}
+
+/// `text` cut to what fits in `width` px at `size`, ending "…" when cut
+/// (estimated as `text_fits` does).
+fn shorten(text: &str, size: f32, width: f32) -> SharedString {
+    if text_fits(text, size, width) {
+        return text.to_string().into();
+    }
+    let keep = (chars_fitting(size, width) as usize).saturating_sub(1);
+    let mut cut: String = text.chars().take(keep).collect();
+    cut.push('…');
+    cut.into()
 }
 
 /// Zoomed out, is a session's title hidden (shown on hover instead)? Only
@@ -3380,6 +3478,16 @@ fn readable_line(text: &str) -> Option<String> {
 
 /// Where a zoomed-out branch's star sits in its (screen) rect: centred,
 /// near the top, so a label fits beneath it.
+/// The Git logo, `size` square, in Git's orange: marks a branch named for
+/// its worktree.
+fn git_icon(size: f32) -> gpui::Svg {
+    gpui::svg()
+        .path(crate::assets::GIT_ICON)
+        .flex_none()
+        .size(px(size))
+        .text_color(gpui::rgb(crate::assets::GIT_ORANGE))
+}
+
 fn star_point(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
 }
@@ -3403,7 +3511,7 @@ fn render_star(
     let core = 2.2 + (lines as f32).sqrt().min(12.) * 0.24;
     let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
     let mut halo = color;
-    halo.a = if bright { 0.8 } else { 0.4 };
+    halo.a = 0.8;
     let opacity = a.opacity * if frame.collapsed { 0.4 } else { 1.0 };
 
     let star = div()
@@ -3413,12 +3521,17 @@ fn render_star(
         .size(px(core * 2.))
         .rounded_full()
         .bg(color)
-        .shadow(vec![gpui::BoxShadow {
-            color: halo,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(core * if bright { 6. } else { 3.5 }),
-            spread_radius: px(core * if bright { 0.8 } else { 0.4 }),
-        }]);
+        // Only a star that wants attention glows. A dim star's halo peaked
+        // near 4% alpha, nearly invisible, yet with thousands of them at
+        // zoom-to-fit their blurred shadows were most of the GPU's work.
+        .when(bright, |d| {
+            d.shadow(vec![gpui::BoxShadow {
+                color: halo,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(core * 6.),
+                spread_radius: px(core * 0.8),
+            }])
+        });
     let ring = selected.then(|| {
         div()
             .absolute()
@@ -3455,15 +3568,32 @@ fn render_star(
             .line_height(px(line_h))
             .font_family(UI_FONT)
             .when(whole, |d| {
-                d.child(
+                let name = div()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(theme.text)
+                    .child(frame.label.clone());
+                d.child(if frame.worktree {
+                    // The logo, then the name, centred together. gpui only
+                    // adds "…" to text of a fixed width, which a centred row
+                    // can't give, so the name is shortened here instead.
+                    let room = width - LOD_TEXT - 4.;
                     div()
                         .w(px(width))
-                        .text_center()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_color(theme.text)
-                        .child(frame.label.clone()),
-                )
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(git_icon(LOD_TEXT))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(theme.text)
+                                .child(shorten(&frame.label, LOD_TEXT, room)),
+                        )
+                } else {
+                    name.w(px(width)).text_center()
+                })
             })
             .child(
                 div()
@@ -3598,9 +3728,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .text_color(theme.text_muted)
                 .child(format!("subagent: {kind}"))
         }))
+        .when(frame.worktree, |d| d.child(git_icon(12. * z)))
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .text_size(px(12. * z))
                 .text_color(if frame.collapsed {
                     theme.text_muted
@@ -3684,7 +3816,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                             session,
                             node: frame.id,
                         })
-                        .and_then(|(_, at)| *at)
+                        .and_then(|m| m.changed)
                         .filter(|_| !live && !frame.collapsed);
                     let word: String = if frame.collapsed {
                         "folded".into()
@@ -4591,34 +4723,75 @@ fn output_print(n: &NodeFrame) -> u64 {
     (n.entries.len() as u64) << 40 ^ (lines as u64) << 20 ^ tail as u64
 }
 
-/// One spark, `t` of the way down a connector's curve (same curve as
-/// `paint_connector`): a bright core in a soft halo, fading at the end.
-fn paint_spark(from: Point<Pixels>, to: Point<Pixels>, t: f32, color: Hsla, window: &mut Window) {
+/// One spark, `t` (0..1) of the way down a connection, on the same line
+/// `paint_connectors` draws (a straight line when `straight`, else its
+/// curve): a small bright head in a soft glow, with a short tail of where
+/// it just was. It eases away from the parent and into the branch, and
+/// fades in and out at the ends so it never pops.
+fn paint_spark(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    t: f32,
+    straight: bool,
+    color: Hsla,
+    window: &mut Window,
+) {
     let (x0, y0) = (f32::from(from.x), f32::from(from.y));
     let (x3, y3) = (f32::from(to.x), f32::from(to.y));
     let mid = (y3 - y0) / 2.0;
     let (x1, y1, x2, y2) = (x0, y0 + mid, x3, y3 - mid);
-    // Ease out: fast from the parent, settling into the branch.
-    let t = 1.0 - (1.0 - t).powi(2);
-    let u = 1.0 - t;
-    let x = u * u * u * x0 + 3. * u * u * t * x1 + 3. * u * t * t * x2 + t * t * t * x3;
-    let y = u * u * u * y0 + 3. * u * u * t * y1 + 3. * u * t * t * y2 + t * t * t * y3;
-    let fade = if t > 0.85 { (1.0 - t) / 0.15 } else { 1.0 };
-    for (r, alpha) in [(7.0f32, 0.18f32), (4.0, 0.35), (2.0, 1.0)] {
+    let at = |s: f32| -> (f32, f32) {
+        // Smoothstep: gentle off the parent, gentle into the branch.
+        let s = s * s * (3. - 2. * s);
+        if straight {
+            return (x0 + (x3 - x0) * s, y0 + (y3 - y0) * s);
+        }
+        let u = 1.0 - s;
+        (
+            u * u * u * x0 + 3. * u * u * s * x1 + 3. * u * s * s * x2 + s * s * s * x3,
+            u * u * u * y0 + 3. * u * u * s * y1 + 3. * u * s * s * y2 + s * s * s * y3,
+        )
+    };
+    let fade = (t / 0.12).min((1.0 - t) / 0.2).clamp(0., 1.);
+    if fade <= 0.01 {
+        return;
+    }
+    let dot = |x: f32, y: f32, r: f32, a: f32, window: &mut Window| {
         let mut c = color;
-        c.a = alpha * fade;
+        c.a = a;
         window.paint_quad(quad(
-            Bounds::new(
-                point(px(x - r), px(y - r)),
-                gpui::size(px(r * 2.), px(r * 2.)),
-            ),
+            Bounds::new(point(px(x - r), px(y - r)), gpui::size(px(r * 2.), px(r * 2.))),
             px(r),
             c,
             px(0.),
             gpui::transparent_black(),
             Default::default(),
         ));
+    };
+    // The tail: where it was a moment ago, thinner and fainter. Sampled by
+    // time, so it stretches while the spark is quick and shrinks as it
+    // slows into the branch.
+    const TAIL: usize = 14;
+    for i in (1..=TAIL).rev() {
+        let back = (t - i as f32 * 0.011).max(0.);
+        let (x, y) = at(back);
+        let k = 1. - i as f32 / (TAIL as f32 + 1.);
+        dot(x, y, 0.6 + 1.2 * k, 0.55 * k * k * fade, window);
     }
+    let (x, y) = at(t);
+    let mut glow = color;
+    glow.a = 0.55 * fade;
+    window.paint_shadows(
+        Bounds::new(point(px(x - 2.), px(y - 2.)), gpui::size(px(4.), px(4.))),
+        gpui::Corners::all(px(2.)),
+        &[gpui::BoxShadow {
+            color: glow,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(6.),
+            spread_radius: px(1.),
+        }],
+    );
+    dot(x, y, 2.2, fade, window);
 }
 
 /// Branches that need the human but are off screen: an amber star pinned
@@ -4910,8 +5083,9 @@ fn paint_lineage(
         )
     };
     let length = ((x3 - x0).powi(2) + (y3 - y0).powi(2)).sqrt() + pull;
-    let dash = (7. * zoom).max(4.);
-    let pieces = ((length / dash).ceil() as usize).clamp(2, 600);
+    // At most ~48 pieces: a long arc zoomed out isn't worth 600 dashes.
+    let dash = (7. * zoom).max(4.).max(length / 48.);
+    let pieces = ((length / dash).ceil() as usize).clamp(2, 48);
     let mut builder = PathBuilder::stroke(px((1.5 * zoom).clamp(1., 2.5)));
     for i in (0..pieces).step_by(2) {
         builder.move_to(at(i as f32 / pieces as f32));
@@ -4922,23 +5096,52 @@ fn paint_lineage(
     }
 }
 
-fn paint_connector(
-    from: Point<Pixels>,
-    to: Point<Pixels>,
-    color: Hsla,
+/// Parent-to-fork lines: one path per color (thousands of separate paths
+/// at zoom-to-fit cost ~1 ms a frame), skipping lines entirely off screen;
+/// `straight` when zoomed out (star to star), curves up close.
+fn paint_connectors(
+    connectors: &[(Point<Pixels>, Point<Pixels>, Hsla)],
+    alpha: f32,
+    straight: bool,
+    bounds: Bounds<Pixels>,
     zoom: f32,
     window: &mut Window,
 ) {
-    let mid = (f32::from(to.y) - f32::from(from.y)) / 2.0;
-    let mut builder = PathBuilder::stroke(px((1.5 * zoom).max(1.0)));
-    builder.move_to(from);
-    builder.cubic_bezier_to(
-        to,
-        point(from.x, from.y + px(mid)),
-        point(to.x, to.y - px(mid)),
-    );
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let mut paths: HashMap<[u32; 4], (Hsla, PathBuilder)> = HashMap::new();
+    for &(from, to, color) in connectors {
+        let color = color.opacity(alpha);
+        if color.a <= 0.002 {
+            continue;
+        }
+        let (x0, y0, x1, y1) = (
+            f32::from(from.x),
+            f32::from(from.y),
+            f32::from(to.x),
+            f32::from(to.y),
+        );
+        // The curve stays inside its ends' bounding box.
+        if x0.max(x1) < -2. || x0.min(x1) > w + 2. || y0.max(y1) < -2. || y0.min(y1) > h + 2. {
+            continue;
+        }
+        let key = [color.h, color.s, color.l, color.a].map(f32::to_bits);
+        let builder = &mut paths
+            .entry(key)
+            .or_insert_with(|| (color, PathBuilder::stroke(px((1.5 * zoom).max(1.0)))))
+            .1;
+        let (from, to) = (bounds.origin + from, bounds.origin + to);
+        builder.move_to(from);
+        if straight {
+            builder.line_to(to);
+        } else {
+            let mid = px((y1 - y0) / 2.0);
+            builder.cubic_bezier_to(to, point(from.x, from.y + mid), point(to.x, to.y - mid));
+        }
+    }
+    for (color, builder) in paths.into_values() {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
     }
 }
 
@@ -5046,6 +5249,14 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorten_cuts_to_fit_with_an_ellipsis() {
+        assert_eq!(shorten("auth/tokens", 11., 200.), "auth/tokens");
+        let cut = shorten("bengreenier/auth-migration-backfill", 11., 100.);
+        assert!(cut.ends_with('…'));
+        assert!(text_fits(&cut, 11., 100.));
+    }
 
     #[test]
     fn terminal_previews_drop_prompt_glyphs_and_bare_prompts() {
