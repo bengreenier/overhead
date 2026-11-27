@@ -313,6 +313,9 @@ pub struct NodeFrame {
     /// Index (into the same `nodes` vec) of the node this one forked from.
     pub parent: Option<usize>,
     pub label: SharedString,
+    /// The label is the session's worktree branch (its first branch):
+    /// drawn after the Git logo.
+    pub worktree: bool,
     pub status: Status,
     /// Folded because a sibling was chosen: header only, no children.
     pub collapsed: bool,
@@ -901,14 +904,15 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
         SessionBody::Agent(agent) => {
             let mut nodes = Vec::new();
             let (w, h) = layout_node(cx, &agent.root, pad, config.card_header, None, &mut nodes);
-            // The first branch is named for the worktree it works in ("⎇
-            // auth/tokens"), not a generic "main line" (kept when it has
-            // none). Long names truncate where they're drawn.
+            // The first branch is named for the worktree it works in (the
+            // Git logo, then "auth/tokens"), not a generic "main line" (kept
+            // when it has none). Long names truncate where they're drawn.
             if agent.root.label == "trunk"
                 && let Some(wt) = session.worktree.and_then(|w| cx.board.worktree(w))
                 && let Some(root) = nodes.first_mut()
             {
-                root.label = format!("⎇ {}", wt.branch).into();
+                root.label = wt.branch.clone().into();
+                root.worktree = true;
             }
             SessionFrame {
                 id,
@@ -1229,6 +1233,7 @@ fn layout_node(
         rect: Rect::new(0.0, y, config.node_width, node_h),
         parent,
         label: crate::model::shown_label(&node.label).to_string().into(),
+        worktree: false,
         status: node.status,
         collapsed: node.collapsed,
         preview: preview_of(node).into(),
@@ -1331,7 +1336,7 @@ mod tests {
             let f = scene.sessions.iter().find(|f| f.id == s.id).unwrap();
             f.nodes[0].label.to_string()
         };
-        assert_eq!(root_of("Design token refresh"), "⎇ auth/tokens");
+        assert_eq!(root_of("Design token refresh"), "auth/tokens");
         // Later branches keep their own names.
         let s = board
             .sessions
@@ -1339,7 +1344,8 @@ mod tests {
             .find(|s| s.title == "Design token refresh")
             .unwrap();
         let f = scene.sessions.iter().find(|f| f.id == s.id).unwrap();
-        assert!(f.nodes[1..].iter().all(|n| !n.label.starts_with('⎇')));
+        assert!(f.nodes[0].worktree);
+        assert!(f.nodes[1..].iter().all(|n| !n.worktree));
     }
     use crate::grouping::{GroupKey, build_clusters};
     use crate::mock;

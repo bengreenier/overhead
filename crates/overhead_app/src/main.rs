@@ -2,6 +2,7 @@
 //! on an infinite canvas.
 
 mod acp;
+mod assets;
 mod anim;
 mod app_tools;
 mod backend;
@@ -111,7 +112,7 @@ fn main() {
         bridge::run_client();
     }
     let launch = parse_args();
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         cx.set_global(Theme::dark());
         let data_dir = persist::data_dir();
         cx.set_global(

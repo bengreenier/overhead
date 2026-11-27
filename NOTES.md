@@ -1377,10 +1377,13 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
 ## First branch named for its worktree (2026-11-26)
 
 - A session's first branch was labelled "main line". It now shows its
-  worktree's branch, after a branch glyph: "⎇ auth/tokens". This is set
-  in `layout_session_fresh`.
+  worktree's branch after the Git logo (orange): "[git] auth/tokens".
+  This is set in `layout_session_fresh` (`NodeFrame::worktree`).
 - A session with no worktree keeps "main line".
-- Long names use the existing truncation: an ellipsis in the card
-  header, and hide-then-show-on-hover for star labels when zoomed out.
-- The glyph is U+2387 from the system font fallback; there's no icon set
-  yet.
+- The user asked for the real logo, as vector art, not a text glyph.
+  It's `crates/overhead_app/assets/icons/git.svg` (Git logo by Jason
+  Long, CC BY 3.0), served by `assets::Assets`, the app's first
+  `AssetSource`. gpui's `svg()` draws it in one colour, Git orange.
+- Truncation: on cards, the existing "…". Zoomed out, the name is
+  shortened by estimate (`shorten`), because gpui only adds "…" to text
+  of a fixed width and the logo-plus-name row is centred.

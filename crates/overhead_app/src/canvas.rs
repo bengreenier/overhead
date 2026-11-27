@@ -2472,6 +2472,18 @@ fn chars_fitting(size: f32, width: f32) -> f32 {
     width / (size * 0.55)
 }
 
+/// `text` cut to what fits in `width` px at `size`, ending "…" when cut
+/// (estimated as `text_fits` does).
+fn shorten(text: &str, size: f32, width: f32) -> SharedString {
+    if text_fits(text, size, width) {
+        return text.to_string().into();
+    }
+    let keep = (chars_fitting(size, width) as usize).saturating_sub(1);
+    let mut cut: String = text.chars().take(keep).collect();
+    cut.push('…');
+    cut.into()
+}
+
 /// Zoomed out, is a session's title hidden (shown on hover instead)? Only
 /// when not even a meaningful start of it fits beside its star.
 fn session_title_hidden(title: &str, width: f32, urgent: bool) -> bool {
@@ -3466,6 +3478,16 @@ fn readable_line(text: &str) -> Option<String> {
 
 /// Where a zoomed-out branch's star sits in its (screen) rect: centred,
 /// near the top, so a label fits beneath it.
+/// The Git logo, `size` square, in Git's orange: marks a branch named for
+/// its worktree.
+fn git_icon(size: f32) -> gpui::Svg {
+    gpui::svg()
+        .path(crate::assets::GIT_ICON)
+        .flex_none()
+        .size(px(size))
+        .text_color(gpui::rgb(crate::assets::GIT_ORANGE))
+}
+
 fn star_point(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
 }
@@ -3546,15 +3568,32 @@ fn render_star(
             .line_height(px(line_h))
             .font_family(UI_FONT)
             .when(whole, |d| {
-                d.child(
+                let name = div()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(theme.text)
+                    .child(frame.label.clone());
+                d.child(if frame.worktree {
+                    // The logo, then the name, centred together. gpui only
+                    // adds "…" to text of a fixed width, which a centred row
+                    // can't give, so the name is shortened here instead.
+                    let room = width - LOD_TEXT - 4.;
                     div()
                         .w(px(width))
-                        .text_center()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_color(theme.text)
-                        .child(frame.label.clone()),
-                )
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(git_icon(LOD_TEXT))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(theme.text)
+                                .child(shorten(&frame.label, LOD_TEXT, room)),
+                        )
+                } else {
+                    name.w(px(width)).text_center()
+                })
             })
             .child(
                 div()
@@ -3689,9 +3728,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .text_color(theme.text_muted)
                 .child(format!("subagent: {kind}"))
         }))
+        .when(frame.worktree, |d| d.child(git_icon(12. * z)))
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .text_size(px(12. * z))
                 .text_color(if frame.collapsed {
                     theme.text_muted
@@ -5208,6 +5249,14 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorten_cuts_to_fit_with_an_ellipsis() {
+        assert_eq!(shorten("auth/tokens", 11., 200.), "auth/tokens");
+        let cut = shorten("bengreenier/auth-migration-backfill", 11., 100.);
+        assert!(cut.ends_with('…'));
+        assert!(text_fits(&cut, 11., 100.));
+    }
 
     #[test]
     fn terminal_previews_drop_prompt_glyphs_and_bare_prompts() {
