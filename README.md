@@ -8,13 +8,12 @@
 
 [![Rust](https://img.shields.io/badge/Rust-2024-000?logo=rust)](https://www.rust-lang.org)
 [![gpui](https://img.shields.io/badge/UI-gpui%20%C2%B7%20native%20GPU-6e56cf)](https://gpui.rs)
-[![No Node](https://img.shields.io/badge/Node-not%20required-3c873a?logo=nodedotjs&logoColor=white)](#quick-start)
 [![ACP](https://img.shields.io/badge/agents-ACP-f97316)](https://agentclientprotocol.com)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
 
 <img src="docs/media/hero.png" alt="overhead: a swarm's branching agent sessions laid out on a dark canvas, one card glowing because it needs input" width="900">
 
-*Native. GPU-drawn. No Electron, no Node, no browser tab.*
+*Native. GPU-drawn. No Electron, no browser tab.*
 
 </div>
 
@@ -130,7 +129,7 @@ keys, buttons and the composer all dispatch the same actions.
 
 Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,
 and for real agents an installed, logged-in [Claude Code](https://claude.com/claude-code)
-(`claude`). **No Node required.**
+(`claude`).
 
 ```sh
 # Try the UI with a scripted demo board (no agent, nothing saved):
@@ -250,7 +249,7 @@ then the skills in `.claude/skills/`:
 | `overhead-testing` | adding behavior or fixing bugs; fixtures and commands |
 | `overhead-run-and-verify` | seeing changes in the running app, driving it, perf and cost checks |
 | `overhead-acp-agents` | anything touching agents, ACP, the adapter, v1/v2 |
-| `overhead-workflow` | always: NOTES.md each turn, no Node, definition of done |
+| `overhead-workflow` | always: NOTES.md each turn, definition of done |
 
 ## License
 
