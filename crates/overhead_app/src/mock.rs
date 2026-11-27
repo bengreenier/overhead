@@ -331,9 +331,6 @@ fn perf_plan() -> crate::loops::LoopPlan {
         optimize,
         S::Exit(Outcome::Pass, Next::Step(check)),
     ));
-    // Check ↔ Optimize doesn't pass the entry, so rounds don't bound it:
-    // keep a demo run short.
-    plan.apply(&C::TimeLimit(Some(10)));
     plan
 }
 

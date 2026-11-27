@@ -46,7 +46,10 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     approval before it first runs (`LoopControl::Approve`).
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
   `stall_after` (2 identical replies), `check_timeout_minutes` (10).
-  `spent()` sums every session the run touched.
+  `spent()` sums every session the run touched, this round's included.
+  Rounds check iterations and budget in `advance`; a cycle inside a round
+  (Check ↔ Fix) is checked in `within_round_guards`: the budget, and at most
+  `max_iterations` entries per step per round (`run.visits`).
 - **Guided setup**: `Recipe { done: DoneWhen, attempts, effort }` (palette
   "New swarm…" → `SetUpLoop`) picks a template and guards.
 
@@ -88,10 +91,10 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
 ⌘K loop items are generated from **one table each**: `fields()` (plan-level
 `LoopField`s) and `step_fields()` (the selected step's editor). Add a loop
 parameter there, not in the UI, and both surfaces get it. `problems()`
-lists what would stop a plan from starting (unwired outcomes, missing or
-unreachable steps, a judge with no agent upstream, no pass path to Done, a
-cycle that skips the entry with no budget or time limit); show it, don't
-duplicate it. The diagram (`layout::plan_positions`) puts steps in columns
+lists what would stop a plan from starting (unwired outcomes, missing
+steps, a judge that's the entry or has no agent upstream, no pass path to
+Done); show it, don't duplicate it. Graph walks (`reachable`, `back_edges`)
+follow `step.takeable()`, never a non-deciding agent's leftover fail exit. The diagram (`layout::plan_positions`) puts steps in columns
 by depth over forward edges and stacks steps sharing a column; loop-backs
 (`PlanEdge.back`, found by walking the graph) dip under the rows, or arc
 over the top (`over`) when a step sits under one of their ends.

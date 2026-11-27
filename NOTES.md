@@ -1613,15 +1613,26 @@ board packs tighter (demo: 1,789 → 1,378 tall).
   candidates, checks, awaiting_approval, verdict); one token until parallel
   branches. Accessors (`run.step()`, `run.active()`…); old saves migrate in
   `settle_after_load` (serde `flatten` legacy field, never re-serialized).
-- `problems()` checks the whole graph (unwired outcomes, unreachable steps,
-  judge with no agent upstream, pass path to Done, a cycle that skips the
-  entry with neither budget nor time limit).
+- `problems()` checks the whole graph (unwired outcomes, missing steps, a
+  judge that's the entry or has no agent upstream, pass path to Done).
+- **In-round cycles are bounded** (from a subagent review): a cycle that
+  never returns to the entry (Check ↔ Fix) used to slip past the round
+  guards. Now entering a step within a round checks the budget (and
+  `spent()` counts this round's finished sessions) and caps each step at
+  `max_iterations` entries per round (`run.visits`, cleared per round), so
+  custom plans saved before this keep a bound like their old rounds had.
+  Graph walks follow only outcomes a step can have (`Step::takeable`), not a
+  non-deciding agent's leftover fail exit. Dropped the "never reached" and
+  "can repeat without a new round" problems (the first would block plans
+  that ran before; the second is moot with the cap). Over-the-top loop-backs
+  only when both ends are in the top row.
 - Diagram: columns by depth, stacked rows; loop-backs found by DFS, routed
   under the rows or over the top when a step sits under an end; edge labels
   at the edge's midpoint; unlabeled loop-backs draw no pill.
-- Demo: perf-sweep has a custom branching loop (10 min limit, since its
-  Check ↔ Optimize cycle isn't bounded by rounds until phase 1's edge caps).
-- Verified: 230 / 231 tests (new: legacy plan/run migration, in-round retry,
-  graph problems, DFS loop-backs, plan columns/rows, no-overlap layout,
-  demo plan valid), perf smoke, planning mode screenshots of both demo
-  swarms (the default plan draws as before).
+- Demo: perf-sweep has a custom branching loop (Measure → Check → Review,
+  or Optimize → Check).
+- Verified: 234 / 235 tests (new: legacy plan/run migration incl. every
+  field, in-round retry, visit cap, in-round budget, leftover fail exits,
+  graph problems, DFS loop-backs, plan columns/rows, no-overlap layout, demo
+  plan valid), perf smoke, planning mode screenshots of both demo swarms
+  (the default plan draws as before).

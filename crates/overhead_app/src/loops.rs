@@ -413,6 +413,12 @@ impl Step {
             .map(|e| e.to)
     }
 
+    /// Where the outcomes this step can actually have lead (a non-deciding
+    /// agent's leftover fail exit is never taken).
+    pub fn takeable(&self) -> impl Iterator<Item = Next> + '_ {
+        self.outcomes().into_iter().filter_map(|o| self.next(&o))
+    }
+
     /// The outcomes this step's work can have. An agent step that doesn't
     /// decide always passes.
     pub fn outcomes(&self) -> Vec<Outcome> {
@@ -769,44 +775,13 @@ impl LoopPlan {
                 continue;
             }
             if let Some(step) = self.step(id) {
-                stack.extend(step.exits.iter().filter_map(|e| match e.to {
+                stack.extend(step.takeable().filter_map(|next| match next {
                     Next::Step(to) => Some(to),
                     Next::Finish => None,
                 }));
             }
         }
         seen
-    }
-
-    /// A step on a cycle that never passes through the entry (so it never
-    /// starts a new round, and the round guards can't stop it).
-    fn cycle_outside_rounds(&self) -> Option<&Step> {
-        let entry = self.entry()?;
-        self.steps.iter().filter(|s| s.id != entry).find(|s| {
-            s.exits.iter().any(|e| match e.to {
-                Next::Step(to) if to != entry => {
-                    // Can `to` get back to `s` without going through the entry?
-                    let mut seen = std::collections::HashSet::new();
-                    let mut stack = vec![to];
-                    while let Some(id) = stack.pop() {
-                        if id == s.id {
-                            return true;
-                        }
-                        if id == entry || !seen.insert(id) {
-                            continue;
-                        }
-                        if let Some(step) = self.step(id) {
-                            stack.extend(step.exits.iter().filter_map(|e| match e.to {
-                                Next::Step(t) => Some(t),
-                                Next::Finish => None,
-                            }));
-                        }
-                    }
-                    false
-                }
-                _ => false,
-            })
-        })
     }
 
     /// What's wrong with the plan (empty: it can run).
@@ -820,7 +795,6 @@ impl LoopPlan {
             Next::Finish => true,
             Next::Step(id) => self.step(id).is_some(),
         };
-        let reached = self.reachable(entry);
         for step in &self.steps {
             for outcome in step.outcomes() {
                 match step.next(&outcome) {
@@ -835,19 +809,17 @@ impl LoopPlan {
                     Some(_) => {}
                 }
             }
-            if !reached.contains(&step.id) {
-                out.push(format!("“{}” is never reached.", step.title));
-            }
             match &step.work {
                 StepWork::Agent { prompt, .. } if prompt.trim().is_empty() => {
                     out.push(format!("“{}” has no prompt.", step.title));
                 }
                 StepWork::Judge { .. }
-                    if !self.steps.iter().any(|s| {
-                        matches!(s.work, StepWork::Agent { .. })
-                            && s.id != step.id
-                            && self.reachable(s.id).contains(&step.id)
-                    }) =>
+                    if step.id == entry
+                        || !self.steps.iter().any(|s| {
+                            matches!(s.work, StepWork::Agent { .. })
+                                && s.id != step.id
+                                && self.reachable(s.id).contains(&step.id)
+                        }) =>
                 {
                     out.push(format!(
                         "“{}” has no agent step before it to judge.",
@@ -879,17 +851,6 @@ impl LoopPlan {
         }
         if !finishes {
             out.push("Passing every step never reaches Done.".into());
-        }
-        // Rounds are counted at the entry; a cycle that skips it is only
-        // bounded by the run's budget or time limit.
-        if self.guards.budget_usd.is_none()
-            && self.guards.max_minutes.is_none()
-            && let Some(step) = self.cycle_outside_rounds()
-        {
-            out.push(format!(
-                "“{}” can repeat without starting a new round: set a budget or time limit.",
-                step.title
-            ));
         }
         out
     }
@@ -1133,6 +1094,10 @@ pub struct LoopRun {
     /// Sessions this iteration used so far.
     #[serde(default)]
     pub iteration_targets: Vec<Target>,
+    /// How many times each step other than the entry was entered this round
+    /// (capped at `max_iterations` per step, which bounds in-round cycles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visits: Vec<(StepId, u32)>,
     /// The judge's pick this iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winner: Option<u8>,
@@ -1170,6 +1135,7 @@ impl Default for LoopRun {
             head_branch: None,
             pending_iteration: false,
             iteration_targets: Vec::new(),
+            visits: Vec::new(),
             winner: None,
         }
     }
@@ -1331,6 +1297,7 @@ pub fn spent(board: &Board, run: &LoopRun) -> f64 {
                 .iter()
                 .flat_map(|r| r.targets.iter().map(|t| t.session)),
         )
+        .chain(run.iteration_targets.iter().map(|t| t.session))
         .chain(run.active().iter().map(|a| a.target.session))
         .collect();
     sessions.sort_by_key(|s| s.0);
@@ -1899,7 +1866,9 @@ fn follow(
         run.feedback = Some(feedback.clone());
     }
     if !ends_round {
-        if let Next::Step(id) = next {
+        if let Next::Step(id) = next
+            && within_round_guards(board, swarm, id)
+        {
             enter(board, swarm, id, env, out);
         }
         return;
@@ -1953,6 +1922,41 @@ fn follow(
     }
 }
 
+/// Before entering `step` again within a round: the budget, and a cap of
+/// `max_iterations` entries per step per round (so a cycle that never goes
+/// back to the entry, like Check ↔ Fix, is bounded like rounds are). Stops
+/// the run and returns false when one trips.
+fn within_round_guards(board: &mut Board, swarm: SwarmId, step: StepId) -> bool {
+    let Some(s) = board.swarm(swarm) else {
+        return false;
+    };
+    let (Some(run), guards) = (s.run.as_ref(), s.plan.guards.clone()) else {
+        return false;
+    };
+    if let Some(budget) = guards.budget_usd
+        && spent(board, run) >= budget
+    {
+        finish(board, swarm, FinishReason::Budget);
+        return false;
+    }
+    let visits = run
+        .visits
+        .iter()
+        .find(|(id, _)| *id == step)
+        .map_or(0, |(_, n)| *n);
+    if visits >= guards.max_iterations {
+        finish(board, swarm, FinishReason::MaxIterations);
+        return false;
+    }
+    if let Some(run) = run_mut(board, swarm) {
+        match run.visits.iter_mut().find(|(id, _)| *id == step) {
+            Some((_, n)) => *n += 1,
+            None => run.visits.push((step, 1)),
+        }
+    }
+    true
+}
+
 /// Go to `step`; a new iteration first checks the guards.
 fn advance(
     board: &mut Board,
@@ -1982,6 +1986,7 @@ fn advance(
         if let Some(run) = run_mut(board, swarm) {
             run.iteration += 1;
             run.iteration_targets.clear();
+            run.visits.clear();
             run.winner = None;
         }
     }
@@ -3160,8 +3165,8 @@ impl LoopPlan {
         ) {
             on_path.push(id);
             if let Some(step) = plan.step(id) {
-                for outcome in [Outcome::Pass, Outcome::Fail] {
-                    let Some(Next::Step(to)) = step.next(&outcome) else {
+                for next in step.takeable() {
+                    let Next::Step(to) = next else {
                         continue;
                     };
                     if on_path.contains(&to) {
@@ -5043,22 +5048,18 @@ mod tests {
 
     #[test]
     fn graph_problems_name_the_step() {
-        // A cycle that skips the entry needs a budget or time limit.
+        // An in-round cycle needs no extra guard: steps are capped per round.
         let mut plan = fix_loop_plan();
         plan.apply(&LoopChange::Budget(None));
         plan.apply(&LoopChange::TimeLimit(None));
-        assert_eq!(
-            plan.problems(),
-            vec!["“Check” can repeat without starting a new round: set a budget or time limit."]
-        );
-        // A step nothing leads to.
-        let mut plan = fix_loop_plan();
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        // A step nothing leads to is allowed (it just never runs).
         let (check, fix) = (plan.steps[1].id, plan.steps[2].id);
         plan.apply(&LoopChange::Step(
             check,
             StepChange::Exit(Outcome::Fail, Next::Finish),
         ));
-        assert_eq!(plan.problems(), vec!["“Fix” is never reached."]);
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
         // An outcome with no exit (a hand-edited file).
         plan.steps[1].exits.retain(|e| e.outcome != Outcome::Fail);
         plan.apply(&LoopChange::Step(
@@ -5071,6 +5072,201 @@ mod tests {
             "{:?}",
             plan.problems()
         );
+        // A judge can't be where the loop starts, even with an agent after.
+        let mut plan = LoopPlan::default();
+        let agent = plan.steps[0].id;
+        plan.apply(&LoopChange::AddStep {
+            after: agent,
+            kind: NewStep::Judge,
+        });
+        let judge = plan.steps[1].id;
+        plan.steps.swap(0, 1);
+        plan.apply(&LoopChange::Step(
+            judge,
+            StepChange::Exit(Outcome::Pass, Next::Step(agent)),
+        ));
+        plan.apply(&LoopChange::Step(
+            agent,
+            StepChange::Exit(Outcome::Pass, Next::Finish),
+        ));
+        assert!(
+            plan.problems()
+                .contains(&"“Judge” has no agent step before it to judge.".to_string()),
+            "{:?}",
+            plan.problems()
+        );
+    }
+
+    /// The fix loop, started, with the implementer done and the first check
+    /// failed: the Fix agent is working.
+    fn fix_loop_at_fix(plan: LoopPlan, e: &LoopEnv) -> (Board, SwarmId, StepId) {
+        let check = plan.steps[1].id;
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        control(&mut board, swarm, LoopControl::Start, e).unwrap();
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "implemented");
+        tick(&mut board, e);
+        (board, swarm, check)
+    }
+
+    fn failed_check(swarm: SwarmId, check: StepId) -> CheckReport {
+        CheckReport {
+            swarm,
+            iteration: 1,
+            step: check,
+            key: 0,
+            ok: false,
+            output: "1 failed".into(),
+        }
+    }
+
+    #[test]
+    fn a_cycle_inside_a_round_stops_after_max_iterations_visits() {
+        let mut plan = fix_loop_plan();
+        plan.apply(&LoopChange::MaxIterations(3));
+        plan.apply(&LoopChange::Budget(None));
+        plan.apply(&LoopChange::TimeLimit(None));
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (mut board, swarm, check) = fix_loop_at_fix(plan, &e);
+        let mut fixes = 0;
+        for _ in 0..10 {
+            check_done(&mut board, failed_check(swarm, check), &e);
+            let Some(t) = active(&board, swarm) else {
+                break;
+            };
+            fixes += 1;
+            reply(&mut board, &t, "fixed");
+            tick(&mut board, &e);
+        }
+        assert_eq!(fixes, 3, "Fix ran max_iterations times");
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::MaxIterations)
+        );
+    }
+
+    #[test]
+    fn the_budget_stops_a_cycle_inside_a_round() {
+        let mut plan = fix_loop_plan();
+        plan.apply(&LoopChange::MaxIterations(50));
+        plan.apply(&LoopChange::Budget(Some(1.0)));
+        plan.apply(&LoopChange::TimeLimit(None));
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (mut board, swarm, check) = fix_loop_at_fix(plan, &e);
+        // The implementer (already finished, earlier in the round) spent it.
+        let implementer = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .iteration_targets[0]
+            .clone();
+        board.apply(AgentUpdate::Usage {
+            target: implementer,
+            usage: crate::model::Usage {
+                cost_usd: Some(2.0),
+                ..Default::default()
+            },
+        });
+        check_done(&mut board, failed_check(swarm, check), &e);
+        assert_eq!(active(&board, swarm), None, "no Fix past the budget");
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Budget)
+        );
+    }
+
+    #[test]
+    fn a_non_deciding_agents_old_fail_exit_is_ignored() {
+        // Agent iteration → Agent → Done; the added agent never fails, so its
+        // fail exit (back to itself) is no cycle and no loop-back.
+        let mut plan = LoopPlan::default();
+        let first = plan.steps[0].id;
+        plan.apply(&LoopChange::Budget(None));
+        plan.apply(&LoopChange::TimeLimit(None));
+        plan.apply(&LoopChange::AddStep {
+            after: first,
+            kind: NewStep::Agent,
+        });
+        let added = plan.steps[1].id;
+        assert_eq!(plan.steps[1].next(&Outcome::Fail), Some(Next::Step(added)));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        assert!(!plan.back_edges().contains(&(added, Next::Step(added))));
+    }
+
+    #[test]
+    fn runs_saved_before_tokens_keep_every_field() {
+        #[derive(Deserialize)]
+        struct Swarms {
+            runs: Vec<LoopRun>,
+        }
+        let toml = r#"
+            [[runs]]
+            state = "Paused"
+            iteration = 2
+            started_at = 1700000000
+            history = []
+            step = 3
+            [runs.placement]
+            [runs.verdict]
+            pass = true
+            winner = 2
+            feedback = "ok"
+            [[runs.active]]
+            iteration = 2
+            rev = 4
+            [runs.active.target]
+            session = 3
+            node = 4
+            [[runs.active]]
+            iteration = 2
+            rev = 4
+            [runs.active.target]
+            session = 5
+            node = 6
+            [[runs.candidates]]
+            n = 1
+            reply = "a"
+            check = true
+            [runs.candidates.target]
+            session = 3
+            node = 4
+            [[runs.checks]]
+            candidate = 0
+            output = "x"
+        "#;
+        let mut swarms: Swarms = toml::from_str(toml).unwrap();
+        let run = &mut swarms.runs[0];
+        run.migrate();
+        assert_eq!(run.started_at, 1700000000);
+        assert_eq!(run.step(), Some(StepId(3)));
+        assert_eq!(run.active().len(), 2);
+        assert_eq!(run.candidates()[0].check, Some(true));
+        assert_eq!(run.checks().len(), 1);
+        assert_eq!(
+            run.token().unwrap().verdict.as_ref().unwrap().winner,
+            Some(2)
+        );
+        let saved = toml::to_string(&*run).unwrap();
+        let mut back: LoopRun = toml::from_str(&saved).unwrap();
+        back.migrate();
+        assert_eq!(back.tokens, run.tokens, "{saved}");
     }
 
     #[test]

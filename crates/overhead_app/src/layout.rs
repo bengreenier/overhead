@@ -652,7 +652,8 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
     let w = (x - PLAN_GAP).max(0.0);
     let rows_h = rows as f32 * row_h + rows.saturating_sub(1) as f32 * PLAN_ROW_GAP;
     // A loop-back dips under the rows, unless a step sits under one of its
-    // ends (it would cut through it): then it arcs over the top row.
+    // ends (it would cut through it) and both ends are in the top row: then
+    // it arcs over the top.
     let mut edges = graph.edges.clone();
     for edge in edges.iter_mut().filter(|e| e.back) {
         let blocked = |id: u8| {
@@ -662,7 +663,11 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
                     .any(|s| column[&s.id] == *c && row[&s.id] > row[&id])
             })
         };
-        edge.over = blocked(edge.from) || blocked(edge.to);
+        // Over the top only works from the top row; lower down it would cut
+        // through the steps above, so it stays under.
+        let top_row = |id: u8| row.get(&id).is_none_or(|r| *r == 0);
+        edge.over =
+            (blocked(edge.from) || blocked(edge.to)) && top_row(edge.from) && top_row(edge.to);
     }
     // Each labelled loop-back gets its own label row, under or over.
     let room = |over: bool| {
