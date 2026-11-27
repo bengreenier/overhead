@@ -1543,6 +1543,12 @@ board packs tighter (demo: 1,789 → 1,378 tall).
   and can't oscillate. Tried first: centring stars in the full cards' room;
   trees went uneven and the gaps barely shrank.
 
+## Landed #98–#100 (2026-11-27)
+
+- Merged in order #100 (CI perf informational), #98 (plan subtitle), #99
+  (compact far layout). Main verified locally: fmt, clippy both feature sets,
+  222 / 223 tests (default / acp-v2). CI dispatched on main (run 46035916101);
+  its perf step can no longer fail the build.
 ## Flashier README (2026-11-27)
 
 - README now opens with a centred hero (tagline "Mission control for coding
