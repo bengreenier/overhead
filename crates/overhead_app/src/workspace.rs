@@ -157,6 +157,26 @@ struct BoardWait {
     deadline: std::time::Instant,
 }
 
+/// Idle agent sessions (see `Workspace::sleep_idle_agents`).
+struct IdleAgents {
+    checked: std::time::Instant,
+    /// Each session's revision and when it last changed.
+    seen: std::collections::HashMap<crate::model::SessionId, ((u64, u64), std::time::Instant)>,
+    /// Sessions put to sleep, at the revision they slept at (any change, such
+    /// as a message, resumes them and makes them eligible again).
+    asleep: std::collections::HashMap<crate::model::SessionId, (u64, u64)>,
+}
+
+impl Default for IdleAgents {
+    fn default() -> Self {
+        Self {
+            checked: std::time::Instant::now(),
+            seen: Default::default(),
+            asleep: Default::default(),
+        }
+    }
+}
+
 pub struct Workspace {
     focus_handle: FocusHandle,
     /// A short message in the status bar (e.g. why a loop couldn't start).
@@ -191,6 +211,8 @@ pub struct Workspace {
     /// Each session's revision at the last save (only changed ones are
     /// serialized and written).
     saved_revisions: crate::persist::SavedRevisions,
+    /// Which agent sessions have been quiet, and which were put to sleep.
+    idle: IdleAgents,
     started: std::time::Instant,
     /// Rings breathe until this instant; set when a new branch starts waiting.
     pulse_until: std::time::Instant,
@@ -459,6 +481,7 @@ impl Workspace {
                     this.check_board_waits(cx);
                     this.run_meta(cx);
                     this.run_loops(cx);
+                    this.sleep_idle_agents(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -544,6 +567,7 @@ impl Workspace {
             board_dirty: false,
             written: Default::default(),
             saved_revisions: Default::default(),
+            idle: IdleAgents::default(),
             started: std::time::Instant::now(),
             pulse_until: std::time::Instant::now() + PULSE_DURATION,
             known_waiting,
@@ -617,6 +641,52 @@ impl Workspace {
     }
 
     /// Advance running loops (finished iterations, guards, next iteration).
+    /// Close the agent processes of sessions quiet for
+    /// `agent_sleep_after_min` (each Claude process holds ~100–300 MB). The
+    /// backend keeps them resumable; the next message or fork resumes them.
+    /// Checked every 30 s.
+    fn sleep_idle_agents(&mut self, cx: &mut Context<Self>) {
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        if self.read_only() || now.duration_since(self.idle.checked) < CHECK_EVERY {
+            return;
+        }
+        self.idle.checked = now;
+        let after = cx.global::<Settings>().agent_sleep_after_min;
+        let board = self.board.read(cx);
+        let quiet_for = std::time::Duration::from_secs(after as u64 * 60);
+        let mut sleep = Vec::new();
+        for s in &board.sessions {
+            let rev = board.revision(s.id);
+            let seen = self.idle.seen.entry(s.id).or_insert((rev, now));
+            if seen.0 != rev {
+                *seen = (rev, now);
+            }
+            if after == 0
+                || self.idle.asleep.get(&s.id) == Some(&rev)
+                || now.duration_since(seen.1) < quiet_for
+                || !board.can_sleep(s.id)
+            {
+                continue;
+            }
+            self.idle.asleep.insert(s.id, rev);
+            sleep.push(s.id);
+        }
+        self.idle.seen.retain(|id, _| board.session(*id).is_some());
+        self.idle
+            .asleep
+            .retain(|id, _| board.session(*id).is_some());
+        let defaults = Self::agent_defaults(cx);
+        for session in sleep {
+            let cwd = self.cwd_for(session, cx);
+            self.backend.submit(AgentCommand::Sleep {
+                session,
+                cwd,
+                defaults: defaults.clone(),
+            });
+        }
+    }
+
     fn run_loops(&mut self, cx: &mut Context<Self>) {
         let any = self.board.read(cx).swarms.iter().any(|s| {
             s.run
