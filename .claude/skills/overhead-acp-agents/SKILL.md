@@ -1,6 +1,6 @@
 ---
 name: overhead-acp-agents
-description: How overhead talks to agents over ACP (Agent Client Protocol) — the adapter setup, v1 vs v2 (acp-v2 feature), how canvas branches map to ACP sessions/forks/cursors/resume, permission modes, cost reporting, and the protocol gotchas we found live. Use when touching acp.rs, backend.rs, agent-facing commands/updates, the adapter script, or when debugging agent behavior.
+description: How overhead talks to agents over ACP (Agent Client Protocol) — the adapter setup, v1 vs v2 (acp-v2 feature), how canvas branches map to ACP sessions/forks/cursors/resume, permission modes, cost reporting, the app-hosted MCP tools (verdicts, board tools, the outside-agent bridge), the metadata model, and the protocol gotchas we found live. Use when touching acp.rs, backend.rs, agent-facing commands/updates, the adapter script, or when debugging agent behavior.
 ---
 
 # Agents over ACP
@@ -19,7 +19,7 @@ over stdio. Code: `crates/overhead_app/src/acp.rs` (`AcpBackend`, v1 path,
   The planned replacement is our own Rust adapter around the native `claude`
   CLI (see NOTES.md follow-ups).
 - **Never inherit the user's permission mode.** Every new, forked or resumed
-  session gets our mode (Settings → Agents → Permissions, default "Ask first")
+  session gets our mode (Settings → Agents → Permissions, default Auto)
   and model applied. The user's own Claude settings may say
   `defaultMode: "auto"`, which would run tools without asking.
 - **Pin protocol crates exactly** (`agent-client-protocol = "=5.5.1"`); fork
@@ -98,8 +98,8 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
 
 ## App-hosted MCP tools (MCP over ACP)
 
-- Loop judges get the app's `overhead` MCP server (`app_tools.rs`, one tool:
-  `submit_verdict`). It's declared as `McpServer::Acp { name, server_id }` on
+- Loop judges get the app's `overhead` MCP server (`app_tools.rs`:
+  `submit_verdict`, plus the board tools below when enabled). It's declared as `McpServer::Acp { name, server_id }` on
   `session/new` / `session/fork` when `AgentDefaults.verdict_tool` is set and
   the agent advertised `mcp_capabilities.acp` (crate feature
   `unstable_mcp_over_acp`). The agent sends `mcp/message` requests back to
@@ -116,6 +116,37 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
   for it like any MCP tool; `Shared::is_app_tool` auto-allows our own tool on
   branches we offered it to.
 - `OVERHEAD_DEBUG_MCP=1` logs every inner MCP request and our reply to stderr.
+
+## Board tools: agents acting on the board
+
+- Settings → Agents → **"Agent board tools"** offers every session the
+  tools in `app_tools::BOARD_TOOLS` (`board`, `annotate`, `branch_self`,
+  `read_branch`, `spawn_agent`, `message`, `wait`, `create_worktree`,
+  `create_swarm`, `configure_loop`, `loop`, `approve_check`, `merge_loop`,
+  `remove_worktree`, `delete_session`). Scope: own swarm (plus swarms its
+  agent created; `Board::lineage` records who made what, saved with the
+  board) or everywhere. "Ask before risky agent actions" puts an approval
+  card on the branch before deleting, merging, removing worktrees or
+  starting loops past budget.
+- Flow: `app_tools::handle_with` → `Outcome::Board(name, args)` → the
+  workspace checks and describes it with `board_tools.rs` (pure), then runs
+  the **same handler the UI uses** and answers over ACP. Never give a tool
+  its own code path for something a person can do.
+- **Outside agents** (`bridge.rs`): with "Let outside agents use the board"
+  on, the app listens on a Unix socket (one JSON-RPC MCP message per line);
+  `overhead mcp` is a stdio MCP server that relays to it, so
+  `claude mcp add overhead -- overhead mcp` gives a Claude Code in any
+  terminal the board tools (caller `OUTSIDE`).
+
+## The metadata model (`meta.rs`)
+
+A second, small model keeps the board's words current (session titles,
+branch/swarm names, status labels, a summary note) so Claude can do the
+work while a local model does the naming. The app calls it itself, at turn
+ends (`Workspace::meta_jobs`), over the Anthropic Messages API (Ollama ≥ 0.14
+serves it too). Settings → Agents → "Names and labels by" picks the provider; `meta_model` / `meta_endpoint` in settings.toml; key from
+`OVERHEAD_META_API_KEY` or `ANTHROPIC_API_KEY`. Anything a person named is
+never overwritten.
 
 ## Subagents
 

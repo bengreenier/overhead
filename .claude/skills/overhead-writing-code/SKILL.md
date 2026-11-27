@@ -1,6 +1,6 @@
 ---
 name: overhead-writing-code
-description: Coding conventions and step-by-step recipes for crates/overhead_app — adding an action/command, a setting, a board operation, an agent update or command, a model field, canvas visuals — plus the gpui and Rust gotchas we've hit. Use whenever you write or modify Rust in overhead_app.
+description: Coding conventions and step-by-step recipes for crates/overhead_app — adding an action/command, a setting, a board operation, an agent update or command, a board tool, a model field, canvas visuals — plus the gpui and Rust gotchas we've hit. Use whenever you write or modify Rust in overhead_app.
 ---
 
 # Writing code in overhead_app
@@ -90,6 +90,25 @@ Read `overhead-architecture` first for the why. This is the how.
   constructors and any struct literals (`fork_at` builds one).
 - If it affects node height, it must be measured in `layout.rs` (see below).
 
+## Recipe: a board tool (something agents can do to the board)
+
+1. Add the name to `app_tools::BOARD_TOOLS` and its JSON schema in
+   `app_tools.rs` (descriptions are what the agent reads: say when to use
+   it).
+2. Check and describe the call in `board_tools.rs` (pure: scope via
+   `Board::lineage`, argument validation, the human-readable line shown on
+   the card). Tests go there.
+3. Handle the routed call in the workspace's board-tool dispatcher by
+   calling the existing action handler, so the UI and agents share one
+   path. Record lineage for anything it creates.
+4. If it's destructive, gate it on "Ask before risky agent actions"
+   (`AgentToolApprovals`): an approval card on the caller's branch.
+
+## Recipe: loop behavior
+
+See `overhead-loops`: plan field + `LoopChange`, a `fields()`/`step_fields()`
+row, effects from the pure engine, tests with its fixtures.
+
 ## Canvas / layout rules
 
 - Every pixel of node height comes from `LayoutConfig` + measured lines. If
@@ -101,6 +120,13 @@ Read `overhead-architecture` first for the why. This is the how.
   `px((w * z).max(0.5))` so they stay within `BORDER_ALLOWANCE`.
 - Animated things are keyed in `Tracks` by stable identity (`Key::Node(session,
   NodeId)`), placed every frame even when culled.
+- Anything that changes node heights must work in both layouts: full and
+  compact (`LayoutConfig::compact`, used below `LOD_ZOOM`). `SessionCache`
+  is keyed on the whole `LayoutConfig`, so a new config field invalidates
+  it correctly; don't keep layout-affecting state outside the config.
+- Code (`TextStyle::Mono`) wraps with `text::wrap_code` (between tokens,
+  hanging indent); prose with gpui's wrapper. Markdown entries go through
+  `markdown::layout`.
 - Don't notify the canvas on a timer. If something must animate continuously,
   draw it in a cheap overlay outside the cached canvas and stop when idle.
 
@@ -135,6 +161,11 @@ Read `overhead-architecture` first for the why. This is the how.
   (the palette uses that).
 - `window.request_animation_frame()` schedules the next frame for the view
   being rendered; only call it while something is actually moving.
+- `.truncate()` only adds an ellipsis on fixed-width text; right-aligned or
+  shrink-to-fit text gets clipped mid-letter instead. Give it a width or
+  left-align.
+- `svg().path(..)` loads through the app's `AssetSource` (`assets.rs`);
+  tint with `.text_color(..)`.
 - Metal shaders compile at runtime (`runtime-shaders` default feature) because
   the Xcode Metal Toolchain isn't installed here.
 

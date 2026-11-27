@@ -1568,3 +1568,30 @@ board packs tighter (demo: 1,789 → 1,378 tall).
 - Also dropped the "No Node" rules from the agent skills (architecture,
   writing-code, acp-agents, workflow); acp-agents still says which adapter
   binary we fetch and why.
+
+## Skills review (2026-11-27)
+
+- **New skill `overhead-loops`:** the loop model, templates, steps, guards,
+  judges (agent / `submit_verdict` / Jev), how the pure engine is driven,
+  planning mode's field tables, and the test fixtures. Loops had no guide.
+- **architecture:** module map covers every module (board tools, bridge,
+  meta, jev, notify, markdown, find, fps, perf…); data flow for loop
+  effects, board-tool calls and the metadata model; a "Canvas zoom bands"
+  section (LOD 0.45 / FAR 0.22, compact layout, budgeted relayout).
+- **acp-agents:** permission default is Auto (it said "Ask first"); board
+  tools, the outside-agent bridge, and the metadata model.
+- **writing-code:** board-tool and loop recipes; compact layout and
+  `wrap_code` rules; `.truncate()` and `svg()` gotchas.
+- **testing:** `layout` is test-only (the app uses `layout_budgeted`),
+  stress boards, perf smoke and why CI's perf numbers don't count, more
+  test areas.
+- **run-and-verify:** every `OVERHEAD_*` env var; a "Screenshots and
+  recordings" recipe (window-id capture, the new
+  `scripts/media/winrec.swift` ScreenCaptureKit recorder, a neutral shell
+  prompt so no personal details leak, GIF conversion).
+- **workflow:** git and merge rules as practised: merge on the user's word,
+  verify locally then dispatch CI on main, REST for PRs, screenshots on
+  `pr-screenshots`, no force-push.
+- README: permission default corrected to Auto; skills table lists
+  `overhead-loops`. `loops.rs`'s module doc no longer says "phase 1, Ralph
+  only".

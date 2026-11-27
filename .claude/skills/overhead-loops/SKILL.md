@@ -1,0 +1,104 @@
+---
+name: overhead-loops
+description: How swarm loops work in overhead_app — LoopPlan/LoopRun, templates (Ralph, Best-of-N, Implement ↔ Review, Custom), step graphs (Agent/Judge/Check with pass/fail edges), guards, judges (agent + submit_verdict, VERDICT lines, Jev), check commands, planning mode, merge/cleanup, and how the pure engine is driven and tested. Use when touching loops.rs, jev.rs, the planning inspector, loop palette items, or anything that starts, judges or finishes a run.
+---
+
+# Swarm loops
+
+A loop is what makes a swarm more than a pile of sessions: a goal, a plan of
+steps, guards, and a run that keeps going until the goal is met or a guard
+trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
+("Swarm loops, phase 1", "Planning mode", "Loop templates").
+
+## The model
+
+- `Swarm.plan: LoopPlan`: template, prompt, carry, done marker, `Guards`,
+  model, and `steps: Vec<Step>`. Every edit bumps `rev`. Edits go through
+  `LoopChange` → `LoopPlan::apply` (then `normalize`), never by poking
+  fields.
+- `Swarm.run: Option<LoopRun>`: at most one. `state` (`RunState`, ending in
+  `Finished(FinishReason)`), `active` sessions with their `Role`,
+  per-iteration `history` (`IterationRecord`), candidates and check runs.
+- **Templates** (`LoopTemplate`) generate the steps (`preset_steps`):
+  - `Ralph`: one agent repeated until its reply contains the marker
+    (`<promise>DONE</promise>`).
+  - `BestOfN`: N workers in their own worktrees, a judge picks the winner;
+    the next round builds on the winner's branch.
+  - `ImplementReview`: an implementer and a reviewer whose feedback drives
+    the next pass.
+  - `Custom`: any step edit in planning mode switches to this; it is never
+    regenerated from template parameters again.
+- **Steps** (`Step { work, on_pass, on_fail }`, edges are `Next::Step(id)`
+  or `Next::Finish`):
+  - `Agent { prompt, workers, carry, decides }`: `carry` is Fresh / Same
+    conversation / Fork previous; `decides` makes the marker the pass test.
+  - `Judge { prompt }`: reviews the latest work (agent or Jev).
+  - `Check { command }`: shell command, exit 0 passes; needs the user's
+    approval before it first runs (`LoopControl::Approve`).
+- **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
+  `stall_after` (2 identical replies), `check_timeout_minutes` (10).
+  `spent()` sums every session the run touched.
+- **Guided setup**: `Recipe { done: DoneWhen, attempts, effort }` (palette
+  "New swarm…" → `SetUpLoop`) picks a template and guards.
+
+## How the engine is driven
+
+The engine is **pure**: it reads and edits the `Board` through its methods
+and returns `Vec<LoopEffect>`; the workspace performs them.
+
+| Engine call | Called by the workspace when |
+|---|---|
+| `control(board, swarm, LoopControl, env)` | Start / Pause / Resume / Stop / Approve |
+| `tick(board, env)` | after agent updates are applied (backend poll), while any run is unfinished |
+| `check_done(board, CheckReport, env)` | a `RunCheck` command finished (or timed out) |
+| `jev_done(...)` / `resume_jev(...)` | a Jev request answered / was lost across a restart (`jev_waiting`) |
+| `reconfigure(board, defaults)` | agent defaults change (mode/model) for live loop sessions |
+| `settle_after_load` | via `Board` load: a running run comes back Paused, and a half-done iteration is retried from its first step on Resume |
+| `merge_plan` / `cleanup_plan` | finishing: merge the winner's branch, remove loop worktrees |
+
+`LoopEffect` is `Agent(AgentCommand)`, `RunCheck { cwd, command, timeout, … }`
+or `Jev { candidates, pass_at, … }`. Results come back with the same
+`(swarm, iteration, step[, key])` so a stale answer can be ignored.
+`LoopEnv` carries what the engine can't know: agent defaults, model label,
+`now`, `cwd_for`, and `make_worktree` (creates `overhead/<name>` branches).
+
+## Judging
+
+- **Agent judge:** gets the judge prompt and, when the agent supports MCP
+  over ACP, the app's `submit_verdict` tool (`app_tools.rs`); otherwise it
+  answers with `VERDICT: PASS|FAIL`, `WINNER: n`, `FEEDBACK:` lines.
+  `parse_verdict` handles both; keep them in sync.
+- **Jev judge** (`JudgeWith::Jev`, `jev.rs`): one HTTPS request with the
+  goal and each candidate's evidence (final message, check result, git
+  changes; Jev can't read files). Passes when p(achieved) ≥ `pass_at`.
+
+## Planning mode and the inspector
+
+⌘⇧L or "✎ Plan" turns a swarm into its loop's flow diagram
+(`LoopPlan::graph` → `PlanGraph`) with an inspector. The inspector and the
+⌘K loop items are generated from **one table each**: `fields()` (plan-level
+`LoopField`s) and `step_fields()` (the selected step's editor). Add a loop
+parameter there, not in the UI, and both surfaces get it. `problems()`
+lists what would stop a plan from starting; show it, don't duplicate it.
+
+## Adding loop behavior
+
+1. Model it: a `LoopPlan`/`Step` field (`#[serde(default)]`, old boards
+   must load) plus a `LoopChange`/`StepChange` variant handled in `apply`.
+2. Expose it: a `LoopField` or `StepField` row (and `graph()` if it should
+   show on the diagram).
+3. Engine: change `tick`/`control`/`check_done`, returning effects rather
+   than doing I/O. New I/O = a new `LoopEffect` variant handled in
+   `Workspace::apply_loop_effects`, reported back through an engine call.
+4. Mock: make `--demo` able to exercise it where practical.
+5. Tests (in `loops.rs`): `board_with_swarm()`, `env(now)`,
+   `fake_worktree`, and `reply(board, &target, "…")` to finish an iteration;
+   assert on the effects returned and on `run.state`/`history`. Cover the
+   guard that stops it and a restart (`settle_after_load`).
+
+## Verifying in the app
+
+`--demo` has two swarms with "Repeat until done" plans (not started).
+Starting one with real agents costs money; use `scripts/with-ollama.sh` and a
+throwaway repo (see `overhead-run-and-verify`) and keep `max_iterations`
+small. Check commands need approval in the UI before they run.
