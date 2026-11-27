@@ -3882,31 +3882,51 @@ impl Workspace {
                     }),
             )
             .child(match self.backend.status() {
-                BackendStatus::Starting => {
-                    div().text_color(theme.text_faint).child("agent starting…")
-                }
-                BackendStatus::Ready { name } => div().text_color(theme.text_faint).child(name),
+                BackendStatus::Starting => div()
+                    .text_color(theme.text_faint)
+                    .child("agent starting…")
+                    .into_any_element(),
+                // The demo says what it is: scripted, and not saved.
+                BackendStatus::Ready { .. } if self.persistence.is_none() => div()
+                    .id("agent")
+                    .tooltip(crate::tooltip::tip(
+                        "A scripted demo board: no real agents run and nothing is saved. \
+                         Open a repository to work for real.",
+                    ))
+                    .text_color(theme.text_faint)
+                    .child("Demo · not saved")
+                    .into_any_element(),
+                BackendStatus::Ready { name } => div()
+                    .id("agent")
+                    .tooltip(crate::tooltip::tip(
+                        "The agent new sessions run (Settings → Agents)",
+                    ))
+                    .text_color(theme.text_faint)
+                    .child(format!("Agent: {name}"))
+                    .into_any_element(),
                 BackendStatus::Failed(e) => div()
                     .max_w(px(420.))
                     .truncate()
                     .text_color(theme.status(crate::model::Status::Failed))
-                    .child(e),
+                    .child(e)
+                    .into_any_element(),
             })
-            .child(
-                div()
-                    .id("grouping")
-                    .tooltip(crate::tooltip::tip(
-                        "How sessions are grouped on the canvas (Settings → General)",
-                    ))
-                    .text_color(theme.text_faint)
-                    .child(format!(
-                        "Group: {}",
-                        settings
-                            .grouping_label()
-                            .to_lowercase()
-                            .replace(" → ", " › ")
-                    )),
-            )
+            // Click for the next grouping (as ⌘K → "Next grouping").
+            .child(pill(
+                "grouping",
+                format!(
+                    "Grouped by {}",
+                    settings
+                        .grouping_label()
+                        .to_lowercase()
+                        .replace(" → ", " › ")
+                ),
+                "How sessions are grouped on the canvas. Click for the next grouping \
+                 (Settings → General)",
+                Box::new(crate::commands::UpdateSetting(
+                    crate::settings::SettingChange::Grouping(settings.grouping + 1),
+                )),
+            ))
             .child(pill(
                 "zoom",
                 format!("{:.0}%", zoom * 100.0),
