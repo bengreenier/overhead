@@ -1421,3 +1421,9 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Worktree named once (review point 1, 2026-11-26)
+
+Grouped by worktree, the group header already says "auth/tokens"; the first
+card no longer repeats it with the Git logo (it shows only its status). Other
+groupings still name the first branch for its worktree.

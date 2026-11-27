@@ -331,6 +331,9 @@ struct Paint<'a> {
     annotations: &'a [crate::model::Annotation],
     /// The find bar's text (its current match's words are marked).
     find_query: Option<&'a str>,
+    /// Sessions are grouped by worktree, so a group header already names
+    /// each one's worktree.
+    worktree_grouped: bool,
 }
 
 /// `text` cut (at a word, with "…") to about what fits in `lines` lines
@@ -366,6 +369,12 @@ fn match_ranges(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 impl Paint<'_> {
+    /// A branch's name, or `None` for a first branch named for a worktree
+    /// the group header above it already names (it would say it twice).
+    fn branch_name<'f>(&self, frame: &'f NodeFrame) -> Option<&'f SharedString> {
+        (!(frame.worktree && self.worktree_grouped)).then_some(&frame.label)
+    }
+
     fn annotation(&self, subject: crate::model::Subject) -> Option<&crate::model::Annotation> {
         self.annotations.iter().find(|a| a.subject == subject)
     }
@@ -1710,6 +1719,9 @@ impl Render for CanvasView {
             changed: &output_marks,
             hover_titles: settings.hover_titles,
             hovered: hovered.as_ref(),
+            worktree_grouped: settings
+                .grouping_levels()
+                .contains(&crate::grouping::GroupKey::Worktree),
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -3562,7 +3574,9 @@ fn render_star(
         let line_h = LOD_TEXT + 4.;
         let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
         let width = r.w.max(60.);
-        let whole = !paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom);
+        let name = paint.branch_name(frame);
+        let whole = name.is_some()
+            && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -3628,6 +3642,7 @@ fn render_star(
     // A name that didn't fit under its star: shown whole, just above the
     // star, while the pointer is on this branch (and nothing inside it).
     let hidden_name = (paint.hover_titles
+        && paint.branch_name(frame).is_some()
         && matches!(paint.hovered, Some(HoverTitle::Branch(t)) if t.node == frame.id)
         && branch_name_hidden(&frame.label, r.w, paint.cam.zoom))
     .then(|| {
@@ -3735,7 +3750,9 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .text_color(theme.text_muted)
                 .child(format!("subagent: {kind}"))
         }))
-        .when(frame.worktree, |d| d.child(git_icon(12. * z)))
+        .when(frame.worktree && paint.branch_name(frame).is_some(), |d| {
+            d.child(git_icon(12. * z))
+        })
         .child(
             div()
                 .flex_1()
@@ -3748,7 +3765,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 })
                 .truncate()
                 .when(frame.collapsed, |d| d.line_through())
-                .child(frame.label.clone()),
+                .children(paint.branch_name(frame).cloned()),
         )
         .children(
             paint
