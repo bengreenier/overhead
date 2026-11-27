@@ -1451,3 +1451,12 @@ out when the worktree's header band is too short to show its name.
 
 The logo is tinted the muted text colour, not Git's orange: on a canvas
 where colour means state, orange-red beside a red "failed" read as an error.
+## Fit keeps fitting (review point 3, 2026-11-26)
+
+The launch fit framed the board before it finished growing (demo: 1,555
+world px tall at the first frame, 1,789 a moment later), so the last swarm
+sat under the composer. The canvas now remembers the camera target a fit set
+and the bounds it framed; while nothing has moved the camera, a board that
+grows or a resized window fits again. The empty bands between swarms at
+zoom-to-fit are the full cards' room (kept so zooming in doesn't reshuffle
+the board); not changed.
