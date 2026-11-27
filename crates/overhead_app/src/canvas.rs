@@ -1719,9 +1719,21 @@ impl Render for CanvasView {
             changed: &output_marks,
             hover_titles: settings.hover_titles,
             hovered: hovered.as_ref(),
-            worktree_grouped: settings
-                .grouping_levels()
-                .contains(&crate::grouping::GroupKey::Worktree),
+            // Only while the worktree's header is drawn: zoomed out, an
+            // inner group drops its name when its band is too short, and
+            // then the first branch is the one place that names it.
+            worktree_grouped: {
+                let levels = settings.grouping_levels();
+                let named = match levels
+                    .iter()
+                    .position(|k| *k == crate::grouping::GroupKey::Worktree)
+                {
+                    Some(0) => true,
+                    Some(_) => !(settings.level_of_detail && z < LOD_ZOOM) || inner_title_fits(z),
+                    None => false,
+                };
+                named && levels.contains(&crate::grouping::GroupKey::Worktree)
+            },
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -2469,9 +2481,18 @@ fn text_fits(text: &str, size: f32, width: f32) -> bool {
     text.chars().count() as f32 * size * 0.55 <= width
 }
 
+/// Zoomed out, does an inner group's name fit its header band? (The
+/// outermost group always shows its name.)
+fn inner_title_fits(z: f32) -> bool {
+    let size = (15. * z).max(LOD_TEXT);
+    LayoutConfig::default().cluster_header * z >= size * 1.15 + 2.
+}
+
 /// Zoomed out, is a cluster's name hidden (shown on hover)? Only when not
 /// even a meaningful start of it fits across the cluster; otherwise it's
 /// shortened ("Review auth/to…"), as session names are.
+///
+/// (See also `inner_title_fits`, the band rule on its own.)
 fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
     let outermost = frame.path.len() == 1;
     let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
@@ -2680,7 +2701,11 @@ fn render_cluster(
         // The outermost group leads: a step larger and heavier.
         let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
         let band = LayoutConfig::default().cluster_header * z;
-        let fits = band >= size * 1.15 + 2.;
+        let fits = if outermost {
+            band >= size * 1.15 + 2.
+        } else {
+            inner_title_fits(z)
+        };
         let pad = (16. * z).max(6.);
         // A name cut down to "Pr…" says nothing: when it won't fit across
         // the cluster, hide it and show it whole on hover instead.

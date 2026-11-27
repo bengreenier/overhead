@@ -1426,4 +1426,5 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
 
 Grouped by worktree, the group header already says "auth/tokens"; the first
 card no longer repeats it with the Git logo (it shows only its status). Other
-groupings still name the first branch for its worktree.
+groupings still name the first branch for its worktree, and so does zoomed
+out when the worktree's header band is too short to show its name.
