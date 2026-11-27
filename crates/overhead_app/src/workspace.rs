@@ -741,7 +741,7 @@ impl Workspace {
             .swarms
             .iter()
             .filter_map(|s| {
-                let command = s.run.as_ref()?.awaiting_approval.clone()?;
+                let command = s.run.as_ref()?.awaiting_approval()?.to_string();
                 Some((s.id, s.name.clone(), command))
             })
             .collect();
@@ -1091,7 +1091,7 @@ impl Workspace {
                     .read(cx)
                     .swarm(swarm)
                     .and_then(|s| s.run.as_ref())
-                    .and_then(|r| r.active.first())
+                    .and_then(|r| r.active().first())
                     .map(|a| a.target.clone());
                 if let Some(target) = active.filter(|_| focus) {
                     self.with_canvas(cx, |c, cx| c.focus(target, cx));

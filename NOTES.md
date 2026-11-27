@@ -1620,3 +1620,43 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   (yes, phase 4); iteration = entering the entry node; authoring = inspector,
   then TOML, then drag editor, no DSL; saved loops in data dir with an
   opt-in repo `.overhead/loops/`; templates become read-only saved graphs.
+## Custom loops, phase 0: graph core (2026-11-27)
+
+- Decisions taken as recommended (see "Proposed: fully custom loop shapes"):
+  parallel branches in scope as phase 4; a round = entering the entry step;
+  inspector → TOML → drag editor, no DSL; saved loops in the data dir with
+  an opt-in repo folder; templates become read-only saved graphs.
+- Steps now have `exits: Vec<Exit { outcome, to }>` (`Outcome::Pass/Fail`)
+  instead of `on_pass`/`on_fail`; old saves migrate in `normalize`.
+  `StepChange::OnPass/OnFail` → `StepChange::Exit(outcome, next)`.
+- **Rounds come from the entry** (first step), not list order: `follow` ends
+  a round only on Finish or an exit back to the entry. Templates behave the
+  same (they only loop back to their first step); a custom Check → Fix →
+  Check retry now stays in one round.
+- Run cursor moved into `LoopRun.tokens: Vec<Token>` (step, active,
+  candidates, checks, awaiting_approval, verdict); one token until parallel
+  branches. Accessors (`run.step()`, `run.active()`…); old saves migrate in
+  `settle_after_load` (serde `flatten` legacy field, never re-serialized).
+- `problems()` checks the whole graph (unwired outcomes, missing steps, a
+  judge that's the entry or has no agent upstream, pass path to Done).
+- **In-round cycles are bounded** (from a subagent review): a cycle that
+  never returns to the entry (Check ↔ Fix) used to slip past the round
+  guards. Now entering a step within a round checks the budget (and
+  `spent()` counts this round's finished sessions) and caps each step at
+  `max_iterations` entries per round (`run.visits`, cleared per round), so
+  custom plans saved before this keep a bound like their old rounds had.
+  Graph walks follow only outcomes a step can have (`Step::takeable`), not a
+  non-deciding agent's leftover fail exit. Dropped the "never reached" and
+  "can repeat without a new round" problems (the first would block plans
+  that ran before; the second is moot with the cap). Over-the-top loop-backs
+  only when both ends are in the top row.
+- Diagram: columns by depth, stacked rows; loop-backs found by DFS, routed
+  under the rows or over the top when a step sits under an end; edge labels
+  at the edge's midpoint; unlabeled loop-backs draw no pill.
+- Demo: perf-sweep has a custom branching loop (Measure → Check → Review,
+  or Optimize → Check).
+- Verified: 234 / 235 tests (new: legacy plan/run migration incl. every
+  field, in-round retry, visit cap, in-round budget, leftover fail exits,
+  graph problems, DFS loop-backs, plan columns/rows, no-overlap layout, demo
+  plan valid), perf smoke, planning mode screenshots of both demo swarms
+  (the default plan draws as before).

@@ -17,8 +17,13 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
   `LoopChange` → `LoopPlan::apply` (then `normalize`), never by poking
   fields.
 - `Swarm.run: Option<LoopRun>`: at most one. `state` (`RunState`, ending in
-  `Finished(FinishReason)`), `active` sessions with their `Role`,
-  per-iteration `history` (`IterationRecord`), candidates and check runs.
+  `Finished(FinishReason)`), per-iteration `history` (`IterationRecord`),
+  and `tokens`: where the run is. A `Token` holds its `step`, the `active`
+  sessions (with their `Role`), `candidates`, `checks`, a pending
+  `awaiting_approval` and the judge's `verdict`. There's one token today
+  (parallel branches will add more); read through `run.step()`,
+  `run.active()`, `run.candidates()`… and move it with `run.at(step)`.
+  Saves from before tokens are migrated in `settle_after_load`.
 - **Templates** (`LoopTemplate`) generate the steps (`preset_steps`):
   - `Ralph`: one agent repeated until its reply contains the marker
     (`<promise>DONE</promise>`).
@@ -28,8 +33,12 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     the next pass.
   - `Custom`: any step edit in planning mode switches to this; it is never
     regenerated from template parameters again.
-- **Steps** (`Step { work, on_pass, on_fail }`, edges are `Next::Step(id)`
-  or `Next::Finish`):
+- **Steps** form a graph: `Step { work, exits }`, where each `Exit` maps an
+  `Outcome` (`Pass` / `Fail`) to `Next::Step(id)` or `Next::Finish`
+  (`step.next(&outcome)`, `step.outcomes()`). The **first step is the
+  entry**: going back to it (or finishing) ends a round; any other exit,
+  even to an earlier step, stays in the round. List order is display only.
+  Plans saved with `on_pass` / `on_fail` are migrated by `normalize`.
   - `Agent { prompt, workers, carry, decides }`: `carry` is Fresh / Same
     conversation / Fork previous; `decides` makes the marker the pass test.
   - `Judge { prompt }`: reviews the latest work (agent or Jev).
@@ -37,7 +46,10 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     approval before it first runs (`LoopControl::Approve`).
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
   `stall_after` (2 identical replies), `check_timeout_minutes` (10).
-  `spent()` sums every session the run touched.
+  `spent()` sums every session the run touched, this round's included.
+  Rounds check iterations and budget in `advance`; a cycle inside a round
+  (Check ↔ Fix) is checked in `within_round_guards`: the budget, and at most
+  `max_iterations` entries per step per round (`run.visits`).
 - **Guided setup**: `Recipe { done: DoneWhen, attempts, effort }` (palette
   "New swarm…" → `SetUpLoop`) picks a template and guards.
 
@@ -79,7 +91,13 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
 ⌘K loop items are generated from **one table each**: `fields()` (plan-level
 `LoopField`s) and `step_fields()` (the selected step's editor). Add a loop
 parameter there, not in the UI, and both surfaces get it. `problems()`
-lists what would stop a plan from starting; show it, don't duplicate it.
+lists what would stop a plan from starting (unwired outcomes, missing
+steps, a judge that's the entry or has no agent upstream, no pass path to
+Done); show it, don't duplicate it. Graph walks (`reachable`, `back_edges`)
+follow `step.takeable()`, never a non-deciding agent's leftover fail exit. The diagram (`layout::plan_positions`) puts steps in columns
+by depth over forward edges and stacks steps sharing a column; loop-backs
+(`PlanEdge.back`, found by walking the graph) dip under the rows, or arc
+over the top (`over`) when a step sits under one of their ends.
 
 ## Adding loop behavior
 
@@ -98,7 +116,9 @@ lists what would stop a plan from starting; show it, don't duplicate it.
 
 ## Verifying in the app
 
-`--demo` has two swarms with "Repeat until done" plans (not started).
+`--demo` has auth-rewrite on "Repeat until done" and perf-sweep on a
+custom loop that branches after its check (Measure → Check → Review, or
+Optimize → Check), neither started.
 Starting one with real agents costs money; use `scripts/with-ollama.sh` and a
 throwaway repo (see `overhead-run-and-verify`) and keep `max_iterations`
 small. Check commands need approval in the UI before they run.

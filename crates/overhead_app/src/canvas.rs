@@ -1785,7 +1785,7 @@ impl Render for CanvasView {
                         approval: s
                             .run
                             .as_ref()
-                            .and_then(|r| r.awaiting_approval.clone())
+                            .and_then(|r| r.awaiting_approval().map(str::to_string))
                             .map(Into::into),
                         status: crate::commands::loop_status(board, s).into(),
                         state: s.run.as_ref().map(|r| r.state.clone()),
@@ -2136,7 +2136,7 @@ impl Render for CanvasView {
         }
 
         // Planning mode: the plan's steps and edges.
-        let mut plan_edges: Vec<(Point<Pixels>, Point<Pixels>, bool, Hsla)> = Vec::new();
+        let mut plan_edges: Vec<PlanEdgePaint> = Vec::new();
         for plan in self.scene.plans.clone() {
             let place = |r: Rect| -> Rect { r };
             let mut placed_steps = HashMap::new();
@@ -2150,7 +2150,12 @@ impl Render for CanvasView {
                     plan.swarm, step, a, &cam, &theme, selected,
                 ));
             }
-            let mut back_row = 0.0f32;
+            // Loop-backs run under the lowest row of steps (or over the top
+            // row, when layout routed them there).
+            let screen: Vec<Rect> = placed_steps.values().map(|r| cam.to_screen(*r)).collect();
+            let rows_bottom = screen.iter().map(|s| s.y + s.h).fold(f32::MIN, f32::max);
+            let rows_top = screen.iter().map(|s| s.y).fold(f32::MAX, f32::min);
+            let (mut back_row, mut over_row) = (0.0f32, 0.0f32);
             for edge in &plan.edges {
                 let (Some(from), Some(to)) =
                     (placed_steps.get(&edge.from), placed_steps.get(&edge.to))
@@ -2160,33 +2165,53 @@ impl Render for CanvasView {
                 let from_s = cam.to_screen(*from);
                 let to_s = cam.to_screen(*to);
                 if edge.back {
-                    // Under the row: a loop on one step, or an arc from the
-                    // later step back to the earlier one.
+                    // A loop on one step, or an arc from the later step back
+                    // to the earlier one, under the rows (or over them).
+                    let over = edge.over;
+                    let edge_y = |r: &Rect| if over { r.y } else { r.y + r.h };
                     let (from_p, to_p) = if edge.from == edge.to {
                         let cx_ = from_s.x + from_s.w / 2.0;
-                        let bottom = from_s.y + from_s.h;
-                        ((cx_ + 40.0 * z, bottom), (cx_ - 40.0 * z, bottom))
+                        let y = edge_y(&from_s);
+                        ((cx_ + 40.0 * z, y), (cx_ - 40.0 * z, y))
                     } else {
                         (
-                            (from_s.x + from_s.w / 2.0, from_s.y + from_s.h),
-                            (to_s.x + to_s.w / 2.0, to_s.y + to_s.h),
+                            (from_s.x + from_s.w / 2.0, edge_y(&from_s)),
+                            (to_s.x + to_s.w / 2.0, edge_y(&to_s)),
                         )
+                    };
+                    // Signed: down below the bottom row, or up above the top.
+                    let dip = if over {
+                        rows_top - from_p.1.min(to_p.1) - 70.0 * z
+                    } else {
+                        rows_bottom - from_p.1.max(to_p.1) + 70.0 * z
                     };
                     plan_edges.push((
                         point(px(from_p.0), px(from_p.1)),
                         point(px(to_p.0), px(to_p.1)),
                         true,
                         theme.status(Status::Blocked),
+                        dip,
                     ));
-                    card_layer.push(render_edge_label(
-                        &edge.label,
-                        (from_p.0 + to_p.0) / 2.0,
-                        from_p.1.max(to_p.1) + (74.0 + crate::layout::PLAN_BACK_ROW * back_row) * z,
-                        z,
-                        &theme,
-                        theme.status(Status::Blocked),
-                    ));
-                    back_row += 1.0;
+                    if !edge.label.is_empty() {
+                        let y = if over {
+                            rows_top - (74.0 + crate::layout::PLAN_BACK_ROW * over_row) * z
+                        } else {
+                            rows_bottom + (74.0 + crate::layout::PLAN_BACK_ROW * back_row) * z
+                        };
+                        card_layer.push(render_edge_label(
+                            &edge.label,
+                            (from_p.0 + to_p.0) / 2.0,
+                            y,
+                            z,
+                            &theme,
+                            theme.status(Status::Blocked),
+                        ));
+                        if over {
+                            over_row += 1.0;
+                        } else {
+                            back_row += 1.0;
+                        }
+                    }
                 } else {
                     let y = from_s.y + from_s.h / 2.0;
                     let ty = to_s.y + to_s.h / 2.0;
@@ -2200,12 +2225,13 @@ impl Render for CanvasView {
                         point(px(to_s.x), px(ty)),
                         false,
                         color,
+                        0.0,
                     ));
                     if !edge.label.is_empty() {
                         card_layer.push(render_edge_label(
                             &edge.label,
                             (from_s.x + from_s.w + to_s.x) / 2.0,
-                            y - 16.0 * z,
+                            (y + ty) / 2.0 - 16.0 * z,
                             z,
                             &theme,
                             color,
@@ -2410,12 +2436,13 @@ impl Render for CanvasView {
         let plan_edge_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for (from, to, back, color) in plan_edges {
+                for (from, to, back, color, drop) in plan_edges {
                     paint_plan_edge(
                         bounds.origin + from,
                         bounds.origin + to,
                         back,
                         color,
+                        drop,
                         z,
                         window,
                     );
@@ -4912,11 +4939,18 @@ fn render_edge_label(text: &str, x: f32, y: f32, z: f32, theme: &Theme, color: H
 
 /// Forward edges run right then into the next step; back edges loop below
 /// their step. Both end in an arrowhead.
+/// A plan edge to paint: (from, to, loops back, color, how far a back arc
+/// dips past its ends: positive below, negative above).
+type PlanEdgePaint = (Point<Pixels>, Point<Pixels>, bool, Hsla, f32);
+
 fn paint_plan_edge(
     from: Point<Pixels>,
     to: Point<Pixels>,
     back: bool,
     color: Hsla,
+    // Screen pixels a back arc dips past its ends: positive below the
+    // lower end, negative above the upper one.
+    drop: f32,
     zoom: f32,
     window: &mut Window,
 ) {
@@ -4924,13 +4958,19 @@ fn paint_plan_edge(
     let mut builder = PathBuilder::stroke(width);
     builder.move_to(from);
     let (end_dir_x, end_dir_y) = if back {
-        let drop = px(70.0 * zoom);
+        let edge = if drop >= 0.0 {
+            from.y.max(to.y)
+        } else {
+            from.y.min(to.y)
+        };
+        let dip = px(drop);
         builder.cubic_bezier_to(
             to,
-            point(from.x + px(30.0 * zoom), from.y + drop),
-            point(to.x - px(30.0 * zoom), to.y + drop),
+            point(from.x + px(30.0 * zoom), edge + dip),
+            point(to.x - px(30.0 * zoom), edge + dip),
         );
-        (0.35, -1.0)
+        // Arrives pointing back toward the step: up from below, down from above.
+        (0.35, if drop >= 0.0 { -1.0 } else { 1.0 })
     } else {
         let mid = (f32::from(to.x) - f32::from(from.x)) / 2.0;
         builder.cubic_bezier_to(

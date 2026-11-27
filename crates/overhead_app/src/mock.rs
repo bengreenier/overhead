@@ -286,6 +286,54 @@ pub fn seed() -> (Board, MockBackend) {
     (board, backend)
 }
 
+/// A custom loop for the demo: measure, check the number, and either
+/// review it or optimize and check again (two branches after the check).
+fn perf_plan() -> crate::loops::LoopPlan {
+    use crate::loops::{LoopChange as C, LoopPlan, NewStep, Next, Outcome, StepChange as S};
+    let mut plan = LoopPlan::default();
+    let measure = plan.steps[0].id;
+    let step = |plan: &LoopPlan, i: usize| plan.steps[i].id;
+    plan.apply(&C::Step(measure, S::Title("Measure".into())));
+    plan.apply(&C::Step(measure, S::Decides(false)));
+    plan.apply(&C::AddStep {
+        after: measure,
+        kind: NewStep::Check,
+    });
+    let check = step(&plan, 1);
+    plan.apply(&C::Step(
+        check,
+        S::Command("scripts/startup-ms.sh --under 300".into()),
+    ));
+    plan.apply(&C::AddStep {
+        after: check,
+        kind: NewStep::Judge,
+    });
+    let review = step(&plan, 2);
+    plan.apply(&C::Step(review, S::Title("Review".into())));
+    plan.apply(&C::AddStep {
+        after: review,
+        kind: NewStep::Agent,
+    });
+    let optimize = step(&plan, 3);
+    plan.apply(&C::Step(optimize, S::Title("Optimize".into())));
+    plan.apply(&C::Step(
+        optimize,
+        S::Prompt(
+            "Startup is still too slow. Fix the biggest remaining cost.\n\n{{previous}}".into(),
+        ),
+    ));
+    plan.apply(&C::Step(review, S::Exit(Outcome::Pass, Next::Finish)));
+    plan.apply(&C::Step(
+        check,
+        S::Exit(Outcome::Fail, Next::Step(optimize)),
+    ));
+    plan.apply(&C::Step(
+        optimize,
+        S::Exit(Outcome::Pass, Next::Step(check)),
+    ));
+    plan
+}
+
 pub fn board() -> Board {
     let swarms = vec![
         Swarm {
@@ -299,7 +347,7 @@ pub fn board() -> Board {
             id: SwarmId(2),
             name: "perf-sweep".into(),
             goal: "Cut cold start below 300ms".into(),
-            plan: Default::default(),
+            plan: perf_plan(),
             run: None,
         },
     ];
@@ -502,6 +550,15 @@ pub fn board() -> Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_demo_custom_loop_is_valid_and_branches() {
+        let plan = perf_plan();
+        assert_eq!(plan.template, crate::loops::LoopTemplate::Custom);
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let titles: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Measure", "Check", "Review", "Optimize"]);
+    }
 
     #[test]
     fn seed_scripts_point_at_real_branches() {
