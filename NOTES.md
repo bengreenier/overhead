@@ -1447,3 +1447,7 @@ Grouped by worktree, the group header already says "auth/tokens"; the first
 card no longer repeats it with the Git logo (it shows only its status). Other
 groupings still name the first branch for its worktree, and so does zoomed
 out when the worktree's header band is too short to show its name.
+## Git logo in a neutral colour (review point 2, 2026-11-26)
+
+The logo is tinted the muted text colour, not Git's orange: on a canvas
+where colour means state, orange-red beside a red "failed" read as an error.
