@@ -1421,3 +1421,11 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## ⌘K leads with the selected branch (review point 5, 2026-11-26)
+
+With a branch selected, ⌘K opens on its actions (an "Answer …" page first
+when it's waiting, then reply, fork, explore, interrupt, choose), then the
+usual list. Their detail is the branch's own name, not the session › branch
+path repeated on every row. Palette details are left-aligned: gpui cut
+right-aligned text mid-letter at the left instead of ending it with "…".

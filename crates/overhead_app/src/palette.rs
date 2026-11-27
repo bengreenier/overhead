@@ -287,13 +287,14 @@ impl Render for CommandPalette {
                         .child(item.title.clone()),
                 )
                 // Fills the row (keeping shortcuts at the right edge), holding
-                // the detail when there is one.
+                // the detail when there is one. Left-aligned: gpui cuts
+                // right-aligned text mid-letter at the left ("ı token…")
+                // instead of ending it with "…".
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .pl_4()
-                        .text_right()
                         .text_xs()
                         .text_color(theme.text_faint)
                         .truncate()
