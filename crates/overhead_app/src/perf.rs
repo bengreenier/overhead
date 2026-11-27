@@ -10,9 +10,15 @@
 //!   (`CanvasView::render`, which includes layout), and the slowest gap
 //!   between frames (what the user feels as a hitch);
 //! - `layouts`: relayouts and their average time;
-//! - `save_ms`, `meta_ms`, `paths_ms`: UI-thread time spent snapshotting
-//!   the board for a save, finding metadata-model work, and building
-//!   connector paths (summed over the second).
+//! - `save_ms`, `meta_ms`, `paths_ms`, `poll_ms`: UI-thread time spent
+//!   snapshotting the board for a save, finding metadata-model work,
+//!   building connector paths, and draining agent output into the board
+//!   (summed over the second); `poll_max_ms`, the longest single drain;
+//! - `frame_avg_ms` / `frame_max_ms`: whole frames, from `render` to the end
+//!   of painting (gpui's element layout, text shaping and paint included,
+//!   which `build_*` leaves out);
+//! - `anim_gap_max_ms`: the slowest gap after a frame that asked for the
+//!   next one (dropped frames mid-animation).
 //!
 //! A reporter thread prints every second, frames or not.
 
@@ -37,6 +43,8 @@ pub enum Work {
     Save,
     Meta,
     Paths,
+    /// Draining agent output into the board (and the rest of that tick).
+    Poll,
 }
 
 #[derive(Default)]
@@ -50,10 +58,24 @@ struct Second {
     save: Duration,
     meta: Duration,
     paths: Duration,
+    poll: Duration,
+    poll_max: Duration,
+    /// Whole frames: from `render` starting to painting ending (gpui's
+    /// layout, prepaint, paint and text shaping included).
+    whole: Duration,
+    whole_max: Duration,
+    painted: u32,
+    /// The slowest gap between frames while an animation wanted the next
+    /// one (a dropped frame the user sees), unlike `worst_gap`, which also
+    /// counts quiet stretches when nothing needed drawing.
+    anim_gap: Duration,
 }
 
 struct Stats {
     last_frame: Option<Instant>,
+    frame_start: Option<Instant>,
+    /// The last frame asked for another (an animation is running).
+    wanted: bool,
     now: Second,
 }
 
@@ -62,6 +84,8 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(|| {
         Mutex::new(Stats {
             last_frame: None,
+            frame_start: None,
+            wanted: false,
             now: Second::default(),
         })
     })
@@ -80,7 +104,7 @@ fn start_reporter() {
                     .unwrap_or_default();
                 let ms = |d: Duration| d.as_secs_f64() * 1000.;
                 eprintln!(
-                    "[perf] t={:.1} frames={} build_avg_ms={:.2} build_max_ms={:.2} gap_max_ms={:.1} layouts={} layout_avg_ms={:.2} save_ms={:.2} meta_ms={:.2} paths_ms={:.2}",
+                    "[perf] t={:.1} frames={} build_avg_ms={:.2} build_max_ms={:.2} gap_max_ms={:.1} layouts={} layout_avg_ms={:.2} save_ms={:.2} meta_ms={:.2} paths_ms={:.2} poll_ms={:.2} poll_max_ms={:.2} frame_avg_ms={:.2} frame_max_ms={:.2} anim_gap_max_ms={:.1}",
                     t.as_secs_f64(),
                     s.frames,
                     if s.frames > 0 { ms(s.total) / s.frames as f64 } else { 0. },
@@ -91,6 +115,11 @@ fn start_reporter() {
                     ms(s.save),
                     ms(s.meta),
                     ms(s.paths),
+                    ms(s.poll),
+                    ms(s.poll_max),
+                    if s.painted > 0 { ms(s.whole) / s.painted as f64 } else { 0. },
+                    ms(s.whole_max),
+                    ms(s.anim_gap),
                 );
             }
         })
@@ -117,6 +146,10 @@ pub fn record(work: Work, took: Duration) {
         Work::Save => st.now.save += took,
         Work::Meta => st.now.meta += took,
         Work::Paths => st.now.paths += took,
+        Work::Poll => {
+            st.now.poll += took;
+            st.now.poll_max = st.now.poll_max.max(took);
+        }
     }
 }
 
@@ -142,7 +175,38 @@ pub struct FrameTimer(Option<Instant>);
 
 impl FrameTimer {
     pub fn start() -> Self {
-        Self(enabled().then(Instant::now))
+        let now = enabled().then(Instant::now);
+        if let Some(start) = now {
+            let mut st = stats().lock().unwrap();
+            st.frame_start = now;
+            if std::mem::take(&mut st.wanted)
+                && let Some(last) = st.last_frame
+            {
+                st.now.anim_gap = st.now.anim_gap.max(start - last);
+            }
+        }
+        Self(now)
+    }
+}
+
+/// This frame asked for the next one (an animation is running).
+pub fn wants_next() {
+    if enabled() {
+        stats().lock().unwrap().wanted = true;
+    }
+}
+
+/// The frame finished painting (called from the last element painted).
+pub fn painted() {
+    if !enabled() {
+        return;
+    }
+    let mut st = stats().lock().unwrap();
+    if let Some(start) = st.frame_start.take() {
+        let took = start.elapsed();
+        st.now.whole += took;
+        st.now.whole_max = st.now.whole_max.max(took);
+        st.now.painted += 1;
     }
 }
 

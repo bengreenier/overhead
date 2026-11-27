@@ -180,7 +180,15 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   sampled during the phase, and RSS. It takes over the mouse for ~25 s.
   Compare against the latest report before and after perf work. Before
   2026-11-26 the summary sliced the log by line count and could report
-  another phase's numbers; trust only runs since.
+  another phase's numbers; trust only runs since. Read `frame_max` (whole
+  frames, render through paint) and `anim_gap` (dropped frames while an
+  animation wanted the next one) for hitches; `gap_max` also counts quiet
+  stretches when nothing needed drawing. There's a `⌘1 jump` phase (the
+  animated zoom from fit to 100%).
+- **GPU**: `xcrun xctrace record --template 'Metal System Trace' --attach
+  PID --time-limit 6s --output x.trace` while driving it, then `xctrace
+  export --input x.trace --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals"]'`
+  and sum depth-0 intervals for the app's process (ids/refs in the XML).
 - **Perf smoke tests** (`perf_smoke.rs`, run in CI): `cargo test --release
   -p overhead_app -- --ignored perf_smoke --nocapture` times the save
   snapshot, metadata scan and a full layout on 1,024 sessions against
