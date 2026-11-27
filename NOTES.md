@@ -1500,3 +1500,9 @@ README has a Platforms table instead of "macOS only so far": macOS is daily
 use; Linux builds, lints and passes every test (perf smoke too) in CI on
 Ubuntu but hasn't been run on a Linux desktop, has silent notifications and
 no installer; Windows isn't built. Lists the apt packages CI installs.
+## Plain background, as a setting (review point 10, 2026-11-26)
+
+New Canvas setting "Swarm glow" (`swarm_glow`, default on): the coloured
+glow behind each swarm. With it and "Background stars" off, the canvas is a
+plain dark background. Both descriptions say so, so either one found in ⌘K
+leads to the other.
