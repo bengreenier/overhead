@@ -1422,6 +1422,84 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
 
+## Outside-eye review (2026-11-26)
+
+Demo walk-through written up the way an r/dev commenter would see it. Every
+point gets its own PR (fix, or a setting where it's a matter of taste):
+1. Grouped by worktree, a branch's name shows three times (worktree header,
+   then the git-logo label on each session's first card).
+2. The git logo is red-orange next to red "failed" text; reads as an error.
+3. Zoom-to-fit leaves the last swarm under the composer, with big empty gaps
+   between swarms.
+4. ⌘J lands at 90% with the swarm header clipped off the left.
+5. ⌘K with a branch selected opens on "Open settings / Zoom in", not on the
+   branch's own actions (reply, allow, fork).
+6. Code in narrow cards wraps mid-expression (`).await?;` on its own line).
+7. "demo" and "Group: swarm › worktree" in the status bar don't explain
+   themselves.
+8. The README leads with "infinite canvas"; loops (Best-of-N in worktrees,
+   judge picks) are what tmux can't do and should lead.
+9. "macOS only": say what Linux support actually is.
+10. The starfield background is a lot for some; offer a plain one.
+## Worktree named once (review point 1, 2026-11-26)
+
+Grouped by worktree, the group header already says "auth/tokens"; the first
+card no longer repeats it with the Git logo (it shows only its status). Other
+groupings still name the first branch for its worktree, and so does zoomed
+out when the worktree's header band is too short to show its name.
+## Git logo in a neutral colour (review point 2, 2026-11-26)
+
+The logo is tinted the muted text colour, not Git's orange: on a canvas
+where colour means state, orange-red beside a red "failed" read as an error.
+## Fit keeps fitting (review point 3, 2026-11-26)
+
+The launch fit framed the board before it finished growing (demo: 1,555
+world px tall at the first frame, 1,789 a moment later), so the last swarm
+sat under the composer. The canvas now remembers the camera target a fit set
+and the bounds it framed; while nothing has moved the camera, a board that
+grows or a resized window fits again. The empty bands between swarms at
+zoom-to-fit are the full cards' room (kept so zooming in doesn't reshuffle
+the board); not changed.
+## Jumps land readable (review point 4, 2026-11-26)
+
+⌘J (and every focus jump) lands at 100% or closer, not 90%. Group headers
+and session titles that run off the left edge stick to it, like sticky
+section headers ("auth-rewrite", not "uth-rewrite"), stopping short of their
+own right edge.
+## ⌘K leads with the selected branch (review point 5, 2026-11-26)
+
+With a branch selected, ⌘K opens on its actions (an "Answer …" page first
+when it's waiting, then reply, fork, explore, interrupt, choose), then the
+usual list. Their detail is the branch's own name, not the session › branch
+path repeated on every row. Palette details are left-aligned: gpui cut
+right-aligned text mid-letter at the left instead of ending it with "…".
+## Code wraps between tokens (review point 6, 2026-11-26)
+
+Monospace text (tool output, diffs, code blocks) no longer goes through
+gpui's prose wrapper, which cut `self.refresh.shared().await?;` before its
+`)`. `text::wrap_code` breaks at a space, else before a `.` or after `,`/`(`,
+mid-token only as a last resort, and indents continuation lines (past a diff
+marker, plus two). Markdown finds a wrapped code line without that indent
+and puts it back as a leading run.
+## Status bar says what it means (review point 7, 2026-11-26)
+
+"demo" is now "Demo · not saved", with a tooltip (scripted, no real agents,
+open a repository to work for real); a real agent reads "Agent: <name>"
+(tooltip: Settings → Agents). "Group: …" became "Grouped by …", a pill that
+cycles the grouping like ⌘K → Next grouping.
+## README leads with loops (review point 8, 2026-11-26)
+
+The README opens on what tmux can't do: loops (Best-of-N in worktrees with a
+judge, Implement ↔ Review, Ralph) and ⌘J's queue of agents waiting on you;
+the canvas is last in the feature list. Seen while capturing it: the plan
+inspector's subtitle repeats the template ("Repeat until done · Repeat until
+done · not started"). Follow-up.
+## Platforms, stated (review point 9, 2026-11-26)
+
+README has a Platforms table instead of "macOS only so far": macOS is daily
+use; Linux builds, lints and passes every test (perf smoke too) in CI on
+Ubuntu but hasn't been run on a Linux desktop, has silent notifications and
+no installer; Windows isn't built. Lists the apt packages CI installs.
 ## Plain background, as a setting (review point 10, 2026-11-26)
 
 New Canvas setting "Swarm glow" (`swarm_glow`, default on): the coloured

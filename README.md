@@ -1,22 +1,23 @@
 # overhead
 
-A desktop app for watching and steering swarms of coding agents on an
-infinite canvas. Built in Rust with [gpui](https://gpui.rs); agents are
-reached over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP),
-with Claude Code as the first agent.
+Run coding agents in loops until the work is done, and see all of them at
+once. overhead is a native desktop app (Rust, [gpui](https://gpui.rs), no
+Electron, no Node) for running swarms of Claude Code agents:
 
-- **Infinite canvas.** Sessions cluster by swarm and git worktree (or any
-  grouping you pick); pan, scroll-to-zoom, level-of-detail, everything
-  animated with springs.
-- **Branching conversations.** Each agent session is a tree. Fork with a
-  prompt, let the agent explore alternatives in parallel, branch from any
-  earlier message, choose a winner and fold the rest.
-- **Talk to agents.** A docked composer aimed at a branch; permission
-  requests and agent questions (AskUserQuestion, MCP forms) as inline cards;
-  hook output shown inline; a "needs input" queue (⌘J).
-- **Command palette.** Everything is a command: ⌘K reaches every action and
-  setting; menus, keybindings, buttons and the composer all dispatch the same
-  actions.
+- give a swarm a goal and a loop: **Best-of-N** runs parallel attempts in
+  their own git worktrees and a judge picks the winner; **Implement ↔
+  Review** goes until a reviewer approves; **Ralph** repeats one agent until
+  it says it's done; each bounded by iterations, budget, time and stalls;
+- **⌘J** takes you to the next agent waiting on you (a permission, a
+  question), wherever it is;
+- every session is a tree you can fork, explore and fold, laid out on a
+  zoomable canvas grouped by swarm and worktree.
+
+Agents are reached over the [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP), with Claude Code as the first agent.
+
+## Features
+
 - **Swarm loops.** Every swarm has a goal and a loop that works toward it,
   from three templates: Ralph (one agent repeated until it says it's done),
   Best-of-N (parallel candidates in their own git worktrees, a judge picks a
@@ -27,16 +28,36 @@ with Claude Code as the first agent.
   (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow diagram with an
   inspector for every parameter; click a step to edit it, add steps after it
   or rewire where it goes on pass/fail (a custom loop).
-- **Pick your agent** in Settings → Agents (or `$OVERHEAD_AGENT`); it
-  shows which binary runs, from where, and its status.
+- **Talk to agents.** A docked composer aimed at a branch; permission
+  requests and agent questions (AskUserQuestion, MCP forms) as inline cards;
+  hook output shown inline; a "needs input" queue (⌘J).
+- **Branching conversations.** Each agent session is a tree. Fork with a
+  prompt, let the agent explore alternatives in parallel, branch from any
+  earlier message, choose a winner and fold the rest.
 - **Real terminals.** ⌘T opens your login shell in the session's worktree,
   right on the canvas (full VT emulation via `alacritty_terminal`: colors,
   vim/htop, scrollback, Nerd Font prompt glyphs). Click or ⌘L to type, ⌘E to
   hand the keyboard back to the canvas.
+- **Command palette.** Everything is a command: ⌘K reaches every action and
+  setting; menus, keybindings, buttons and the composer all dispatch the same
+  actions.
+- **Pick your agent** in Settings → Agents (or `$OVERHEAD_AGENT`); it
+  shows which binary runs, from where, and its status.
 - **Persistent.** Boards (including which Claude session backs each branch)
   survive restarts and resume where you left off.
+- **Infinite canvas.** Sessions cluster by swarm and git worktree (or any
+  grouping you pick); pan, scroll-to-zoom, level-of-detail, everything
+  animated with springs.
 
-> Status: early. macOS is the only platform exercised so far.
+> Status: early. See [Platforms](#platforms) for what runs where.
+
+## Platforms
+
+| | Status |
+|---|---|
+| **macOS** | Where it's used and verified every day. `scripts/install.sh` builds the app bundle. |
+| **Linux** | Builds, lints and passes every test (including perf smoke) in CI on Ubuntu, but nobody has used the app on a Linux desktop yet. No system notifications or taskbar badge (they're silent there), and no installer: `cargo run --release -p overhead_app`. Needs gpui's system libraries: `pkg-config cmake clang libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libfontconfig1-dev libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev` (Debian/Ubuntu names). Reports welcome. |
+| **Windows** | Not built or tested. |
 
 ## Quick start
 
