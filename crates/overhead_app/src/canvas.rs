@@ -2164,6 +2164,7 @@ impl Render for CanvasView {
         let connector_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
+                let _timed = crate::perf::Timed::start(crate::perf::Work::Paths);
                 for (from, to, color) in connectors {
                     let color = color.opacity(edge_alpha);
                     if color.a > 0.002 {

@@ -171,11 +171,20 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   overhead_app`, then `scripts/perf/run.sh LABEL "swarms=16,worktrees=3,
   sessions=3,branches=3,turns=3[,live=0.1]"`. It launches `--demo` with
   `OVERHEAD_STRESS` (a synthetic board of any size; `live` = fraction of
-  branches streaming) and `OVERHEAD_PERF=1` (per-second `[perf]` lines on
-  stderr: frames, avg/max canvas build ms, max gap), drives 120 Hz pan /
-  zoom with a CGEvent helper, and prints fps, build time, CPU and RSS per
-  phase. It takes over the mouse for ~15 s. Compare against the latest
-  report before and after perf work.
+  branches streaming) and `OVERHEAD_PERF=1` (`[perf]` lines on stderr every
+  second, frames or not: `t=` wall clock, frames, avg/max build ms, max gap,
+  relayouts, and UI-thread ms spent on save snapshots `save_ms`, metadata
+  scans `meta_ms` and connector paths `paths_ms`; perf runs snapshot the
+  demo board as a save would). It drives 120 Hz pan/zoom with a CGEvent
+  helper and prints each phase from the lines in its time window, with CPU
+  sampled during the phase, and RSS. It takes over the mouse for ~25 s.
+  Compare against the latest report before and after perf work. Before
+  2026-11-26 the summary sliced the log by line count and could report
+  another phase's numbers; trust only runs since.
+- **Perf smoke tests** (`perf_smoke.rs`, run in CI): `cargo test --release
+  -p overhead_app -- --ignored perf_smoke --nocapture` times the save
+  snapshot, metadata scan and a full layout on 1,024 sessions against
+  generous limits.
 
 - Idle CPU: `top -l 3 -pid $PID -stats pid,cpu | tail -1`.
   Expect ~0–2% idle once animations/pulse settle. Debug builds are ~3–4×

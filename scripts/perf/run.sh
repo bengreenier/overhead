@@ -6,7 +6,11 @@
 #
 # Needs: a release build (cargo build --release -p overhead_app), Accessibility
 # and Screen Recording permission for the terminal. It drives the mouse at the
-# middle of the window for ~15s. Output and logs go to target/perf/.
+# middle of the window for ~20s. Output and logs go to target/perf/.
+#
+# Each phase is read from the app's `[perf]` lines by wall-clock time (`t=`,
+# printed every second, frames or not), so phases never borrow each other's
+# lines. CPU is sampled while the phase runs.
 set -u
 L=$1; SPEC=$2
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -26,10 +30,9 @@ for _ in $(seq 1 300); do
   W=$("$OUT/winid" $P 2>/dev/null); [ -n "$W" ] && [ "$W" != "0" ] && break; sleep 0.1
 done
 T1=$(now)
-# Frontmost, like a user looking at it (sparks pause in the background).
-osascript -e "tell application \"System Events\" to tell (first process whose unix id is $P) to set frontmost to true" >/dev/null 2>&1
+front(){ osascript -e "tell application \"System Events\" to tell (first process whose unix id is $P) to set frontmost to true" >/dev/null 2>&1; }
+front
 sleep 6   # load, intro, zoom-to-fit settle
-# Window centre in points (the driver posts there).
 read -r CX CY < <(swift -e "
 import CoreGraphics
 let l = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as! [[String: Any]]
@@ -37,28 +40,52 @@ for w in l where (w[kCGWindowNumber as String] as? Int) == $W {
   let b = w[kCGWindowBounds as String] as! [String: Any]
   print(Int((b[\"X\"] as! Double) + (b[\"Width\"] as! Double)/2), Int((b[\"Y\"] as! Double) + (b[\"Height\"] as! Double)/2))
 }" 2>/dev/null)
-mark(){ wc -l < "$LOG" | tr -d ' '; }
+
+# stats FROM TO CPUFILE: the [perf] lines whose second ended in (FROM+1, TO].
 stats(){
-  sed -n "$(( $1 + 1 )),$2p" "$LOG" | grep '^\[perf\]' | python3 -c "
-import sys,re,statistics
-r=[dict(re.findall(r'(\w+)=([\d.]+)',l)) for l in sys.stdin]
-if not r: print('fps=0 build_avg=- build_max=- gap_max=-'); sys.exit()
-f=[float(x['frames']) for x in r]; a=[float(x['build_avg_ms']) for x in r]
-m=[float(x['build_max_ms']) for x in r]; g=[float(x['gap_max_ms']) for x in r]
-print('fps=%.0f build_avg=%.2f build_max=%.1f gap_max=%.0f' % (statistics.median(f), statistics.mean(a), max(m), max(g)))
-"; }
-cpu(){ top -l 3 -s 1 -pid $P -stats cpu 2>/dev/null | tail -1 | tr -d ' '; }
-phase(){ # mode -> stats line
-  local m0; m0=$(mark); ( "$OUT/drive" "$CX" "$CY" "$1" 4 & ); local c; c=$(cpu); sleep 1.6
-  echo "$(stats "$m0" "$(mark)") cpu=$c"
+  python3 - "$LOG" "$1" "$2" "$3" <<'PY'
+import sys, re, statistics
+log, t0, t1, cpuf = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+rows = []
+for line in open(log, errors="replace"):
+    if not line.startswith("[perf]"):
+        continue
+    r = {k: float(v) for k, v in re.findall(r"(\w+)=([\d.]+)", line)}
+    if t0 + 1.0 < r.get("t", 0) <= t1:
+        rows.append(r)
+cpu = [float(x) for x in open(cpuf).read().split() if x.replace(".", "", 1).isdigit()] if cpuf else []
+if not rows:
+    print("no samples"); sys.exit()
+drawn = [r for r in rows if r["frames"] > 0]
+frames = sum(r["frames"] for r in rows)
+build = sum(r["build_avg_ms"] * r["frames"] for r in rows) / frames if frames else 0
+lay = [r for r in rows if r["layouts"] > 0]
+lay_avg = sum(r["layout_avg_ms"] * r["layouts"] for r in lay) / sum(r["layouts"] for r in lay) if lay else 0
+per_s = lambda k: sum(r.get(k, 0) for r in rows) / len(rows)
+print("fps=%.0f build_avg=%.2f build_max=%.1f gap_max=%.0f layouts/s=%.1f layout_avg=%.2f save_ms/s=%.2f meta_ms/s=%.2f paths_ms/s=%.2f cpu=%s" % (
+    statistics.median([r["frames"] for r in rows]), build,
+    max(r["build_max_ms"] for r in rows), max(r["gap_max_ms"] for r in drawn) if drawn else 0,
+    sum(r["layouts"] for r in rows) / len(rows), lay_avg,
+    per_s("save_ms"), per_s("meta_ms"), per_s("paths_ms"),
+    ("%.0f%%" % statistics.median(cpu)) if cpu else "-"))
+PY
+}
+# cpu_during SECONDS FILE: one %CPU sample a second, in the background.
+cpu_during(){ ( top -l "$1" -s 1 -pid $P -stats cpu 2>/dev/null | awk '/^[0-9.]+$/ {print}' > "$2" ) & }
+
+phase(){ # mode -> stats line (mode "idle": nobody touching it)
+  local t0 t1 f; f=$(mktemp -t perfcpu); t0=$(now)
+  cpu_during 5 "$f"
+  if [ "$1" = idle ]; then sleep 5; else "$OUT/drive" "$CX" "$CY" "$1" 5; fi
+  sleep 1.2; t1=$(now)
+  stats "$t0" "$t1" "$f"; rm -f "$f"
 }
 RSS0=$(ps -o rss= -p $P | tr -d ' ')
-m0=$(mark); CPUI=$(cpu); IDLE="$(stats "$m0" "$(mark)") cpu=$CPUI"
-PAN=$(phase pan)
-ZOOM=$(phase zoom)
-osascript -e "tell application \"System Events\" to tell (first process whose unix id is $P) to set frontmost to true" \
-  -e 'delay 0.3' \
-  -e "tell application \"System Events\" to tell (first process whose unix id is $P) to keystroke \"1\" using command down" >/dev/null 2>&1
+IDLE=$(phase idle)
+front; PAN=$(phase pan)
+front; ZOOM=$(phase zoom)
+front
+osascript -e "tell application \"System Events\" to tell (first process whose unix id is $P) to keystroke \"1\" using command down" >/dev/null 2>&1
 sleep 1.5
 NEAR=$(phase pan)
 RSS1=$(ps -o rss= -p $P | tr -d ' ')
@@ -69,4 +96,5 @@ echo "  idle:     $IDLE"
 echo "  pan@fit:  $PAN"
 echo "  zoom:     $ZOOM"
 echo "  pan@100%: $NEAR"
-echo "  (first gap after a pause is the pause itself, not a hitch)"
+echo "  (per phase: median fps; frame build avg/max ms; worst gap between frames; relayouts/s and avg ms;"
+echo "   UI-thread ms per second spent snapshotting saves, finding metadata work, building paths; median CPU)"

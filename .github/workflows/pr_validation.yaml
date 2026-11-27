@@ -54,3 +54,8 @@ jobs:
 
       - name: Test (all features)
         run: cargo test --workspace --all-features
+
+      # UI-thread work that must not grow back into stalls (generous limits;
+      # see crates/overhead_app/src/perf_smoke.rs).
+      - name: Perf smoke (release)
+        run: cargo test --release -p overhead_app -- --ignored perf_smoke --nocapture
