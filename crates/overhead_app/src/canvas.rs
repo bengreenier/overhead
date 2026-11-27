@@ -1784,6 +1784,7 @@ impl Render for CanvasView {
                         .hover_titles
                         .then(|| paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))),
                     paint.annotations,
+                    settings.swarm_glow,
                 ));
             }
         }
@@ -2050,6 +2051,7 @@ impl Render for CanvasView {
                                     paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))
                                 }),
                                 paint.annotations,
+                                settings.swarm_glow,
                             ),
                         );
                     }
@@ -2652,6 +2654,8 @@ fn render_cluster(
     // whose hidden name is shown.
     hover: Option<bool>,
     annotations: &[crate::model::Annotation],
+    // The swarm's coloured glow (Settings → Swarm glow).
+    glow: bool,
 ) -> AnyElement {
     let (hover_titles, hovered) = (hover.is_some(), hover.unwrap_or(false));
     let z = cam.zoom;
@@ -2677,7 +2681,7 @@ fn render_cluster(
             .rounded(px(14. * z))
             // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
-            .children(nebula(frame, a, cam, theme))
+            .children(nebula(frame, a, cam, theme).filter(|_| glow))
             .when((fits || outermost) && !hidden, |d| {
                 d.child(
                     div()
@@ -2734,7 +2738,7 @@ fn render_cluster(
         .rounded(px(14. * z))
         // Not clipped: the nebula fades out past the cluster's edge.
         .font_family(UI_FONT)
-        .children(nebula(frame, a, cam, theme))
+        .children(nebula(frame, a, cam, theme).filter(|_| glow))
         .child(
             div()
                 .flex()

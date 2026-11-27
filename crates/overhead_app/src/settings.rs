@@ -144,6 +144,8 @@ pub const AGENT_MODELS: &[(&str, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoolSetting {
     ShowGrid,
+    /// The coloured glow behind each swarm.
+    SwarmGlow,
     SimulateActivity,
     LevelOfDetail,
     CleanupWorktrees,
@@ -192,6 +194,9 @@ pub struct Settings {
     pub grouping: usize,
     pub flow: ClusterFlow,
     pub show_grid: bool,
+    /// Each swarm's coloured glow on the canvas (off, with `show_grid`
+    /// off: a plain background).
+    pub swarm_glow: bool,
     pub simulate_activity: bool,
     /// Collapse cards to outlines when zoomed far out.
     pub level_of_detail: bool,
@@ -272,6 +277,7 @@ impl Default for Settings {
             grouping: 0,
             flow: ClusterFlow::Rows,
             show_grid: true,
+            swarm_glow: true,
             simulate_activity: true,
             level_of_detail: true,
             zoom_sensitivity: 1.0,
@@ -346,6 +352,7 @@ impl Settings {
     pub fn get_bool(&self, field: BoolSetting) -> bool {
         match field {
             BoolSetting::ShowGrid => self.show_grid,
+            BoolSetting::SwarmGlow => self.swarm_glow,
             BoolSetting::SimulateActivity => self.simulate_activity,
             BoolSetting::LevelOfDetail => self.level_of_detail,
             BoolSetting::CleanupWorktrees => self.cleanup_worktrees,
@@ -373,6 +380,7 @@ impl Settings {
             SettingChange::Toggle(field) => {
                 let value = match field {
                     BoolSetting::ShowGrid => &mut self.show_grid,
+                    BoolSetting::SwarmGlow => &mut self.swarm_glow,
                     BoolSetting::SimulateActivity => &mut self.simulate_activity,
                     BoolSetting::LevelOfDetail => &mut self.level_of_detail,
                     BoolSetting::CleanupWorktrees => &mut self.cleanup_worktrees,
@@ -640,8 +648,14 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Canvas,
             title: "Background stars",
-            description: "A field of faint stars behind the canvas that drifts slower than the board as you pan.",
+            description: "A field of faint stars behind the canvas that drifts slower than the board as you pan. Turn this and Swarm glow off for a plain background.",
             control: Control::Toggle(BoolSetting::ShowGrid),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Swarm glow",
+            description: "A soft coloured glow behind each swarm, so groups read at a glance. Turn this and Background stars off for a plain background.",
+            control: Control::Toggle(BoolSetting::SwarmGlow),
         },
         SettingDef {
             section: Section::Canvas,
