@@ -5,8 +5,7 @@ description: The architecture of overhead_app (the gpui canvas app for agent swa
 
 # overhead architecture
 
-`overhead_app` is a gpui desktop app: an infinite canvas of agent (and later
-terminal) sessions, clustered by swarm/worktree, where each agent session is a
+`overhead_app` is a gpui desktop app: an infinite canvas of agent and terminal sessions, clustered by swarm/worktree, where each agent session is a
 tree of branches ("forks") that can run in parallel. Agents are reached over
 ACP (Agent Client Protocol). Read this before you change structure; read
 `overhead-writing-code` before you change code.
@@ -15,43 +14,54 @@ ACP (Agent Client Protocol). Read this before you change structure; read
 
 ```
 main.rs        app setup: globals (Theme, Settings), keybindings, menus,
-               launch mode (repo vs --demo), settings persistence
+               launch mode (repo vs --demo; `overhead mcp` = bridge client)
 workspace.rs   root view; the ONE place canvas/board/agent actions are handled;
                owns Board entity, CanvasView, Composer, backend, overlays,
-               persistence timer, pulse overlay
-├─ canvas.rs   infinite canvas view: camera, springs, hit testing, selection
-│  ├─ layout.rs   pure geometry: Board + clusters -> Scene (world rects)
+               persistence timer, pulse overlay; drives loops, the metadata
+               model, board-tool calls and notifications
+├─ canvas.rs   infinite canvas view: camera, springs, hit testing, selection,
+│              zoom bands (see "Canvas zoom bands" below)
+│  ├─ layout.rs   pure geometry: Board + clusters -> Scene (world rects),
+│  │              per-session cache + time budget (`layout_budgeted`)
 │  ├─ grouping.rs pure: sessions -> nested clusters by GroupKey levels
 │  ├─ anim.rs     springs + Tracks<K> (keyed enter/move/exit animation)
-│  └─ text.rs     exact text wrapping (gpui LineWrapper) for layout
+│  ├─ text.rs     exact text wrapping (gpui LineWrapper) for layout;
+│  │              `wrap_code` breaks code between tokens with a hang
+│  ├─ markdown.rs pure: agent markdown -> blocks -> exact wrapped lines+runs
+│  └─ tool_detail.rs pure: a tool call's output tail / line diff for a card
 ├─ composer.rs docked input aimed at a Target; emits actions
 ├─ palette.rs  ⌘K; lists commands::palette_items; emits actions
+├─ find.rs     ⌘F bar (the workspace owns matches and moves the camera)
 ├─ settings.rs Settings global + definitions table + overlay UI
 ├─ input.rs    reusable TextInput (IME, selection, multi-line)
+├─ fps.rs      FPS meter overlay; tooltip.rs hover labels (+ shortcut)
 commands.rs    every action type + the palette registry (no logic)
-model.rs       Board / Session / ReasoningNode tree / Target / AgentUpdate
+model.rs       Board / Session / ReasoningNode tree / Target / AgentUpdate;
+               `Board::lineage` (which agent made what)
 backend.rs     AgentBackend trait, AgentCommand, MockBackend
 terminal.rs    real shells: PTY + alacritty_terminal; pure screen/key mapping;
                `Terminals` entity (live shells by SessionId, not via backend)
 forms.rs       agent questions (ACP elicitation) <-> QuestionForm
-loops.rs       swarm loops as step graphs (Agent/Judge/Check, pass/fail
-               edges); engine returns `LoopEffect`s (agent commands,
-               `RunCheck`; results come back via `check_done`);
-               LoopPlan/LoopRun on Swarm; `fields()` (the one
-               table for ⌘K + planning inspector; `step_fields()` for the
-               selected step's editor; a step edit makes the plan
-               `Custom`, which never regenerates); `graph()` for planning
-               mode; pure engine
-               (`control`, `tick`) that edits the Board and returns
-               AgentCommands; never talks to a backend itself
+loops.rs       swarm loops as step graphs; pure engine returning
+               `LoopEffect`s (see `overhead-loops`)
+jev.rs         Jev judges: a loop judge step answered by one HTTPS call
 acp.rs         AcpBackend (ACP v1, and `mod v2` behind the acp-v2 feature)
-app_tools.rs   the app's own MCP server for agents (judges' submit_verdict),
-               pure; served over ACP by acp.rs
+app_tools.rs   the app's own MCP server (MCP over ACP): judges'
+               `submit_verdict`, and the board tools when enabled; pure routing
+board_tools.rs pure: check/describe a board-tool call; the workspace makes the
+               change with the same handlers the UI uses
+bridge.rs      Unix socket so agents *outside* overhead get the board tools
+               (`claude mcp add overhead -- overhead mcp`)
+meta.rs        the metadata model: a small model (Ollama or Anthropic Messages
+               API) that keeps titles, names and status labels current
+notify.rs      OS notifications + dock badge (pure `Rules`, platform Notifier)
 persist.rs     TOML load/save of settings and per-repo boards (an index +
                one file per session; only changed sessions are rewritten)
 repo.rs        git worktree discovery, path display
-mock.rs        demo board + seeded MockBackend
-theme.rs       colors
+mock.rs        demo board + seeded MockBackend (`OVERHEAD_STRESS` boards)
+perf.rs        `OVERHEAD_PERF=1` timing lines; perf_smoke.rs release-only
+               `#[ignore]` perf tests
+assets.rs      icons compiled in, served to `svg()`; theme.rs colors
 ```
 
 ## Data flow
@@ -63,7 +73,11 @@ user input ──► gpui Action ──► Workspace handler ──► Board met
 backend thread/process ──► AgentUpdate ──► (poll every 90ms) ──► Board::apply
 Board notify ──► CanvasView marks layout dirty ──► layout() ──► springs ──► paint
 Board notify ──► Workspace marks board dirty ──► persist (≤1/s, atomic write)
-backend poll ──► Board::apply ──► loops::tick ──► AgentCommands ──► backend
+backend poll ──► Board::apply ──► loops::tick ──► LoopEffects ──► backend /
+               check commands / Jev ──► check_done / jev_done ──► loops
+agent MCP call ──► app_tools ──► board_tools (check) ──► Workspace handler
+               (same as the UI's) ──► result back over ACP (or the bridge)
+turn ends ──► meta_jobs ──► meta::ask (off-thread) ──► Board names/labels
 PTY thread ──► Terminals (Wakeup/Title/Exit) ──► notify ──► canvas repaints
                (no relayout); Exit ──► Board::terminal_exited
 keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes ──► PTY
@@ -109,6 +123,23 @@ keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes
 9. **Agents are external processes.** Agents run as separate ACP
    processes; see `overhead-acp-agents`.
 
+## Canvas zoom bands
+
+The canvas draws the same scene at three levels of detail (`canvas.rs`):
+
+- **zoom ≥ `LOD_ZOOM` (0.45):** full cards: entries, markdown, terminals.
+- **`FAR_ZOOM` (0.22) ≤ zoom < 0.45:** branches as dots with labels under
+  them; cluster titles at a fixed screen size (`LOD_TEXT`).
+- **zoom < `FAR_ZOOM`:** stars only.
+
+Below `LOD_ZOOM` the board is laid out *again* in compact mode
+(`LayoutConfig::compact`, setting "Compact when zoomed out"): node heights
+are capped so trees pack tight. `CanvasView::use_layout_for` switches
+layouts and translates the scene so the point under the cursor (or the
+focused session) stays put; each mode keeps its own `SessionCache`.
+Relayout runs per frame within a time `Budget`: on-screen sessions first,
+the rest catch up on later frames.
+
 ## Key types
 
 | Type | Where | Meaning |
@@ -120,6 +151,8 @@ keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes
 | `AgentUpdate` | model.rs | agent → board (chunks, tool calls, status, permission, usage, cursors…) |
 | `AgentCommand` | backend.rs | board → agent (Start, Send, Fork{source,cursor}, Interrupt, Resolve, Attach…) |
 | `Scene` / `NodeFrame` | layout.rs | world-space rects for clusters/cards/nodes |
+| `LayoutConfig` / `SessionCache` / `Budget` | layout.rs | layout constants (incl. `compact`); per-session frame cache; per-frame time limit |
+| `LoopPlan` / `LoopRun` / `LoopEffect` | loops.rs | a swarm's loop, its live run, what the engine asks the app to do |
 | `Tracks<Key>` | anim.rs | per-key springs; new keys grow in, missing keys become ghosts |
 | `Settings` / `SettingChange` | settings.rs | global settings and the only way to change them |
 
@@ -137,6 +170,10 @@ keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes
 - New visual on a node → measure it in `layout.rs` (height must be exact),
   draw it in `canvas.rs::render_node`.
 - Anything that moves branches → keep ids stable; see invariant 5.
+- New loop behavior → `loops.rs` (engine stays pure; see `overhead-loops`).
+- New thing agents can do *to the board* → a board tool: name in
+  `app_tools::BOARD_TOOLS` + schema, check/describe in `board_tools.rs`,
+  then route to the existing workspace handler (never a second code path).
 
 ## Decision log
 

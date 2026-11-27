@@ -159,8 +159,9 @@ overhead *in* overhead never touches the app you're working in. Re-run the
 script to update. Only one overhead edits a board at a time; a second one on
 the same repo opens it read-only.
 
-New agent sessions default to **"Ask first"** permissions and your chosen
-model (Settings → Agents), regardless of your global Claude Code settings.
+New agent sessions use overhead's permission mode (**Auto** by default;
+"Ask first" in Settings → Agents to approve each tool call) and your chosen
+model, regardless of your global Claude Code settings.
 
 ### Keys
 
@@ -248,8 +249,9 @@ then the skills in `.claude/skills/`:
 | `overhead-writing-code` | writing Rust here: recipes for actions, settings, board ops, agent updates; gpui gotchas |
 | `overhead-testing` | adding behavior or fixing bugs; fixtures and commands |
 | `overhead-run-and-verify` | seeing changes in the running app, driving it, perf and cost checks |
-| `overhead-acp-agents` | anything touching agents, ACP, the adapter, v1/v2 |
-| `overhead-workflow` | always: NOTES.md each turn, definition of done |
+| `overhead-acp-agents` | anything touching agents, ACP, the adapter, v1/v2, board tools, the bridge, the metadata model |
+| `overhead-loops` | swarm loops: plans, steps, judges, checks, planning mode |
+| `overhead-workflow` | always: NOTES.md each turn, definition of done, PRs and merging |
 
 ## License
 

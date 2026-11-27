@@ -19,7 +19,22 @@ cargo fmt -p overhead_app
 ```
 
 All four must be clean before you say you're done. Report the passing count
-(e.g. "42 passed") rather than "tests pass".
+for both feature sets (e.g. "222 / 223 passed") rather than "tests pass".
+Clippy warnings from `patches/xattr-0.2.3` are vendored and expected.
+
+### Perf smoke (release, `#[ignore]`)
+
+```sh
+cargo test --release -p overhead_app -- --ignored perf_smoke --nocapture
+```
+
+`perf_smoke.rs` times UI-thread work on big synthetic boards (save
+snapshot, metadata scan, full layout, relayout while streaming, startup)
+against limits, and checks that a streaming session is never starved.
+Judge it **locally on the Mac**. CI runs it informationally
+(`continue-on-error`, `OVERHEAD_PERF_SLACK=10` multiplies every limit):
+shared runners swing 2× between runs, so a CI miss is not a regression.
+Don't tighten CI's step or chase its numbers.
 
 ## What deserves a test
 
@@ -38,7 +53,17 @@ Test behavior that is pure and easy to get subtly wrong:
 - **Animation math** (`anim.rs`, `canvas.rs::CameraRig`): no overshoot, snap
   when disabled, fade-out/drop, anchor-preserving zoom, small changes animate.
 - **Command registry** (`commands.rs`): fuzzy ranking; every setting appears
-  in the palette.
+  in the palette; context items for a selection come first.
+- **Loops** (`loops.rs`): see `overhead-loops` for the fixtures.
+- **Text and markdown** (`text.rs`, `markdown.rs`): wrapping, code wrapped
+  between tokens with a hanging indent (`code_wrap_tests`), runs mapped
+  onto wrapped lines.
+- **Agent tools** (`app_tools.rs`, `board_tools.rs`, `bridge.rs`): routing
+  of MCP requests, scope checks, descriptions.
+- **Notifications** (`notify.rs`): `Rules` (only while inactive, debounced)
+  and `notice_for` wording.
+- **Settings** (`settings.rs`): every choice has a current option; old
+  `settings.toml` files still load.
 - **Parsing** (`repo.rs`): `git worktree list --porcelain`.
 - **Mock backend** (`backend.rs`): scripted streaming reaches the board and
   ends in the right status; interrupt.
@@ -63,7 +88,13 @@ behavior (e.g. `cost_accumulates_across_agent_restarts`,
   `for u in backend.poll() { board.apply(u) }` a few hundred times (see
   `backend.rs::tests::drain`).
 - **Layout without a window:** `layout(&board, &build_clusters(&board, levels),
-  &LayoutConfig::default(), &mut FixedTextMeasure { advance: 6.5 })`.
+  &LayoutConfig::default(), &mut FixedTextMeasure { advance: 6.5 })`
+  (`layout` and `layout_with` are `#[cfg(test)]`; the app calls
+  `layout_budgeted` with a `SessionCache` and a `Budget`; use that with a
+  far-off `until` to test caching or deferral). Compact mode: set
+  `LayoutConfig { compact: Some(COMPACT_HEIGHT), .. }`.
+- **Big boards:** `mock::stress_board(StressSpec { .. })` returns the board and
+  its live targets (what `OVERHEAD_STRESS` and the perf smoke tests use).
 - **Files:** use a per-test temp dir
   `std::env::temp_dir().join(format!("overhead-test-{name}-{}", std::process::id()))`,
   remove it first and at the end. Never touch the real data dir.

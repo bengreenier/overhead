@@ -6,8 +6,8 @@
 //! methods and returns the [`AgentCommand`]s to submit, so it's unit-tested
 //! against a plain board and the `MockBackend`.
 //!
-//! Phase 1 implements the Ralph template: one agent step, repeated until the
-//! agent's reply contains the completion marker or a guard trips.
+//! Templates (Ralph, Best-of-N, Implement ↔ Review) generate a plan's
+//! steps; editing a step in planning mode makes the plan `Custom`.
 
 use std::path::PathBuf;
 

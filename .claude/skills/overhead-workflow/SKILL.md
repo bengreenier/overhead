@@ -35,6 +35,7 @@ description: Working agreements for developing overhead — keeping NOTES.md cur
 4. NOTES.md updated.
 5. The report says what changed, what was verified and how, what wasn't, real
    test counts, and approximate agent cost if real agents were used.
+6. A PR is open (see Git), with a screenshot if anything visible changed.
 
 ## Scope and design
 
@@ -51,30 +52,46 @@ description: Working agreements for developing overhead — keeping NOTES.md cur
 ## Git
 
 When work is complete and verified (definition of done above), commit and
-open a PR without being asked; never commit unverified work. Use Conventional Commits (`feat(acp): …`,
-`fix: …`, `ci: …`, `docs: …`) for messages and PR titles. Branch off `main` first and end the
-message with the attribution line from the session instructions.
-`Cargo.lock` is committed; keep it updated with dependency changes.
+open a PR without being asked; never commit unverified work. Merge only
+when the user says to.
 
-GitHub's GraphQL API is flaky here: if `gh pr create` fails, create the PR
-with REST (`gh api repos/<owner>/<repo>/pulls -f title=… -f head=… -f
-base=main -F body=@file`). Merges can 502 or say "merge already in
-progress": retry `gh api -X PUT …/pulls/<n>/merge -f merge_method=squash`
-a few times, checking `"merged":true`, before assuming it failed. Run
-`cargo fmt` after *any* edit (including sed one-liners): CI's Format check
-fails otherwise.
+- **Conventional Commits** for messages and PR titles (`feat(canvas): …`,
+  `fix: …`, `ci(perf): …`, `docs(readme): …`). Branch off `main` first; one
+  change per PR. End commit messages and PR bodies with the attribution
+  lines from the session instructions.
+- **Open PRs with REST**: `gh pr create` (GraphQL) is flaky here, so use
+  `gh api repos/<owner>/<repo>/pulls -f title=… -f head=… -f base=main -f
+  body=…`.
+- **A screenshot in every PR that changes something visible.** Images go on
+  the orphan branch `pr-screenshots` (never `main`), resized to 1440 px,
+  and the body links `https://github.com/<owner>/<repo>/blob/pr-screenshots/<name>.png?raw=true`.
+  See `overhead-run-and-verify` → "Screenshots and recordings".
+- Run `cargo fmt` after *any* edit (including sed one-liners): CI's Format
+  check fails otherwise. `Cargo.lock` is committed; keep it in step with
+  dependency changes.
+- **No force-push** (the permission classifier blocks it) and no rebasing
+  shared branches: bring `main` in with `git merge origin/main`.
 
-Merging PRs (when asked): wait for CI, merge only on green, then confirm
-`gh pr view <n> --json state` says `MERGED` **before** deleting the branch.
-Deleting the head branch of an unmerged PR closes it. If CI fails, read
-`gh run view <id> --log-failed`, reproduce locally (Linux CI has no global
-git identity, no Metal, etc.), fix, push, and wait again.
+### Merging (when the user says "merge")
 
-Stacked PRs (B based on A's branch): CI (`pr_validation`) only runs for PRs
-targeting `main`. Squash-merge A, retarget B (`gh api -X PATCH
-repos/<owner>/<repo>/pulls/<B> -f base=main`), then `git merge origin/main`
-into B's branch (conflicts are usually A's own lines: keep B's side) and
-push. Don't rebase + force-push: force-pushes are blocked by the permission
-classifier. The push starts B's CI; if a bare retarget doesn't, close and
-reopen B. Delete A's branch only once A is `MERGED` **and** no open PR targets it
-(deleting a PR's base branch closes that PR).
+1. For each PR, in dependency order: merge `origin/main` into its branch
+   (NOTES.md conflicts: keep both sides, main's first; anything else, stop
+   and resolve by hand), push, then squash-merge with REST:
+   `gh api -X PUT …/pulls/<n>/merge -f merge_method=squash -f
+   commit_title="<title> (#<n>)"`. It can 502 or say "merge already in
+   progress": retry a few times, checking `"merged":true`.
+2. Don't wait for CI to go green first; verify instead: pull `main` and run
+   fmt, clippy and tests for both feature sets locally.
+3. Then start CI on `main` (`gh workflow run pr_validation.yaml --ref
+   main`). If it fails, read `gh run view <id> --log-failed`, reproduce
+   locally (Linux CI has no global git identity, no Metal, etc.) and fix in
+   a new PR. The perf smoke step is informational and never fails the
+   build; don't chase its numbers.
+4. Delete a branch only after `gh pr view <n> --json state` says `MERGED`
+   **and** no open PR targets it (deleting a PR's head closes it; deleting
+   its base closes the PRs on top).
+
+Stacked PRs (B based on A's branch): CI only runs for PRs targeting `main`.
+After A is merged, retarget B (`gh api -X PATCH …/pulls/<B> -f base=main`),
+merge `origin/main` into B (conflicts are usually A's own lines: keep B's
+side) and push.

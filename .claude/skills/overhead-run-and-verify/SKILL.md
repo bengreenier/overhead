@@ -46,6 +46,14 @@ Environment:
 | `OVERHEAD_DATA_DIR` | where settings/boards are saved (default: `…/overhead-dev` for debug builds, `…/overhead` for release; use a scratch dir when testing!) |
 | `OVERHEAD_AGENT` | ACP agent binary (else `claude-agent-acp` on PATH, else `target/agents/...`) |
 | `CLAUDE_CODE_EXECUTABLE` | which `claude` the adapter runs (defaults to the one on PATH) |
+| `OVERHEAD_DEMO_TURNS=N` | `--demo` adds an N-turn "Long-running branch" session |
+| `OVERHEAD_STRESS="swarms=16,worktrees=3,sessions=3,branches=3,turns=3[,live=0.1]"` | `--demo` builds a synthetic board that size (`live`: fraction of branches streaming) |
+| `OVERHEAD_PERF=1` | `[perf]` timing lines on stderr every second |
+| `OVERHEAD_PERF_SLACK=N` | multiply perf smoke limits by N (CI uses 10) |
+| `OVERHEAD_DEBUG_ACP=1` / `OVERHEAD_DEBUG_MCP=1` | log ACP traffic / inner MCP requests to stderr |
+| `OVERHEAD_DEBUG_NOTIFY=1` | log notification decisions (`[notify]`) |
+| `OVERHEAD_META_API_KEY` | key for the metadata model when it's Anthropic (else `ANTHROPIC_API_KEY`) |
+| `OVERHEAD_OLLAMA_MODEL` / `OVERHEAD_OLLAMA_CONTEXT` | `scripts/with-ollama.sh`: local model and context size |
 
 Release builds take minutes; use debug unless you're measuring performance.
 Debug builds can lag behind very fast synthetic typing — that's not a bug if
@@ -85,7 +93,8 @@ release keeps up.
   $SCRATCH/data/settings.toml`. gemma4 sometimes ignores a first prompt
   ("I'm ready to assist"); a short follow-up ("Call your X tool now…")
   gets it going.
-- Keep permission mode at "Ask first" (default) and approve only reads.
+- For tests about permission prompts, set the mode to "Ask first"
+  (`agent_mode = "Manual"`; the app default is Auto) and approve only reads.
 - **Cost discipline (real API only):** switch the model to Sonnet first
   (⌘K → "model" → Sonnet), use tiny deterministic prompts ("Reply with just:
   A"), and tell the user roughly what the run cost. Every turn carries ~20k
@@ -189,10 +198,9 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   PID --time-limit 6s --output x.trace` while driving it, then `xctrace
   export --input x.trace --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals"]'`
   and sum depth-0 intervals for the app's process (ids/refs in the XML).
-- **Perf smoke tests** (`perf_smoke.rs`, run in CI): `cargo test --release
-  -p overhead_app -- --ignored perf_smoke --nocapture` times the save
-  snapshot, metadata scan and a full layout on 1,024 sessions against
-  generous limits.
+- **Perf smoke tests** (`perf_smoke.rs`): `cargo test --release -p
+  overhead_app -- --ignored perf_smoke --nocapture`. Judge them on the Mac;
+  on CI they're informational (see `overhead-testing`).
 
 - Idle CPU: `top -l 3 -pid $PID -stats pid,cpu | tail -1`.
   Expect ~0–2% idle once animations/pulse settle. Debug builds are ~3–4×
@@ -201,6 +209,42 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
   thread printing per-second counts (tag lines `// PROBE-TEMP`), confirm the
   canvas renders 0×/s when idle, then remove every `PROBE-TEMP` line.
 - Anything that notifies on a timer must stop when there's nothing to animate.
+
+## Screenshots and recordings (PRs, README)
+
+Every PR with a visible change carries a screenshot; the README's hero and
+GIFs in `docs/media/` come from the same recipe. Use the **release** build
+and `--demo` (deterministic, nothing saved).
+
+- **Capture the window, not the screen.** Get the window id by pid with
+  `target/perf/winid $PID` (built from `scripts/perf/winid.swift`; the perf
+  harness builds it), then `screencapture -x -o -l $WID out.png`. It works
+  while the window is covered and never shows the user's other windows.
+- **Record a clip** with `scripts/media/winrec.swift` (ScreenCaptureKit, one
+  window, 30 fps, no cursor):
+  ```sh
+  swiftc -O scripts/media/winrec.swift -o target/perf/winrec   # once
+  target/perf/winrec $WID 8 $SCRATCH/clip.mov &   # then drive the UI; `wait`
+  ```
+  It must run as a GUI-capable process (it initialises NSApplication) and
+  needs the Screen Recording permission like `screencapture`.
+- **Keep personal details out.** The demo's terminals run your login shell,
+  so the prompt shows the real user, host and branch. Launch with a scratch
+  home and a neutral prompt:
+  ```sh
+  mkdir -p $SCRATCH/home && echo "PROMPT='%F{cyan}%1~%f ❯ '" > $SCRATCH/home/.zshrc
+  HOME=$SCRATCH/home ZDOTDIR=$SCRATCH/home SHELL=/bin/zsh OVERHEAD_DATA_DIR=$SCRATCH/data \
+    ./target/release/overhead_app --demo & PID=$!
+  ```
+  Read every capture back before publishing it.
+- **Convert:** stills `sips -Z 1440` (PRs) or `-Z 1600` (README). GIFs for
+  GitHub (it won't play a committed mp4 inline):
+  `ffmpeg -i clip.mov -vf "fps=15,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" out.gif`
+  (~2–5 MB for 8 s). A contact sheet to check a clip:
+  `ffmpeg -i clip.mov -vf "fps=1,scale=480:-1,tile=4x2" sheet.png`.
+- **Publish PR images** on the orphan `pr-screenshots` branch (a separate
+  worktree), linked with `blob/pr-screenshots/<name>.png?raw=true`. README
+  media is committed under `docs/media/`.
 
 ## Agent protocol probing
 
