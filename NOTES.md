@@ -1595,3 +1595,33 @@ board packs tighter (demo: 1,789 → 1,378 tall).
 - README: permission default corrected to Auto; skills table lists
   `overhead-loops`. `loops.rs`'s module doc no longer says "phase 1, Ralph
   only".
+
+## Custom loops, phase 0: graph core (2026-11-27)
+
+- Decisions taken as recommended (see "Proposed: fully custom loop shapes"):
+  parallel branches in scope as phase 4; a round = entering the entry step;
+  inspector → TOML → drag editor, no DSL; saved loops in the data dir with
+  an opt-in repo folder; templates become read-only saved graphs.
+- Steps now have `exits: Vec<Exit { outcome, to }>` (`Outcome::Pass/Fail`)
+  instead of `on_pass`/`on_fail`; old saves migrate in `normalize`.
+  `StepChange::OnPass/OnFail` → `StepChange::Exit(outcome, next)`.
+- **Rounds come from the entry** (first step), not list order: `follow` ends
+  a round only on Finish or an exit back to the entry. Templates behave the
+  same (they only loop back to their first step); a custom Check → Fix →
+  Check retry now stays in one round.
+- Run cursor moved into `LoopRun.tokens: Vec<Token>` (step, active,
+  candidates, checks, awaiting_approval, verdict); one token until parallel
+  branches. Accessors (`run.step()`, `run.active()`…); old saves migrate in
+  `settle_after_load` (serde `flatten` legacy field, never re-serialized).
+- `problems()` checks the whole graph (unwired outcomes, unreachable steps,
+  judge with no agent upstream, pass path to Done, a cycle that skips the
+  entry with neither budget nor time limit).
+- Diagram: columns by depth, stacked rows; loop-backs found by DFS, routed
+  under the rows or over the top when a step sits under an end; edge labels
+  at the edge's midpoint; unlabeled loop-backs draw no pill.
+- Demo: perf-sweep has a custom branching loop (10 min limit, since its
+  Check ↔ Optimize cycle isn't bounded by rounds until phase 1's edge caps).
+- Verified: 230 / 231 tests (new: legacy plan/run migration, in-round retry,
+  graph problems, DFS loop-backs, plan columns/rows, no-overlap layout,
+  demo plan valid), perf smoke, planning mode screenshots of both demo
+  swarms (the default plan draws as before).

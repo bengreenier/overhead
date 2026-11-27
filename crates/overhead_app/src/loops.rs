@@ -328,24 +328,130 @@ impl std::fmt::Display for StepId {
 }
 
 /// Where an edge goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Next {
     Step(StepId),
     /// End the run (completed on a pass, failed on a fail).
     Finish,
 }
 
-/// One step of a loop: what it does and where its outcome leads.
+/// How a step's work came out. Each outcome a step can have needs an exit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    Fail,
+}
+
+impl Outcome {
+    /// "passes" / "fails", for messages.
+    fn verb(&self) -> &'static str {
+        match self {
+            Outcome::Pass => "passes",
+            Outcome::Fail => "fails",
+        }
+    }
+}
+
+/// Where a step goes for one of its outcomes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Exit {
+    pub outcome: Outcome,
+    pub to: Next,
+}
+
+/// One step of a loop: what it does and where each outcome leads. Steps
+/// form a graph: the first step is the entry, and entering it again starts
+/// a new round (iteration). List order is only for display.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub id: StepId,
     pub title: String,
     pub work: StepWork,
-    pub on_pass: Next,
-    pub on_fail: Next,
+    #[serde(default)]
+    pub exits: Vec<Exit>,
+    /// Plans saved before exits had `on_pass` / `on_fail`; moved into
+    /// `exits` by `LoopPlan::normalize`.
+    #[serde(default, rename = "on_pass", skip_serializing)]
+    legacy_pass: Option<Next>,
+    #[serde(default, rename = "on_fail", skip_serializing)]
+    legacy_fail: Option<Next>,
 }
 
 impl Step {
+    pub fn new(
+        id: StepId,
+        title: impl Into<String>,
+        work: StepWork,
+        pass: Next,
+        fail: Next,
+    ) -> Self {
+        Step {
+            id,
+            title: title.into(),
+            work,
+            exits: vec![
+                Exit {
+                    outcome: Outcome::Pass,
+                    to: pass,
+                },
+                Exit {
+                    outcome: Outcome::Fail,
+                    to: fail,
+                },
+            ],
+            legacy_pass: None,
+            legacy_fail: None,
+        }
+    }
+
+    /// Where `outcome` leads (`None`: nowhere yet).
+    pub fn next(&self, outcome: &Outcome) -> Option<Next> {
+        self.exits
+            .iter()
+            .find(|e| &e.outcome == outcome)
+            .map(|e| e.to)
+    }
+
+    /// The outcomes this step's work can have. An agent step that doesn't
+    /// decide always passes.
+    pub fn outcomes(&self) -> Vec<Outcome> {
+        match self.work {
+            StepWork::Agent { decides: false, .. } => vec![Outcome::Pass],
+            _ => vec![Outcome::Pass, Outcome::Fail],
+        }
+    }
+
+    fn set_exit(&mut self, outcome: Outcome, to: Next) {
+        match self.exits.iter_mut().find(|e| e.outcome == outcome) {
+            Some(exit) => exit.to = to,
+            None => self.exits.push(Exit { outcome, to }),
+        }
+    }
+
+    /// Every exit pointing at `from` points at `to` instead.
+    fn redirect(&mut self, from: Next, to: Next) {
+        for exit in &mut self.exits {
+            if exit.to == from {
+                exit.to = to;
+            }
+        }
+    }
+
+    /// Move a pre-exits save's `on_pass` / `on_fail` into `exits`.
+    fn migrate(&mut self) {
+        if let Some(to) = self.legacy_pass.take()
+            && self.next(&Outcome::Pass).is_none()
+        {
+            self.set_exit(Outcome::Pass, to);
+        }
+        if let Some(to) = self.legacy_fail.take()
+            && self.next(&Outcome::Fail).is_none()
+        {
+            self.set_exit(Outcome::Fail, to);
+        }
+    }
+
     fn apply(&mut self, change: &StepChange) {
         match (change, &mut self.work) {
             (StepChange::Title(t), _) => {
@@ -366,8 +472,7 @@ impl Step {
             (StepChange::Command(c), StepWork::Check { command }) => {
                 *command = c.trim().to_string()
             }
-            (StepChange::OnPass(next), _) => self.on_pass = *next,
-            (StepChange::OnFail(next), _) => self.on_fail = *next,
+            (StepChange::Exit(outcome, next), _) => self.set_exit(outcome.clone(), *next),
             _ => {}
         }
     }
@@ -401,8 +506,8 @@ pub enum StepChange {
     Carry(Carry),
     Decides(bool),
     Command(String),
-    OnPass(Next),
-    OnFail(Next),
+    /// Where an outcome leads.
+    Exit(Outcome, Next),
 }
 
 /// A kind of step to add.
@@ -571,14 +676,22 @@ impl LoopPlan {
     }
 
     /// Regenerate the steps from the template and its fields (custom plans
-    /// keep theirs).
+    /// keep theirs, with pre-exits saves migrated).
     pub fn normalize(&mut self) {
+        for step in &mut self.steps {
+            step.migrate();
+        }
         if self.template != LoopTemplate::Custom || self.steps.is_empty() {
             if self.template == LoopTemplate::Custom {
                 self.template = LoopTemplate::Ralph;
             }
             self.steps = self.preset_steps();
         }
+    }
+
+    /// The step a run starts at; entering it again starts a new round.
+    pub fn entry(&self) -> Option<StepId> {
+        self.steps.first().map(|s| s.id)
     }
 
     fn add_step(&mut self, after: StepId, kind: NewStep) {
@@ -599,10 +712,10 @@ impl LoopPlan {
             .rev()
             .find(|s| matches!(s.work, StepWork::Agent { .. }))
             .map_or(Next::Step(id), |s| Next::Step(s.id));
-        let previous_pass = self.steps[i].on_pass;
+        let previous_pass = self.steps[i].next(&Outcome::Pass).unwrap_or(Next::Finish);
         let (title, work, on_fail) = match kind {
             NewStep::Agent => (
-                "Agent".to_string(),
+                "Agent",
                 StepWork::Agent {
                     prompt: DEFAULT_WORKER_PROMPT.into(),
                     workers: 1,
@@ -612,31 +725,23 @@ impl LoopPlan {
                 Next::Step(id),
             ),
             NewStep::Judge => (
-                "Judge".to_string(),
+                "Judge",
                 StepWork::Judge {
                     prompt: DEFAULT_JUDGE_PROMPT.into(),
                 },
                 back,
             ),
             NewStep::Check => (
-                "Check".to_string(),
+                "Check",
                 StepWork::Check {
                     command: String::new(),
                 },
                 back,
             ),
         };
-        self.steps[i].on_pass = Next::Step(id);
-        self.steps.insert(
-            i + 1,
-            Step {
-                id,
-                title,
-                work,
-                on_pass: previous_pass,
-                on_fail,
-            },
-        );
+        self.steps[i].set_exit(Outcome::Pass, Next::Step(id));
+        self.steps
+            .insert(i + 1, Step::new(id, title, work, previous_pass, on_fail));
     }
 
     fn remove_step(&mut self, id: StepId) {
@@ -647,48 +752,102 @@ impl LoopPlan {
             return; // A loop needs a step.
         }
         let removed = self.steps.remove(i);
-        let redirect = |next: &mut Next| {
-            if *next == Next::Step(id) {
-                *next = removed.on_pass;
-            }
-        };
+        let instead = removed.next(&Outcome::Pass).unwrap_or(Next::Finish);
         for step in &mut self.steps {
-            redirect(&mut step.on_pass);
-            redirect(&mut step.on_fail);
-            // A step can't loop to itself through a removed step's pass edge
-            // into itself; fall back to finishing.
-            if step.on_pass == Next::Step(id) {
-                step.on_pass = Next::Finish;
+            step.redirect(Next::Step(id), instead);
+            // The removed step passed into itself: finish instead.
+            step.redirect(Next::Step(id), Next::Finish);
+        }
+    }
+
+    /// Steps reachable from `from` by following any exit (including itself).
+    fn reachable(&self, from: StepId) -> std::collections::HashSet<StepId> {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
             }
-            if step.on_fail == Next::Step(id) {
-                step.on_fail = Next::Finish;
+            if let Some(step) = self.step(id) {
+                stack.extend(step.exits.iter().filter_map(|e| match e.to {
+                    Next::Step(to) => Some(to),
+                    Next::Finish => None,
+                }));
             }
         }
+        seen
+    }
+
+    /// A step on a cycle that never passes through the entry (so it never
+    /// starts a new round, and the round guards can't stop it).
+    fn cycle_outside_rounds(&self) -> Option<&Step> {
+        let entry = self.entry()?;
+        self.steps.iter().filter(|s| s.id != entry).find(|s| {
+            s.exits.iter().any(|e| match e.to {
+                Next::Step(to) if to != entry => {
+                    // Can `to` get back to `s` without going through the entry?
+                    let mut seen = std::collections::HashSet::new();
+                    let mut stack = vec![to];
+                    while let Some(id) = stack.pop() {
+                        if id == s.id {
+                            return true;
+                        }
+                        if id == entry || !seen.insert(id) {
+                            continue;
+                        }
+                        if let Some(step) = self.step(id) {
+                            stack.extend(step.exits.iter().filter_map(|e| match e.to {
+                                Next::Step(t) => Some(t),
+                                Next::Finish => None,
+                            }));
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            })
+        })
     }
 
     /// What's wrong with the plan (empty: it can run).
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.steps.is_empty() {
+        let Some(entry) = self.entry() else {
             out.push("The loop has no steps.".into());
             return out;
-        }
+        };
         let exists = |next: Next| match next {
             Next::Finish => true,
             Next::Step(id) => self.step(id).is_some(),
         };
-        for (i, step) in self.steps.iter().enumerate() {
-            if !exists(step.on_pass) || !exists(step.on_fail) {
-                out.push(format!("“{}” leads to a missing step.", step.title));
+        let reached = self.reachable(entry);
+        for step in &self.steps {
+            for outcome in step.outcomes() {
+                match step.next(&outcome) {
+                    None => out.push(format!(
+                        "“{}” has nowhere to go when it {}.",
+                        step.title,
+                        outcome.verb()
+                    )),
+                    Some(next) if !exists(next) => {
+                        out.push(format!("“{}” leads to a missing step.", step.title))
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !reached.contains(&step.id) {
+                out.push(format!("“{}” is never reached.", step.title));
             }
             match &step.work {
                 StepWork::Agent { prompt, .. } if prompt.trim().is_empty() => {
                     out.push(format!("“{}” has no prompt.", step.title));
                 }
                 StepWork::Judge { .. }
-                    if !self.steps[..i]
-                        .iter()
-                        .any(|s| matches!(s.work, StepWork::Agent { .. })) =>
+                    if !self.steps.iter().any(|s| {
+                        matches!(s.work, StepWork::Agent { .. })
+                            && s.id != step.id
+                            && self.reachable(s.id).contains(&step.id)
+                    }) =>
                 {
                     out.push(format!(
                         "“{}” has no agent step before it to judge.",
@@ -701,15 +860,15 @@ impl LoopPlan {
                 _ => {}
             }
         }
-        // Following pass edges from the first step must reach Finish.
+        // Following pass edges from the entry must reach Finish.
         let mut seen = std::collections::HashSet::new();
-        let mut at = Some(self.steps[0].id);
+        let mut at = Some(entry);
         let mut finishes = false;
         while let Some(id) = at {
             if !seen.insert(id) {
                 break;
             }
-            match self.step(id).map(|s| s.on_pass) {
+            match self.step(id).and_then(|s| s.next(&Outcome::Pass)) {
                 Some(Next::Finish) => {
                     finishes = true;
                     break;
@@ -720,6 +879,17 @@ impl LoopPlan {
         }
         if !finishes {
             out.push("Passing every step never reaches Done.".into());
+        }
+        // Rounds are counted at the entry; a cycle that skips it is only
+        // bounded by the run's budget or time limit.
+        if self.guards.budget_usd.is_none()
+            && self.guards.max_minutes.is_none()
+            && let Some(step) = self.cycle_outside_rounds()
+        {
+            out.push(format!(
+                "“{}” can repeat without starting a new round: set a budget or time limit.",
+                step.title
+            ));
         }
         out
     }
@@ -742,14 +912,14 @@ impl LoopPlan {
             (false, true) => Next::Step(JUDGE),
             (false, false) => Next::Finish,
         };
-        let mut steps = vec![Step {
-            id: AGENT,
-            title: match self.template {
-                LoopTemplate::Ralph | LoopTemplate::Custom => "Agent iteration".into(),
+        let mut steps = vec![Step::new(
+            AGENT,
+            match self.template {
+                LoopTemplate::Ralph | LoopTemplate::Custom => "Agent iteration".to_string(),
                 LoopTemplate::BestOfN => format!("{} candidates", self.workers),
                 LoopTemplate::ImplementReview => "Implement".into(),
             },
-            work: StepWork::Agent {
+            StepWork::Agent {
                 prompt: self.prompt.clone(),
                 workers: if self.template == LoopTemplate::BestOfN {
                     self.workers.max(2)
@@ -763,52 +933,44 @@ impl LoopPlan {
                 },
                 decides: !judged,
             },
-            on_pass: after_agent,
-            on_fail: Next::Step(AGENT),
-        }];
+            after_agent,
+            Next::Step(AGENT),
+        )];
         if check {
-            steps.push(Step {
-                id: CHECK,
-                title: "Check".into(),
-                work: StepWork::Check {
+            steps.push(Step::new(
+                CHECK,
+                "Check",
+                StepWork::Check {
                     command: self.check.clone(),
                 },
-                on_pass: if judged {
+                if judged {
                     Next::Step(JUDGE)
                 } else {
                     Next::Finish
                 },
-                on_fail: Next::Step(AGENT),
-            });
+                Next::Step(AGENT),
+            ));
         }
         if judged {
-            steps.push(Step {
-                id: JUDGE,
-                title: if self.template == LoopTemplate::BestOfN {
-                    "Judge".into()
+            steps.push(Step::new(
+                JUDGE,
+                if self.template == LoopTemplate::BestOfN {
+                    "Judge"
                 } else {
-                    "Review".into()
+                    "Review"
                 },
-                work: StepWork::Judge {
+                StepWork::Judge {
                     prompt: self.judge_prompt.clone(),
                 },
-                on_pass: Next::Finish,
-                on_fail: Next::Step(AGENT),
-            });
+                Next::Finish,
+                Next::Step(AGENT),
+            ));
         }
         steps
     }
 
     pub fn step(&self, id: StepId) -> Option<&Step> {
         self.steps.iter().find(|s| s.id == id)
-    }
-
-    /// Position of a step (steps run in this order on passes).
-    pub fn index(&self, id: StepId) -> usize {
-        self.steps
-            .iter()
-            .position(|s| s.id == id)
-            .unwrap_or(usize::MAX)
     }
 
     /// Some agent step runs candidates in parallel worktrees.
@@ -941,25 +1103,21 @@ pub struct LoopRun {
     pub iteration: u32,
     pub placement: Placement,
     pub started_at: u64,
-    /// Sessions working on the current iteration (workers, then the judge).
-    #[serde(default, deserialize_with = "one_or_many")]
-    pub active: Vec<Active>,
     pub history: Vec<IterationRecord>,
+    /// Where the run is in its plan: one token per line of work (one today;
+    /// parallel branches add more). Empty before it starts.
+    #[serde(default)]
+    pub tokens: Vec<Token>,
+    /// Runs saved before tokens kept one cursor on the run; moved into
+    /// `tokens` by `settle_after_load`.
+    #[serde(default, flatten, skip_serializing)]
+    legacy: Token,
     /// Its candidate worktrees were cleaned up.
     #[serde(default)]
     pub cleaned: bool,
     /// The winning branch it merged, once merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged: Option<String>,
-    /// The step being worked on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<StepId>,
-    /// What the latest agent step produced.
-    #[serde(default)]
-    pub candidates: Vec<Candidate>,
-    /// The current check step's command runs.
-    #[serde(default)]
-    pub checks: Vec<CheckRun>,
     /// The latest failure's feedback: `{{previous}}` next iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
@@ -969,19 +1127,12 @@ pub struct LoopRun {
     /// The latest winner's branch; the next fan-out branches from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_branch: Option<String>,
-    /// A check command waiting for a human to approve it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub awaiting_approval: Option<String>,
     /// Paused at an iteration boundary: Resume starts the next one at `step`.
     #[serde(default)]
     pub pending_iteration: bool,
     /// Sessions this iteration used so far.
     #[serde(default)]
     pub iteration_targets: Vec<Target>,
-    /// The judge's structured verdict (its `submit_verdict` call), if it
-    /// made one this iteration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verdict: Option<Verdict>,
     /// The judge's pick this iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winner: Option<u8>,
@@ -1009,29 +1160,126 @@ impl Default for LoopRun {
             iteration: 0,
             placement: Placement::default(),
             started_at: 0,
-            active: Vec::new(),
             history: Vec::new(),
+            tokens: Vec::new(),
+            legacy: Token::default(),
             cleaned: false,
             merged: None,
-            step: None,
-            candidates: Vec::new(),
-            checks: Vec::new(),
             feedback: None,
             head: None,
             head_branch: None,
-            awaiting_approval: None,
             pending_iteration: false,
             iteration_targets: Vec::new(),
-            verdict: None,
             winner: None,
         }
     }
 }
 
+/// One line of work through a plan: the step it's at and that step's
+/// sessions, results and pending checks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Token {
+    /// The step being worked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepId>,
+    /// Sessions working on the step (workers, or the judge).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub active: Vec<Active>,
+    /// What the latest agent step produced.
+    #[serde(default)]
+    pub candidates: Vec<Candidate>,
+    /// The current check step's command runs.
+    #[serde(default)]
+    pub checks: Vec<CheckRun>,
+    /// A check command waiting for a human to approve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_approval: Option<String>,
+    /// The judge's structured verdict (its `submit_verdict` call), if it
+    /// made one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+}
+
+impl Token {
+    fn is_empty(&self) -> bool {
+        *self == Token::default()
+    }
+}
+
 impl LoopRun {
+    pub fn token(&self) -> Option<&Token> {
+        self.tokens.first()
+    }
+
+    fn token_mut(&mut self) -> Option<&mut Token> {
+        self.tokens.first_mut()
+    }
+
+    /// Move the run to `step` (keeping the token's results), starting a
+    /// token if there's none.
+    fn at(&mut self, step: StepId) -> &mut Token {
+        if self.tokens.is_empty() {
+            self.tokens.push(Token::default());
+        }
+        let token = &mut self.tokens[0];
+        token.step = Some(step);
+        token
+    }
+
+    /// The step being worked on.
+    pub fn step(&self) -> Option<StepId> {
+        self.token().and_then(|t| t.step)
+    }
+
+    /// Sessions working on the current step.
+    pub fn active(&self) -> &[Active] {
+        self.token().map_or(&[], |t| &t.active)
+    }
+
+    /// What the latest agent step produced.
+    pub fn candidates(&self) -> &[Candidate] {
+        self.token().map_or(&[], |t| &t.candidates)
+    }
+
+    /// The current check step's command runs.
+    pub fn checks(&self) -> &[CheckRun] {
+        self.token().map_or(&[], |t| &t.checks)
+    }
+
+    /// A check command waiting for a human to approve it.
+    pub fn awaiting_approval(&self) -> Option<&str> {
+        self.token().and_then(|t| t.awaiting_approval.as_deref())
+    }
+
+    /// Stop every session, check and approval in flight (the step stays).
+    fn clear_work(&mut self) -> Vec<Active> {
+        let mut stopped = Vec::new();
+        for token in &mut self.tokens {
+            stopped.append(&mut token.active);
+            token.checks.clear();
+            token.awaiting_approval = None;
+        }
+        stopped
+    }
+
     /// The judge, once it's running.
     pub fn judge(&self) -> Option<&Active> {
-        self.active.iter().find(|a| a.role == Role::Judge)
+        self.active().iter().find(|a| a.role == Role::Judge)
+    }
+
+    /// Record the judge's tool-call verdict.
+    pub fn set_verdict(&mut self, verdict: Verdict) {
+        if let Some(token) = self.token_mut() {
+            token.verdict = Some(verdict);
+        }
+    }
+
+    /// Move a pre-tokens save's cursor into `tokens`.
+    fn migrate(&mut self) {
+        let legacy = std::mem::take(&mut self.legacy);
+        if self.tokens.is_empty() && !legacy.is_empty() {
+            self.tokens.push(legacy);
+        }
     }
 }
 
@@ -1083,7 +1331,7 @@ pub fn spent(board: &Board, run: &LoopRun) -> f64 {
                 .iter()
                 .flat_map(|r| r.targets.iter().map(|t| t.session)),
         )
-        .chain(run.active.iter().map(|a| a.target.session))
+        .chain(run.active().iter().map(|a| a.target.session))
         .collect();
     sessions.sort_by_key(|s| s.0);
     sessions.dedup();
@@ -1172,10 +1420,9 @@ pub fn control(
             if s.goal.trim().is_empty() {
                 return Err("set the swarm's goal first".into());
             }
-            if s.run
-                .as_ref()
-                .is_some_and(|r| !r.active.is_empty() && !matches!(r.state, RunState::Finished(_)))
-            {
+            if s.run.as_ref().is_some_and(|r| {
+                !r.active().is_empty() && !matches!(r.state, RunState::Finished(_))
+            }) {
                 return Err("the loop is still running an iteration".into());
             }
             if let Some(problem) = s.plan.problems().into_iter().next() {
@@ -1208,7 +1455,7 @@ pub fn control(
             }
             run.state = RunState::Running;
             if run.pending_iteration
-                && let Some(step) = run.step
+                && let Some(step) = run.step()
             {
                 run.pending_iteration = false;
                 advance(board, swarm, step, true, env, &mut out);
@@ -1221,7 +1468,7 @@ pub fn control(
             if matches!(run.state, RunState::Finished(_)) {
                 return Ok(out);
             }
-            for active in std::mem::take(&mut run.active) {
+            for active in run.clear_work() {
                 out.push(
                     AgentCommand::Interrupt {
                         target: active.target,
@@ -1229,21 +1476,23 @@ pub fn control(
                     .into(),
                 );
             }
-            run.checks.clear();
-            run.awaiting_approval = None;
             run.state = RunState::Finished(FinishReason::Stopped);
         }
         LoopControl::Approve => {
-            let Some(command) = s.run.as_ref().and_then(|r| r.awaiting_approval.clone()) else {
+            let Some(command) = s
+                .run
+                .as_ref()
+                .and_then(|r| r.awaiting_approval().map(str::to_string))
+            else {
                 return Ok(out);
             };
-            let step = s.run.as_ref().and_then(|r| r.step);
+            let step = s.run.as_ref().and_then(|r| r.step());
             if let Some(sw) = board.swarm_mut(swarm) {
                 if !sw.plan.approved.contains(&command) {
                     sw.plan.approved.push(command);
                 }
-                if let Some(run) = sw.run.as_mut() {
-                    run.awaiting_approval = None;
+                if let Some(token) = sw.run.as_mut().and_then(|r| r.token_mut()) {
+                    token.awaiting_approval = None;
                 }
             }
             if let Some(step) = step {
@@ -1287,7 +1536,7 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
     if let Some(minutes) = plan.guards.max_minutes
         && env.now.saturating_sub(run.started_at) >= u64::from(minutes) * 60
     {
-        for active in &run.active {
+        for active in run.active() {
             out.push(
                 AgentCommand::Interrupt {
                     target: active.target.clone(),
@@ -1300,10 +1549,10 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
     }
     // Sessions of the current step: wait until every one finished its turn
     // (working, or waiting on a human, both count as unfinished).
-    if run.active.is_empty() {
+    if run.active().is_empty() {
         return;
     }
-    for active in &run.active {
+    for active in run.active() {
         let Some(node) = board.node(&active.target) else {
             finish(
                 board,
@@ -1316,16 +1565,16 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
             return;
         }
     }
-    for active in &run.active {
+    for active in run.active() {
         mark_done(board, &active.target);
     }
-    let Some(step) = run.step.and_then(|id| plan.step(id)).cloned() else {
+    let Some(step) = run.step().and_then(|id| plan.step(id)).cloned() else {
         return;
     };
     match &step.work {
         StepWork::Agent { decides, .. } => {
             let candidates: Vec<Candidate> = run
-                .active
+                .active()
                 .iter()
                 .map(|a| Candidate {
                     target: a.target.clone(),
@@ -1360,19 +1609,21 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
                 if candidates.len() == 1 {
                     run.head = Some(candidates[0].target.clone());
                 }
-                run.candidates = candidates;
-                run.active.clear();
+                if let Some(token) = run.token_mut() {
+                    token.candidates = candidates;
+                    token.active.clear();
+                }
             }
             follow(board, swarm, &step, passed, feedback, env, out);
         }
         StepWork::Judge { .. } => {
-            let Some(judge) = run.active.iter().find(|a| a.role == Role::Judge) else {
+            let Some(judge) = run.judge() else {
                 return;
             };
             // The tool call if the judge made one; its reply's lines if not.
             let verdict = run
-                .verdict
-                .clone()
+                .token()
+                .and_then(|t| t.verdict.clone())
                 .unwrap_or_else(|| parse_verdict(&last_reply(board, &judge.target)));
             apply_verdict(board, swarm, &step, verdict, env, out);
         }
@@ -1396,9 +1647,9 @@ fn apply_verdict(
     };
     let chosen = verdict
         .winner
-        .and_then(|n| run.candidates.iter().find(|c| c.n == n))
-        .or_else(|| run.candidates.iter().find(|c| c.check != Some(false)))
-        .or(run.candidates.first())
+        .and_then(|n| run.candidates().iter().find(|c| c.n == n))
+        .or_else(|| run.candidates().iter().find(|c| c.check != Some(false)))
+        .or(run.candidates().first())
         .cloned();
     if let Some(run) = run_mut(board, swarm) {
         if let Some(chosen) = &chosen {
@@ -1408,8 +1659,10 @@ fn apply_verdict(
             }
             run.winner = (chosen.n > 0).then_some(chosen.n);
         }
-        run.verdict = None;
-        run.active.clear();
+        if let Some(token) = run.token_mut() {
+            token.verdict = None;
+            token.active.clear();
+        }
     }
     follow(board, swarm, step, verdict.pass, verdict.feedback, env, out);
 }
@@ -1460,16 +1713,16 @@ pub fn jev_waiting(board: &Board) -> Vec<(SwarmId, u32, StepId)> {
         .filter(|s| s.plan.judge_with == JudgeWith::Jev)
         .filter_map(|s| {
             let run = s.run.as_ref()?;
-            let step = run.step?;
+            let step = run.step()?;
             let judging = matches!(
                 s.plan.step(step).map(|st| &st.work),
                 Some(StepWork::Judge { .. })
             );
             (judging
                 && matches!(run.state, RunState::Running | RunState::Paused)
-                && run.active.is_empty()
-                && run.checks.is_empty()
-                && run.awaiting_approval.is_none())
+                && run.active().is_empty()
+                && run.checks().is_empty()
+                && run.awaiting_approval().is_none())
             .then_some((s.id, run.iteration, step))
         })
         .collect()
@@ -1479,16 +1732,16 @@ pub fn jev_waiting(board: &Board) -> Vec<(SwarmId, u32, StepId)> {
 pub fn resume_jev(board: &Board, swarm: SwarmId, env: &LoopEnv) -> Option<LoopEffect> {
     let s = board.swarm(swarm)?;
     let run = s.run.as_ref()?;
-    let step = run.step?;
+    let step = run.step()?;
     let eligible: Vec<&Candidate> = run
-        .candidates
+        .candidates()
         .iter()
         .filter(|c| c.check != Some(false))
         .collect();
     if eligible.is_empty() {
         return None;
     }
-    let many = run.candidates.len() > 1;
+    let many = run.candidates().len() > 1;
     Some(jev_effect(
         board,
         swarm,
@@ -1521,8 +1774,8 @@ pub fn jev_done(
     // Stale (the run moved on, stopped or restarted).
     if !matches!(run.state, RunState::Running | RunState::Paused)
         || run.iteration != iteration
-        || run.step != Some(step)
-        || !run.active.is_empty()
+        || run.step() != Some(step)
+        || !run.active().is_empty()
     {
         return out;
     }
@@ -1573,23 +1826,23 @@ pub fn check_done(board: &mut Board, report: CheckReport, env: &LoopEnv) -> Vec<
     // A stale report (the run moved on, stopped, or restarted).
     if matches!(run.state, RunState::Finished(_))
         || run.iteration != iteration
-        || run.step != Some(step)
-        || run.checks.get(key).is_none_or(|c| c.ok.is_some())
+        || run.step() != Some(step)
+        || run.checks().get(key).is_none_or(|c| c.ok.is_some())
     {
         return out;
     }
-    let Some(run) = run_mut(board, swarm) else {
+    let Some(token) = run_mut(board, swarm).and_then(|r| r.token_mut()) else {
         return out;
     };
-    run.checks[key].ok = Some(ok);
-    run.checks[key].output = output;
-    if run.checks.iter().any(|c| c.ok.is_none()) {
+    token.checks[key].ok = Some(ok);
+    token.checks[key].output = output;
+    if token.checks.iter().any(|c| c.ok.is_none()) {
         return out;
     }
     // Every check is in: mark candidates, pass if any passed.
-    let checks = std::mem::take(&mut run.checks);
+    let checks = std::mem::take(&mut token.checks);
     for c in &checks {
-        if let Some(candidate) = c.candidate.and_then(|i| run.candidates.get_mut(i)) {
+        if let Some(candidate) = c.candidate.and_then(|i| token.candidates.get_mut(i)) {
             candidate.check = c.ok;
         }
     }
@@ -1606,8 +1859,8 @@ pub fn check_done(board: &mut Board, report: CheckReport, env: &LoopEnv) -> Vec<
     out
 }
 
-/// Take `step`'s pass or fail edge. A backward edge (or Finish) ends the
-/// iteration.
+/// Take `step`'s exit for how it came out. Going back to the entry (or
+/// finishing) ends the iteration; any other exit stays within it.
 fn follow(
     board: &mut Board,
     swarm: SwarmId,
@@ -1621,11 +1874,23 @@ fn follow(
         return;
     };
     let plan = s.plan.clone();
-    let next = if passed { step.on_pass } else { step.on_fail };
-    let from = plan.index(step.id);
-    let backward = match next {
+    let outcome = if passed { Outcome::Pass } else { Outcome::Fail };
+    let Some(next) = step.next(&outcome) else {
+        finish(
+            board,
+            swarm,
+            FinishReason::Error(format!(
+                "“{}” has nowhere to go when it {}",
+                step.title,
+                outcome.verb()
+            )),
+        );
+        return;
+    };
+    // Going back to the entry (or finishing) ends the round.
+    let ends_round = match next {
         Next::Finish => true,
-        Next::Step(id) => plan.index(id) <= from,
+        Next::Step(id) => plan.entry() == Some(id),
     };
     if !passed
         && !feedback.trim().is_empty()
@@ -1633,7 +1898,7 @@ fn follow(
     {
         run.feedback = Some(feedback.clone());
     }
-    if !backward {
+    if !ends_round {
         if let Next::Step(id) = next {
             enter(board, swarm, id, env, out);
         }
@@ -1651,13 +1916,13 @@ fn follow(
     let target = run
         .head
         .clone()
-        .or_else(|| run.candidates.first().map(|c| c.target.clone()))
+        .or_else(|| run.candidates().first().map(|c| c.target.clone()))
         .or_else(|| run.iteration_targets.first().cloned());
     if let Some(target) = target {
         run.history.push(IterationRecord {
             iteration: run.iteration,
             target,
-            rev: run.active.first().map_or(plan.rev, |a| a.rev),
+            rev: run.active().first().map_or(plan.rev, |a| a.rev),
             passed: passed && next == Next::Finish,
             summary,
             targets: std::mem::take(&mut run.iteration_targets),
@@ -1679,7 +1944,7 @@ fn follow(
             }
             if run.state == RunState::Paused {
                 // Resume starts the next iteration here.
-                run.step = Some(id);
+                run.at(id);
                 run.pending_iteration = true;
                 return;
             }
@@ -1745,7 +2010,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
         return;
     };
     if let Some(run) = run_mut(board, swarm) {
-        run.step = Some(step_id);
+        run.at(step_id);
     }
     let (defaults, model_label) = overrides(&plan, env);
     let env = &LoopEnv {
@@ -1777,12 +2042,12 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
             if let Some(run) = run_mut(board, swarm) {
                 run.iteration_targets
                     .extend(started.iter().map(|a| a.target.clone()));
-                run.active = started;
+                run.at(step_id).active = started;
             }
         }
         StepWork::Judge { prompt } => {
             let eligible: Vec<&Candidate> = run
-                .candidates
+                .candidates()
                 .iter()
                 .filter(|c| c.check != Some(false))
                 .collect();
@@ -1809,16 +2074,16 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
             if !plan.approved.contains(command) {
                 // Shell commands run only once a human approved this text.
                 if let Some(run) = run_mut(board, swarm) {
-                    run.awaiting_approval = Some(command.clone());
+                    run.at(step_id).awaiting_approval = Some(command.clone());
                 }
                 return;
             }
             // One run per candidate (in its worktree), else where the run works.
             let mut checks = Vec::new();
-            let targets: Vec<(Option<usize>, SessionId)> = if run.candidates.is_empty() {
+            let targets: Vec<(Option<usize>, SessionId)> = if run.candidates().is_empty() {
                 run.head.iter().map(|t| (None, t.session)).collect()
             } else {
-                run.candidates
+                run.candidates()
                     .iter()
                     .enumerate()
                     .map(|(i, c)| (Some(i), c.target.session))
@@ -1871,7 +2136,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                 });
             }
             if let Some(run) = run_mut(board, swarm) {
-                run.checks = checks;
+                run.at(step_id).checks = checks;
             }
         }
     }
@@ -2046,15 +2311,15 @@ fn start_judge(
     out: &mut Out,
 ) {
     let iteration = run.iteration;
-    let many = run.candidates.len() > 1;
+    let many = run.candidates().len() > 1;
     if plan.judge_with == JudgeWith::Jev {
         // No session: one request, answered through `jev_done`.
         out.push(jev_effect(
             board, swarm, iteration, step, plan, goal, candidates, many, env,
         ));
-        if let Some(run) = run_mut(board, swarm) {
-            run.verdict = None;
-            run.active.clear();
+        if let Some(token) = run_mut(board, swarm).and_then(|r| r.token_mut()) {
+            token.verdict = None;
+            token.active.clear();
         }
         return;
     }
@@ -2128,9 +2393,10 @@ fn start_judge(
         .into(),
     );
     if let Some(run) = run_mut(board, swarm) {
-        run.verdict = None;
         run.iteration_targets.push(target.clone());
-        run.active = vec![Active {
+        let token = run.at(step);
+        token.verdict = None;
+        token.active = vec![Active {
             target,
             iteration,
             rev: plan.rev,
@@ -2245,7 +2511,7 @@ pub fn reconfigure(board: &Board, base: &AgentDefaults) -> Vec<AgentCommand> {
             let plan = s.swarm.and_then(|id| {
                 let swarm = board.swarms.iter().find(|w| w.id == id)?;
                 let run = swarm.run.as_ref()?;
-                run.active
+                run.active()
                     .iter()
                     .any(|a| a.target.session == s.id)
                     .then_some(&swarm.plan)
@@ -2295,9 +2561,7 @@ fn stalled(history: &[IterationRecord], n: u32) -> bool {
 
 fn finish(board: &mut Board, swarm: SwarmId, reason: FinishReason) {
     if let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) {
-        run.active.clear();
-        run.checks.clear();
-        run.awaiting_approval = None;
+        run.clear_work();
         run.state = RunState::Finished(reason);
     }
 }
@@ -2700,12 +2964,8 @@ pub enum StepControl {
 }
 
 /// Where a step's edge can point: every step, or Done.
-fn edge_options(
-    plan: &LoopPlan,
-    step: &Step,
-    current: Next,
-    change: fn(Next) -> StepChange,
-) -> Vec<(String, LoopChange, bool)> {
+fn edge_options(plan: &LoopPlan, step: &Step, outcome: Outcome) -> Vec<(String, LoopChange, bool)> {
+    let current = step.next(&outcome);
     plan.steps
         .iter()
         .map(|s| (s.title.clone(), Next::Step(s.id)))
@@ -2713,8 +2973,8 @@ fn edge_options(
         .map(|(label, next)| {
             (
                 label,
-                LoopChange::Step(step.id, change(next)),
-                current == next,
+                LoopChange::Step(step.id, StepChange::Exit(outcome.clone(), next)),
+                current == Some(next),
             )
         })
         .collect()
@@ -2819,16 +3079,12 @@ pub fn step_fields() -> Vec<StepField> {
         StepField {
             title: "On pass, go to",
             applies: |_| true,
-            control: StepControl::Choice(|plan, step| {
-                edge_options(plan, step, step.on_pass, StepChange::OnPass)
-            }),
+            control: StepControl::Choice(|plan, step| edge_options(plan, step, Outcome::Pass)),
         },
         StepField {
             title: "On fail, go to",
             applies: |w| !matches!(w, StepWork::Agent { decides: false, .. }),
-            control: StepControl::Choice(|plan, step| {
-                edge_options(plan, step, step.on_fail, StepChange::OnFail)
-            }),
+            control: StepControl::Choice(|plan, step| edge_options(plan, step, Outcome::Fail)),
         },
     ]
 }
@@ -2860,8 +3116,11 @@ pub struct PlanEdge {
     pub from: u8,
     pub to: u8,
     pub label: String,
-    /// Loops back (drawn under the row).
+    /// Loops back (drawn as an arc under or over the rows).
     pub back: bool,
+    /// Set by layout: a loop-back routed over the top row, because a step
+    /// sits under one of its ends.
+    pub over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2887,7 +3146,46 @@ impl Guards {
 }
 
 impl LoopPlan {
-    /// The plan as a diagram: Goal, its steps in order, Done.
+    /// Exits that point back up the graph (to a step still on the walk from
+    /// the entry, the entry itself included): drawn as loop-backs. Walks pass
+    /// exits first, so the main path reads left to right.
+    fn back_edges(&self) -> std::collections::HashSet<(StepId, Next)> {
+        use std::collections::HashSet;
+        fn walk(
+            plan: &LoopPlan,
+            id: StepId,
+            on_path: &mut Vec<StepId>,
+            done: &mut HashSet<StepId>,
+            back: &mut HashSet<(StepId, Next)>,
+        ) {
+            on_path.push(id);
+            if let Some(step) = plan.step(id) {
+                for outcome in [Outcome::Pass, Outcome::Fail] {
+                    let Some(Next::Step(to)) = step.next(&outcome) else {
+                        continue;
+                    };
+                    if on_path.contains(&to) {
+                        back.insert((id, Next::Step(to)));
+                    } else if !done.contains(&to) && plan.step(to).is_some() {
+                        walk(plan, to, on_path, done, back);
+                    }
+                }
+            }
+            on_path.pop();
+            done.insert(id);
+        }
+        let mut back = HashSet::new();
+        let mut done = HashSet::new();
+        // The entry first; then steps nothing reaches, in list order.
+        for step in &self.steps {
+            if !done.contains(&step.id) {
+                walk(self, step.id, &mut Vec::new(), &mut done, &mut back);
+            }
+        }
+        back
+    }
+
+    /// The plan as a diagram: Goal, its steps, Done.
     pub fn graph(&self, goal: &str) -> PlanGraph {
         const START: u8 = 0;
         const DONE: u8 = u8::MAX;
@@ -2994,6 +3292,7 @@ impl LoopPlan {
             Next::Step(id) => id.0,
             Next::Finish => DONE,
         };
+        let back = self.back_edges();
         let mut edges = Vec::new();
         if let Some(first) = self.steps.first() {
             edges.push(PlanEdge {
@@ -3001,6 +3300,7 @@ impl LoopPlan {
                 to: first.id.0,
                 label: String::new(),
                 back: false,
+                over: false,
             });
         }
         for step in &self.steps {
@@ -3011,29 +3311,34 @@ impl LoopPlan {
                 StepWork::Judge { .. } if fans_out => ("pass", "fail: feedback"),
                 StepWork::Judge { .. } => ("approved", "changes requested"),
             };
-            let backward = |next: Next| match next {
-                Next::Finish => false,
-                Next::Step(id) => self.index(id) <= self.index(step.id),
-            };
-            edges.push(PlanEdge {
-                from: step.id.0,
-                to: target(step.on_pass),
-                label: pass.into(),
-                back: backward(step.on_pass),
-            });
-            // A non-deciding agent always passes: no fail edge to draw.
-            let decides = !matches!(step.work, StepWork::Agent { decides: false, .. });
-            if decides && step.on_fail != step.on_pass {
-                let back = backward(step.on_fail);
+            let on_pass = step.next(&Outcome::Pass);
+            if let Some(next) = on_pass {
                 edges.push(PlanEdge {
                     from: step.id.0,
-                    to: target(step.on_fail),
-                    label: if back {
-                        format!("{fail} ↺ {guards}")
-                    } else {
-                        format!("{fail}: stop")
+                    to: target(next),
+                    label: pass.into(),
+                    back: back.contains(&(step.id, next)),
+                    over: false,
+                });
+            }
+            // A non-deciding agent always passes: no fail edge to draw.
+            if let Some(next) = step.next(&Outcome::Fail)
+                && step.outcomes().contains(&Outcome::Fail)
+                && Some(next) != on_pass
+            {
+                let is_back = back.contains(&(step.id, next));
+                // Back to the entry starts a new round, which the guards bound.
+                let new_round = matches!(next, Next::Step(id) if self.entry() == Some(id));
+                edges.push(PlanEdge {
+                    from: step.id.0,
+                    to: target(next),
+                    label: match next {
+                        Next::Finish => format!("{fail}: stop"),
+                        _ if new_round => format!("{fail} ↺ {guards}"),
+                        _ => fail.into(),
                     },
-                    back,
+                    back: is_back,
+                    over: false,
                 });
             }
         }
@@ -3132,7 +3437,7 @@ pub fn edits_pending(swarm: &crate::model::Swarm) -> bool {
     swarm
         .run
         .as_ref()
-        .and_then(|r| r.active.first())
+        .and_then(|r| r.active().first())
         .is_some_and(|a| a.rev < swarm.plan.rev)
 }
 
@@ -3144,17 +3449,18 @@ pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) {
     let Some(run) = run else {
         return;
     };
+    run.migrate();
     if run.state == RunState::Running {
         run.state = RunState::Paused;
     }
     let mid_iteration =
-        !run.active.is_empty() || !run.checks.is_empty() || run.awaiting_approval.is_some();
+        !run.active().is_empty() || !run.checks().is_empty() || run.awaiting_approval().is_some();
     if mid_iteration && !matches!(run.state, RunState::Finished(_)) {
-        run.active.clear();
-        run.checks.clear();
-        run.awaiting_approval = None;
+        run.clear_work();
         run.iteration = run.iteration.saturating_sub(1);
-        run.step = plan.steps.first().map(|s| s.id);
+        if let Some(entry) = plan.entry() {
+            run.at(entry);
+        }
         run.pending_iteration = true;
     }
 }
@@ -3221,7 +3527,7 @@ mod tests {
             .swarm(swarm)?
             .run
             .as_ref()?
-            .active
+            .active()
             .first()
             .map(|a| a.target.clone())
     }
@@ -3596,7 +3902,7 @@ mod tests {
         agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         assert_eq!(cleanup_plan(&board, swarm), None, "still running");
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        for a in &run.active {
+        for a in run.active() {
             reply(&mut board, &a.target, "done");
         }
         agent_cmds(tick(&mut board, &e));
@@ -3664,7 +3970,7 @@ mod tests {
         agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         assert_eq!(merge_plan(&board, swarm, false), None, "running");
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        for a in &run.active {
+        for a in run.active() {
             reply(&mut board, &a.target, "done");
         }
         agent_cmds(tick(&mut board, &e));
@@ -3712,7 +4018,7 @@ mod tests {
         };
         agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        for (i, a) in run.active.iter().enumerate() {
+        for (i, a) in run.active().iter().enumerate() {
             reply(&mut board, &a.target, &format!("attempt {}", i + 1));
         }
         let sessions = board.sessions.len();
@@ -3783,7 +4089,7 @@ mod tests {
         };
         agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        reply(&mut board, &run.active[0].target, "implemented");
+        reply(&mut board, &run.active()[0].target, "implemented");
         let effects = tick(&mut board, &e);
         let (iteration, step) = effects
             .iter()
@@ -3837,7 +4143,7 @@ mod tests {
         };
         agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        for a in &run.active {
+        for a in run.active() {
             reply(&mut board, &a.target, "same");
         }
         agent_cmds(tick(&mut board, &e));
@@ -3923,7 +4229,7 @@ mod tests {
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
         // Each candidate works in its own worktree.
         let worktrees: Vec<_> = run
-            .active
+            .active()
             .iter()
             .map(|a| board.session(a.target.session).unwrap().worktree)
             .collect();
@@ -3931,7 +4237,7 @@ mod tests {
         assert!(worktrees.windows(2).all(|w| w[0] != w[1]));
 
         // Nothing happens until every candidate is done.
-        let targets: Vec<Target> = run.active.iter().map(|a| a.target.clone()).collect();
+        let targets: Vec<Target> = run.active().iter().map(|a| a.target.clone()).collect();
         reply(&mut board, &targets[0], "one");
         reply(&mut board, &targets[1], "two");
         assert!(agent_cmds(tick(&mut board, &e)).is_empty());
@@ -3976,7 +4282,7 @@ mod tests {
         assert_eq!(run.history[0].winner, Some(2));
         assert_eq!(run.history[0].targets.len(), 4, "3 candidates + judge");
 
-        for a in run.active.clone() {
+        for a in run.active().to_vec() {
             reply(&mut board, &a.target, "done");
         }
         agent_cmds(tick(&mut board, &e));
@@ -4081,8 +4387,8 @@ mod tests {
                 .run
                 .as_ref()
                 .unwrap()
-                .verdict
-                .is_none()
+                .token()
+                .is_none_or(|t| t.verdict.is_none())
         );
     }
 
@@ -4185,9 +4491,69 @@ mod tests {
             session = 3
             node = 4
         "#;
-        let run: LoopRun = toml::from_str(toml).unwrap();
-        assert_eq!(run.active.len(), 1);
-        assert_eq!(run.active[0].role, Role::Worker);
+        let mut run: LoopRun = toml::from_str(toml).unwrap();
+        run.migrate();
+        assert_eq!(run.active().len(), 1);
+        assert_eq!(run.active()[0].role, Role::Worker);
+    }
+
+    #[test]
+    fn runs_saved_before_tokens_move_their_cursor_into_one() {
+        let toml = r#"
+            state = "Paused"
+            iteration = 2
+            started_at = 0
+            history = []
+            step = 2
+            awaiting_approval = "make test"
+            [placement]
+        "#;
+        let mut run: LoopRun = toml::from_str(toml).unwrap();
+        let mut plan = LoopPlan::default();
+        settle_after_load(&mut plan, Some(&mut run));
+        assert_eq!(run.tokens.len(), 1);
+        // It was waiting on an approval mid-iteration: retried from the entry.
+        assert_eq!(run.step(), plan.entry());
+        assert_eq!(run.awaiting_approval(), None);
+        assert!(run.pending_iteration);
+        // Saved again, the old keys are gone.
+        let saved = toml::to_string(&run).unwrap();
+        assert!(!saved.contains("awaiting_approval"), "{saved}");
+        assert!(saved.contains("[[tokens]]"), "{saved}");
+    }
+
+    #[test]
+    fn plans_saved_with_on_pass_and_on_fail_get_exits() {
+        let toml = r#"
+            template = "Custom"
+            [[steps]]
+            id = 1
+            title = "Work"
+            on_pass = { Step = 2 }
+            on_fail = { Step = 1 }
+            work = { Agent = { prompt = "{{goal}}", workers = 1, carry = "Fresh", decides = true } }
+            [[steps]]
+            id = 2
+            title = "Check"
+            on_pass = "Finish"
+            on_fail = { Step = 1 }
+            work = { Check = { command = "make test" } }
+        "#;
+        let mut plan: LoopPlan = toml::from_str(toml).unwrap();
+        settle_after_load(&mut plan, None);
+        assert_eq!(plan.template, LoopTemplate::Custom);
+        assert_eq!(
+            plan.steps[0].next(&Outcome::Pass),
+            Some(Next::Step(StepId(2)))
+        );
+        assert_eq!(
+            plan.steps[0].next(&Outcome::Fail),
+            Some(Next::Step(StepId(1)))
+        );
+        assert_eq!(plan.steps[1].next(&Outcome::Pass), Some(Next::Finish));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let saved = toml::to_string(&plan).unwrap();
+        assert!(!saved.contains("on_pass"), "{saved}");
     }
 
     fn checks_of(effects: &[LoopEffect]) -> Vec<(u32, StepId, usize, String)> {
@@ -4236,7 +4602,7 @@ mod tests {
         // The agent says done; the check hasn't been approved: nothing runs.
         assert!(tick(&mut board, &e).is_empty());
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        assert_eq!(run.awaiting_approval.as_deref(), Some("cargo test"));
+        assert_eq!(run.awaiting_approval(), Some("cargo test"));
         // Approving runs it.
         let effects = control(&mut board, swarm, LoopControl::Approve, &e).unwrap();
         let checks = checks_of(&effects);
@@ -4339,7 +4705,7 @@ mod tests {
         };
         control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
-        for (i, a) in run.active.iter().enumerate() {
+        for (i, a) in run.active().iter().enumerate() {
             reply(&mut board, &a.target, &format!("candidate {} done", i + 1));
         }
         let effects = tick(&mut board, &e);
@@ -4387,7 +4753,7 @@ mod tests {
         tick(&mut board, &e);
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
         assert_eq!(run.iteration, 2);
-        for a in &run.active {
+        for a in run.active() {
             reply(&mut board, &a.target, "tried");
         }
         let checks = checks_of(&tick(&mut board, &e));
@@ -4470,9 +4836,15 @@ mod tests {
         assert_eq!(plan.steps.len(), 2);
         let check = plan.steps[1].id;
         // Inserted on the pass path; fails go back to the agent.
-        assert_eq!(plan.steps[0].on_pass, Next::Step(check));
-        assert_eq!(plan.steps[1].on_pass, Next::Finish);
-        assert_eq!(plan.steps[1].on_fail, Next::Step(agent));
+        assert_eq!(
+            plan.steps[0].next(&Outcome::Pass).unwrap(),
+            Next::Step(check)
+        );
+        assert_eq!(plan.steps[1].next(&Outcome::Pass).unwrap(), Next::Finish);
+        assert_eq!(
+            plan.steps[1].next(&Outcome::Fail).unwrap(),
+            Next::Step(agent)
+        );
         assert_eq!(plan.problems(), vec!["“Check” has no command.".to_string()]);
         plan.apply(&LoopChange::Step(
             check,
@@ -4486,7 +4858,7 @@ mod tests {
         // Removing the check reconnects the agent to where the check led.
         plan.apply(&LoopChange::RemoveStep(check));
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].on_pass, Next::Finish);
+        assert_eq!(plan.steps[0].next(&Outcome::Pass).unwrap(), Next::Finish);
         // The last step can't be removed.
         plan.apply(&LoopChange::RemoveStep(agent));
         assert_eq!(plan.steps.len(), 1);
@@ -4507,7 +4879,7 @@ mod tests {
         let judge = plan.steps[1].id;
         plan.apply(&LoopChange::Step(
             judge,
-            StepChange::OnPass(Next::Step(agent)),
+            StepChange::Exit(Outcome::Pass, Next::Step(agent)),
         ));
         let problems = plan.problems();
         assert!(
@@ -4535,7 +4907,10 @@ mod tests {
         let mut plan = LoopPlan::default();
         let first = plan.steps[0].id;
         plan.apply(&LoopChange::Step(first, StepChange::Decides(false)));
-        plan.apply(&LoopChange::Step(first, StepChange::OnPass(Next::Finish)));
+        plan.apply(&LoopChange::Step(
+            first,
+            StepChange::Exit(Outcome::Pass, Next::Finish),
+        ));
         plan.apply(&LoopChange::AddStep {
             after: first,
             kind: NewStep::Agent,
@@ -4579,6 +4954,147 @@ mod tests {
         );
     }
 
+    /// Implement → Check; a failing check goes to a Fix agent that goes back
+    /// to the Check. Fix comes after Check in the list, but only going back to
+    /// the entry starts a new round.
+    fn fix_loop_plan() -> LoopPlan {
+        let mut plan = LoopPlan::default();
+        let implement = plan.steps[0].id;
+        plan.apply(&LoopChange::Step(implement, StepChange::Decides(false)));
+        plan.apply(&LoopChange::AddStep {
+            after: implement,
+            kind: NewStep::Check,
+        });
+        let check = plan.steps[1].id;
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Command("make test".into()),
+        ));
+        plan.apply(&LoopChange::Approve("make test".into()));
+        plan.apply(&LoopChange::AddStep {
+            after: check,
+            kind: NewStep::Agent,
+        });
+        let fix = plan.steps[2].id;
+        plan.apply(&LoopChange::Step(fix, StepChange::Title("Fix".into())));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(Outcome::Pass, Next::Finish),
+        ));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(Outcome::Fail, Next::Step(fix)),
+        ));
+        plan.apply(&LoopChange::Step(
+            fix,
+            StepChange::Exit(Outcome::Pass, Next::Step(check)),
+        ));
+        plan
+    }
+
+    #[test]
+    fn only_going_back_to_the_entry_starts_a_new_round() {
+        let plan = fix_loop_plan();
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let check = plan.steps[1].id;
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "implemented");
+        assert_eq!(checks_of(&tick(&mut board, &e)).len(), 1);
+        let report = |ok| CheckReport {
+            swarm,
+            iteration: 1,
+            step: check,
+            key: 0,
+            ok,
+            output: "1 failed".into(),
+        };
+        // The check fails: the Fix agent starts, still in round 1, with the
+        // failure as `{{previous}}`.
+        let cmds = agent_cmds(check_done(&mut board, report(false), &e));
+        assert!(
+            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("1 failed")),
+            "{cmds:?}"
+        );
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!((run.iteration, run.history.len()), (1, 0));
+        // Fix passes back into the check, which now passes: done in one round.
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "fixed");
+        assert_eq!(checks_of(&tick(&mut board, &e)).len(), 1);
+        check_done(&mut board, report(true), &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!((run.iteration, run.history.len()), (1, 1));
+    }
+
+    #[test]
+    fn graph_problems_name_the_step() {
+        // A cycle that skips the entry needs a budget or time limit.
+        let mut plan = fix_loop_plan();
+        plan.apply(&LoopChange::Budget(None));
+        plan.apply(&LoopChange::TimeLimit(None));
+        assert_eq!(
+            plan.problems(),
+            vec!["“Check” can repeat without starting a new round: set a budget or time limit."]
+        );
+        // A step nothing leads to.
+        let mut plan = fix_loop_plan();
+        let (check, fix) = (plan.steps[1].id, plan.steps[2].id);
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(Outcome::Fail, Next::Finish),
+        ));
+        assert_eq!(plan.problems(), vec!["“Fix” is never reached."]);
+        // An outcome with no exit (a hand-edited file).
+        plan.steps[1].exits.retain(|e| e.outcome != Outcome::Fail);
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(Outcome::Pass, Next::Step(fix)),
+        ));
+        assert!(
+            plan.problems()
+                .contains(&"“Check” has nowhere to go when it fails.".to_string()),
+            "{:?}",
+            plan.problems()
+        );
+    }
+
+    #[test]
+    fn loop_backs_are_found_by_walking_the_graph() {
+        let plan = fix_loop_plan();
+        let graph = plan.graph("goal");
+        let (implement, check, fix) = (plan.steps[0].id.0, plan.steps[1].id.0, plan.steps[2].id.0);
+        let edge = |from: u8, to: u8| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.from == from && e.to == to)
+                .unwrap_or_else(|| panic!("no edge {from} → {to}: {:?}", graph.edges))
+        };
+        assert!(!edge(implement, check).back);
+        assert!(
+            !edge(check, fix).back,
+            "down the graph, though later in the list"
+        );
+        assert!(edge(fix, check).back);
+        // Fix → Check stays within the round: no guard chip.
+        assert_eq!(edge(fix, check).label, "");
+    }
+
     #[test]
     fn nothing_spent_is_positive_zero() {
         let (board, _) = board_with_swarm();
@@ -4618,10 +5134,10 @@ mod tests {
         let mut run = board.swarm(swarm).unwrap().run.clone().unwrap();
         settle_after_load(&mut plan, Some(&mut run));
         assert_eq!(run.state, RunState::Paused);
-        assert_eq!((run.iteration, run.active.len()), (0, 0));
+        assert_eq!((run.iteration, run.active().len()), (0, 0));
         // Resume retries the iteration from the first step.
         assert!(run.pending_iteration);
-        assert_eq!(run.step, plan.steps.first().map(|s| s.id));
+        assert_eq!(run.step(), plan.steps.first().map(|s| s.id));
         board.swarm_mut(swarm).unwrap().run = Some(run);
         let cmds = agent_cmds(control(&mut board, swarm, LoopControl::Resume, &e).unwrap());
         assert!(

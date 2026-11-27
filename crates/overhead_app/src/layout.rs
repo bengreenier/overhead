@@ -500,7 +500,8 @@ pub struct Scene {
     pub bounds: Rect,
 }
 
-/// A loop plan laid out as a left-to-right flow of steps.
+/// A loop plan laid out as a left-to-right flow of steps (columns by depth,
+/// rows where steps share a depth).
 #[derive(Clone, Debug)]
 pub struct PlanFrame {
     pub swarm: crate::model::SwarmId,
@@ -526,6 +527,72 @@ const PLAN_GAP: f32 = 72.0;
 pub const PLAN_BACK: f32 = 84.0;
 /// Extra room per additional loop-back edge (their labels stack).
 pub const PLAN_BACK_ROW: f32 = 28.0;
+
+/// Vertical gap between stacked rows of a plan diagram.
+const PLAN_ROW_GAP: f32 = 48.0;
+
+/// Each step's (column, row) in a plan diagram. Column: the longest path
+/// to it from Goal over forward edges; Done always gets the last column.
+/// Row: order of appearance among the steps sharing a column.
+fn plan_positions(
+    graph: &crate::loops::PlanGraph,
+) -> (
+    std::collections::HashMap<u8, usize>,
+    std::collections::HashMap<u8, usize>,
+) {
+    use crate::loops::StepKind;
+    use std::collections::HashMap;
+    let forward: Vec<(u8, u8)> = graph
+        .edges
+        .iter()
+        .filter(|e| !e.back && e.from != e.to)
+        .map(|e| (e.from, e.to))
+        .collect();
+    let mut column: HashMap<u8, usize> = HashMap::new();
+    let start = graph.steps.iter().find(|s| s.kind == StepKind::Start);
+    if let Some(start) = start {
+        column.insert(start.id, 0);
+    }
+    // Longest path by relaxation; forward edges form a DAG, so this settles
+    // within one pass per step.
+    for _ in 0..graph.steps.len() {
+        let mut changed = false;
+        for &(from, to) in &forward {
+            if let Some(&c) = column.get(&from) {
+                let next = c + 1;
+                if column.get(&to).is_none_or(|&t| t < next) {
+                    column.insert(to, next);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Steps nothing reaches sit next to Goal; Done goes last.
+    for step in &graph.steps {
+        column.entry(step.id).or_insert(1);
+    }
+    let last = graph
+        .steps
+        .iter()
+        .filter(|s| s.kind != StepKind::Done)
+        .map(|s| column[&s.id])
+        .max()
+        .unwrap_or(0);
+    for step in graph.steps.iter().filter(|s| s.kind == StepKind::Done) {
+        column.insert(step.id, last + 1);
+    }
+    let mut row = HashMap::new();
+    let mut used: HashMap<usize, usize> = HashMap::new();
+    for step in &graph.steps {
+        let n = used.entry(column[&step.id]).or_insert(0);
+        row.insert(step.id, *n);
+        *n += 1;
+    }
+    (column, row)
+}
 
 fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFrame> {
     let s = cx.board.swarm(swarm)?;
@@ -555,34 +622,70 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
             }
         })
         .collect();
-    // One row in graph order (templates list steps along their main path);
-    // steps share a vertical center.
-    let row_h = steps.iter().map(|s| s.rect.h).fold(0.0, f32::max);
+    // Columns by depth along the graph (loop-backs ignored), so a straight
+    // plan is one row; steps at the same depth stack in rows. Every row is
+    // as tall as the tallest step, and steps center in their row and column.
+    let (column, row) = plan_positions(&graph);
+    let columns = column.values().copied().max().map_or(0, |c| c + 1);
+    let rows = row.values().copied().max().map_or(0, |r| r + 1);
+    let mut col_w = vec![0.0f32; columns];
+    for step in &steps {
+        let c = column[&step.id];
+        col_w[c] = col_w[c].max(step.rect.w);
+    }
+    let mut col_x = Vec::with_capacity(columns);
     let mut x = 0.0;
+    for w in &col_w {
+        col_x.push(x);
+        x += w + PLAN_GAP;
+    }
+    let row_h = steps.iter().map(|s| s.rect.h).fold(0.0, f32::max);
     for step in &mut steps {
-        step.rect = Rect::new(x, (row_h - step.rect.h) / 2.0, step.rect.w, step.rect.h);
-        x += step.rect.w + PLAN_GAP;
+        let (c, r) = (column[&step.id], row[&step.id]);
+        step.rect = Rect::new(
+            col_x[c] + (col_w[c] - step.rect.w) / 2.0,
+            r as f32 * (row_h + PLAN_ROW_GAP) + (row_h - step.rect.h) / 2.0,
+            step.rect.w,
+            step.rect.h,
+        );
     }
     let w = (x - PLAN_GAP).max(0.0);
+    let rows_h = rows as f32 * row_h + rows.saturating_sub(1) as f32 * PLAN_ROW_GAP;
+    // A loop-back dips under the rows, unless a step sits under one of its
+    // ends (it would cut through it): then it arcs over the top row.
+    let mut edges = graph.edges.clone();
+    for edge in edges.iter_mut().filter(|e| e.back) {
+        let blocked = |id: u8| {
+            column.get(&id).is_some_and(|c| {
+                steps
+                    .iter()
+                    .any(|s| column[&s.id] == *c && row[&s.id] > row[&id])
+            })
+        };
+        edge.over = blocked(edge.from) || blocked(edge.to);
+    }
+    // Each labelled loop-back gets its own label row, under or over.
+    let room = |over: bool| {
+        let n = edges
+            .iter()
+            .filter(|e| e.back && e.over == over && !e.label.is_empty())
+            .count();
+        let any = edges.iter().any(|e| e.back && e.over == over);
+        if any {
+            PLAN_BACK + PLAN_BACK_ROW * n.saturating_sub(1) as f32
+        } else {
+            0.0
+        }
+    };
+    let (top, bottom) = (room(true), room(false).max(PLAN_BACK));
+    for step in &mut steps {
+        step.rect = step.rect.translate(0.0, top);
+    }
     Some(PlanFrame {
         swarm,
-        // Each loop-back edge gets its own label row under the steps.
-        rect: Rect::new(
-            0.0,
-            0.0,
-            w,
-            row_h
-                + PLAN_BACK
-                + PLAN_BACK_ROW
-                    * graph
-                        .edges
-                        .iter()
-                        .filter(|e| e.back)
-                        .count()
-                        .saturating_sub(1) as f32,
-        ),
+        rect: Rect::new(0.0, 0.0, w, top + rows_h + bottom),
         steps,
-        edges: graph.edges.clone(),
+        edges,
     })
 }
 
@@ -1644,7 +1747,8 @@ mod tests {
     #[test]
     fn planning_a_swarm_swaps_its_sessions_for_the_plan() {
         let board = mock::board();
-        let swarm = board.swarms[1].id;
+        // auth-rewrite has the default (straight) plan.
+        let swarm = board.swarms[0].id;
         let config = LayoutConfig {
             planning: Some(swarm),
             ..Default::default()
@@ -1939,5 +2043,89 @@ mod tests {
                 assert!(node.rect.y > forked.nodes[p].rect.bottom());
             }
         }
+    }
+
+    #[test]
+    fn a_branching_plan_lays_out_without_overlaps() {
+        // The demo's perf-sweep loop branches after its check.
+        let board = mock::board();
+        let swarm = board.swarms[1].id;
+        let config = LayoutConfig {
+            planning: Some(swarm),
+            ..Default::default()
+        };
+        let scene = layout(
+            &board,
+            &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
+            &config,
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        let plan = &scene.plans[0];
+        assert_eq!(plan.steps.len(), 6, "Goal, four steps, Done");
+        for (i, a) in plan.steps.iter().enumerate() {
+            for b in &plan.steps[i + 1..] {
+                let apart = a.rect.right() <= b.rect.x
+                    || b.rect.right() <= a.rect.x
+                    || a.rect.bottom() <= b.rect.y
+                    || b.rect.bottom() <= a.rect.y;
+                assert!(apart, "{} overlaps {}", a.title, b.title);
+            }
+            assert!(a.rect.bottom() <= plan.rect.y + plan.rect.h);
+        }
+        // Review and Optimize share a column, one above the other.
+        let rect = |title: &str| plan.steps.iter().find(|s| s.title == title).unwrap().rect;
+        assert_eq!(
+            rect("Review").x + rect("Review").w / 2.0,
+            rect("Optimize").x + rect("Optimize").w / 2.0
+        );
+        assert!(rect("Optimize").y > rect("Review").bottom());
+    }
+
+    #[test]
+    fn plan_diagrams_put_steps_in_columns_by_depth() {
+        use crate::loops::{PlanEdge, PlanGraph, PlanStep, StepKind};
+        let step = |id: u8, kind| PlanStep {
+            id,
+            kind,
+            title: String::new(),
+            detail: Vec::new(),
+        };
+        let edge = |from: u8, to: u8, back: bool| PlanEdge {
+            from,
+            to,
+            label: String::new(),
+            back,
+            over: false,
+        };
+        // Goal → Work → Check; the check passes to Review and fails to Fix
+        // (both one deeper, so they stack); Fix loops back to the check;
+        // Review → Done. A straight plan would be one row.
+        let graph = PlanGraph {
+            steps: vec![
+                step(0, StepKind::Start),
+                step(1, StepKind::Agent),
+                step(2, StepKind::Check),
+                step(3, StepKind::Judge),
+                step(4, StepKind::Agent),
+                step(255, StepKind::Done),
+            ],
+            edges: vec![
+                edge(0, 1, false),
+                edge(1, 2, false),
+                edge(2, 3, false),
+                edge(2, 4, false),
+                edge(4, 2, true),
+                edge(3, 255, false),
+                edge(1, 1, true),
+            ],
+        };
+        let (column, row) = plan_positions(&graph);
+        let at = |id: u8| (column[&id], row[&id]);
+        assert_eq!(at(0), (0, 0));
+        assert_eq!(at(1), (1, 0));
+        assert_eq!(at(2), (2, 0));
+        assert_eq!(at(3), (3, 0));
+        assert_eq!(at(4), (3, 1), "Fix stacks under Review");
+        assert_eq!(at(255), (4, 0), "Done is last");
     }
 }

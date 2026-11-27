@@ -2691,7 +2691,7 @@ impl Board {
                 else {
                     return false;
                 };
-                run.verdict = Some(verdict);
+                run.set_verdict(verdict);
                 true
             }
             AgentUpdate::Usage { target, usage } => {
