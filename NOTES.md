@@ -1492,8 +1492,9 @@ cycles the grouping like ⌘K → Next grouping.
 The README opens on what tmux can't do: loops (Best-of-N in worktrees with a
 judge, Implement ↔ Review, Ralph) and ⌘J's queue of agents waiting on you;
 the canvas is last in the feature list. Seen while capturing it: the plan
-inspector's subtitle repeats the template ("Repeat until done · Repeat until
-done · not started"). Follow-up.
+inspector's subtitle repeated the template ("Repeat until done · Repeat until
+done · not started"); fixed, it shows `loop_status` alone (which leads with
+the template).
 ## Platforms, stated (review point 9, 2026-11-26)
 
 README has a Platforms table instead of "macOS only so far": macOS is daily
