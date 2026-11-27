@@ -600,7 +600,7 @@ impl Scene {
     }
 }
 
-/// A full layout with no cache (tests; the canvas uses `layout_with`).
+/// A full layout with no cache (tests; the canvas uses `layout_budgeted`).
 #[cfg(test)]
 pub fn layout(
     board: &Board,
@@ -618,15 +618,72 @@ pub fn layout(
 pub struct SessionCache {
     config: Option<LayoutConfig>,
     frames: std::collections::HashMap<SessionId, ((u64, u64), SessionFrame)>,
+    /// Budgeted layouts so far, and the one each session was last laid out
+    /// fresh in (the stalest go first when time is short).
+    calls: u64,
+    fresh_at: std::collections::HashMap<SessionId, u64>,
 }
 
-/// `layout`, reusing unchanged sessions' frames from `cache`.
+impl SessionCache {
+    /// How many budgeted layouts ago session `id` was last laid out fresh.
+    #[cfg(test)]
+    pub fn staleness(&self, id: SessionId) -> Option<u64> {
+        Some(self.calls - self.fresh_at.get(&id)?)
+    }
+}
+
+/// How much relayout one frame may do: changed sessions in `urgent` (on
+/// screen) are always laid out; others only until `until`, after which they
+/// keep their previous frame and wait for the next call.
+pub struct Budget {
+    pub until: std::time::Instant,
+    pub urgent: std::collections::HashSet<SessionId>,
+}
+
+/// [`layout_with`] within `budget`; also returns whether changed sessions
+/// were left for later (call again next frame).
+pub fn layout_budgeted(
+    board: &Board,
+    root: &Cluster,
+    config: &LayoutConfig,
+    measure: &mut dyn TextMeasure,
+    cache: &mut SessionCache,
+    budget: &Budget,
+) -> (Scene, bool) {
+    let mut deferred = false;
+    let scene = layout_inner(
+        board,
+        root,
+        config,
+        measure,
+        Some(cache),
+        Some(budget),
+        &mut deferred,
+    );
+    (scene, deferred)
+}
+
+/// `layout`, reusing unchanged sessions' frames from `cache` (the app uses
+/// [`layout_budgeted`]).
+#[cfg(test)]
 pub fn layout_with(
     board: &Board,
     root: &Cluster,
     config: &LayoutConfig,
     measure: &mut dyn TextMeasure,
+    cache: Option<&mut SessionCache>,
+) -> Scene {
+    layout_inner(board, root, config, measure, cache, None, &mut false)
+}
+
+fn layout_inner(
+    board: &Board,
+    root: &Cluster,
+    config: &LayoutConfig,
+    measure: &mut dyn TextMeasure,
     mut cache: Option<&mut SessionCache>,
+    budget: Option<&Budget>,
+    deferred: &mut bool,
 ) -> Scene {
     if let Some(cache) = cache.as_deref_mut() {
         if cache.config.as_ref() != Some(config) {
@@ -636,14 +693,43 @@ pub fn layout_with(
         let live: std::collections::HashSet<SessionId> =
             board.sessions.iter().map(|s| s.id).collect();
         cache.frames.retain(|id, _| live.contains(id));
+        cache.fresh_at.retain(|id, _| live.contains(id));
     }
     let mut cx = LayoutCx {
         board,
         config,
         measure,
         cache,
+        budget,
+        deferred: false,
     };
-    layout_cluster(&mut cx, root, 0, &mut Vec::new())
+    if let (Some(b), Some(cache)) = (budget, cx.cache.as_deref_mut()) {
+        cache.calls += 1;
+        // Off-screen sessions that changed, stalest first, while time
+        // lasts; the layout pass below reuses the rest's old frames.
+        let mut stale: Vec<(u64, SessionId)> = board
+            .sessions
+            .iter()
+            .filter(|s| !b.urgent.contains(&s.id))
+            .filter(|s| {
+                cache
+                    .frames
+                    .get(&s.id)
+                    .is_some_and(|(k, _)| *k != board.revision(s.id))
+            })
+            .map(|s| (cache.fresh_at.get(&s.id).copied().unwrap_or(0), s.id))
+            .collect();
+        stale.sort_unstable();
+        for (_, id) in stale {
+            if std::time::Instant::now() >= b.until {
+                break;
+            }
+            refresh_session(&mut cx, id);
+        }
+    }
+    let scene = layout_cluster(&mut cx, root, 0, &mut Vec::new());
+    *deferred = cx.deferred;
+    scene
 }
 
 struct LayoutCx<'a> {
@@ -651,6 +737,9 @@ struct LayoutCx<'a> {
     config: &'a LayoutConfig,
     measure: &'a mut dyn TextMeasure,
     cache: Option<&'a mut SessionCache>,
+    budget: Option<&'a Budget>,
+    /// A changed session kept its old frame (over budget).
+    deferred: bool,
 }
 
 /// Lay out `cluster` with its top-left at the origin.
@@ -770,16 +859,38 @@ fn layout_cluster(
 
 fn layout_session(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
     let key = cx.board.revision(id);
-    if let Some((k, frame)) = cx.cache.as_deref().and_then(|c| c.frames.get(&id))
-        && *k == key
-    {
-        return Some(frame.clone());
+    if let Some((k, frame)) = cx.cache.as_deref().and_then(|c| c.frames.get(&id)) {
+        if *k == key {
+            return Some(frame.clone());
+        }
+        // Changed and off screen, and the time went to staler sessions:
+        // its old frame for now (its key stays stale, so a later call
+        // redoes it).
+        if let Some(b) = cx.budget
+            && !b.urgent.contains(&id)
+        {
+            cx.deferred = true;
+            return Some(frame.clone());
+        }
     }
     let frame = layout_session_fresh(cx, id)?;
+    remember(cx, id, key, &frame);
+    Some(frame)
+}
+
+/// Lay out session `id` now and cache it (the budget's pre-pass).
+fn refresh_session(cx: &mut LayoutCx, id: SessionId) {
+    let key = cx.board.revision(id);
+    if let Some(frame) = layout_session_fresh(cx, id) {
+        remember(cx, id, key, &frame);
+    }
+}
+
+fn remember(cx: &mut LayoutCx, id: SessionId, key: (u64, u64), frame: &SessionFrame) {
     if let Some(cache) = cx.cache.as_deref_mut() {
         cache.frames.insert(id, (key, frame.clone()));
+        cache.fresh_at.insert(id, cache.calls);
     }
-    Some(frame)
 }
 
 fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame> {
@@ -1043,33 +1154,6 @@ fn card_heights(
         .collect()
 }
 
-/// Size of a subtree without recording frames.
-fn measure_subtree(cx: &mut LayoutCx, node: &ReasoningNode) -> (f32, f32) {
-    let config = cx.config;
-    let permission = measure_permission(cx, node);
-    let question = measure_question(cx, node);
-    let node_h = node_height(
-        config,
-        node.collapsed,
-        &measure_entries(cx, node),
-        &card_heights(config, permission.as_ref(), question.as_ref()),
-    );
-    let sizes: Vec<_> = visible_forks(node)
-        .map(|f| measure_subtree(cx, f))
-        .collect();
-    let children_w = sizes.iter().map(|s| s.0).sum::<f32>()
-        + config.fork_gap_x * sizes.len().saturating_sub(1) as f32;
-    let children_h = sizes.iter().map(|s| s.1).fold(0.0, f32::max);
-    if sizes.is_empty() {
-        (config.node_width, node_h)
-    } else {
-        (
-            config.node_width.max(children_w),
-            node_h + config.fork_gap_y + children_h,
-        )
-    }
-}
-
 /// Children shown under a node; a folded node hides its subtree.
 fn visible_forks(node: &ReasoningNode) -> impl Iterator<Item = &ReasoningNode> {
     node.forks.iter().filter(move |_| !node.collapsed)
@@ -1121,15 +1205,10 @@ fn layout_node(
         &card_heights(config, permission.as_ref(), question.as_ref()),
     );
 
-    // Measure children first so the parent can center over them.
-    let child_sizes: Vec<_> = visible_forks(node)
-        .map(|f| measure_subtree(cx, f))
-        .collect();
-    let children_w = child_sizes.iter().map(|s| s.0).sum::<f32>()
-        + config.fork_gap_x * child_sizes.len().saturating_sub(1) as f32;
-    let children_h = child_sizes.iter().map(|s| s.1).fold(0.0, f32::max);
-    let subtree_w = config.node_width.max(children_w);
-
+    // The node first (its x is set once its children's width is known),
+    // then its children left to right from 0, shifted under it after: each
+    // branch is measured once (measuring subtrees first re-measured every
+    // branch once per level above it).
     let index = out.len();
     let entries_h = if node.collapsed {
         0.0
@@ -1138,12 +1217,7 @@ fn layout_node(
     };
     out.push(NodeFrame {
         id: node.id,
-        rect: Rect::new(
-            x + (subtree_w - config.node_width) / 2.0,
-            y,
-            config.node_width,
-            node_h,
-        ),
+        rect: Rect::new(0.0, y, config.node_width, node_h),
         parent,
         label: crate::model::shown_label(&node.label).to_string().into(),
         status: node.status,
@@ -1159,14 +1233,25 @@ fn layout_node(
         entries_view: entries_h.min(config.max_entries_height),
     });
 
-    let mut child_x = x + (subtree_w - children_w) / 2.0;
     let child_y = y + node_h + config.fork_gap_y;
+    let (mut children_w, mut children_h, mut children) = (0.0f32, 0.0f32, 0usize);
     for fork in visible_forks(node) {
-        let (w, _) = layout_node(cx, fork, child_x, child_y, Some(index), out);
-        child_x += w + config.fork_gap_x;
+        if children > 0 {
+            children_w += config.fork_gap_x;
+        }
+        let (w, h) = layout_node(cx, fork, children_w, child_y, Some(index), out);
+        children_w += w;
+        children_h = children_h.max(h);
+        children += 1;
     }
+    let subtree_w = config.node_width.max(children_w);
+    let shift = x + (subtree_w - children_w) / 2.0;
+    for frame in &mut out[index + 1..] {
+        frame.rect.x += shift;
+    }
+    out[index].rect.x = x + (subtree_w - config.node_width) / 2.0;
 
-    let subtree_h = if child_sizes.is_empty() {
+    let subtree_h = if children == 0 {
         node_h
     } else {
         node_h + config.fork_gap_y + children_h
@@ -1703,6 +1788,43 @@ mod tests {
         assert!(long.scroll_range() > 1000.0);
         let cap = config.node_header + 2.0 * config.node_padding + config.max_entries_height;
         assert!((long.rect.h - cap).abs() < 1e-3, "the box stops growing");
+    }
+
+    #[test]
+    fn forks_spread_side_by_side_under_a_centered_parent() {
+        let s = scene(&[]);
+        let mut checked = 0;
+        for session in &s.sessions {
+            let nodes = &session.nodes;
+            for (i, a) in nodes.iter().enumerate() {
+                for b in &nodes[i + 1..] {
+                    assert!(
+                        !a.rect.intersects(&b.rect),
+                        "{:?} overlaps {:?}",
+                        a.id,
+                        b.id
+                    );
+                }
+                let kids: Vec<_> = nodes.iter().filter(|n| n.parent == Some(i)).collect();
+                let leaves = kids.iter().all(|k| {
+                    !nodes
+                        .iter()
+                        .any(|n| n.parent.is_some_and(|p| nodes[p].id == k.id))
+                });
+                if kids.is_empty() || !leaves {
+                    continue;
+                }
+                let left = kids.iter().map(|k| k.rect.x).fold(f32::MAX, f32::min);
+                let right = kids.iter().map(|k| k.rect.right()).fold(f32::MIN, f32::max);
+                let center = a.rect.x + a.rect.w / 2.0;
+                assert!(
+                    (center - (left + right) / 2.0).abs() < 0.01,
+                    "parent off center"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "mock has forks");
     }
 
     #[test]

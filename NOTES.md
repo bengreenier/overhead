@@ -34,6 +34,27 @@ project.
 
 ## Follow-ups
 
+- [x] Relayout budget (2026-11-26, plan item 4 part 1, `perf/relayout`):
+      `layout::layout_budgeted` always lays out changed sessions on or near
+      screen (2× the view), then gives off-screen changed sessions 2 ms,
+      stalest first (`SessionCache::fresh_at`); the rest keep their old
+      frame. A 250 ms timer comes back for leftovers. Per-frame catch-up
+      (tried first) kept a streaming board redrawing nonstop: 88% CPU.
+      Smoke test: 33 → 6.9 ms per relayout while 10% streams, no session
+      more than 16 frames behind. Harness (1,024 × 10%): untouched 33→36 fps,
+      47→42% CPU, max frame 29→22 ms; pan@fit 79→91 fps, max 28→17 ms;
+      pan@100% 79→87 fps, relayout 26→5.7 ms.
+- [x] Each branch measured once (2026-11-26, `perf/relayout`): layout
+      measured every fork's subtree, then laid it out (measuring again), so
+      a branch was measured once per level above it. `layout_node` now lays
+      children out from x = 0 and shifts them under the parent. Full layout
+      91 → 55 ms; pan@fit max frame 14.9 ms (< 16 target), 93 fps.
+- [ ] Plan item 4 part 2: per-branch relayout. At zoom-to-fit everything
+      is on screen, so the budget can't help (relayout still 11–14 ms
+      there); the plan's targets (pan ≥ 110 fps, max < 16 ms, untouched ≤
+      30% CPU) aren't met yet. Also: the worst gap between frames stays
+      ~55 ms in every phase while builds max out at 22 ms, so something
+      else on the UI thread (probably applying the stream itself) stalls.
 - [x] Lazy metadata jobs (2026-11-26, plan item 3, `perf/lazy-meta-jobs`):
       `meta::next_jobs(board, state, jobs, room, busy)` returns only the jobs
       the app has room for (2 at once), skipping subjects in flight. Finding

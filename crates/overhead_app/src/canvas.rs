@@ -210,6 +210,12 @@ impl Camera {
     }
 }
 
+/// Layout time one frame may spend on off-screen sessions that changed
+/// (on-screen ones are always laid out); the rest waits for the next frame.
+const RELAYOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+/// How soon a relayout comes back for off-screen sessions it left over.
+const BACKLOG_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Camera as springs on (world center, zoom), so animated zooms stay centered.
 ///
 /// Zoom springs in log space (scaled so spring epsilons are meaningful): equal
@@ -444,6 +450,10 @@ pub struct CanvasView {
     session_cache: crate::layout::SessionCache,
     /// The next spark frame, when sparks are all that's moving (30 fps).
     spark_tick: Option<gpui::Task<()>>,
+    /// The last relayout left off-screen sessions with old frames (over
+    /// budget), and the timer that comes back for them.
+    layout_backlog: bool,
+    backlog_tick: Option<gpui::Task<()>>,
     scene: Scene,
     tracks: Tracks<Key>,
     rig: CameraRig,
@@ -590,6 +600,8 @@ impl CanvasView {
             measure: GpuiTextMeasure::new(cx.text_system().clone()),
             session_cache: Default::default(),
             spark_tick: None,
+            layout_backlog: false,
+            backlog_tick: None,
             scene: Scene::default(),
             tracks: Tracks::default(),
             rig: CameraRig::new(0.0, 0.0, 1.0),
@@ -1337,13 +1349,38 @@ impl CanvasView {
         self.layout_config.terminal_font = settings.terminal_font_size;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
-        let scene = crate::layout::layout_with(
+        // On-screen sessions (and a margin) are always laid out fresh;
+        // off-screen changes wait once this frame's budget is spent.
+        let (vw, vh) = self.viewport_size();
+        let view = self
+            .rig
+            .camera(vw.max(1.0), vh.max(1.0))
+            .visible(vw.max(1.0), vh.max(1.0));
+        let near = Rect::new(
+            view.x - view.w * 0.5,
+            view.y - view.h * 0.5,
+            view.w * 2.0,
+            view.h * 2.0,
+        );
+        let budget = crate::layout::Budget {
+            until: started + RELAYOUT_BUDGET,
+            urgent: self
+                .scene
+                .sessions
+                .iter()
+                .filter(|s| s.rect.intersects(&near))
+                .map(|s| s.id)
+                .collect(),
+        };
+        let (scene, deferred) = crate::layout::layout_budgeted(
             board,
             &clusters,
             &self.layout_config,
             &mut self.measure,
-            Some(&mut self.session_cache),
+            &mut self.session_cache,
+            &budget,
         );
+        self.layout_backlog = deferred;
         let previous = std::mem::replace(&mut self.scene, scene);
 
         // What's on the board now, by key (lookups below are per previous
@@ -1436,6 +1473,21 @@ impl Render for CanvasView {
 
         if std::mem::take(&mut self.layout_dirty) {
             self.relayout(&settings, cx);
+            // Off-screen sessions left over: catch up a little later (the
+            // next change usually comes first and takes another slice). Not
+            // every frame: that kept a busy board redrawing nonstop.
+            if self.layout_backlog && self.backlog_tick.is_none() {
+                self.backlog_tick = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(BACKLOG_EVERY).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.backlog_tick = None;
+                        if this.layout_backlog {
+                            this.layout_dirty = true;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
             // Editing a plan resizes its diagram: keep all of it in view.
             if let Some(id) = self.layout_config.planning {
                 let size = self
