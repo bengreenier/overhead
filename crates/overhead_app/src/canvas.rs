@@ -157,7 +157,20 @@ enum HoverTitle {
 }
 
 /// How long a spark takes to run down a connection.
-const SPARK_SECS: f32 = 0.7;
+const SPARK_SECS: f32 = 0.9;
+/// The pause after a spark lands before a streaming branch sends the next.
+const SPARK_GAP: f32 = 0.35;
+
+/// A branch's output, as the canvas last saw it.
+#[derive(Clone, Copy)]
+struct OutputMark {
+    /// Fingerprint of its output (`output_print`).
+    print: u64,
+    /// When the output last changed ("just now").
+    changed: Option<Instant>,
+    /// When the spark now running down its connection set off.
+    spark: Option<Instant>,
+}
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
 /// A branch waiting on a human, in canvas-local screen space. The workspace
@@ -309,7 +322,7 @@ struct Paint<'a> {
     scroll: &'a HashMap<Target, f32>,
     /// When each branch last produced output (as of the previous frame;
     /// only known since the app started).
-    changed: &'a HashMap<Target, (u64, Option<Instant>)>,
+    changed: &'a HashMap<Target, OutputMark>,
     /// Zoomed-out names that don't fit: hide and show on hover (else "…").
     hover_titles: bool,
     /// The one item whose hidden name is shown right now (pointer over it).
@@ -448,7 +461,7 @@ pub struct CanvasView {
     measure: GpuiTextMeasure,
     /// Unchanged sessions' frames, reused across relayouts.
     session_cache: crate::layout::SessionCache,
-    /// The next spark frame, when sparks are all that's moving (30 fps).
+    /// The next spark frame, when sparks are all that's moving.
     spark_tick: Option<gpui::Task<()>>,
     /// The last relayout left off-screen sessions with old frames (over
     /// budget), and the timer that comes back for them.
@@ -498,9 +511,9 @@ pub struct CanvasView {
     layout_dirty: bool,
     /// Canvas bounds in window coordinates, captured during prepaint.
     viewport: Rc<Cell<Bounds<Pixels>>>,
-    /// Per branch: a fingerprint of its output and when it last changed,
-    /// for the spark that runs down its connection when it does.
-    output_marks: HashMap<Target, (u64, Option<Instant>)>,
+    /// Per branch: its output and when it last changed, for "just now"
+    /// and the spark that runs down its connection when it does.
+    output_marks: HashMap<Target, OutputMark>,
     /// What's under the pointer, innermost first (branch, session, then
     /// clusters from inner to outer). Only the first whose name is hidden
     /// gets a hover label, so nested areas never stack two.
@@ -1849,15 +1862,27 @@ impl Render for CanvasView {
                     node: n.id,
                 };
                 let print = output_print(n);
-                let mark = self
-                    .output_marks
-                    .entry(target.clone())
-                    .or_insert((print, None));
-                if mark.0 != print {
-                    *mark = (print, Some(now));
+                let mark = self.output_marks.entry(target.clone()).or_insert(OutputMark {
+                    print,
+                    changed: None,
+                    spark: None,
+                });
+                if mark.print != print {
+                    mark.print = print;
+                    mark.changed = Some(now);
+                    // A spark on its way keeps going: restarting it on every
+                    // chunk of a stream left it flickering near the top of
+                    // the line. The next one leaves after this one lands, so
+                    // a streaming branch sends a steady trickle.
+                    let landed = mark.spark.is_none_or(|t| {
+                        now.duration_since(t).as_secs_f32() >= SPARK_SECS + SPARK_GAP
+                    });
+                    if landed {
+                        mark.spark = Some(now);
+                    }
                 }
                 let progress = mark
-                    .1
+                    .spark
                     .map(|t| now.duration_since(t).as_secs_f32() / SPARK_SECS)
                     .filter(|p| *p < 1.0);
                 if let (Some(t), Some(parent)) = (progress, n.parent)
@@ -2165,13 +2190,14 @@ impl Render for CanvasView {
             window.request_animation_frame();
             crate::perf::wants_next();
         } else if !sparks.is_empty() && self.spark_tick.is_none() {
-            // Only sparks are moving: 30 fps is plenty for a small dot, and
-            // with many agents streaming there's always one in flight, so
-            // full-rate redraws would keep the canvas busy (~45% CPU at
-            // 144 sessions in the stress test).
+            // Only sparks are moving. A few move at 60 fps (at 30 a moving
+            // dot visibly steps). With many agents streaming there's always
+            // one in flight, and full-rate redraws kept the canvas busy
+            // (~45% CPU at 144 sessions in the stress test): those get 30.
+            let every = if sparks.len() <= 12 { 16 } else { 33 };
             self.spark_tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(33))
+                    .timer(std::time::Duration::from_millis(every))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.spark_tick = None;
@@ -2227,7 +2253,7 @@ impl Render for CanvasView {
                     paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
                 }
                 for (from, to, t, color) in sparks {
-                    paint_spark(bounds.origin + from, bounds.origin + to, t, color, window);
+                    paint_spark(bounds.origin + from, bounds.origin + to, t, straight, color, window);
                 }
             },
         )
@@ -3749,7 +3775,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                             session,
                             node: frame.id,
                         })
-                        .and_then(|(_, at)| *at)
+                        .and_then(|m| m.changed)
                         .filter(|_| !live && !frame.collapsed);
                     let word: String = if frame.collapsed {
                         "folded".into()
@@ -4656,34 +4682,75 @@ fn output_print(n: &NodeFrame) -> u64 {
     (n.entries.len() as u64) << 40 ^ (lines as u64) << 20 ^ tail as u64
 }
 
-/// One spark, `t` of the way down a connector's curve (same curve as
-/// `paint_connector`): a bright core in a soft halo, fading at the end.
-fn paint_spark(from: Point<Pixels>, to: Point<Pixels>, t: f32, color: Hsla, window: &mut Window) {
+/// One spark, `t` (0..1) of the way down a connection, on the same line
+/// `paint_connectors` draws (a straight line when `straight`, else its
+/// curve): a small bright head in a soft glow, with a short tail of where
+/// it just was. It eases away from the parent and into the branch, and
+/// fades in and out at the ends so it never pops.
+fn paint_spark(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    t: f32,
+    straight: bool,
+    color: Hsla,
+    window: &mut Window,
+) {
     let (x0, y0) = (f32::from(from.x), f32::from(from.y));
     let (x3, y3) = (f32::from(to.x), f32::from(to.y));
     let mid = (y3 - y0) / 2.0;
     let (x1, y1, x2, y2) = (x0, y0 + mid, x3, y3 - mid);
-    // Ease out: fast from the parent, settling into the branch.
-    let t = 1.0 - (1.0 - t).powi(2);
-    let u = 1.0 - t;
-    let x = u * u * u * x0 + 3. * u * u * t * x1 + 3. * u * t * t * x2 + t * t * t * x3;
-    let y = u * u * u * y0 + 3. * u * u * t * y1 + 3. * u * t * t * y2 + t * t * t * y3;
-    let fade = if t > 0.85 { (1.0 - t) / 0.15 } else { 1.0 };
-    for (r, alpha) in [(7.0f32, 0.18f32), (4.0, 0.35), (2.0, 1.0)] {
+    let at = |s: f32| -> (f32, f32) {
+        // Smoothstep: gentle off the parent, gentle into the branch.
+        let s = s * s * (3. - 2. * s);
+        if straight {
+            return (x0 + (x3 - x0) * s, y0 + (y3 - y0) * s);
+        }
+        let u = 1.0 - s;
+        (
+            u * u * u * x0 + 3. * u * u * s * x1 + 3. * u * s * s * x2 + s * s * s * x3,
+            u * u * u * y0 + 3. * u * u * s * y1 + 3. * u * s * s * y2 + s * s * s * y3,
+        )
+    };
+    let fade = (t / 0.12).min((1.0 - t) / 0.2).clamp(0., 1.);
+    if fade <= 0.01 {
+        return;
+    }
+    let dot = |x: f32, y: f32, r: f32, a: f32, window: &mut Window| {
         let mut c = color;
-        c.a = alpha * fade;
+        c.a = a;
         window.paint_quad(quad(
-            Bounds::new(
-                point(px(x - r), px(y - r)),
-                gpui::size(px(r * 2.), px(r * 2.)),
-            ),
+            Bounds::new(point(px(x - r), px(y - r)), gpui::size(px(r * 2.), px(r * 2.))),
             px(r),
             c,
             px(0.),
             gpui::transparent_black(),
             Default::default(),
         ));
+    };
+    // The tail: where it was a moment ago, thinner and fainter. Sampled by
+    // time, so it stretches while the spark is quick and shrinks as it
+    // slows into the branch.
+    const TAIL: usize = 14;
+    for i in (1..=TAIL).rev() {
+        let back = (t - i as f32 * 0.011).max(0.);
+        let (x, y) = at(back);
+        let k = 1. - i as f32 / (TAIL as f32 + 1.);
+        dot(x, y, 0.6 + 1.2 * k, 0.55 * k * k * fade, window);
     }
+    let (x, y) = at(t);
+    let mut glow = color;
+    glow.a = 0.55 * fade;
+    window.paint_shadows(
+        Bounds::new(point(px(x - 2.), px(y - 2.)), gpui::size(px(4.), px(4.))),
+        gpui::Corners::all(px(2.)),
+        &[gpui::BoxShadow {
+            color: glow,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(6.),
+            spread_radius: px(1.),
+        }],
+    );
+    dot(x, y, 2.2, fade, window);
 }
 
 /// Branches that need the human but are off screen: an amber star pinned

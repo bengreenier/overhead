@@ -1351,3 +1351,25 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CPU in release).
 - **Metal shaders compiled at runtime** (`runtime-shaders` feature, default)
   because the Xcode Metal Toolchain isn't installed here.
+
+## Sparks that run the whole line (2026-11-26)
+
+- The spark down a connection restarted on every chunk of output, so on
+  a streaming branch it never got past the top third of the line. It
+  flickered there as a three-ring bullseye at 30 fps. The user said it
+  "looks like shit".
+- Now:
+  - A spark in flight keeps going. The next one leaves 0.35 s after it
+    lands, so a streaming branch sends a steady trickle down the line.
+  - The last-change time ("just now") is tracked separately
+    (`OutputMark`).
+  - Each spark eases in and out over 0.9 s and fades in and out at the
+    ends.
+  - It's drawn as a small head with a soft shadow glow and a tapered
+    tail sampled along its path.
+  - It follows the straight connectors drawn when zoomed out (#80).
+  - Sparks redraw at 60 fps when 12 or fewer are in flight, and stay at
+    30 beyond that (the stress-test CPU reason).
+- Not re-measured on the stress board: with many sparks the 30 fps path
+  is the same as before, but each spark now paints 15 quads plus a
+  shadow instead of 3 quads.
