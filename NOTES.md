@@ -1421,3 +1421,12 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Code wraps between tokens (review point 6, 2026-11-26)
+
+Monospace text (tool output, diffs, code blocks) no longer goes through
+gpui's prose wrapper, which cut `self.refresh.shared().await?;` before its
+`)`. `text::wrap_code` breaks at a space, else before a `.` or after `,`/`(`,
+mid-token only as a last resort, and indents continuation lines (past a diff
+marker, plus two). Markdown finds a wrapped code line without that indent
+and puts it back as a leading run.
