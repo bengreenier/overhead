@@ -1460,3 +1460,9 @@ and the bounds it framed; while nothing has moved the camera, a board that
 grows or a resized window fits again. The empty bands between swarms at
 zoom-to-fit are the full cards' room (kept so zooming in doesn't reshuffle
 the board); not changed.
+## Jumps land readable (review point 4, 2026-11-26)
+
+⌘J (and every focus jump) lands at 100% or closer, not 90%. Group headers
+and session titles that run off the left edge stick to it, like sticky
+section headers ("auth-rewrite", not "uth-rewrite"), stopping short of their
+own right edge.

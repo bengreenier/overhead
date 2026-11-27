@@ -1611,7 +1611,9 @@ impl Render for CanvasView {
                     entry_rect(config, n, top, i)
                 });
                 let rect = entry.or(node.map(|n| n.rect)).unwrap_or(frame.rect);
-                let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(0.9));
+                // At least 100%, the size text is set for (closer if
+                // already closer), so a jump lands somewhere readable.
+                let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(1.0));
                 self.rig.animate_to(x, y, z);
             }
             if let Some(id) = self.pending_swarm.take()
@@ -2788,6 +2790,11 @@ fn render_cluster(
             .into_any_element();
     }
 
+    // A group running off the left edge keeps its header on screen (like a
+    // sticky section header): "auth-rewrite", not "uth-rewrite". It stops
+    // short of the group's right edge so it never leaves its group.
+    let r = cam.to_screen(a.rect);
+    let stick = (-r.x).clamp(0., (r.w - 240. * z).max(0.));
     placed(a, cam)
         .rounded(px(14. * z))
         // Not clipped: the nebula fades out past the cluster's edge.
@@ -2798,7 +2805,8 @@ fn render_cluster(
                 .flex()
                 .items_baseline()
                 .gap(px(8. * z))
-                .px(px(16. * z))
+                .pl(px(16. * z + stick))
+                .pr(px(16. * z))
                 .pt(px(10. * z))
                 .whitespace_nowrap()
                 .overflow_hidden()
@@ -2892,7 +2900,8 @@ fn render_cluster(
             d.child(
                 div()
                     .flex()
-                    .px(px(16. * z))
+                    .pl(px(16. * z + stick))
+                    .pr(px(16. * z))
                     .pt(px(4. * z))
                     .overflow_hidden()
                     .child(render_rail(rail, z, theme)),
@@ -3152,13 +3161,18 @@ fn render_card(
             .into_any_element();
     }
 
+    // Like a group header, a session running off the left edge keeps its
+    // title on screen (stopping short of the card's right edge).
+    let left = cam.to_screen(a.rect);
+    let stick = (-left.x).clamp(0., (left.w - 200. * z).max(0.));
     let header = div()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(8. * z))
         .h(px(44. * z))
-        .px(px(12. * z))
+        .pl(px(12. * z + stick))
+        .pr(px(12. * z))
         .when(!agent, |d| {
             d.border_b_1()
                 .border_color(theme.border)
