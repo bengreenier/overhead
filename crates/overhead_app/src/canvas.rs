@@ -337,6 +337,9 @@ struct Paint<'a> {
     annotations: &'a [crate::model::Annotation],
     /// The find bar's text (its current match's words are marked).
     find_query: Option<&'a str>,
+    /// Sessions are grouped by worktree, so a group header already names
+    /// each one's worktree.
+    worktree_grouped: bool,
 }
 
 /// `text` cut (at a word, with "…") to about what fits in `lines` lines
@@ -372,6 +375,12 @@ fn match_ranges(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 impl Paint<'_> {
+    /// A branch's name, or `None` for a first branch named for a worktree
+    /// the group header above it already names (it would say it twice).
+    fn branch_name<'f>(&self, frame: &'f NodeFrame) -> Option<&'f SharedString> {
+        (!(frame.worktree && self.worktree_grouped)).then_some(&frame.label)
+    }
+
     fn annotation(&self, subject: crate::model::Subject) -> Option<&crate::model::Annotation> {
         self.annotations.iter().find(|a| a.subject == subject)
     }
@@ -1731,6 +1740,21 @@ impl Render for CanvasView {
             changed: &output_marks,
             hover_titles: settings.hover_titles,
             hovered: hovered.as_ref(),
+            // Only while the worktree's header is drawn: zoomed out, an
+            // inner group drops its name when its band is too short, and
+            // then the first branch is the one place that names it.
+            worktree_grouped: {
+                let levels = settings.grouping_levels();
+                let named = match levels
+                    .iter()
+                    .position(|k| *k == crate::grouping::GroupKey::Worktree)
+                {
+                    Some(0) => true,
+                    Some(_) => !(settings.level_of_detail && z < LOD_ZOOM) || inner_title_fits(z),
+                    None => false,
+                };
+                named && levels.contains(&crate::grouping::GroupKey::Worktree)
+            },
         };
 
         let mut cluster_layer: Vec<AnyElement> = Vec::new();
@@ -2478,9 +2502,18 @@ fn text_fits(text: &str, size: f32, width: f32) -> bool {
     text.chars().count() as f32 * size * 0.55 <= width
 }
 
+/// Zoomed out, does an inner group's name fit its header band? (The
+/// outermost group always shows its name.)
+fn inner_title_fits(z: f32) -> bool {
+    let size = (15. * z).max(LOD_TEXT);
+    LayoutConfig::default().cluster_header * z >= size * 1.15 + 2.
+}
+
 /// Zoomed out, is a cluster's name hidden (shown on hover)? Only when not
 /// even a meaningful start of it fits across the cluster; otherwise it's
 /// shortened ("Review auth/to…"), as session names are.
+///
+/// (See also `inner_title_fits`, the band rule on its own.)
 fn cluster_title_hidden(frame: &ClusterFrame, width: f32, z: f32) -> bool {
     let outermost = frame.path.len() == 1;
     let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
@@ -2689,7 +2722,11 @@ fn render_cluster(
         // The outermost group leads: a step larger and heavier.
         let size = (15. * z).max(LOD_TEXT + if outermost { 1. } else { 0. });
         let band = LayoutConfig::default().cluster_header * z;
-        let fits = band >= size * 1.15 + 2.;
+        let fits = if outermost {
+            band >= size * 1.15 + 2.
+        } else {
+            inner_title_fits(z)
+        };
         let pad = (16. * z).max(6.);
         // A name cut down to "Pr…" says nothing: when it won't fit across
         // the cluster, hide it and show it whole on hover instead.
@@ -3506,14 +3543,15 @@ fn readable_line(text: &str) -> Option<String> {
 
 /// Where a zoomed-out branch's star sits in its (screen) rect: centred,
 /// near the top, so a label fits beneath it.
-/// The Git logo, `size` square, in Git's orange: marks a branch named for
-/// its worktree.
-fn git_icon(size: f32) -> gpui::Svg {
+/// The Git logo, `size` square: marks a branch named for its worktree.
+/// Muted, not Git's orange: on a canvas where colour means state, an
+/// orange-red mark read as "failed".
+fn git_icon(size: f32, theme: &Theme) -> gpui::Svg {
     gpui::svg()
         .path(crate::assets::GIT_ICON)
         .flex_none()
         .size(px(size))
-        .text_color(gpui::rgb(crate::assets::GIT_ORANGE))
+        .text_color(theme.text_muted)
 }
 
 fn star_point(r: Rect) -> (f32, f32) {
@@ -3583,7 +3621,9 @@ fn render_star(
         let line_h = LOD_TEXT + 4.;
         let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
         let width = r.w.max(60.);
-        let whole = !paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom);
+        let name = paint.branch_name(frame);
+        let whole = name.is_some()
+            && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -3612,7 +3652,7 @@ fn render_star(
                         .justify_center()
                         .items_center()
                         .gap(px(4.))
-                        .child(git_icon(LOD_TEXT))
+                        .child(git_icon(LOD_TEXT, theme))
                         .child(
                             div()
                                 .whitespace_nowrap()
@@ -3649,6 +3689,7 @@ fn render_star(
     // A name that didn't fit under its star: shown whole, just above the
     // star, while the pointer is on this branch (and nothing inside it).
     let hidden_name = (paint.hover_titles
+        && paint.branch_name(frame).is_some()
         && matches!(paint.hovered, Some(HoverTitle::Branch(t)) if t.node == frame.id)
         && branch_name_hidden(&frame.label, r.w, paint.cam.zoom))
     .then(|| {
@@ -3756,7 +3797,9 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .text_color(theme.text_muted)
                 .child(format!("subagent: {kind}"))
         }))
-        .when(frame.worktree, |d| d.child(git_icon(12. * z)))
+        .when(frame.worktree && paint.branch_name(frame).is_some(), |d| {
+            d.child(git_icon(12. * z, theme))
+        })
         .child(
             div()
                 .flex_1()
@@ -3769,7 +3812,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 })
                 .truncate()
                 .when(frame.collapsed, |d| d.line_through())
-                .child(frame.label.clone()),
+                .children(paint.branch_name(frame).cloned()),
         )
         .children(
             paint
