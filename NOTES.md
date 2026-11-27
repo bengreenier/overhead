@@ -1565,3 +1565,6 @@ board packs tighter (demo: 1,789 → 1,378 tall).
 - Removed the "no Node" badge, tagline and Quick start line: the user's
   dislike of Node was guidance for choosing the ACP adapter, not a selling
   point. Don't put it in user-facing copy.
+- Also dropped the "No Node" rules from the agent skills (architecture,
+  writing-code, acp-agents, workflow); acp-agents still says which adapter
+  binary we fetch and why.

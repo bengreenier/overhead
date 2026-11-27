@@ -1,6 +1,6 @@
 ---
 name: overhead-workflow
-description: Working agreements for developing overhead — keeping NOTES.md current every turn, the no-Node rule, verifying before claiming done, reporting cost and test counts honestly, research-before-building, and how to scope and finish a change. Use at the start of any task in this repo and before reporting results.
+description: Working agreements for developing overhead — keeping NOTES.md current every turn, verifying before claiming done, reporting cost and test counts honestly, research-before-building, and how to scope and finish a change. Use at the start of any task in this repo and before reporting results.
 ---
 
 # Working on overhead
@@ -12,8 +12,6 @@ description: Working agreements for developing overhead — keeping NOTES.md cur
   (gpui, ACP, Claude), a follow-up, a gotcha. Edit existing entries rather
   than duplicating; tick or remove follow-ups that are done. Sections:
   *Running*, *Follow-ups*, dated feature/finding sections, *Decisions*.
-- **Don't add Node** (or anything that needs it at runtime). Prefer Rust or
-  self-contained binaries.
 
 ## Before building on an assumption
 
