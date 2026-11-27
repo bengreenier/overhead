@@ -1421,3 +1421,11 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## README leads with loops (review point 8, 2026-11-26)
+
+The README opens on what tmux can't do: loops (Best-of-N in worktrees with a
+judge, Implement ↔ Review, Ralph) and ⌘J's queue of agents waiting on you;
+the canvas is last in the feature list. Seen while capturing it: the plan
+inspector's subtitle repeats the template ("Repeat until done · Repeat until
+done · not started"). Follow-up.
