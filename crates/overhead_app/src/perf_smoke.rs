@@ -141,7 +141,8 @@ fn perf_smoke_full_layout() {
     report(
         "full layout, 1,024 sessions",
         took,
-        Duration::from_millis(500),
+        // 91 ms before each branch was measured once; 55 ms since.
+        Duration::from_millis(200),
     );
 }
 
@@ -240,5 +241,32 @@ fn perf_smoke_relayout_while_streaming() {
         "relayout while 10% streams (worst), 1,024 sessions",
         worst,
         Duration::from_millis(25),
+    );
+}
+
+#[test]
+#[ignore]
+fn perf_smoke_startup_load() {
+    // Reading a saved 1,024-session board (one TOML file per session) back
+    // in: the part of startup before the first layout (see full layout).
+    // Was 480 ms parsing on one thread.
+    let board = big_board(20);
+    let dir = std::env::temp_dir().join(format!("overhead-perf-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = std::path::Path::new("/r");
+    let path = crate::persist::board_path(&dir, repo);
+    let snapshot = crate::persist::snapshot_board(&board, repo).unwrap();
+    crate::persist::save_board(&path, &snapshot, &mut Default::default()).unwrap();
+    let took = time(3, || {
+        let loaded = crate::persist::load_board(&path, Vec::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.sessions.len(), board.sessions.len());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    report(
+        "startup: load 1,024 sessions x 20 turns",
+        took,
+        Duration::from_millis(400),
     );
 }

@@ -3405,6 +3405,31 @@ impl Workspace {
         self.compose(ComposerMode::Reply, window, cx);
     }
 
+    /// The next waiting branch in one swarm (the top bar's per-swarm counts).
+    fn next_needs_input_in(
+        &mut self,
+        action: &crate::commands::NextNeedsInputIn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let board = self.board.read(cx);
+        let waiting: Vec<Target> = board
+            .waiting_targets()
+            .into_iter()
+            .filter(|t| board.session(t.session).and_then(|s| s.swarm) == action.0)
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let current = self.canvas.read(cx).selected();
+        let next = current
+            .and_then(|t| waiting.iter().position(|w| w == t))
+            .map_or(0, |i| (i + 1) % waiting.len());
+        let target = waiting[next].clone();
+        self.with_canvas(cx, |c, cx| c.focus(target, cx));
+        self.compose(ComposerMode::Reply, window, cx);
+    }
+
     // --- session actions ---------------------------------------------------
 
     fn new_terminal(
@@ -3727,6 +3752,17 @@ impl Workspace {
             })
             .sum();
         let waiting = board.waiting_targets().len();
+        // "585 need input" isn't actionable: on a big board, say where.
+        let by_swarm = if waiting >= 20 {
+            board.waiting_by_swarm()
+        } else {
+            Vec::new()
+        };
+        let by_swarm = if by_swarm.len() > 1 {
+            by_swarm
+        } else {
+            Vec::new()
+        };
         let zoom = self.canvas.read(cx).zoom();
         let palette_keys = window.keystroke_text_for(&ToggleCommandPalette);
         let next_keys = window.keystroke_text_for(&NextNeedsInput);
@@ -3771,6 +3807,32 @@ impl Workspace {
                         Box::new(NextNeedsInput),
                     )
                     .text_color(color),
+                )
+            })
+            // A big board: which swarms they're in (the busiest three; each
+            // jumps to its next one).
+            .children(by_swarm.iter().take(3).enumerate().map(|(i, (swarm, n))| {
+                let name = swarm
+                    .and_then(|id| board.swarm(id))
+                    .map_or("no swarm".to_string(), |s| s.name.clone());
+                let short: String = if name.chars().count() > 18 {
+                    format!("{}…", name.chars().take(17).collect::<String>())
+                } else {
+                    name.clone()
+                };
+                pill(
+                    ["needs-in-0", "needs-in-1", "needs-in-2"][i],
+                    format!("{short} {n}"),
+                    "Jump to the next branch waiting on you in this swarm",
+                    Box::new(crate::commands::NextNeedsInputIn(*swarm)),
+                )
+                .text_color(theme.status(crate::model::Status::Waiting).opacity(0.8))
+            }))
+            .when(by_swarm.len() > 3, |d| {
+                d.child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child(format!("+{} more swarms", by_swarm.len() - 3)),
                 )
             })
             // The label filter, and a way out of it.
@@ -4174,6 +4236,7 @@ impl Render for Workspace {
                 cx.listener(|this, a: &RespondToForm, _, cx| this.respond_to_form(&a.0, a.1, cx)),
             )
             .on_action(cx.listener(Self::next_needs_input))
+            .on_action(cx.listener(Self::next_needs_input_in))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::delete_selected))
             .on_action(

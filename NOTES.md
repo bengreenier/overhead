@@ -34,6 +34,36 @@ project.
 
 ## Follow-ups
 
+- [x] Is gpui the limit? Tested 2026-11-26 (temporary probes, reverted):
+      - Pan fps is capped by input cadence: a 2-session board with 1 ms
+        frames pans at 96-98 fps, like the 1,024-session board. The "110
+        fps" target is unreachable with `drive` (120 Hz events); judge by
+        frame time instead. 144 sessions: 97 fps, frames 1-2 ms avg.
+      - Panning rebuilds everything on screen every frame: static board,
+        0 relayouts, still 1.7 ms render + 3.3 ms gpui layout/paint per
+        frame (62% CPU) at fit. gpui has no subtree transforms (only SVG
+        sprites take one) and `cached()` views replay only when not
+        notified, so panning can't reuse last frame's elements.
+      - GPU: all glows off → 3.5 → 1.7 ms/frame, p95 8.6 → 3.2 ms; the
+        nebula alone off → no change. The cost is the many star/card glows
+        (gpui's shadow shader: 4 samples/pixel over size + 6× blur), not
+        the nebula.
+      - Zooming: 8.1 ms frames vs 3.7 panning, same render cost. Snapping
+        zoom to 5% steps → 5.8 ms: about half the extra is text shaped and
+        rasterized again at each new size (gpui caches by size, last two
+        frames only).
+- [ ] Cheaper glows at fit: one shared blurred sprite per status color, or
+      no blur below a zoom, would halve GPU time there.
+- [x] Big boards and startup (2026-11-26, plan items 5 and 7,
+      `perf/big-boards`): minimum zoom defaults to 4% (presets 3/4/10/25/50%),
+      enough for ~500 sessions on screen; swarm names truncate instead of
+      hiding while 10 characters fit. On big boards (20+ waiting, 2+ swarms)
+      the top bar shows the three swarms with the most waiting branches;
+      each chip jumps to its next one (`NextNeedsInputIn`). Startup: loading
+      1,024 sessions × 20 turns took 480 ms parsing one TOML file at a time;
+      now on up to 8 threads, 95 ms (`perf_smoke_startup_load`).
+- [ ] At 4% the outermost swarm name overlaps its first star (the header
+      band is thinner than the text); place it beside the cluster instead.
 - [x] Animations (2026-11-26, plan item 8, `perf/animations`):
       8.2 connectors are batched into one path per color, skipped when
       entirely off screen, and straight when zoomed out; lineage arcs use

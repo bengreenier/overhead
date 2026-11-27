@@ -2027,6 +2027,21 @@ impl Board {
     }
 
     /// Every branch waiting on a human, in board order.
+    /// Branches waiting on the human, counted per swarm (`None`: outside
+    /// any), most first; ties by swarm order.
+    pub fn waiting_by_swarm(&self) -> Vec<(Option<SwarmId>, usize)> {
+        let mut counts: Vec<(Option<SwarmId>, usize)> = Vec::new();
+        for t in self.waiting_targets() {
+            let swarm = self.session(t.session).and_then(|s| s.swarm);
+            match counts.iter_mut().find(|(s, _)| *s == swarm) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((swarm, 1)),
+            }
+        }
+        counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        counts
+    }
+
     pub fn waiting_targets(&self) -> Vec<Target> {
         let mut out = Vec::new();
         for session in &self.sessions {
@@ -2992,6 +3007,32 @@ mod tests {
             board.revision(t.session),
             rev,
             "nothing changed, same revision"
+        );
+    }
+
+    #[test]
+    fn waiting_counts_group_by_swarm() {
+        let mut board = Board::default();
+        let a = board.create_swarm("a");
+        let b = board.create_swarm("b");
+        let mut add = |swarm: Option<SwarmId>| {
+            let t = board.create_agent_session(
+                Placement {
+                    swarm,
+                    worktree: None,
+                },
+                "x",
+                "m",
+            );
+            board.node_mut(&t).unwrap().status = Status::Waiting;
+        };
+        add(Some(a));
+        add(Some(b));
+        add(Some(b));
+        add(None);
+        assert_eq!(
+            board.waiting_by_swarm(),
+            vec![(Some(b), 2), (Some(a), 1), (None, 1)]
         );
     }
 

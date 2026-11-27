@@ -375,6 +375,11 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     // without `session_order`) are loaded too, after the listed ones, so
     // switching builds can't hide sessions.
     let mut order = file.session_order;
+    let listed: std::collections::HashSet<u64> = order
+        .iter()
+        .copied()
+        .chain(sessions.iter().map(|s| s.id.0))
+        .collect();
     let mut unlisted: Vec<u64> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -386,18 +391,38 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
                 .parse::<u64>()
                 .ok()
         })
-        .filter(|id| !order.contains(id) && !sessions.iter().any(|s| s.id.0 == *id))
+        .filter(|id| !listed.contains(id))
         .collect();
     unlisted.sort_unstable();
     order.extend(unlisted);
-    for id in order {
+    // Parsed on several threads (a 1,024-session board took ~480 ms on one),
+    // kept in order.
+    let read = |id: &u64| {
         let path = dir.join(format!("{id}.toml"));
-        match std::fs::read_to_string(&path)
+        std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| toml::from_str::<SessionFile>(&t).map_err(|e| e.to_string()))
-        {
-            Ok(f) => sessions.push(f.session),
-            Err(e) => eprintln!("overhead: skipping {}: {e}", path.display()),
+            .map(|f| f.session)
+            .map_err(|e| format!("skipping {}: {e}", path.display()))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    let chunk = order.len().div_ceil(threads).max(16);
+    let parsed: Vec<Result<Session, String>> = std::thread::scope(|scope| {
+        let parts: Vec<_> = order
+            .chunks(chunk)
+            .map(|ids| scope.spawn(move || ids.iter().map(read).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    });
+    for result in parsed {
+        match result {
+            Ok(session) => sessions.push(session),
+            Err(e) => eprintln!("overhead: {e}"),
         }
     }
     // `Board::new` assigns ids to nodes saved before ids existed.
