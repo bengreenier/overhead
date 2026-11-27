@@ -106,8 +106,8 @@ keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes
    entries, usage and each branch's `agent_session`/`agent_cursor`. Never
    persist transient state (pending permission requests, live status). On
    load, `settle_after_load` turns running/blocked into waiting.
-9. **No Node.** Agents run as external ACP processes; prefer Rust or
-   self-contained binaries. See `overhead-acp-agents`.
+9. **Agents are external processes.** Agents run as separate ACP
+   processes; see `overhead-acp-agents`.
 
 ## Key types
 

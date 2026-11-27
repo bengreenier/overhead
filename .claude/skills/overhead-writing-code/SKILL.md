@@ -26,7 +26,7 @@ Read `overhead-architecture` first for the why. This is the how.
 - **User-facing text is short and specific** ("needs approval", "Couldn't
   resume this branch's session: …"). Status labels live on `Status::label`.
 - **New dependencies:** prefer what's already in the tree; pin unstable
-  protocol crates exactly (`=x.y.z`). Never add anything that needs Node.
+  protocol crates exactly (`=x.y.z`).
 
 ## Recipe: add a user operation (action)
 

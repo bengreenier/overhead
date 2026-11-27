@@ -1,6 +1,6 @@
 ---
 name: overhead-acp-agents
-description: How overhead talks to agents over ACP (Agent Client Protocol) — the Node-free adapter setup, v1 vs v2 (acp-v2 feature), how canvas branches map to ACP sessions/forks/cursors/resume, permission modes, cost reporting, and the protocol gotchas we found live. Use when touching acp.rs, backend.rs, agent-facing commands/updates, the adapter script, or when debugging agent behavior.
+description: How overhead talks to agents over ACP (Agent Client Protocol) — the adapter setup, v1 vs v2 (acp-v2 feature), how canvas branches map to ACP sessions/forks/cursors/resume, permission modes, cost reporting, and the protocol gotchas we found live. Use when touching acp.rs, backend.rs, agent-facing commands/updates, the adapter script, or when debugging agent behavior.
 ---
 
 # Agents over ACP
@@ -12,12 +12,12 @@ over stdio. Code: `crates/overhead_app/src/acp.rs` (`AcpBackend`, v1 path,
 
 ## Hard rules
 
-- **No Node.** The Claude side is the prebuilt, standalone
+- **The adapter.** The Claude side is the prebuilt, standalone
   `claude-agent-acp` binary (Bun-compiled, from
   github.com/agentclientprotocol/claude-agent-acp releases), fetched by
   `scripts/fetch-claude-acp.sh` with pinned version + per-platform sha256.
   The planned replacement is our own Rust adapter around the native `claude`
-  CLI (see NOTES.md follow-ups). Never propose npm/npx.
+  CLI (see NOTES.md follow-ups).
 - **Never inherit the user's permission mode.** Every new, forked or resumed
   session gets our mode (Settings → Agents → Permissions, default "Ask first")
   and model applied. The user's own Claude settings may say
