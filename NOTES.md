@@ -1421,3 +1421,10 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Platforms, stated (review point 9, 2026-11-26)
+
+README has a Platforms table instead of "macOS only so far": macOS is daily
+use; Linux builds, lints and passes every test (perf smoke too) in CI on
+Ubuntu but hasn't been run on a Linux desktop, has silent notifications and
+no installer; Windows isn't built. Lists the apt packages CI installs.

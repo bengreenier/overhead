@@ -36,7 +36,15 @@ with Claude Code as the first agent.
 - **Persistent.** Boards (including which Claude session backs each branch)
   survive restarts and resume where you left off.
 
-> Status: early. macOS is the only platform exercised so far.
+> Status: early. See [Platforms](#platforms) for what runs where.
+
+## Platforms
+
+| | Status |
+|---|---|
+| **macOS** | Where it's used and verified every day. `scripts/install.sh` builds the app bundle. |
+| **Linux** | Builds, lints and passes every test (including perf smoke) in CI on Ubuntu, but nobody has used the app on a Linux desktop yet. No system notifications or taskbar badge (they're silent there), and no installer: `cargo run --release -p overhead_app`. Needs gpui's system libraries: `pkg-config cmake clang libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libfontconfig1-dev libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev` (Debian/Ubuntu names). Reports welcome. |
+| **Windows** | Not built or tested. |
 
 ## Quick start
 
