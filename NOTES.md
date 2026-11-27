@@ -1421,3 +1421,10 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Jumps land readable (review point 4, 2026-11-26)
+
+⌘J (and every focus jump) lands at 100% or closer, not 90%. Group headers
+and session titles that run off the left edge stick to it, like sticky
+section headers ("auth-rewrite", not "uth-rewrite"), stopping short of their
+own right edge.
