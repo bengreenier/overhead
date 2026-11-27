@@ -1283,11 +1283,13 @@ impl Workspace {
                             Box::new(TogglePlanning(swarm)),
                         )),
                 )
-                .child(div().text_color(theme.text_muted).child(format!(
-                    "{} · {}",
-                    s.plan.template.label(),
-                    commands::loop_status(board, s)
-                )))
+                // The loop's name and state ("Repeat until done · not
+                // started"); loop_status leads with the name already.
+                .child(
+                    div()
+                        .text_color(theme.text_muted)
+                        .child(commands::loop_status(board, s)),
+                )
                 .child(
                     div()
                         .text_color(theme.text_faint)
