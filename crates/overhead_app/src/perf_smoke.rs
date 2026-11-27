@@ -3,8 +3,9 @@
 //! `cargo test --release -p overhead_app -- --ignored perf_smoke`.
 //!
 //! The limits are generous (several times what they measure today), to catch
-//! regressions, not machine noise. Today's numbers are in
-//! docs/perf/plan-2026-11-26.md.
+//! regressions, not machine noise. CI's Linux runner measures 2-5x slower
+//! than a Mac, so each limit sits well above CI's number too. Today's
+//! numbers are in docs/perf/plan-2026-11-26.md.
 
 use std::time::{Duration, Instant};
 
@@ -141,8 +142,9 @@ fn perf_smoke_full_layout() {
     report(
         "full layout, 1,024 sessions",
         took,
-        // 91 ms before each branch was measured once; 55 ms since.
-        Duration::from_millis(200),
+        // 91 ms before each branch was measured once; 55 ms since (96 ms
+        // on CI).
+        Duration::from_millis(400),
     );
 }
 
@@ -235,12 +237,14 @@ fn perf_smoke_relayout_while_streaming() {
     report(
         "relayout while 10% streams (avg), 1,024 sessions",
         total / frames,
-        Duration::from_millis(16),
+        // ~5 ms on a Mac, ~10 ms on CI.
+        Duration::from_millis(30),
     );
     report(
         "relayout while 10% streams (worst), 1,024 sessions",
         worst,
-        Duration::from_millis(25),
+        // ~9 ms on a Mac, ~18 ms on CI.
+        Duration::from_millis(60),
     );
 }
 
@@ -267,6 +271,7 @@ fn perf_smoke_startup_load() {
     report(
         "startup: load 1,024 sessions x 20 turns",
         took,
-        Duration::from_millis(400),
+        // ~100 ms on a Mac, ~500 ms on CI.
+        Duration::from_millis(1500),
     );
 }

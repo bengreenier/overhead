@@ -1415,3 +1415,9 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   verified first: tests on both feature sets, clippy, perf smoke, and a
   launch. CI on main then failed only on rustfmt (the `with_assets` line
   in main.rs); fixed in a follow-up.
+- CI on main then failed perf smoke: startup load took 498 ms on the Linux
+  runner against a 400 ms limit (97 ms on a Mac; #80's CI never finished, so
+  the limit was only ever checked locally). Limits raised to sit well above
+  CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
+  60 ms. They still catch the regressions they were written for (loading on
+  one thread was ~5x slower).
