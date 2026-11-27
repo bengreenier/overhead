@@ -1542,3 +1542,14 @@ board packs tighter (demo: 1,789 → 1,378 tall).
   compact one instead, capped at 0.98 × LOD_ZOOM, so fit and layout agree
   and can't oscillate. Tried first: centring stars in the full cards' room;
   trees went uneven and the gaps barely shrank.
+
+## Flashier README (2026-11-27)
+
+- README now opens with a centred hero (tagline "Mission control for coding
+  agents.", badges, a 71% canvas shot) and a "See it" grid: zoom GIF, ⌘J GIF,
+  planning mode, ⌘K palette. Media lives in `docs/media/` (~8 MB, GIFs at
+  960 px / 15 fps). Reference sections below are unchanged.
+- Captured from `--demo` with a scratch `HOME`/`ZDOTDIR` so the demo
+  terminals show a neutral prompt, never the real user/host/branch. Clips are
+  recorded per window with ScreenCaptureKit (no other windows, no cursor).
+  Re-shoot after visible UI changes.
