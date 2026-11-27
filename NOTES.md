@@ -1236,3 +1236,11 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CPU in release).
 - **Metal shaders compiled at runtime** (`runtime-shaders` feature, default)
   because the Xcode Metal Toolchain isn't installed here.
+
+## No tint on the selected session's title row (2026-11-26)
+
+- Selecting a branch also filled its session's whole title row with a 6%
+  selection-coloured box (from the Long Exposure redesign, to tie the
+  selection to its session). The user didn't like it. Removed: the
+  selected branch's outline and the bottom bar's "session › branch"
+  breadcrumb already say where the selection is.
