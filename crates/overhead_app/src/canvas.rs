@@ -3485,14 +3485,15 @@ fn readable_line(text: &str) -> Option<String> {
 
 /// Where a zoomed-out branch's star sits in its (screen) rect: centred,
 /// near the top, so a label fits beneath it.
-/// The Git logo, `size` square, in Git's orange: marks a branch named for
-/// its worktree.
-fn git_icon(size: f32) -> gpui::Svg {
+/// The Git logo, `size` square: marks a branch named for its worktree.
+/// Muted, not Git's orange: on a canvas where colour means state, an
+/// orange-red mark read as "failed".
+fn git_icon(size: f32, theme: &Theme) -> gpui::Svg {
     gpui::svg()
         .path(crate::assets::GIT_ICON)
         .flex_none()
         .size(px(size))
-        .text_color(gpui::rgb(crate::assets::GIT_ORANGE))
+        .text_color(theme.text_muted)
 }
 
 fn star_point(r: Rect) -> (f32, f32) {
@@ -3591,7 +3592,7 @@ fn render_star(
                         .justify_center()
                         .items_center()
                         .gap(px(4.))
-                        .child(git_icon(LOD_TEXT))
+                        .child(git_icon(LOD_TEXT, theme))
                         .child(
                             div()
                                 .whitespace_nowrap()
@@ -3735,7 +3736,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .text_color(theme.text_muted)
                 .child(format!("subagent: {kind}"))
         }))
-        .when(frame.worktree, |d| d.child(git_icon(12. * z)))
+        .when(frame.worktree, |d| d.child(git_icon(12. * z, theme)))
         .child(
             div()
                 .flex_1()

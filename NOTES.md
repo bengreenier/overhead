@@ -1421,3 +1421,8 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   CI's numbers: startup 1,500 ms, full layout 400 ms, relayout avg 30 / worst
   60 ms. They still catch the regressions they were written for (loading on
   one thread was ~5x slower).
+
+## Git logo in a neutral colour (review point 2, 2026-11-26)
+
+The logo is tinted the muted text colour, not Git's orange: on a canvas
+where colour means state, orange-red beside a red "failed" read as an error.
