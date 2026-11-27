@@ -1441,3 +1441,9 @@ point gets its own PR (fix, or a setting where it's a matter of taste):
    judge picks) are what tmux can't do and should lead.
 9. "macOS only": say what Linux support actually is.
 10. The starfield background is a lot for some; offer a plain one.
+## Worktree named once (review point 1, 2026-11-26)
+
+Grouped by worktree, the group header already says "auth/tokens"; the first
+card no longer repeats it with the Git logo (it shows only its status). Other
+groupings still name the first branch for its worktree, and so does zoomed
+out when the worktree's header band is too short to show its name.
