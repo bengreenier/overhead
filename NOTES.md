@@ -1372,6 +1372,7 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
   selection to its session). The user didn't like it. Removed: the
   selected branch's outline and the bottom bar's "session › branch"
   breadcrumb already say where the selection is.
+
 ## Sparks that run the whole line (2026-11-26)
 
 - The spark down a connection restarted on every chunk of output, so on
@@ -1407,3 +1408,10 @@ From `cargo run -p overhead_app --example acp_probe -- <adapter>` against
 - Truncation: on cards, the existing "…". Zoomed out, the name is
   shortened by estimate (`shorten`), because gpui only adds "…" to text
   of a fixed width and the logo-plus-name row is centred.
+
+## Landed (2026-11-26)
+
+- #73–#84 merged to main, squashed one by one. The combined tree was
+  verified first: tests on both feature sets, clippy, perf smoke, and a
+  launch. CI on main then failed only on rustfmt (the `with_assets` line
+  in main.rs); fixed in a follow-up.
