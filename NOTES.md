@@ -1481,3 +1481,9 @@ gpui's prose wrapper, which cut `self.refresh.shared().await?;` before its
 mid-token only as a last resort, and indents continuation lines (past a diff
 marker, plus two). Markdown finds a wrapped code line without that indent
 and puts it back as a leading run.
+## Status bar says what it means (review point 7, 2026-11-26)
+
+"demo" is now "Demo · not saved", with a tooltip (scripted, no real agents,
+open a repository to work for real); a real agent reads "Agent: <name>"
+(tooltip: Settings → Agents). "Group: …" became "Grouped by …", a pill that
+cycles the grouping like ⌘K → Next grouping.
