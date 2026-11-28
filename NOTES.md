@@ -1739,6 +1739,18 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
 - Verified: 250 / 251 tests (spec → implement → review passes the spec to
   both later steps and the review's feedback back to Implement; a check's
   output reaches Fix; references, renames, problems, save/load), clippy
-  both feature sets, release demo inspector captured. Not run live on
-  Ollama.
+  both feature sets, release demo inspector captured.
+- **Live run on Ollama** (gemma4:e4b-mxfp8 on the MLX runner, AcceptEdits,
+  scratch repo + data dir, seeded Spec → Implement → Review, max 2
+  iterations, ~3 min): Spec's reply was filled into Implement's and
+  Review's prompts, Implement's reply into Review's, and the review's
+  feedback ("add a final line Done.") into Implement's retry, empty on the
+  first pass. Both reviews called `submit_verdict` (alwaysLoad working).
+  gemma copied the period ("Done."), so the second review failed too and
+  the run stopped with "hit max iterations": Implement's third entry hit
+  the per-step-per-round guard (`max_iterations` = 2) before the fail
+  exit's cap of 2 could send it to Done. Follow-up: `problems()` could
+  say when an exit's cap can't be reached because of that guard. Local
+  runs show a nominal cost ($0.42 here) from Claude Code's pricing, so a
+  low budget guard can trip on free runs.
 
