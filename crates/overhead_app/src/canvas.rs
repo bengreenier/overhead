@@ -223,6 +223,10 @@ impl Camera {
     }
 }
 
+/// How long after a jump a target that moves (the layout settling) is
+/// followed.
+const FOCUS_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Layout time one frame may spend on off-screen sessions that changed
 /// (on-screen ones are always laid out); the rest waits for the next frame.
 const RELAYOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
@@ -506,6 +510,12 @@ pub struct CanvasView {
     node_scroll: HashMap<Target, f32>,
     selected: Option<Target>,
     pending_focus: Option<Target>,
+    /// A jump just landed: (target, the rect it framed, where the camera
+    /// was sent, when). Switching layout modes re-packs the board over a
+    /// few frames (off-screen sessions catch up later), which can move the
+    /// target after it was framed; while the camera is still on its way
+    /// there, a moved target is framed again.
+    focus_hold: Option<(Target, Rect, (f32, f32, f32), std::time::Instant)>,
     /// Frame this entry of the focused branch, not the whole branch.
     pending_entry: Option<usize>,
     /// An entry drawn highlighted (the current find match).
@@ -660,6 +670,7 @@ impl CanvasView {
             node_scroll: HashMap::new(),
             selected: None,
             pending_focus: None,
+            focus_hold: None,
             pending_entry: None,
             highlight: None,
             frame_log: None,
@@ -1773,11 +1784,44 @@ impl Render for CanvasView {
                     set_scroll(&mut self.node_scroll, target.clone(), n, top);
                     entry_rect(config, n, top, i)
                 });
+                let framed_entry = entry.is_some();
                 let rect = entry.or(node.map(|n| n.rect)).unwrap_or(frame.rect);
                 // At least 100%, the size text is set for (closer if
                 // already closer), so a jump lands somewhere readable.
                 let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(1.0));
                 self.rig.animate_to(x, y, z);
+                self.focus_hold = (!framed_entry)
+                    .then(|| (target, rect, self.rig.target(), std::time::Instant::now()));
+            }
+            // The jump's target moved while the layout settled: frame it
+            // again (unless the camera was sent somewhere else since).
+            if let Some((target, rect, aim, since)) = self.focus_hold.clone() {
+                let now = self
+                    .scene
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == target.session)
+                    .map(|f| {
+                        f.nodes
+                            .iter()
+                            .find(|n| n.id == target.node)
+                            .map_or(f.rect, |n| n.rect)
+                    });
+                // (Loosely: clamping the zoom round-trips it through logs.)
+                let (tx, ty, tz) = self.rig.target();
+                let moved = (tx - aim.0).abs() > 0.5
+                    || (ty - aim.1).abs() > 0.5
+                    || (tz - aim.2).abs() > 1e-3;
+                if since.elapsed() > FOCUS_HOLD || moved {
+                    self.focus_hold = None;
+                } else if let Some(now) = now
+                    && now != rect
+                {
+                    let (x, y, z) =
+                        self.frame_rect(now, &settings, self.rig.zoom_target().max(1.0));
+                    self.rig.animate_to(x, y, z);
+                    self.focus_hold = Some((target, now, self.rig.target(), since));
+                }
             }
             if let Some(id) = self.pending_swarm.take()
                 && let Some(frame) = self

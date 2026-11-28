@@ -2052,3 +2052,14 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### 2. ⌘J lands on the card (fix/jump-shows-card)
+
+- A jump from the zoomed-out view framed the branch's rect before the
+  switch to full cards had finished (off-screen sessions catch up over
+  later frames and re-pack the board), so the camera settled between
+  cards with the target's header off screen. `Canvas.focus_hold` follows
+  a moved target for up to `FOCUS_HOLD` (1.5s) while the camera is still
+  headed where the jump sent it; any other camera move drops it.
+- Checked by screenshot: ⌘J from 44% lands Proposal C whole, ⌘J again
+  lands Profile cold start.
