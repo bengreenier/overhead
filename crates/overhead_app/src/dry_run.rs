@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use crate::backend::AgentDefaults;
 use crate::loops::{
-    self, CheckReport, JudgeWith, LoopControl, LoopEffect, LoopEnv, MergeReport, Outcome, RunState,
-    StepId, StepWork,
+    self, CheckReport, LoopControl, LoopEffect, LoopEnv, MergeReport, Outcome, RunState, StepId,
+    StepWork,
 };
 use crate::model::{AgentUpdate, Board, EntryKind, SessionId, Status, SwarmId, Target};
 
@@ -102,8 +102,8 @@ impl DryRun {
             s.goal.clone()
         };
         mine.plan = s.plan.clone();
-        // Judged by hand (no Jev request), checks never wait for approval.
-        mine.plan.judge_with = JudgeWith::Agent;
+        // Checks never wait for approval. A Jev judge stays Jev: the run
+        // waits where it would ask Jev, and you pick its answer.
         let commands: Vec<String> = mine
             .plan
             .steps
@@ -177,6 +177,15 @@ impl DryRun {
         }
     }
 
+    /// Lines of work waiting for Jev's answer (no request is ever sent).
+    fn jev_tokens(&self) -> Vec<u32> {
+        loops::jev_waiting(&self.board)
+            .into_iter()
+            .filter(|(s, ..)| *s == self.swarm)
+            .map(|(.., token)| token)
+            .collect()
+    }
+
     /// Where each line of work waits, and what can happen there.
     pub fn waiting(&self) -> Vec<Waiting> {
         let (Some(run), Some(plan)) = (self.run(), self.plan()) else {
@@ -191,6 +200,8 @@ impl DryRun {
                 .map(|o| (o.clone(), Outcome::Named(o.clone())))
                 .collect::<Vec<_>>()
         };
+        let jev = self.jev_tokens();
+        let pass_at = plan.jev_pass_at;
         run.tokens
             .iter()
             .filter_map(|t| {
@@ -218,6 +229,13 @@ impl DryRun {
                     ];
                     c.extend(named(options));
                     c
+                } else if jev.contains(&t.id) {
+                    // Jev passes at its threshold; the labels say which side
+                    // of it each pick is.
+                    vec![
+                        (format!("Jev: achieved (p ≥ {pass_at:.2})"), Outcome::Pass),
+                        (format!("Jev: not yet (p < {pass_at:.2})"), Outcome::Fail),
+                    ]
                 } else if t.checks.iter().any(|c| c.ok.is_none()) {
                     let StepWork::Check { codes, .. } = &step.work else {
                         return None;
@@ -293,6 +311,8 @@ impl DryRun {
             return;
         };
         let iteration = self.round();
+        let jev = self.jev_tokens().contains(&token);
+        let pass_at = self.plan().map_or(crate::jev::PASS_AT, |p| p.jev_pass_at);
         let effects = with_env(|env| {
             let board = &mut self.board;
             if t.merging {
@@ -315,6 +335,26 @@ impl DryRun {
                     },
                     env,
                 );
+            }
+            if jev {
+                // An answer just past the threshold, either way; the winner
+                // (with several candidates) is the first that passed its check.
+                let pass = *outcome == Outcome::Pass;
+                let p = if pass {
+                    pass_at
+                } else {
+                    (pass_at - 0.01).max(0.0)
+                };
+                let verdict = loops::Verdict {
+                    pass,
+                    winner: None,
+                    feedback: format!(
+                        "Jev judged it {} (dry run: p(achieved) = {p:.2}; passes at {pass_at:.2}).",
+                        if pass { "achieved" } else { "not achieved yet" }
+                    ),
+                    outcome: None,
+                };
+                return loops::jev_done(board, swarm, iteration, w.step, token, Ok(verdict), env);
             }
             if let Some(target) = t.asking.clone() {
                 use crate::model::{FormAnswer, FormResponse};
@@ -497,6 +537,33 @@ mod tests {
         // Nothing reached the real board.
         assert!(board.sessions.is_empty());
         assert!(board.swarm(swarm).unwrap().run.is_none());
+    }
+
+    #[test]
+    fn a_jev_judge_waits_for_its_answer_at_the_threshold() {
+        let mut plan = crate::loop_library::from_json(
+            &json!({"steps": [
+                {"id": "work", "kind": "agent", "prompt": "x"},
+                {"id": "review", "kind": "judge", "exits": {"pass": "done", "fail": "work"}}
+            ]}),
+            &LoopPlan::default(),
+        )
+        .unwrap();
+        plan.apply(&LoopChange::JudgeWith(loops::JudgeWith::Jev));
+        plan.apply(&LoopChange::JevPassAt(0.8));
+        plan.apply(&LoopChange::MaxIterations(3));
+        let (board, swarm) = board_with(plan);
+        let mut run = DryRun::start(&board, swarm).unwrap();
+        pick(&mut run, "Finishes its turn");
+        // No judge agent: it waits on Jev, offering each side of 0.80.
+        let w = run.waiting();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert_eq!(w[0].title, "review");
+        pick(&mut run, "Jev: not yet (p < 0.80)");
+        assert_eq!(run.round(), 2, "fail goes back to work");
+        pick(&mut run, "Finishes its turn");
+        pick(&mut run, "Jev: achieved (p ≥ 0.80)");
+        assert_eq!(run.finished().as_deref(), Some("done"));
     }
 
     #[test]

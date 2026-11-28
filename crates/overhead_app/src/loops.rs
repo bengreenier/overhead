@@ -5984,7 +5984,9 @@ impl Guards {
 impl LoopPlan {
     /// Exits that point back up the graph (to a step still on the walk from
     /// the entry, the entry itself included): drawn as loop-backs. Walks pass
-    /// exits first, so the main path reads left to right.
+    /// exits first, so the main path reads left to right. An exit into the
+    /// entry is always one (it starts a new round), even from a step cut
+    /// off mid-edit, so the entry stays first in the diagram.
     fn back_edges(&self) -> std::collections::HashSet<(StepId, Next)> {
         use std::collections::HashSet;
         fn walk(
@@ -6000,7 +6002,7 @@ impl LoopPlan {
                     let Next::Step(to) = next else {
                         continue;
                     };
-                    if on_path.contains(&to) {
+                    if on_path.contains(&to) || plan.entry() == Some(to) {
                         back.insert((id, Next::Step(to)));
                     } else if !done.contains(&to) && plan.step(to).is_some() {
                         walk(plan, to, on_path, done, back);

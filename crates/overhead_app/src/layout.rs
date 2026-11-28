@@ -539,6 +539,12 @@ const PLAN_ROW_GAP: f32 = 48.0;
 /// Each step's (column, row) in a plan diagram. Column: the longest path
 /// to it from Goal over forward edges; Done always gets the last column.
 /// Row: order of appearance among the steps sharing a column.
+///
+/// Mid-edit, some steps may be cut off (nothing from Goal reaches them).
+/// They still keep every forward edge pointing right (an edge drawn
+/// right-to-left would cut back through the cards), sit as close as they
+/// can to the steps they lead into, and go in rows under the rest, so the
+/// plan you're editing keeps its shape.
 fn plan_positions(
     graph: &crate::loops::PlanGraph,
 ) -> (
@@ -558,6 +564,32 @@ fn plan_positions(
     if let Some(start) = start {
         column.insert(start.id, 0);
     }
+    // What Goal reaches (over any edge). Done always counts: it's the end
+    // of the plan, wired or not.
+    let mut reached: std::collections::HashSet<u8> = start.iter().map(|s| s.id).collect();
+    reached.extend(
+        graph
+            .steps
+            .iter()
+            .filter(|s| s.kind == StepKind::Done)
+            .map(|s| s.id),
+    );
+    let mut frontier: Vec<u8> = start.iter().map(|s| s.id).collect();
+    while let Some(id) = frontier.pop() {
+        for e in graph.edges.iter().filter(|e| e.from == id) {
+            if reached.insert(e.to) {
+                frontier.push(e.to);
+            }
+        }
+    }
+    // Steps nothing leads into start next to Goal; cut-off ones a column
+    // further, so none sits under the entry (loop-backs rise into it from
+    // below).
+    for step in &graph.steps {
+        if step.kind != StepKind::Start && !forward.iter().any(|(_, to)| *to == step.id) {
+            column.insert(step.id, if reached.contains(&step.id) { 1 } else { 2 });
+        }
+    }
     // Longest path by relaxation; forward edges form a DAG, so this settles
     // within one pass per step.
     for _ in 0..graph.steps.len() {
@@ -575,9 +607,29 @@ fn plan_positions(
             break;
         }
     }
-    // Steps nothing reaches sit next to Goal; Done goes last.
     for step in &graph.steps {
         column.entry(step.id).or_insert(1);
+    }
+    // Cut-off steps move right, up to the column before the nearest step
+    // they lead into (latest first, so a chain of them moves together).
+    let mut cut_off: Vec<u8> = graph
+        .steps
+        .iter()
+        .map(|s| s.id)
+        .filter(|id| !reached.contains(id))
+        .collect();
+    cut_off.sort_by_key(|id| std::cmp::Reverse(column[id]));
+    for id in cut_off {
+        let next = forward
+            .iter()
+            .filter(|(from, _)| *from == id)
+            .map(|(_, to)| column[to])
+            .min();
+        if let Some(next) = next
+            && next > column[&id] + 1
+        {
+            column.insert(id, next - 1);
+        }
     }
     let last = graph
         .steps
@@ -597,22 +649,29 @@ fn plan_positions(
     // Within a column, steps that only lead back (a fix that loops back to
     // its check) go last, lowest: their loop-back dips under the rows
     // without crossing a step.
+    // Cut-off steps last: they go under everything else.
     let mut order: Vec<&crate::loops::PlanStep> = graph.steps.iter().collect();
     let leads_on = |id: u8| forward.iter().any(|(from, _)| *from == id);
-    order.sort_by_key(|s| (column[&s.id], !leads_on(s.id)));
+    order.sort_by_key(|s| (!reached.contains(&s.id), column[&s.id], !leads_on(s.id)));
     let mut reserved: std::collections::HashSet<(usize, usize)> = Default::default();
     let mut row: HashMap<u8, usize> = HashMap::new();
     for _ in 0..graph.steps.len().max(1) {
         row.clear();
         let mut taken = reserved.clone();
+        // The first row under the reached steps (set once they're placed).
+        let mut floor: Option<usize> = None;
         for step in &order {
             let c = column[&step.id];
-            let want = forward
+            let mut want = forward
                 .iter()
                 .filter(|(_, to)| *to == step.id)
                 .filter_map(|(from, _)| row.get(from).copied())
                 .min()
                 .unwrap_or(0);
+            if !reached.contains(&step.id) {
+                let floor = *floor.get_or_insert_with(|| row.values().max().map_or(0, |r| r + 1));
+                want = want.max(floor);
+            }
             let r = (want..).find(|r| !taken.contains(&(c, *r))).unwrap_or(want);
             taken.insert((c, r));
             row.insert(step.id, r);
@@ -2272,5 +2331,149 @@ mod tests {
             row[&2] > row[&3],
             "Fix only loops back: below Decide, so its loop-back crosses nothing"
         );
+    }
+
+    #[test]
+    fn cut_off_steps_keep_edges_pointing_right_and_sit_under_the_plan() {
+        use crate::loops::{PlanEdge, PlanGraph, PlanStep, StepKind};
+        let step = |id: u8, kind| PlanStep {
+            id,
+            kind,
+            title: String::new(),
+            detail: Vec::new(),
+            ports: Vec::new(),
+            problems: Vec::new(),
+        };
+        let edge = |from: u8, to: u8, back: bool| PlanEdge {
+            from,
+            to,
+            label: String::new(),
+            back,
+            over: false,
+        };
+        // Goal → Work, Work unwired mid-edit; Check → Review → Done and Fix
+        // → Check (a loop-back) are cut off from Goal, and so is a stray
+        // Note that leads into Review.
+        let graph = PlanGraph {
+            steps: vec![
+                step(0, StepKind::Start),
+                step(1, StepKind::Agent),
+                step(2, StepKind::Check),
+                step(3, StepKind::Judge),
+                step(4, StepKind::Agent),
+                step(5, StepKind::Agent),
+                step(255, StepKind::Done),
+            ],
+            edges: vec![
+                edge(0, 1, false),
+                edge(2, 3, false),
+                edge(2, 4, false),
+                edge(4, 2, true),
+                edge(3, 255, false),
+                edge(5, 3, false),
+            ],
+        };
+        let (column, row) = plan_positions(&graph);
+        for e in graph.edges.iter().filter(|e| !e.back) {
+            assert!(
+                column[&e.to] > column[&e.from],
+                "{} → {} must point right: {column:?}",
+                e.from,
+                e.to
+            );
+        }
+        let mut cells = std::collections::HashSet::new();
+        for s in &graph.steps {
+            assert!(
+                cells.insert((column[&s.id], row[&s.id])),
+                "two steps share a cell"
+            );
+        }
+        assert_eq!((column[&1], row[&1]), (1, 0), "Work stays where it was");
+        assert_eq!(row[&255], 0, "Done stays on the main row");
+        for id in [2, 3, 4, 5] {
+            assert!(row[&id] > 0, "cut-off step {id} sits under the plan");
+        }
+        assert_eq!(
+            column[&5] + 1,
+            column[&3],
+            "the stray sits right before Review"
+        );
+    }
+
+    #[test]
+    fn unwiring_any_port_of_a_template_keeps_the_diagram_readable() {
+        use crate::loops::{LoopChange, StepChange};
+        // The built-ins, and a plan with parallel branches, a capped retry
+        // and a question.
+        let mut plans: Vec<(String, crate::loops::LoopPlan)> = crate::loop_library::built_ins()
+            .into_iter()
+            .map(|e| (e.name, e.plan))
+            .collect();
+        let example = serde_json::json!({"steps": [
+            {"id": "spec", "kind": "agent", "prompt": "spec"},
+            {"id": "split", "kind": "split", "lanes": ["code", "tests"],
+             "exits": {"code": "implement", "tests": "write-tests"}},
+            {"id": "implement", "kind": "agent", "prompt": "x", "exits": {"pass": "join"}},
+            {"id": "write-tests", "kind": "agent", "prompt": "x", "exits": {"pass": "join"}},
+            {"id": "join", "kind": "join", "exits": {"pass": "check", "fail": "spec"}},
+            {"id": "check", "kind": "check", "command": "make test",
+             "exits": {"pass": "merge", "fail": {"to": "fix", "max": 1, "then": "decide"}}},
+            {"id": "fix", "kind": "agent", "prompt": "x", "exits": {"pass": "check"}},
+            {"id": "decide", "kind": "human", "prompt": "go on?",
+             "exits": {"pass": "merge", "fail": "done"}},
+            {"id": "merge", "kind": "merge", "exits": {"pass": "done", "fail": "done"}}
+        ]});
+        plans.push((
+            "example".into(),
+            crate::loop_library::from_json(&example, &Default::default()).unwrap(),
+        ));
+        let mut checked = 0;
+        for (name, plan) in &plans {
+            for step in &plan.steps {
+                for exit in &step.exits {
+                    let mut plan = plan.clone();
+                    plan.apply(&LoopChange::Step(
+                        step.id,
+                        StepChange::Unwire(exit.outcome.clone()),
+                    ));
+                    let graph = plan.graph("goal");
+                    let (column, row) = plan_positions(&graph);
+                    for e in graph.edges.iter().filter(|e| !e.back && e.from != e.to) {
+                        assert!(
+                            column[&e.to] > column[&e.from],
+                            "{}: unwiring {:?} on {}: {} → {} points left",
+                            name,
+                            exit.outcome,
+                            step.title,
+                            e.from,
+                            e.to
+                        );
+                    }
+                    let mut cells = std::collections::HashSet::new();
+                    for s in &graph.steps {
+                        assert!(cells.insert((column[&s.id], row[&s.id])));
+                    }
+                    // The entry stays first, on the main row, alone in its
+                    // column.
+                    let entry = plan.entry().unwrap().0;
+                    assert!(
+                        graph
+                            .steps
+                            .iter()
+                            .all(|s| s.id == entry || column[&s.id] != 1)
+                    );
+                    assert_eq!(
+                        (column[&entry], row[&entry]),
+                        (1, 0),
+                        "{name}: unwiring {:?} on {}",
+                        exit.outcome,
+                        step.title
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 20, "{checked}");
     }
 }

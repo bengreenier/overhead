@@ -2007,3 +2007,25 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   route edges across cards; the dry run can't simulate a Jev judge's
   probabilities (it asks pass / fail).
 
+
+### Phase 6 rough edges, addressed (2026-11-28)
+
+- Cut-off steps (mid-edit) in the diagram: `plan_positions` now keeps
+  every forward edge pointing right (cut-off steps nothing leads into
+  start at column 2, chains relax from there, then each moves right to just
+  before the step it leads into), and places them in rows under the
+  reached plan. `LoopPlan::back_edges` counts any exit into the entry as a
+  loop-back (it starts a new round): without that, unwiring the entry's
+  pass turned every loop-back into a forward edge and threw the entry to
+  the far right. Tests: a hand graph, and every built-in plus the
+  parallel example with each port unwired in turn (edges point right, no
+  shared cells, entry alone at column 1, row 0); both fail on the old code.
+  Live: unwiring Implement's pass in the parallel plan keeps Implement
+  first, with Split / Join / Review under it. Arcs back into the entry can still
+  graze a corner of a cut-off card's port row.
+- Jev dry runs: the copy keeps `judge_with = Jev`; a line of work at a Jev
+  judge (`loops::jev_waiting`) offers "Jev: achieved (p ≥ T)" / "Jev: not
+  yet (p < T)" with the plan's threshold, and the pick goes through
+  `jev_done` with a verdict just either side of it (feedback states the p).
+  No request is sent. Not offered: "Jev unreachable" (stops the run).
+- 288 / 289 tests; clippy clean on both feature sets.
