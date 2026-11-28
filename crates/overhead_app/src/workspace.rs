@@ -4738,7 +4738,7 @@ impl Workspace {
             .children(by_swarm.iter().take(3).enumerate().map(|(i, (swarm, n))| {
                 let name = swarm
                     .and_then(|id| board.swarm(id))
-                    .map_or("no swarm".to_string(), |s| s.name.clone());
+                    .map_or(crate::grouping::UNSORTED.to_lowercase(), |s| s.name.clone());
                 let short: String = if name.chars().count() > 18 {
                     format!("{}…", name.chars().take(17).collect::<String>())
                 } else {

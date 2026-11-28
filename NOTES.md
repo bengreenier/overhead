@@ -2052,3 +2052,10 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### 5. "No swarm" read like an error (fix/no-swarm-label)
+
+- Sessions outside any swarm group under "Unsorted" (`grouping::UNSORTED`;
+  top bar's per-swarm count "unsorted"). A placement outside a swarm is
+  just its worktree ("New agent in main"); the move-to-swarm palette list
+  offers "None". Agent-facing board-tool text keeps "no swarm".
