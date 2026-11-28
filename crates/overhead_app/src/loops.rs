@@ -756,6 +756,7 @@ impl Step {
                 *command = c.trim().to_string()
             }
             (StepChange::Exit(outcome, next), _) => self.set_exit(outcome.clone(), *next),
+            (StepChange::Unwire(outcome), _) => self.exits.retain(|e| &e.outcome != outcome),
             (StepChange::Max(outcome, max), _) => {
                 let exit = self.exit_mut(outcome.clone());
                 exit.max = max.map(|n| n.max(1));
@@ -932,6 +933,8 @@ pub enum StepChange {
     Lanes(Vec<String>),
     /// When a Join goes on.
     Wait(JoinWait),
+    /// Take an outcome's exit away (it leads nowhere until wired again).
+    Unwire(Outcome),
 }
 
 /// A kind of step to add.
@@ -1644,6 +1647,21 @@ impl LoopPlan {
             stack.extend(step.takeable());
         }
         (steps, joins)
+    }
+
+    /// Each problem that's about one step (its message names the step first,
+    /// in quotes), with that step: for badges on the diagram.
+    pub fn step_problems(&self) -> Vec<(StepId, String)> {
+        self.problems()
+            .into_iter()
+            .filter_map(|p| {
+                let start = p.find('“')? + '“'.len_utf8();
+                let end = start + p[start..].find('”')?;
+                let title = &p[start..end];
+                let step = self.steps.iter().find(|s| s.title == title)?;
+                Some((step.id, p))
+            })
+            .collect()
     }
 
     /// The Join a Split's branches meet at, if they all reach the same one.
@@ -4258,7 +4276,7 @@ fn enter(
 }
 
 /// Form keys of a Human step's question.
-const HUMAN_DECISION: &str = "loop_decision";
+pub(crate) const HUMAN_DECISION: &str = "loop_decision";
 const HUMAN_FEEDBACK: &str = "loop_feedback";
 
 /// A Human step's question card: one pick per outcome (saying where it
@@ -5913,6 +5931,20 @@ pub struct PlanStep {
     pub title: String,
     /// Short lines under the title (wrapped by layout).
     pub detail: Vec<String>,
+    /// One port per outcome, to drag onto the step it should lead to.
+    pub ports: Vec<PlanPort>,
+    /// What's wrong with this step (badge on its card).
+    pub problems: Vec<String>,
+}
+
+/// An outcome's port on a plan step's card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanPort {
+    pub outcome: Outcome,
+    /// "pass", "fail", a named outcome or a branch.
+    pub label: String,
+    /// Where it leads now (`None`: nowhere yet).
+    pub to: Option<Next>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -6018,6 +6050,7 @@ impl LoopPlan {
                 .collect()
         };
         let fans_out = self.fans_out();
+        let problems = self.step_problems();
         let mut steps = vec![PlanStep {
             id: START,
             kind: StepKind::Start,
@@ -6027,6 +6060,8 @@ impl LoopPlan {
             } else {
                 goal.trim().into()
             }],
+            ports: Vec::new(),
+            problems: Vec::new(),
         }];
         // Steps inside a parallel branch (their candidates branch from it).
         let in_branch: std::collections::BTreeSet<StepId> = self
@@ -6143,6 +6178,24 @@ impl LoopPlan {
                 kind,
                 title: step.title.clone(),
                 detail,
+                ports: step
+                    .outcomes()
+                    .into_iter()
+                    .map(|outcome| PlanPort {
+                        label: match &outcome {
+                            Outcome::Pass => "pass".into(),
+                            Outcome::Fail => "fail".into(),
+                            Outcome::Named(n) => n.clone(),
+                        },
+                        to: step.next(&outcome),
+                        outcome,
+                    })
+                    .collect(),
+                problems: problems
+                    .iter()
+                    .filter(|(id, _)| *id == step.id)
+                    .map(|(_, p)| p.clone())
+                    .collect(),
             });
         }
         if done_detail.is_empty() {
@@ -6157,6 +6210,8 @@ impl LoopPlan {
             kind: StepKind::Done,
             title: "Done".into(),
             detail: done_detail,
+            ports: Vec::new(),
+            problems: Vec::new(),
         });
 
         let guards = self.guards.summary();
@@ -10542,6 +10597,43 @@ mod tests {
             Some(WorktreeId(5))
         );
         assert_eq!(run.made, vec![WorktreeId(6)]);
+    }
+
+    #[test]
+    fn unwired_outcomes_show_as_ports_and_badges() {
+        let (mut plan, [_, _, _, _, join, check]) = parallel_plan(JoinWait::All);
+        plan.apply(&LoopChange::Step(check, StepChange::Unwire(Outcome::Fail)));
+        assert_eq!(plan.step(check).unwrap().next(&Outcome::Fail), None);
+        let graph = plan.graph("goal");
+        let card = graph.steps.iter().find(|s| s.id == check.0).unwrap();
+        let fail = card
+            .ports
+            .iter()
+            .find(|p| p.outcome == Outcome::Fail)
+            .unwrap();
+        assert_eq!(fail.to, None, "an unwired port");
+        assert_eq!(card.problems.len(), 1, "{:?}", card.problems);
+        assert!(card.problems[0].contains("nowhere to go"));
+        let join_card = graph.steps.iter().find(|s| s.id == join.0).unwrap();
+        assert!(join_card.problems.is_empty());
+        assert_eq!(
+            join_card
+                .ports
+                .iter()
+                .map(|p| p.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pass", "fail"]
+        );
+        // Wiring it again (as a drop does) clears the badge.
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(Outcome::Fail, Next::Finish),
+        ));
+        assert!(
+            plan.step_problems().is_empty(),
+            "{:?}",
+            plan.step_problems()
+        );
     }
 
     #[test]

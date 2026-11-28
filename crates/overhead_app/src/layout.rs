@@ -517,11 +517,16 @@ pub struct PlanStepFrame {
     pub rect: Rect,
     pub title: SharedString,
     pub lines: Arc<[SharedString]>,
+    /// Outcome ports, drawn in a row at the bottom of the card.
+    pub ports: Arc<[crate::loops::PlanPort]>,
+    pub problems: Arc<[String]>,
 }
 
 /// Plan diagram metrics.
 pub const PLAN_STEP_HEADER: f32 = 30.0;
 pub const PLAN_STEP_PAD: f32 = 10.0;
+/// The row of outcome ports at the bottom of a step card.
+pub const PLAN_PORT_ROW: f32 = 28.0;
 const PLAN_GAP: f32 = 72.0;
 /// Room under the row for loop-back arcs and their guard chips.
 pub const PLAN_BACK: f32 = 84.0;
@@ -644,13 +649,20 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
                 .iter()
                 .flat_map(|d| cx.measure.wrap(d, TextStyle::Body, text_w).to_vec())
                 .collect();
-            let h = PLAN_STEP_HEADER + lines.len() as f32 * line + 2.0 * PLAN_STEP_PAD;
+            let ports = if step.ports.is_empty() {
+                0.0
+            } else {
+                PLAN_PORT_ROW
+            };
+            let h = PLAN_STEP_HEADER + lines.len() as f32 * line + 2.0 * PLAN_STEP_PAD + ports;
             PlanStepFrame {
                 id: step.id,
                 kind: step.kind,
                 rect: Rect::new(0.0, 0.0, w, h),
                 title: step.title.clone().into(),
                 lines: lines.into(),
+                ports: step.ports.clone().into(),
+                problems: step.problems.clone().into(),
             }
         })
         .collect();
@@ -2151,6 +2163,8 @@ mod tests {
             kind,
             title: String::new(),
             detail: Vec::new(),
+            ports: Vec::new(),
+            problems: Vec::new(),
         };
         let edge = |from: u8, to: u8, back: bool| PlanEdge {
             from,

@@ -1971,3 +1971,39 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
     Save to repo… / Import file… / Export file…". The list is cached on the
     workspace (`saved_loops`), re-read when planning opens and after a save.
 
+## Custom loops, phase 6: editing on the diagram, undo, dry runs (2026-11-28)
+
+- Landed #114 (saved loops); main verified.
+- Ports: every plan step card has a row of outcome ports ("pass → Review",
+  "fail → nowhere" in red). Drag a port onto a step (or Done) to wire it
+  (gpui `on_drag` / `on_drop` with `canvas::PortDrag`; a press on a plan
+  card doesn't pan). × on a port unwires it (`StepChange::Unwire`).
+- The selected card gets × (delete) in its header and an "Add after:
+  Agent · Judge · Check · Ask me · Merge · Parallel branches" toolbar under
+  it; Delete / Backspace removes the selected step (`DeletePlanStep`).
+- Badges: "1 problem" on cards whose problems name them
+  (`LoopPlan::step_problems`: the step quoted first in the message).
+- Undo: plan edits (every `UpdateLoop` / saved-loop swap / paste / import,
+  not goals or approvals) go on a per-swarm stack (`plan_history`, 100
+  deep); ⌘Z in planning mode undoes, ⇧⌘Z redoes (outside planning ⌘Z still
+  restores a deleted session). Not while the loop runs.
+- Dry run (`dry_run.rs`): "▶ Dry run" in the inspector runs the real
+  engine on a private one-swarm board (fake worktrees, judges by hand, all
+  checks pre-approved, time frozen). The inspector lists where each line
+  of work waits with a button per outcome (agent: finishes / says it's
+  done / not done; judge: pass / fail / named; check: passes / fails /
+  named codes; you: approve / send back / options; merge: merged /
+  conflict); Joins, branches, caps and guards behave as for real. The
+  diagram highlights its steps ("dry run · Agent", running-colored border).
+  A plan edit restarts it; leaving planning ends it.
+- Verified live (release build): dragged Review's fail port to Done (plan
+  became Custom), ⌘Z restored it; × unwired Implement's pass (red port,
+  badges on Implement and Review), dragged it back; Delete removed a step,
+  ⌘Z restored it; dry run stepped Implement → Review; "Parallel branches"
+  from the card toolbar added Split + Join. 285 / 286 tests (dry-run tests
+  drive branches, a capped retry into a Human step, named outcomes; a test
+  for ports / badges), clippy both feature sets.
+- Rough edges: while a step is unreachable (mid-edit) the diagram can
+  route edges across cards; the dry run can't simulate a Jev judge's
+  probabilities (it asks pass / fail).
+
