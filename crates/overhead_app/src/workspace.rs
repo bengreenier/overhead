@@ -829,7 +829,7 @@ impl Workspace {
                             std::thread::sleep(Duration::from_millis(800));
                             let ok = !command.contains("fail");
                             return (
-                                ok,
+                                Some(if ok { 0 } else { 1 }),
                                 format!(
                                     "(demo) $ {command}\n{}",
                                     if ok { "ok" } else { "1 failed" }
@@ -839,9 +839,9 @@ impl Workspace {
                         crate::repo::run_check(&cwd, &command, timeout)
                     });
                     cx.spawn(async move |this, cx| {
-                        let (ok, output) = job.await;
+                        let (code, output) = job.await;
                         let _ = this.update(cx, |this, cx| {
-                            this.on_check_done(swarm, iteration, step, key, ok, output, cx)
+                            this.on_check_done(swarm, iteration, step, key, code, output, cx)
                         });
                     })
                     .detach();
@@ -889,7 +889,7 @@ impl Workspace {
         iteration: u32,
         step: crate::loops::StepId,
         key: usize,
-        ok: bool,
+        code: Option<i32>,
         output: String,
         cx: &mut Context<Self>,
     ) {
@@ -912,7 +912,8 @@ impl Workspace {
                     iteration,
                     step,
                     key,
-                    ok,
+                    ok: code == Some(0),
+                    code,
                     output,
                 },
                 &env,

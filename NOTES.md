@@ -1685,8 +1685,22 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   (→ Check ≤1, then → Measure). The mock judge gives its first named
   outcome in round 1, so the demo run is: flaky → recheck → flaky again →
   round 2 → approved (test `mock_backend_completes_the_demo_custom_loop`).
-- Deferred: named outcomes for checks (by exit code) — needs `run_check`
-  to return the code; Human / Merge steps are phase 3.
-- Verified: 245 / 246 tests, clippy both feature sets, perf smoke 6/6,
+- Check steps name exit codes too (`codes`: "2 = flaky, 3 = needs
+  setup"; 0 and pass/fail names are refused; codes may share a name).
+  `run_check` now returns the exit code (`None` when killed, timed out or
+  not run, which stays a plain fail). Inspector field "Exit codes with
+  outcomes"; the diagram's check card lists them.
+- Human / Merge steps are phase 3.
+- Verified: 246 / 247 tests, clippy both feature sets, perf smoke 6/6,
   release demo planning mode (diagram + Review inspector) captured with
   the neutral prompt.
+- **Live run on Ollama** (gemma4, AcceptEdits, scratch repo + data dir,
+  board seeded with a custom plan): Write → Check exited 2 ("too short")
+  → Extend (≤3) → Check passed → Review answered `VERDICT: needs a title`
+  → Title → Review `VERDICT: pass` → Completed in round 1, ~20 min. Every
+  new path took the expected exit. The reviewer's `head` became `rtk read`
+  (the user's hook), which AcceptEdits asks about: approved twice by hand.
+  gemma answered with VERDICT lines, not the `submit_verdict` tool, so the
+  tool's named outcomes are covered by tests only. Seeding a plan by
+  hand-writing the board TOML works; a "load plan from TOML" (phase 5)
+  would make this easier.

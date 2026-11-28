@@ -69,10 +69,11 @@ pub fn merge_branch(worktree: &Path, branch: &str, message: &str) -> Result<(), 
     }
 }
 
-/// Run a loop's check command (`sh -c`) in `cwd`. Returns whether it exited
-/// 0, and the tail of its combined output. Past `timeout` the command and
+/// Run a loop's check command (`sh -c`) in `cwd`. Returns its exit code
+/// (`None` if it couldn't run, was killed, or timed out; `Some(0)` passes)
+/// and the tail of its combined output. Past `timeout` the command and
 /// everything it started (its process group) is stopped, and it fails.
-pub fn run_check(cwd: &Path, command: &str, timeout: Option<Duration>) -> (bool, String) {
+pub fn run_check(cwd: &Path, command: &str, timeout: Option<Duration>) -> (Option<i32>, String) {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
@@ -88,7 +89,7 @@ pub fn run_check(cwd: &Path, command: &str, timeout: Option<Duration>) -> (bool,
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return (false, format!("couldn't run `{command}`: {e}")),
+        Err(e) => return (None, format!("couldn't run `{command}`: {e}")),
     };
     let read = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -114,16 +115,16 @@ pub fn run_check(cwd: &Path, command: &str, timeout: Option<Duration>) -> (bool,
 
     let started = Instant::now();
     let mut timed_out = false;
-    let ok = loop {
+    let code = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
+            Ok(Some(status)) => break status.code(),
             Ok(None) => {}
-            Err(_) => break false,
+            Err(_) => break None,
         }
         if timeout.is_some_and(|t| started.elapsed() >= t) {
             stop_group(&mut child);
             timed_out = true;
-            break false;
+            break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -153,7 +154,7 @@ pub fn run_check(cwd: &Path, command: &str, timeout: Option<Duration>) -> (bool,
     }
     let chars: Vec<char> = text.chars().collect();
     (
-        ok,
+        code,
         chars[chars.len().saturating_sub(4000)..].iter().collect(),
     )
 }
@@ -565,11 +566,11 @@ mod tests {
     #[test]
     fn checks_report_exit_status_and_output() {
         let dir = std::env::temp_dir();
-        let (ok, out) = run_check(&dir, "echo hello; echo oops >&2; exit 3", None);
-        assert!(!ok);
+        let (code, out) = run_check(&dir, "echo hello; echo oops >&2; exit 3", None);
+        assert_eq!(code, Some(3));
         assert!(out.contains("hello") && out.contains("oops"));
-        let (ok, _) = run_check(&dir, "true", None);
-        assert!(ok);
+        let (code, _) = run_check(&dir, "true", None);
+        assert_eq!(code, Some(0));
         // Long output keeps its tail.
         let (_, out) = run_check(&dir, "seq 1 5000", None);
         assert!(out.ends_with("5000\n") && out.chars().count() <= 4000);
@@ -586,8 +587,8 @@ mod tests {
             "echo started; (sleep 3; touch {}) & sleep 30",
             marker.display()
         );
-        let (ok, out) = run_check(&dir, &command, Some(Duration::from_millis(300)));
-        assert!(!ok);
+        let (code, out) = run_check(&dir, &command, Some(Duration::from_millis(300)));
+        assert_eq!(code, None);
         assert!(
             started.elapsed() < Duration::from_secs(6),
             "{:?}",
@@ -598,6 +599,9 @@ mod tests {
         std::thread::sleep(Duration::from_secs(4));
         assert!(!marker.exists(), "the background child was killed too");
         // Within the limit, nothing changes.
-        assert!(run_check(&dir, "true", Some(Duration::from_secs(5))).0);
+        assert_eq!(
+            run_check(&dir, "true", Some(Duration::from_secs(5))).0,
+            Some(0)
+        );
     }
 }

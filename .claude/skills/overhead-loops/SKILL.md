@@ -53,8 +53,13 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     `parse_verdict` keeps any other `VERDICT: <word>` in `Verdict.outcome`.
     The engine matches it loosely (`same_name`); an unknown name is a fail.
     Jev can only pass or fail.
-  - `Check { command }`: shell command, exit 0 passes; needs the user's
-    approval before it first runs (`LoopControl::Approve`).
+  - `Check { command, codes }`: shell command, exit 0 passes; needs the
+    user's approval before it first runs (`LoopControl::Approve`). `codes`
+    (`CodeOutcome { code, outcome }`, edited as "2 = flaky, 3 = needs setup",
+    `parse_codes`) turn exit codes into named outcomes; codes may share a
+    name. `repo::run_check` returns the code (`None` = killed / timed out /
+    couldn't run → plain fail); with several candidates any pass passes,
+    else the first failure's named code decides.
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
   `stall_after` (2 identical replies), `check_timeout_minutes` (10).
   `spent()` sums every session the run touched, this round's included.
