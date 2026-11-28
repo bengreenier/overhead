@@ -18,6 +18,7 @@ mod grouping;
 mod input;
 mod jev;
 mod layout;
+mod loop_library;
 mod loops;
 mod markdown;
 mod meta;

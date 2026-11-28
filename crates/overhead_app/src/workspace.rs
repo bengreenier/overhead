@@ -628,6 +628,14 @@ impl Workspace {
 
     /// Creates worktrees for Best-of-N candidates: real ones in the repo, or
     /// stand-ins in the demo (which has no repo).
+    /// Saved loops to start from: built-ins, yours (data dir) and this
+    /// repo's (`.overhead/loops/`); plus files that didn't parse.
+    fn loop_library(&self) -> (Vec<crate::loop_library::Entry>, Vec<String>) {
+        let data = crate::persist::data_dir();
+        let repo = self.persistence.as_ref().map(|p| p.repo.clone());
+        crate::loop_library::list(data.as_deref(), repo.as_deref())
+    }
+
     fn worktree_maker(
         &self,
     ) -> impl Fn(&str, Option<&str>) -> Result<(String, String), String> + use<> {
@@ -2091,11 +2099,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<CommandPalette> {
+        let (loops, _) = self.loop_library();
         let items = commands::palette_items(&CommandContext {
             board: self.board.read(cx),
             settings: cx.global::<Settings>(),
             selected: self.canvas.read(cx).selected(),
             label_filter: self.canvas.read(cx).label_filter(),
+            loops: &loops,
         });
         let palette = cx.new(|cx| CommandPalette::new(items, cx));
         let sub = cx.subscribe_in(
@@ -2841,6 +2851,29 @@ impl Workspace {
                 self.check_board_waits(cx);
                 Ok(None)
             }
+            "list_loop_templates" => {
+                let (library, errors) = self.loop_library();
+                if args.get("swarm").is_some_and(|v| !v.is_null()) {
+                    let board = self.board.read(cx);
+                    let swarm = bt::parse_swarm(board, args.get("swarm"))?;
+                    let s = board.swarm(swarm).ok_or("No such swarm.")?;
+                    return Ok(Some(bt::loop_graph_report(
+                        &format!("swarm {} \"{}\"'s loop", s.id.0, s.name),
+                        &s.plan,
+                    )));
+                }
+                let name = str_arg("name");
+                if name.is_empty() {
+                    return Ok(Some(bt::loop_templates_report(&library, &errors)));
+                }
+                let entry = crate::loop_library::find(&library, &name, None).ok_or(format!(
+                    "No loop called \"{name}\"; list_loop_templates lists them."
+                ))?;
+                Ok(Some(bt::loop_graph_report(
+                    &format!("\"{}\" ({})", entry.name, entry.source.key()),
+                    &entry.plan,
+                )))
+            }
             // Everything below changes the board.
             _ if scope == crate::settings::AgentTools::ReadOnly => {
                 Err("Board tools are read-only (Settings → Agents).".into())
@@ -3076,7 +3109,14 @@ impl Workspace {
             }
             "configure_loop" => {
                 let swarm = own_swarm(self, cx)?;
-                let changes = bt::loop_changes(args)?;
+                let current = self
+                    .board
+                    .read(cx)
+                    .swarm(swarm)
+                    .map(|s| s.plan.clone())
+                    .unwrap_or_default();
+                let (library, _) = self.loop_library();
+                let changes = bt::loop_changes(args, &library, &current)?;
                 self.board.update(cx, |board, cx| {
                     for change in &changes {
                         board.update_loop(swarm, change);
@@ -3090,7 +3130,20 @@ impl Workspace {
                     .take(2)
                     .collect::<Vec<_>>()
                     .join("\n");
-                Ok(Some(format!("Updated.\n{line}")))
+                let problems = self
+                    .board
+                    .read(cx)
+                    .swarm(swarm)
+                    .map(|s| s.plan.problems())
+                    .unwrap_or_default();
+                Ok(Some(if problems.is_empty() {
+                    format!("Updated.\n{line}")
+                } else {
+                    format!(
+                        "Updated, but it can't start until these are fixed: {}\n{line}",
+                        problems.join(" ")
+                    )
+                }))
             }
             "loop" => {
                 use crate::loops::LoopControl;
@@ -3128,15 +3181,11 @@ impl Workspace {
             }
             "approve_check" => {
                 let swarm = own_swarm(self, cx)?;
-                let check = self
-                    .board
-                    .read(cx)
-                    .swarm(swarm)
-                    .map(|s| s.plan.check.clone())
-                    .unwrap_or_default();
-                if check.is_empty() {
-                    return Err("That swarm's loop has no check command.".into());
-                }
+                let requested = args.get("command").and_then(serde_json::Value::as_str);
+                let check = bt::check_to_approve(
+                    self.board.read(cx).swarm(swarm).ok_or("No such swarm.")?,
+                    requested,
+                )?;
                 self.ask_or_run(id, caller, BoardAction::ApproveCheck(swarm, check), cx)
             }
             "merge_loop" => {
@@ -3250,9 +3299,17 @@ impl Workspace {
                     board.update_loop(*swarm, &LoopChange::Approve(check.clone()));
                     cx.notify();
                 });
-                // Run it now if the loop is waiting on it (an error just means
-                // it isn't).
-                let _ = self.try_control_loop(*swarm, LoopControl::Approve, false, cx);
+                // Run it now if the loop is waiting on this command (not
+                // another one the human didn't approve).
+                let waiting = self
+                    .board
+                    .read(cx)
+                    .swarm(*swarm)
+                    .and_then(|s| s.run.as_ref())
+                    .and_then(|r| r.awaiting_approval().map(str::to_string));
+                if waiting.as_deref() == Some(check.as_str()) {
+                    let _ = self.try_control_loop(*swarm, LoopControl::Approve, false, cx);
+                }
                 Ok(format!("Approved check `{check}`."))
             }
             BoardAction::Merge(swarm) => self.try_merge_winner(*swarm, true, cx),
@@ -3789,6 +3846,174 @@ impl Workspace {
 
     /// The guided setup's answers: a swarm with that loop, then its goal
     /// (and the check command, when that's how it knows it's done).
+    /// Where saved loops from `source` go (`Err`: nowhere, e.g. the repo in
+    /// the demo).
+    fn loop_dir(&self, source: crate::loop_library::Source) -> Result<std::path::PathBuf, String> {
+        use crate::loop_library::{Source, mine_dir, repo_dir};
+        match source {
+            Source::Mine => crate::persist::data_dir()
+                .map(|d| mine_dir(&d))
+                .ok_or("No data folder to save loops in.".into()),
+            Source::Repo => self
+                .persistence
+                .as_ref()
+                .map(|p| repo_dir(&p.repo))
+                .ok_or("The demo board has no repo to save loops in.".into()),
+            Source::BuiltIn => Err("Built-in loops can't be changed.".into()),
+        }
+    }
+
+    fn save_loop(&mut self, a: &crate::commands::SaveLoop, cx: &mut Context<Self>) {
+        let crate::commands::SaveLoop(swarm, source, name) = a;
+        let Some(plan) = self.board.read(cx).swarm(*swarm).map(|s| s.plan.clone()) else {
+            return;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            self.flash("Give the loop a name to save it.", cx);
+            return;
+        }
+        let result = self
+            .loop_dir(*source)
+            .and_then(|dir| crate::loop_library::save(&dir, name, "", &plan));
+        match result {
+            Ok(path) => self.flash(
+                format!(
+                    "Saved loop “{name}” {} ({})",
+                    match source {
+                        crate::loop_library::Source::Repo => "to .overhead/loops/",
+                        _ => "to your saved loops",
+                    },
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                cx,
+            ),
+            Err(e) => self.flash(format!("Couldn't save the loop: {e}"), cx),
+        }
+    }
+
+    /// The saved loop `name` from `source` as a change to a swarm's loop:
+    /// built-ins keep the swarm's prompts and settings, saved loops replace
+    /// the whole loop.
+    fn saved_loop_change(
+        &self,
+        source: crate::loop_library::Source,
+        name: &str,
+    ) -> Result<(String, crate::loops::LoopChange), String> {
+        let (library, _) = self.loop_library();
+        let entry = crate::loop_library::find(&library, name, Some(source))
+            .ok_or(format!("The saved loop “{name}” is gone."))?;
+        let change = match entry.source {
+            crate::loop_library::Source::BuiltIn => {
+                crate::loops::LoopChange::Template(entry.plan.template)
+            }
+            _ => crate::loops::LoopChange::Plan(Box::new(entry.plan.clone())),
+        };
+        Ok((entry.name.clone(), change))
+    }
+
+    fn new_swarm_from_loop(
+        &mut self,
+        a: &crate::commands::NewSwarmFromLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (name, change) = match self.saved_loop_change(a.0, &a.1) {
+            Ok(found) => found,
+            Err(e) => return self.flash(e, cx),
+        };
+        let swarm = self.board.update(cx, |board, cx| {
+            let taken = |n: &str| board.swarms.iter().any(|s| s.name == n);
+            let mut swarm_name = name.clone();
+            let mut k = 2;
+            while taken(&swarm_name) {
+                swarm_name = format!("{name} {k}");
+                k += 1;
+            }
+            let id = board.create_swarm(swarm_name);
+            board.update_loop(id, &change);
+            cx.notify();
+            id
+        });
+        self.with_canvas(cx, |c, cx| c.focus_swarm(swarm, cx));
+        self.composer.update(cx, |c, cx| {
+            c.set_mode(
+                ComposerMode::LoopText(swarm, crate::loops::TextField::Goal),
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Replace a swarm's loop (not while it runs) and say how it went.
+    fn replace_loop(
+        &mut self,
+        swarm: SwarmId,
+        name: &str,
+        change: crate::loops::LoopChange,
+        cx: &mut Context<Self>,
+    ) {
+        let running = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .and_then(|s| s.run.as_ref())
+            .is_some_and(|r| !matches!(r.state, crate::loops::RunState::Finished(_)));
+        if running {
+            return self.flash("Stop the loop before replacing it.", cx);
+        }
+        let problems = self.board.update(cx, |board, cx| {
+            board.update_loop(swarm, &change);
+            cx.notify();
+            board
+                .swarm(swarm)
+                .map(|s| s.plan.problems())
+                .unwrap_or_default()
+        });
+        self.flash(
+            match problems.first() {
+                None => format!("Now running “{name}”."),
+                Some(p) => format!("Now running “{name}”, but it can't start yet: {p}"),
+            },
+            cx,
+        );
+    }
+
+    fn use_loop(&mut self, a: &crate::commands::UseLoop, cx: &mut Context<Self>) {
+        match self.saved_loop_change(a.1, &a.2) {
+            Ok((name, change)) => self.replace_loop(a.0, &name, change, cx),
+            Err(e) => self.flash(e, cx),
+        }
+    }
+
+    fn copy_loop(&mut self, a: &crate::commands::CopyLoop, cx: &mut Context<Self>) {
+        let Some(s) = self.board.read(cx).swarm(a.0) else {
+            return;
+        };
+        match crate::loop_library::to_toml(&s.name, "", &s.plan) {
+            Ok(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.flash("Copied the loop as TOML.", cx);
+            }
+            Err(e) => self.flash(e, cx),
+        }
+    }
+
+    fn paste_loop(&mut self, a: &crate::commands::PasteLoop, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return self.flash("The clipboard has no text.", cx);
+        };
+        match crate::loop_library::from_toml(&text, "pasted loop") {
+            Ok(saved) => self.replace_loop(
+                a.0,
+                &saved.name,
+                crate::loops::LoopChange::Plan(Box::new(saved.plan)),
+                cx,
+            ),
+            Err(e) => self.flash(format!("The clipboard isn't a loop: {e}"), cx),
+        }
+    }
+
     fn set_up_loop(&mut self, a: &SetUpLoop, window: &mut Window, cx: &mut Context<Self>) {
         let recipe = a.0;
         let swarm = self.board.update(cx, |board, cx| {
@@ -4487,6 +4712,26 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::move_to_new_swarm))
             .on_action(cx.listener(Self::new_swarm))
             .on_action(cx.listener(Self::set_up_loop))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::SaveLoop, _, cx| this.save_loop(a, cx)),
+            )
+            .on_action(cx.listener(Self::new_swarm_from_loop))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::UseLoop, _, cx| this.use_loop(a, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::CopyLoop, _, cx| this.copy_loop(a, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::PasteLoop, _, cx| this.paste_loop(a, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ComposeSaveLoop, window, cx| {
+                    let mode = ComposerMode::SaveLoop(a.0, a.1);
+                    this.composer
+                        .update(cx, |c, cx| c.set_mode(mode, window, cx));
+                }),
+            )
             .relative()
             .size_full()
             .flex()
