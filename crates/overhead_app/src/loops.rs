@@ -5957,6 +5957,9 @@ pub struct PlanEdge {
     /// Set by layout: a loop-back routed over the top row, because a step
     /// sits under one of its ends.
     pub over: bool,
+    /// Set by layout: its usual curve (or label) would touch a card, so it
+    /// runs through the gaps between columns and rows instead.
+    pub routed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -6230,6 +6233,7 @@ impl LoopPlan {
                 label: String::new(),
                 back: false,
                 over: false,
+                routed: false,
             });
         }
         for step in &self.steps {
@@ -6309,6 +6313,7 @@ impl LoopPlan {
                     label: labels.join(" / "),
                     back: back.contains(&(step.id, next)),
                     over: false,
+                    routed: false,
                 });
             }
         }

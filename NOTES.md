@@ -2021,11 +2021,34 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   parallel example with each port unwired in turn (edges point right, no
   shared cells, entry alone at column 1, row 0); both fail on the old code.
   Live: unwiring Implement's pass in the parallel plan keeps Implement
-  first, with Split / Join / Review under it. Arcs back into the entry can still
-  graze a corner of a cut-off card's port row.
+  first, with Split / Join / Review under it.
 - Jev dry runs: the copy keeps `judge_with = Jev`; a line of work at a Jev
   judge (`loops::jev_waiting`) offers "Jev: achieved (p ≥ T)" / "Jev: not
   yet (p < T)" with the plan's threshold, and the pick goes through
   `jev_done` with a verdict just either side of it (feedback states the p).
   No request is sent. Not offered: "Jev unreachable" (stops the run).
 - 288 / 289 tests; clippy clean on both feature sets.
+
+### Plan edges never touch a card (2026-11-28)
+
+- The arc-grazes-a-corner leftover was not acceptable: layout now decides
+  each plan edge's shape (`layout::plan_edge_shape`, `EdgeShape::{Curve,
+  Route}`, `PlanFrame.grid: PlanGrid`). The usual curve stays unless it (or
+  a forward label) comes within `PLAN_EDGE_CLEARANCE` (10) of a card it
+  doesn't join; then `PlanEdge.routed` and it runs through the gaps
+  between columns and corridors between rows (cards only sit in cells, so
+  those are always clear), drawn with rounded corners. Routed loop-backs
+  drop straight to a lane under the rows when nothing's below, else leave
+  / enter through the card's left side via the gap. A routed forward
+  edge's label sits on its corridor run.
+- The canvas draws the same shapes from the animated rects (the grid is
+  the final one; mid-slide it's approximate, at rest it's exactly what's
+  tested).
+- Test `plan_edges_and_labels_never_touch_a_card`: every sample plan (the
+  built-ins, the parallel example, the Implement → Split → Join → Review
+  plan from the live check), intact and with each port unwired, laid out
+  in full: no edge within 4 of a card it doesn't join, no forward label on
+  a card. Without routing it fails (e.g. the example with Decide unwired:
+  Fix → Check ran through Decide).
+- Live: Implement's pass unwired → Review → Implement routes along the lane;
+  rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.

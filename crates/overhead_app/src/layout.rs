@@ -508,6 +508,309 @@ pub struct PlanFrame {
     pub rect: Rect,
     pub steps: Vec<PlanStepFrame>,
     pub edges: Vec<crate::loops::PlanEdge>,
+    /// Where edges can run clear of every card (relative to `rect`).
+    pub grid: PlanGrid,
+}
+
+/// A plan diagram's columns and rows, relative to the plan's corner. Cards
+/// only sit inside a (column, row) cell, so the gaps between columns and
+/// the corridors between rows are always clear: a routed edge runs there.
+#[derive(Clone, Debug, Default)]
+pub struct PlanGrid {
+    /// Each column's (left, right).
+    pub cols: Vec<(f32, f32)>,
+    /// Each row's (top, bottom).
+    pub rows: Vec<(f32, f32)>,
+    /// Each step's (column, row).
+    pub at: std::collections::HashMap<u8, (usize, usize)>,
+}
+
+impl PlanGrid {
+    fn translate(&self, (dx, dy): (f32, f32)) -> PlanGrid {
+        PlanGrid {
+            cols: self.cols.iter().map(|(l, r)| (l + dx, r + dx)).collect(),
+            rows: self.rows.iter().map(|(t, b)| (t + dy, b + dy)).collect(),
+            at: self.at.clone(),
+        }
+    }
+
+    /// The middle of the gap left of column `c`.
+    fn gap_before(&self, c: usize) -> f32 {
+        match (
+            c.checked_sub(1).and_then(|p| self.cols.get(p)),
+            self.cols.get(c),
+        ) {
+            (Some(prev), Some(this)) => (prev.1 + this.0) / 2.0,
+            (None, Some(this)) => this.0 - PLAN_GAP / 2.0,
+            _ => self.cols.last().map_or(0.0, |l| l.1 + PLAN_GAP / 2.0),
+        }
+    }
+
+    /// The middle of the gap right of column `c`.
+    fn gap_after(&self, c: usize) -> f32 {
+        self.gap_before(c + 1)
+    }
+
+    /// The middle of the corridor under row `r` (under the last row: just
+    /// below it).
+    fn corridor_below(&self, r: usize) -> f32 {
+        match (self.rows.get(r), self.rows.get(r + 1)) {
+            (Some(this), Some(next)) => (this.1 + next.0) / 2.0,
+            (Some(this), None) => this.1 + PLAN_ROW_GAP / 2.0,
+            _ => self.rows_bottom(),
+        }
+    }
+
+    pub fn rows_top(&self) -> f32 {
+        self.rows.first().map_or(0.0, |r| r.0)
+    }
+
+    pub fn rows_bottom(&self) -> f32 {
+        self.rows.last().map_or(0.0, |r| r.1)
+    }
+}
+
+/// How a plan edge is drawn (world coordinates).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeShape {
+    /// A cubic Bézier: start, two controls, end.
+    Curve([(f32, f32); 4]),
+    /// Straight runs (drawn with rounded corners) through the gaps.
+    Route(Vec<(f32, f32)>),
+}
+
+/// How close a curve may come to a card it doesn't join.
+const PLAN_EDGE_CLEARANCE: f32 = 10.0;
+/// Where a loop-back's arc bottoms out (or tops out, over), past the rows.
+const BACK_DIP: f32 = 70.0;
+/// Where a routed loop-back runs along, past the rows (above the labels).
+const BACK_LANE: f32 = 50.0;
+
+impl EdgeShape {
+    /// Points along it, close enough together to test against cards.
+    fn samples(&self) -> Vec<(f32, f32)> {
+        match self {
+            EdgeShape::Curve([p0, p1, p2, p3]) => (0..=64)
+                .map(|i| {
+                    let t = i as f32 / 64.0;
+                    let u = 1.0 - t;
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    (
+                        a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
+                        a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
+                    )
+                })
+                .collect(),
+            EdgeShape::Route(points) => points
+                .windows(2)
+                .flat_map(|w| {
+                    let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                    let n = ((x1 - x0).abs().max((y1 - y0).abs()) / 4.0).ceil().max(1.0) as usize;
+                    (0..=n).map(move |i| {
+                        let t = i as f32 / n as f32;
+                        (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether it comes within `margin` of `card` (negative: inside it by
+    /// that much).
+    fn passes_within(&self, card: &Rect, margin: f32) -> bool {
+        let inside = Rect::new(
+            card.x - margin,
+            card.y - margin,
+            card.w + 2.0 * margin,
+            card.h + 2.0 * margin,
+        );
+        self.samples()
+            .iter()
+            .any(|(x, y)| inside.contains_point(*x, *y))
+    }
+
+    /// The direction it arrives in (for the arrowhead).
+    pub fn end_dir(&self) -> (f32, f32) {
+        let (a, b) = match self {
+            EdgeShape::Curve([_, _, c, end]) => (*c, *end),
+            EdgeShape::Route(p) if p.len() >= 2 => (p[p.len() - 2], p[p.len() - 1]),
+            EdgeShape::Route(_) => ((0.0, 0.0), (1.0, 0.0)),
+        };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let n = (dx * dx + dy * dy).sqrt();
+        if n < 0.001 {
+            (1.0, 0.0)
+        } else {
+            (dx / n, dy / n)
+        }
+    }
+
+    pub fn start(&self) -> (f32, f32) {
+        match self {
+            EdgeShape::Curve(p) => p[0],
+            EdgeShape::Route(p) => p.first().copied().unwrap_or_default(),
+        }
+    }
+
+    pub fn end(&self) -> (f32, f32) {
+        match self {
+            EdgeShape::Curve(p) => p[3],
+            EdgeShape::Route(p) => p.last().copied().unwrap_or_default(),
+        }
+    }
+
+    /// Where a forward edge's label goes: above the middle of its curve,
+    /// or on the long run of a route (it's in a corridor, clear of cards).
+    pub fn label_at(&self) -> (f32, f32) {
+        match self {
+            EdgeShape::Curve([a, _, _, b]) => ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0 - 16.0),
+            EdgeShape::Route(p) => p
+                .windows(2)
+                .filter(|w| (w[0].1 - w[1].1).abs() < 0.01)
+                .max_by(|a, b| (a[1].0 - a[0].0).abs().total_cmp(&(b[1].0 - b[0].0).abs()))
+                .map_or(self.start(), |w| ((w[0].0 + w[1].0) / 2.0, w[0].1)),
+        }
+    }
+}
+
+/// A label chip's rough extent around its center (11px text).
+pub fn label_rect(label: &str, (x, y): (f32, f32)) -> Rect {
+    let w = label.chars().count() as f32 * 6.0 + 16.0;
+    Rect::new(x - w / 2.0, y - 10.0, w, 20.0)
+}
+
+fn center_x(r: &Rect) -> f32 {
+    r.x + r.w / 2.0
+}
+
+fn center_y(r: &Rect) -> f32 {
+    r.y + r.h / 2.0
+}
+
+/// How to draw `edge` between `from` and `to` (world rects; on screen,
+/// they may be mid-animation). `grid`: the plan's, `origin`: the plan's
+/// corner, `cards`: every step's rect (a routed loop-back leaves and
+/// enters through a card's side when something sits right under it).
+pub fn plan_edge_shape(
+    edge: &crate::loops::PlanEdge,
+    from: Rect,
+    to: Rect,
+    grid: &PlanGrid,
+    origin: (f32, f32),
+    cards: &[Rect],
+) -> EdgeShape {
+    let grid = grid.translate(origin);
+    if !edge.routed {
+        return plan_edge_curve(edge, from, to, &grid);
+    }
+    let (Some(&(cf, rf)), Some(&(ct, rt))) = (grid.at.get(&edge.from), grid.at.get(&edge.to))
+    else {
+        return plan_edge_curve(edge, from, to, &grid);
+    };
+    if !edge.back {
+        // Out the right side into the gap, along a corridor between rows,
+        // down (or up) the gap before the target, into its left side.
+        let corridor = if rt < rf {
+            grid.corridor_below(rt)
+        } else if rt > rf {
+            grid.corridor_below(rt - 1)
+        } else {
+            grid.corridor_below(rt)
+        };
+        let (x1, x2) = (grid.gap_after(cf), grid.gap_before(ct));
+        let (y0, y3) = (center_y(&from), center_y(&to));
+        return EdgeShape::Route(vec![
+            (from.right(), y0),
+            (x1, y0),
+            (x1, corridor),
+            (x2, corridor),
+            (x2, y3),
+            (to.x, y3),
+        ]);
+    }
+    // Only these two cards' own column cells matter for a straight drop.
+    let clear = |x: f32, y0: f32, y1: f32, skip: &Rect| {
+        let (lo, hi) = (y0.min(y1), y0.max(y1));
+        !cards.iter().any(|c| {
+            let m = PLAN_EDGE_CLEARANCE;
+            c != skip && x > c.x - m && x < c.right() + m && c.y - m < hi && c.bottom() + m > lo
+        })
+    };
+    if edge.from == edge.to {
+        // A tight loop in the corridor right under (or over) the card.
+        let (edge_y, y) = if edge.over {
+            let above = match rf.checked_sub(1) {
+                Some(r) => grid.corridor_below(r),
+                None => grid.rows_top() - PLAN_ROW_GAP / 2.0,
+            };
+            (from.y, above)
+        } else {
+            (from.bottom(), grid.corridor_below(rf))
+        };
+        let cx = center_x(&from);
+        return EdgeShape::Route(vec![
+            (cx + 40.0, edge_y),
+            (cx + 40.0, y),
+            (cx - 40.0, y),
+            (cx - 40.0, edge_y),
+        ]);
+    }
+    let (lane, side) = if edge.over {
+        (grid.rows_top() - BACK_LANE, 0.25)
+    } else {
+        (grid.rows_bottom() + BACK_LANE, 0.75)
+    };
+    let edge_y = |r: &Rect| if edge.over { r.y } else { r.bottom() };
+    let mut points = Vec::new();
+    // Leave straight down (up) if nothing's in the way, else out the left
+    // side and down (up) the gap before the column.
+    if clear(center_x(&from), edge_y(&from), lane, &from) {
+        points.push((center_x(&from), edge_y(&from)));
+        points.push((center_x(&from), lane));
+    } else {
+        let (x, y) = (grid.gap_before(cf), from.y + from.h * side);
+        points.extend([(from.x, y), (x, y), (x, lane)]);
+    }
+    if clear(center_x(&to), lane, edge_y(&to), &to) {
+        points.push((center_x(&to), lane));
+        points.push((center_x(&to), edge_y(&to)));
+    } else {
+        let (x, y) = (grid.gap_before(ct), to.y + to.h * side);
+        points.extend([(x, lane), (x, y), (to.x, y)]);
+    }
+    EdgeShape::Route(points)
+}
+
+/// The usual curve: forward edges an S from right side to left side;
+/// loop-backs an arc under the rows (or over them), between the cards'
+/// bottoms (tops).
+fn plan_edge_curve(
+    edge: &crate::loops::PlanEdge,
+    from: Rect,
+    to: Rect,
+    grid: &PlanGrid,
+) -> EdgeShape {
+    if !edge.back {
+        let (a, b) = ((from.right(), center_y(&from)), (to.x, center_y(&to)));
+        let mid = (b.0 - a.0) / 2.0;
+        return EdgeShape::Curve([a, (a.0 + mid, a.1), (b.0 - mid, b.1), b]);
+    }
+    let edge_y = |r: &Rect| if edge.over { r.y } else { r.bottom() };
+    let (a, b) = if edge.from == edge.to {
+        let cx = center_x(&from);
+        ((cx + 40.0, edge_y(&from)), (cx - 40.0, edge_y(&from)))
+    } else {
+        (
+            (center_x(&from), edge_y(&from)),
+            (center_x(&to), edge_y(&to)),
+        )
+    };
+    let y = if edge.over {
+        grid.rows_top() - BACK_DIP
+    } else {
+        grid.rows_bottom() + BACK_DIP
+    };
+    EdgeShape::Curve([a, (a.0 + 30.0, y), (b.0 - 30.0, y), b])
 }
 
 #[derive(Clone, Debug)]
@@ -814,11 +1117,45 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
     for step in &mut steps {
         step.rect = step.rect.translate(0.0, top);
     }
+    let grid = PlanGrid {
+        cols: (0..columns)
+            .map(|c| (col_x[c], col_x[c] + col_w[c]))
+            .collect(),
+        rows: (0..rows)
+            .map(|r| {
+                let y = top + r as f32 * (row_h + PLAN_ROW_GAP);
+                (y, y + row_h)
+            })
+            .collect(),
+        at: steps
+            .iter()
+            .map(|s| (s.id, (column[&s.id], row[&s.id])))
+            .collect(),
+    };
+    // An edge whose curve, or label, would touch a card runs through the
+    // gaps instead.
+    let cards: Vec<Rect> = steps.iter().map(|s| s.rect).collect();
+    let rect_of = |id: u8| steps.iter().find(|s| s.id == id).map(|s| s.rect);
+    for edge in &mut edges {
+        let (Some(from), Some(to)) = (rect_of(edge.from), rect_of(edge.to)) else {
+            continue;
+        };
+        let curve = plan_edge_curve(edge, from, to, &grid);
+        let others = cards.iter().filter(|c| **c != from && **c != to);
+        let label = (!edge.back && !edge.label.is_empty())
+            .then(|| label_rect(&edge.label, curve.label_at()));
+        // A near miss counts: an edge grazing a card reads as touching it.
+        edge.routed = others
+            .clone()
+            .any(|c| curve.passes_within(c, PLAN_EDGE_CLEARANCE))
+            || label.is_some_and(|l| cards.iter().any(|c| c.intersects(&l)));
+    }
     Some(PlanFrame {
         swarm,
         rect: Rect::new(0.0, 0.0, w, top + rows_h + bottom),
         steps,
         edges,
+        grid,
     })
 }
 
@@ -2231,6 +2568,7 @@ mod tests {
             label: String::new(),
             back,
             over: false,
+            routed: false,
         };
         // Goal → Work → Check; the check passes to Review and fails to Fix
         // (both one deeper, so they stack); Fix loops back to the check;
@@ -2350,6 +2688,7 @@ mod tests {
             label: String::new(),
             back,
             over: false,
+            routed: false,
         };
         // Goal → Work, Work unwired mid-edit; Check → Review → Done and Fix
         // → Check (a loop-back) are cut off from Goal, and so is a stray
@@ -2401,11 +2740,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unwiring_any_port_of_a_template_keeps_the_diagram_readable() {
-        use crate::loops::{LoopChange, StepChange};
-        // The built-ins, and a plan with parallel branches, a capped retry
-        // and a question.
+    /// The built-ins, and a plan with parallel branches, a capped retry
+    /// and a question.
+    fn sample_plans() -> Vec<(String, crate::loops::LoopPlan)> {
         let mut plans: Vec<(String, crate::loops::LoopPlan)> = crate::loop_library::built_ins()
             .into_iter()
             .map(|e| (e.name, e.plan))
@@ -2428,6 +2765,123 @@ mod tests {
             "example".into(),
             crate::loop_library::from_json(&example, &Default::default()).unwrap(),
         ));
+        // Implement, two branches, Join and Review, both failing back to
+        // Implement.
+        let review = serde_json::json!({"steps": [
+            {"id": "implement", "kind": "agent", "prompt": "x"},
+            {"id": "split", "kind": "split", "lanes": ["branch 1", "branch 2"],
+             "exits": {"branch 1": "join", "branch 2": "join"}},
+            {"id": "join", "kind": "join", "exits": {"pass": "review", "fail": "implement"}},
+            {"id": "review", "kind": "judge", "exits": {"pass": "done", "fail": "implement"}}
+        ]});
+        plans.push((
+            "parallel review".into(),
+            crate::loop_library::from_json(&review, &Default::default()).unwrap(),
+        ));
+        plans
+    }
+
+    /// Each sample plan as is, and with each of its ports unwired in turn
+    /// (what the diagram shows mid-edit).
+    fn sample_plans_and_edits() -> Vec<(String, crate::loops::LoopPlan)> {
+        use crate::loops::{LoopChange, StepChange};
+        let mut out = Vec::new();
+        for (name, plan) in sample_plans() {
+            for step in &plan.steps {
+                for exit in &step.exits {
+                    let mut edited = plan.clone();
+                    edited.apply(&LoopChange::Step(
+                        step.id,
+                        StepChange::Unwire(exit.outcome.clone()),
+                    ));
+                    out.push((
+                        format!("{name}, {:?} unwired on {}", exit.outcome, step.title),
+                        edited,
+                    ));
+                }
+            }
+            out.push((name, plan));
+        }
+        out
+    }
+
+    #[test]
+    fn plan_edges_and_labels_never_touch_a_card() {
+        let mut routed = 0;
+        let mut checked = 0;
+        for (name, plan) in sample_plans_and_edits() {
+            let mut board = Board::default();
+            let swarm = board.create_swarm("s");
+            let s = board.swarm_mut(swarm).unwrap();
+            s.goal = "ship it".into();
+            s.plan = plan;
+            let config = LayoutConfig {
+                planning: Some(swarm),
+                ..Default::default()
+            };
+            let scene = layout(
+                &board,
+                &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
+                &config,
+                &mut FixedTextMeasure { advance: 6.5 },
+            );
+            let frame = &scene.plans[0];
+            let cards: Vec<Rect> = frame.steps.iter().map(|s| s.rect).collect();
+            let rect = |id: u8| frame.steps.iter().find(|s| s.id == id).unwrap().rect;
+            for edge in &frame.edges {
+                let (from, to) = (rect(edge.from), rect(edge.to));
+                let shape = plan_edge_shape(
+                    edge,
+                    from,
+                    to,
+                    &frame.grid,
+                    (frame.rect.x, frame.rect.y),
+                    &cards,
+                );
+                let title = |id: u8| {
+                    frame
+                        .steps
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map_or(String::new(), |s| s.title.to_string())
+                };
+                for card in frame
+                    .steps
+                    .iter()
+                    .filter(|c| c.rect != from && c.rect != to)
+                {
+                    // Not through it, nor brushing past.
+                    assert!(
+                        !shape.passes_within(&card.rect, 4.0),
+                        "{name}: {} → {} runs through {}",
+                        title(edge.from),
+                        title(edge.to),
+                        card.title
+                    );
+                }
+                if !edge.back && !edge.label.is_empty() {
+                    let label = label_rect(&edge.label, shape.label_at());
+                    for card in &frame.steps {
+                        assert!(
+                            !card.rect.intersects(&label),
+                            "{name}: the “{}” label sits on {}",
+                            edge.label,
+                            card.title
+                        );
+                    }
+                }
+                routed += usize::from(edge.routed);
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{checked}");
+        assert!(routed > 0, "some edit needs a route");
+    }
+
+    #[test]
+    fn unwiring_any_port_of_a_template_keeps_the_diagram_readable() {
+        use crate::loops::{LoopChange, StepChange};
+        let plans = sample_plans();
         let mut checked = 0;
         for (name, plan) in &plans {
             for step in &plan.steps {
