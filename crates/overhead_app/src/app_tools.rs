@@ -361,6 +361,11 @@ fn verdict_tool(outcomes: &[String]) -> Value {
     };
     json!({
         "name": VERDICT_TOOL,
+        // Claude Code otherwise defers MCP tools behind ToolSearch: the judge
+        // sees only the name and either writes VERDICT lines or calls it
+        // blind with made-up arguments (seen on Ollama: 1 of 3 calls valid
+        // without this, 3 of 3 with it). The board tools stay deferred.
+        "_meta": { "anthropic/alwaysLoad": true },
         "description": "Submit your verdict on the work you reviewed. Call this once, \
             after inspecting the work, instead of writing VERDICT/WINNER/FEEDBACK lines.",
         "inputSchema": {
@@ -564,6 +569,8 @@ mod tests {
             list["tools"][0]["inputSchema"]["properties"]["verdict"]["enum"],
             json!(["pass", "fail", "needs tests"])
         );
+        // Loaded up front, not hidden behind Claude Code's tool search.
+        assert_eq!(list["tools"][0]["_meta"]["anthropic/alwaysLoad"], true);
         let call = |verdict: &str| {
             obj(json!({"name": VERDICT_TOOL, "arguments": {"verdict": verdict, "feedback": "f"}}))
         };

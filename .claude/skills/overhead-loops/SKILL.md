@@ -95,7 +95,11 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
 - **Agent judge:** gets the judge prompt and, when the agent supports MCP
   over ACP, the app's `submit_verdict` tool (`app_tools.rs`); otherwise it
   answers with `VERDICT: PASS|FAIL`, `WINNER: n`, `FEEDBACK:` lines.
-  `parse_verdict` handles both; keep them in sync.
+  `parse_verdict` handles both; keep them in sync. The tool carries
+  `_meta: {"anthropic/alwaysLoad": true}`: Claude Code hides MCP tools
+  behind ToolSearch otherwise, and a judge that sees only the name writes
+  VERDICT lines or calls it blind with invented arguments. Keep the lines
+  as the fallback (agents without MCP over ACP); don't require the tool.
 - **Jev judge** (`JudgeWith::Jev`, `jev.rs`): one HTTPS request with the
   goal and each candidate's evidence (final message, check result, git
   changes; Jev can't read files). Passes when p(achieved) ≥ `pass_at`.

@@ -1704,3 +1704,13 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   tool's named outcomes are covered by tests only. Seeding a plan by
   hand-writing the board TOML works; a "load plan from TOML" (phase 5)
   would make this easier.
+- **Why the judge skipped `submit_verdict`:** its transcript shows the tool
+  was offered but deferred behind Claude Code's ToolSearch (name only, next
+  to 14 board tools). Fix: the tool lists `_meta: {"anthropic/alwaysLoad":
+  true}` (a per-tool opt-out found in Claude Code 2.1.325), and the default
+  judge prompt says to call it, with VERDICT lines only as the fallback.
+  A stub MCP server on Ollama, same judge prompt, 3 runs each: deferred →
+  1 valid call of 3 (the others reused another tool's arguments); always
+  loaded → 3 of 3. Not enforced: agents without MCP over ACP still need
+  the lines, and they parse fine. Possible follow-up: judges don't need
+  the board tools at all.

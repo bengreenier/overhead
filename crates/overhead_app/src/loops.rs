@@ -220,7 +220,7 @@ pub const DEFAULT_JUDGE_PROMPT: &str = "You are reviewing round {{iteration}} of
 {{goal}}\n\n\
 {{candidates}}\n\n\
 Inspect the work itself (files on disk, `git diff`, run the tests as needed), not just the messages. \
-Then submit your verdict with the `submit_verdict` tool if you have it. If you don't, end your reply with these lines:\n\
+Then call the `submit_verdict` tool once with your verdict. Only if you don't have that tool, end your reply with these lines instead:\n\
 VERDICT: PASS if the goal is fully achieved, otherwise VERDICT: FAIL\n\
 {{winner}}\
 FEEDBACK: concrete guidance for the next attempt.";
