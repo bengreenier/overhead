@@ -2052,3 +2052,9 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### 4. Which repo is this? (fix/show-repo-name)
+
+- The top bar shows the repository's folder name (full path on hover)
+  instead of "overhead", and the window title is "<repo> — overhead" (the
+  Window menu, ⌘`, Mission Control). The demo still says "overhead".
