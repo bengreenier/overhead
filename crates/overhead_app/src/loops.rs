@@ -1236,6 +1236,20 @@ impl LoopPlan {
                         step.title,
                         outcome.verb()
                     ));
+                } else if let Some(max) = exit.max
+                    && max >= self.guards.max_iterations
+                {
+                    // Reaching `then` takes max + 1 visits to this step in
+                    // one round, but `within_round_guards` stops the run at
+                    // `max_iterations` visits first.
+                    out.push(format!(
+                        "“{}” can run only {} times a round under Max iterations, so its limit of {} when it {} is never reached: lower the limit or raise Max iterations to {}.",
+                        step.title,
+                        self.guards.max_iterations,
+                        max,
+                        outcome.verb(),
+                        max + 1
+                    ));
                 }
             }
             match &step.work {
@@ -1794,6 +1808,15 @@ pub fn spent(board: &Board, run: &LoopRun) -> f64 {
         })
         // Not `sum()`: an empty f64 sum is -0.0, which prints as "$-0.00".
         .fold(0.0, |a, b| a + b)
+}
+
+/// Whether the run has spent its budget. A local model's costs are only
+/// list-price estimates, so they never stop a run.
+fn over_budget(board: &Board, run: &LoopRun, guards: &Guards, env: &LoopEnv) -> bool {
+    !env.defaults.costs_are_estimates
+        && guards
+            .budget_usd
+            .is_some_and(|budget| spent(board, run) >= budget)
 }
 
 /// Where a new run's sessions go: the swarm's existing worktree, else the
@@ -2473,7 +2496,7 @@ fn follow(
     }
     if !ends_round {
         if let Next::Step(id) = next
-            && within_round_guards(board, swarm, id)
+            && within_round_guards(board, swarm, id, env)
         {
             enter(board, swarm, id, env, out);
         }
@@ -2540,16 +2563,14 @@ fn follow(
 /// `max_iterations` entries per step per round (so a cycle that never goes
 /// back to the entry, like Check ↔ Fix, is bounded like rounds are). Stops
 /// the run and returns false when one trips.
-fn within_round_guards(board: &mut Board, swarm: SwarmId, step: StepId) -> bool {
+fn within_round_guards(board: &mut Board, swarm: SwarmId, step: StepId, env: &LoopEnv) -> bool {
     let Some(s) = board.swarm(swarm) else {
         return false;
     };
     let (Some(run), guards) = (s.run.as_ref(), s.plan.guards.clone()) else {
         return false;
     };
-    if let Some(budget) = guards.budget_usd
-        && spent(board, run) >= budget
-    {
+    if over_budget(board, run, &guards, env) {
         finish(board, swarm, FinishReason::Budget);
         return false;
     }
@@ -2591,9 +2612,7 @@ fn advance(
             finish(board, swarm, FinishReason::MaxIterations);
             return;
         }
-        if let Some(budget) = guards.budget_usd
-            && spent(board, run) >= budget
-        {
+        if over_budget(board, run, &guards, env) {
             finish(board, swarm, FinishReason::Budget);
             return;
         }
@@ -4336,6 +4355,7 @@ mod tests {
                 verdict_outcomes: Vec::new(),
                 board_tools: false,
                 hide_agent_tool: false,
+                costs_are_estimates: false,
             },
             |_: &Board, _: SessionId| PathBuf::from("/tmp"),
         )
@@ -6331,6 +6351,37 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_the_per_round_guard_would_cut_short_is_a_problem() {
+        // Check fails → Fix → Check: the 3rd fail would reach `then`, but
+        // Check can only run twice a round with Max iterations at 2.
+        let mut plan = fix_loop_plan();
+        let check = plan.steps[1].id;
+        plan.apply(&LoopChange::MaxIterations(2));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(2)),
+        ));
+        assert_eq!(
+            plan.problems(),
+            vec![
+                "“Check” can run only 2 times a round under Max iterations, so its limit of 2 when it fails is never reached: lower the limit or raise Max iterations to 3."
+                    .to_string()
+            ]
+        );
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(1)),
+        ));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(2)),
+        ));
+        plan.apply(&LoopChange::MaxIterations(3));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+    }
+
+    #[test]
     fn limits_on_a_new_round_are_a_problem_and_named_outcomes_need_exits() {
         let mut plan = fix_loop_plan();
         let (implement, check) = (plan.steps[0].id, plan.steps[1].id);
@@ -6473,11 +6524,30 @@ mod tests {
 
     #[test]
     fn the_budget_stops_a_cycle_inside_a_round() {
+        let (board, swarm) = over_budget_in_a_round(false);
+        assert_eq!(active(&board, swarm), None, "no Fix past the budget");
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Budget)
+        );
+    }
+
+    #[test]
+    fn a_local_models_estimated_costs_dont_count_against_the_budget() {
+        let (board, swarm) = over_budget_in_a_round(true);
+        assert!(active(&board, swarm).is_some(), "Fix runs");
+        assert_eq!(state(&board, swarm), RunState::Running);
+    }
+
+    /// A fix loop with a $1 budget whose implementer reported $2, after its
+    /// check failed.
+    fn over_budget_in_a_round(costs_are_estimates: bool) -> (Board, SwarmId) {
         let mut plan = fix_loop_plan();
         plan.apply(&LoopChange::MaxIterations(50));
         plan.apply(&LoopChange::Budget(Some(1.0)));
         plan.apply(&LoopChange::TimeLimit(None));
-        let (defaults, cwd) = env(0);
+        let (mut defaults, cwd) = env(0);
+        defaults.costs_are_estimates = costs_are_estimates;
         let e = LoopEnv {
             defaults: &defaults,
             model_label: "claude",
@@ -6503,11 +6573,7 @@ mod tests {
             },
         });
         check_done(&mut board, failed_check(swarm, check), &e);
-        assert_eq!(active(&board, swarm), None, "no Fix past the budget");
-        assert_eq!(
-            state(&board, swarm),
-            RunState::Finished(FinishReason::Budget)
-        );
+        (board, swarm)
     }
 
     #[test]

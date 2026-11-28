@@ -1749,8 +1749,14 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   gemma copied the period ("Done."), so the second review failed too and
   the run stopped with "hit max iterations": Implement's third entry hit
   the per-step-per-round guard (`max_iterations` = 2) before the fail
-  exit's cap of 2 could send it to Done. Follow-up: `problems()` could
-  say when an exit's cap can't be reached because of that guard. Local
-  runs show a nominal cost ($0.42 here) from Claude Code's pricing, so a
-  low budget guard can trip on free runs.
+  exit's cap of 2 could send it to Done. Local runs also showed a nominal
+  cost ($0.42 here) from Claude Code's list prices.
+- Fixed both: `problems()` flags an exit cap ≥ `max_iterations` ("“Review”
+  can run only 2 times a round under Max iterations, so its limit of 2
+  when it fails is never reached: lower the limit or raise Max iterations
+  to 3"; reaching `then` takes cap + 1 visits). With costs that are
+  estimates (`backend::costs_are_estimates`, now also
+  `AgentDefaults.costs_are_estimates` so the engine stays pure) the budget
+  guard never stops a run and the swarm header leaves out "$x / $y", like
+  the cards already did. Checked in the app on the finished scratch run.
 

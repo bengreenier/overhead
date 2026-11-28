@@ -2082,6 +2082,7 @@ impl Workspace {
             verdict_outcomes: Vec::new(),
             board_tools: settings.agent_tools != crate::settings::AgentTools::Off,
             hide_agent_tool: !settings.claude_subagents,
+            costs_are_estimates: crate::backend::costs_are_estimates(),
         }
     }
 

@@ -2573,6 +2573,7 @@ mod tests {
             verdict_outcomes: Vec::new(),
             board_tools: true,
             hide_agent_tool: false,
+            costs_are_estimates: false,
         };
         assert_eq!(session_meta(&defaults), None);
         defaults.hide_agent_tool = true;

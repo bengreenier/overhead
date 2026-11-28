@@ -76,9 +76,12 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
   `stall_after` (2 identical replies), `check_timeout_minutes` (10).
   `spent()` sums every session the run touched, this round's included.
+  On a local model (`AgentDefaults.costs_are_estimates`) costs are list
+  price estimates: the budget never trips and the header hides them.
   Rounds check iterations and budget in `advance`; a cycle inside a round
   (Check ↔ Fix) is checked in `within_round_guards`: the budget, and at most
-  `max_iterations` entries per step per round (`run.visits`).
+  `max_iterations` entries per step per round (`run.visits`), so an exit
+  cap ≥ `max_iterations` could never reach `then`; `problems()` says so.
 - **Guided setup**: `Recipe { done: DoneWhen, attempts, effort }` (palette
   "New swarm…" → `SetUpLoop`) picks a template and guards.
 

@@ -33,6 +33,9 @@ pub struct AgentDefaults {
     /// Take away Claude Code's own subagent tool (Agent), so helpers are
     /// started with the board tools instead (Settings → Agents).
     pub hide_agent_tool: bool,
+    /// Costs are list-price estimates ([`costs_are_estimates`]): loops don't
+    /// hold them against a budget.
+    pub costs_are_estimates: bool,
 }
 
 /// Agents run against something other than Anthropic's API (a local model
@@ -631,6 +634,7 @@ mod tests {
             verdict_outcomes: Vec::new(),
             board_tools: false,
             hide_agent_tool: false,
+            costs_are_estimates: false,
         }
     }
 
