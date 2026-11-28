@@ -5342,7 +5342,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Judge with",
-            description: "Who judges: an agent session, or Jev (a decision model; one quick request, judged on the goal, final messages, checks and git changes). Jev needs TYPESAFE_API_KEY (or JEV_API_KEY) in overhead's environment; any Jev-compatible endpoint works (settings.toml jev_endpoint / JEV_ENDPOINT).",
+            description: "Who judges: an agent session, or Jev (a decision model; one quick request, judged on the goal, final messages, checks and git changes). Who answers is Settings → Agents → Jev judge: TypeSafe's Jev (needs TYPESAFE_API_KEY or JEV_API_KEY), Kev on this machine's Ollama (no key), or any Jev-compatible endpoint.",
             control: FieldControl::Choice(|s| {
                 [("Agent", JudgeWith::Agent), ("Jev", JudgeWith::Jev)]
                     .map(|(label, j)| {

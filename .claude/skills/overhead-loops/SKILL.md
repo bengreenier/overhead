@@ -186,6 +186,12 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
 - **Jev judge** (`JudgeWith::Jev`, `jev.rs`): one HTTPS request with the
   goal and each candidate's evidence (final message, check result, git
   changes; Jev can't read files). Passes when p(achieved) ≥ `pass_at`.
+  Who answers is `Settings.jev_provider` (`JevProvider`): TypeSafe (needs
+  `TYPESAFE_API_KEY`/`JEV_API_KEY`), Ollama (`<OLLAMA_HOST>/v1/systemone`,
+  default model `kev:latest`, no key; Ollama 0.35+, `ollama pull kev`), or
+  Custom (`jev_endpoint`, key sent if set). `jev_endpoint` / `jev_model`
+  empty = the provider's default; `JevConfig::missing()` says why it can't
+  ask. Test runs: `jev_provider = "Ollama"` in the scratch settings.toml.
 
 ## Planning mode and the inspector
 

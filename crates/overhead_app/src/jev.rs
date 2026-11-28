@@ -5,8 +5,11 @@
 //! questions and returns typed answers with probabilities, in one HTTPS
 //! request: `POST <endpoint>` (default `https://api.typesafe.ai/v1/systemone`)
 //! with `{ state, model, questions }`, answered with `{ model, answers,
-//! usage }`. Anything serving that contract is Jev-compatible (the jev-cli's
-//! "custom" provider: `JEV_ENDPOINT`, `JEV_API_KEY`, `JEV_MODEL`).
+//! usage }`. Anything serving that contract is Jev-compatible: Ollama (0.35+)
+//! serves open decision models such as Kev at `<host>/v1/systemone` with no
+//! key, and the jev-cli's "custom" provider points anywhere (`JEV_ENDPOINT`,
+//! `JEV_API_KEY`, `JEV_MODEL`). [`JevProvider`] (Settings → Agents, "Jev
+//! judge") picks which, with its own default endpoint and model.
 //!
 //! We ask two questions: did the work achieve the goal (`noul`: the
 //! probability of yes), and with several candidates, which is best
@@ -16,6 +19,7 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::loops::Verdict;
@@ -28,25 +32,116 @@ pub const PASS_AT: f64 = 0.5;
 /// (~4 characters a token).
 const MAX_STATE_CHARS: usize = 100_000;
 
+/// Ollama's default model for Jev-style judging.
+pub const OLLAMA_MODEL: &str = "kev:latest";
+
+/// Who answers Jev requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JevProvider {
+    /// TypeSafe's hosted Jev (needs a key).
+    #[default]
+    TypeSafe,
+    /// An open decision model (Kev by default) on this machine's Ollama; no
+    /// key. `OLLAMA_HOST` moves it.
+    Ollama,
+    /// Any Jev-compatible endpoint (`jev_endpoint`); a key is sent if set.
+    Custom,
+}
+
+impl JevProvider {
+    pub const ALL: [JevProvider; 3] = [
+        JevProvider::TypeSafe,
+        JevProvider::Ollama,
+        JevProvider::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JevProvider::TypeSafe => "TypeSafe (Jev)",
+            JevProvider::Ollama => "Ollama (Kev)",
+            JevProvider::Custom => "Custom endpoint",
+        }
+    }
+
+    fn default_endpoint(self) -> String {
+        match self {
+            JevProvider::TypeSafe => DEFAULT_ENDPOINT.into(),
+            JevProvider::Ollama => {
+                let host = std::env::var("OLLAMA_HOST")
+                    .ok()
+                    .map(|h| h.trim().trim_end_matches('/').to_string())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| "http://localhost:11434".into());
+                let host = if host.contains("://") {
+                    host
+                } else {
+                    format!("http://{host}")
+                };
+                format!("{host}/v1/systemone")
+            }
+            JevProvider::Custom => String::new(),
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            JevProvider::TypeSafe => DEFAULT_MODEL,
+            JevProvider::Ollama => OLLAMA_MODEL,
+            JevProvider::Custom => "",
+        }
+    }
+}
+
 /// Where and how to reach the judge.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JevConfig {
+    pub provider: JevProvider,
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
 }
 
 impl JevConfig {
-    /// From settings, overridden by the environment the jev-cli uses:
-    /// `JEV_ENDPOINT`, `JEV_MODEL`, and the key from `TYPESAFE_API_KEY` or
-    /// `JEV_API_KEY` (keys never live in settings files).
-    pub fn resolve(endpoint: &str, model: &str) -> Self {
+    /// From settings (`endpoint` / `model` empty: the provider's), overridden
+    /// by the environment the jev-cli uses: `JEV_ENDPOINT`, `JEV_MODEL`, and
+    /// the key from `TYPESAFE_API_KEY` or `JEV_API_KEY` (keys never live in
+    /// settings files). Settings files from before the provider choice saved
+    /// TypeSafe's endpoint and model; those count as unset for the others.
+    pub fn resolve(provider: JevProvider, endpoint: &str, model: &str) -> Self {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let pick = |set: &str, typesafe: &str, default: String| {
+            let v = set.trim();
+            if v.is_empty() || (provider != JevProvider::TypeSafe && v == typesafe) {
+                default
+            } else {
+                v.to_string()
+            }
+        };
         JevConfig {
-            endpoint: env("JEV_ENDPOINT").unwrap_or_else(|| endpoint.to_string()),
-            model: env("JEV_MODEL").unwrap_or_else(|| model.to_string()),
+            provider,
+            endpoint: env("JEV_ENDPOINT")
+                .unwrap_or_else(|| pick(endpoint, DEFAULT_ENDPOINT, provider.default_endpoint())),
+            model: env("JEV_MODEL")
+                .unwrap_or_else(|| pick(model, DEFAULT_MODEL, provider.default_model().into())),
             api_key: env("TYPESAFE_API_KEY").or_else(|| env("JEV_API_KEY")),
         }
+    }
+
+    /// Why it can't ask yet (no key for TypeSafe, no endpoint for Custom).
+    pub fn missing(&self) -> Option<String> {
+        if self.endpoint.trim().is_empty() {
+            return Some(
+                "No Jev endpoint: set jev_endpoint in settings.toml (or JEV_ENDPOINT), or pick Ollama or TypeSafe in Settings → Agents → Jev judge."
+                    .into(),
+            );
+        }
+        if self.model.trim().is_empty() {
+            return Some("No Jev model: set jev_model in settings.toml (or JEV_MODEL).".into());
+        }
+        (self.provider == JevProvider::TypeSafe && self.api_key.is_none()).then(|| {
+            "No Jev API key: set TYPESAFE_API_KEY (or JEV_API_KEY) in the environment overhead runs in, or judge with Kev on Ollama (Settings → Agents → Jev judge)."
+                .into()
+        })
     }
 }
 
@@ -161,29 +256,48 @@ pub fn verdict(response: &Value, many: bool, pass_at: f64) -> Result<Verdict, St
 
 /// Ask the judge (blocking; run it off the UI thread).
 pub fn ask(config: &JevConfig, body: &Value) -> Result<Value, String> {
-    let Some(key) = &config.api_key else {
-        return Err(
-            "No Jev API key: set TYPESAFE_API_KEY (or JEV_API_KEY) in the environment overhead runs in."
-                .into(),
-        );
-    };
+    if let Some(why) = config.missing() {
+        return Err(why);
+    }
+    let ollama = config.provider == JevProvider::Ollama;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .http_status_as_error(false)
         .build()
         .into();
-    let mut response = agent
-        .post(&config.endpoint)
-        .header("Authorization", &format!("Bearer {key}"))
-        .send_json(body)
-        .map_err(|e| format!("Couldn't reach the judge at {}: {e}", config.endpoint))?;
+    let mut request = agent.post(&config.endpoint);
+    // Keys are optional off TypeSafe; send one when it's set.
+    if let Some(key) = &config.api_key {
+        request = request.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut response = request.send_json(body).map_err(|e| {
+        let hint = if ollama {
+            " Is Ollama running (ollama serve)?"
+        } else {
+            ""
+        };
+        format!(
+            "Couldn't reach the judge at {}: {e}.{hint}",
+            config.endpoint
+        )
+    })?;
     let status = response.status();
     let text = response
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Couldn't read the judge's answer: {e}"))?;
     if !status.is_success() {
-        return Err(format!("The judge answered {status}: {}", head(&text, 300)));
+        // Ollama says "model 'kev:latest' not found" for a model it doesn't
+        // have, and "404 page not found" when it's too old to serve this.
+        let hint = match (ollama, text.contains("not found"), text.contains("model")) {
+            (true, true, true) => format!(" Pull it first: ollama pull {}", config.model),
+            (true, true, false) => " Decision models need Ollama 0.35 or later.".to_string(),
+            _ => String::new(),
+        };
+        return Err(format!(
+            "The judge answered {status}: {}{hint}",
+            head(&text, 300)
+        ));
     }
     serde_json::from_str(&text).map_err(|e| format!("The judge's answer isn't JSON: {e}"))
 }
@@ -280,13 +394,69 @@ mod tests {
     }
 
     #[test]
-    fn no_key_is_a_clear_error() {
-        let config = JevConfig {
-            endpoint: DEFAULT_ENDPOINT.into(),
-            model: DEFAULT_MODEL.into(),
+    fn no_key_is_a_clear_error_only_for_typesafe() {
+        let config = |provider, endpoint: &str, model: &str| JevConfig {
+            provider,
+            endpoint: endpoint.into(),
+            model: model.into(),
             api_key: None,
         };
-        let err = ask(&config, &json!({})).unwrap_err();
+        let typesafe = config(JevProvider::TypeSafe, DEFAULT_ENDPOINT, DEFAULT_MODEL);
+        let err = ask(&typesafe, &json!({})).unwrap_err();
         assert!(err.contains("TYPESAFE_API_KEY"), "{err}");
+        assert_eq!(
+            config(
+                JevProvider::Ollama,
+                "http://localhost:11434/v1/systemone",
+                "kev:latest"
+            )
+            .missing(),
+            None,
+            "Ollama needs no key"
+        );
+        assert_eq!(
+            config(JevProvider::Custom, "http://x/v1/systemone", "m").missing(),
+            None
+        );
+        assert!(
+            config(JevProvider::Custom, "", "m")
+                .missing()
+                .unwrap()
+                .contains("jev_endpoint")
+        );
+    }
+
+    #[test]
+    fn each_provider_has_its_own_defaults() {
+        // (Env overrides aside: JEV_ENDPOINT / JEV_MODEL aren't set in tests.)
+        if std::env::var("JEV_ENDPOINT").is_ok() || std::env::var("JEV_MODEL").is_ok() {
+            return;
+        }
+        let ollama = JevConfig::resolve(JevProvider::Ollama, "", "");
+        assert!(
+            ollama.endpoint.ends_with("/v1/systemone"),
+            "{}",
+            ollama.endpoint
+        );
+        assert!(ollama.endpoint.starts_with("http"), "{}", ollama.endpoint);
+        assert_eq!(ollama.model, "kev:latest");
+        // Old settings files saved TypeSafe's values: not Ollama's.
+        let old = JevConfig::resolve(JevProvider::Ollama, DEFAULT_ENDPOINT, DEFAULT_MODEL);
+        assert_eq!((old.endpoint, old.model), (ollama.endpoint, ollama.model));
+        // Yours win.
+        let mine = JevConfig::resolve(
+            JevProvider::Ollama,
+            "http://box:11434/v1/systemone",
+            "kev:4b",
+        );
+        assert_eq!(
+            (mine.endpoint.as_str(), mine.model.as_str()),
+            ("http://box:11434/v1/systemone", "kev:4b")
+        );
+        let typesafe = JevConfig::resolve(JevProvider::TypeSafe, "", "");
+        assert_eq!(
+            (typesafe.endpoint.as_str(), typesafe.model.as_str()),
+            (DEFAULT_ENDPOINT, DEFAULT_MODEL)
+        );
     }
 }

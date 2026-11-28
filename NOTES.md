@@ -1903,3 +1903,25 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   docs in their old ones), the judge picked candidate 2, the inner Join
   merged unit + docs, the outer Join merged both, the check passed and
   Merge put greet.py, test_greet.py and GREET.md on main. ~3 minutes.
+- **Landed** #112 (2026-11-28) as 1940e13; main verified (fmt, 275/276 tests, clippy both feature sets), CI dispatched.
+
+## Jev judging with Kev on Ollama (2026-11-28)
+
+- Ollama 0.35+ serves Jev's System One format at `/v1/systemone`; Kev
+  (Apache-2.0 decision models, `ollama pull kev`, default `kev:latest` =
+  9B nvfp4 on the MLX runner) answers our `noul` / `choice` questions in
+  Jev's response shape. Local Ollama here is 0.40.17.
+- New setting **Agents → Jev judge** (`jev_provider`, `JevProvider`):
+  TypeSafe (Jev; key required), Ollama (Kev; `<OLLAMA_HOST>/v1/systemone`,
+  no key), Custom (`jev_endpoint`; key sent if set). `jev_endpoint` /
+  `jev_model` now default to empty = the provider's default; old settings
+  files that saved TypeSafe's values count as unset for the others.
+  `JevConfig::missing()` explains what's missing (key only for TypeSafe);
+  Ollama errors hint `ollama pull <model>` / "needs Ollama 0.35". Jev
+  status labels use the same provider.
+- Live: Best-of-N (2 candidates, one writes "Hello", one "Goodbye") judged
+  by Kev on Ollama with no key in the environment: winner candidate 1
+  (confidence 0.97), p(achieved) 0.82, passed; the winner's branch holds
+  the right greet.py. 276 / 277 tests, clippy both feature sets.
+- Not done: thresholds per model (pass_at stays 0.5), and evidence size vs
+  Kev's context (MAX_STATE_CHARS 100k untested against Kev with big diffs).
