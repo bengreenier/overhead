@@ -21,6 +21,8 @@ actions!(
     overhead,
     [
         ToggleSettings,
+        // The planning inspector's "How it runs" fields (model, limits).
+        ToggleHowItRuns,
         ToggleCommandPalette,
         UndoDelete,
         RedoPlan,

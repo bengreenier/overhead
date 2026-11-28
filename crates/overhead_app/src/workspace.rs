@@ -60,6 +60,42 @@ struct PlanHistory {
 const PLAN_UNDO_DEPTH: usize = 100;
 
 /// Where this workspace's board is saved.
+/// "How it runs ▸ app model · app permissions · Up to 5 rounds · …": the
+/// folded part of the planning inspector, and what's in it at a glance.
+fn how_it_runs_row(
+    id: &'static str,
+    open: bool,
+    summary: String,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::commands::ToggleHowItRuns), cx)
+        })
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text)
+                .hover(|d| d.text_color(theme.accent))
+                .child(if open {
+                    "How it runs ▾"
+                } else {
+                    "How it runs ▸"
+                }),
+        )
+        .when(!open, |d| {
+            d.child(div().text_xs().text_color(theme.text_faint).child(summary))
+        })
+}
+
 /// A loop text field's first lines as people read them: `{{goal}}` shown
 /// as "$goal" in the accent colour (editing still shows the raw text).
 fn prompt_preview(text: &str, accent: gpui::Hsla) -> gpui::AnyElement {
@@ -279,6 +315,8 @@ pub struct Workspace {
     saved_loops: Vec<crate::loop_library::Entry>,
     /// Each swarm's plan edits to undo and redo (planning mode, ⌘Z / ⇧⌘Z).
     plan_history: std::collections::HashMap<SwarmId, PlanHistory>,
+    /// The planning inspector's "How it runs" fields are showing.
+    how_it_runs: bool,
     /// A dry run of the planned swarm's loop (planning mode).
     dry_run: Option<crate::dry_run::DryRun>,
     /// Board tool `wait` calls not yet answered.
@@ -630,6 +668,7 @@ impl Workspace {
             jev_in_flight: Default::default(),
             saved_loops: Vec::new(),
             plan_history: std::collections::HashMap::new(),
+            how_it_runs: false,
             dry_run: None,
             notifier: crate::notify::system(),
             notices: Default::default(),
@@ -1634,8 +1673,15 @@ impl Workspace {
         let fields = crate::loops::fields()
             .into_iter()
             .filter(|f| (f.applies)(s.plan.template))
+            // A choice with nothing to choose (Check approval with no check
+            // command) says nothing: leave it out.
+            .filter(|f| match f.control {
+                FieldControl::Choice(options) => !options(s).is_empty(),
+                _ => true,
+            })
             .enumerate()
             .map(|(i, field)| {
+                let group = field.group;
                 let body = match field.control {
                     FieldControl::Choice(options) => div()
                         .flex()
@@ -1692,7 +1738,7 @@ impl Workspace {
                 // importing and exporting this one.
                 let saved = (field.title == "Template")
                     .then(|| self.render_saved_loops(swarm, s, &chip, theme.text_faint));
-                div()
+                let element = div()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1704,8 +1750,35 @@ impl Workspace {
                             .child(field.description),
                     )
                     .child(body)
-                    .children(saved)
-            });
+                    .children(saved);
+                (group, element)
+            })
+            .collect::<Vec<_>>();
+        // What the loop does, then how it runs (folded: model, permissions
+        // and limits rarely change, and a long scroll of equal headings
+        // said nothing about what to set first).
+        let runs_summary = {
+            let model = s.plan.model.clone().unwrap_or_else(|| "app model".into());
+            let mode = s.plan.mode.map_or("app permissions", |m| m.label());
+            let limits = s.plan.guards.lines().join(" · ");
+            format!("{model} · {mode} · {limits}")
+        };
+        let (does, runs): (Vec<_>, Vec<_>) = fields
+            .into_iter()
+            .partition(|(g, _)| *g == crate::loops::FieldGroup::Does);
+        let fields = does
+            .into_iter()
+            .map(|(_, e)| e.into_any_element())
+            .chain(std::iter::once(
+                how_it_runs_row("loop-runs", self.how_it_runs, runs_summary, &theme)
+                    .into_any_element(),
+            ))
+            .chain(
+                runs.into_iter()
+                    .filter(|_| self.how_it_runs)
+                    .map(|(_, e)| e.into_any_element()),
+            )
+            .collect::<Vec<_>>();
         let can_start = dry.is_none()
             && problems.is_empty()
             && !s.goal.trim().is_empty()
@@ -1837,14 +1910,21 @@ impl Workspace {
         s: &crate::model::Swarm,
         step: &crate::loops::Step,
         style: &ChipStyle,
-        _cx: &App,
+        cx: &App,
     ) -> impl IntoElement {
         use crate::loops::{LoopChange, NewStep, StepControl};
+        let theme = cx.global::<Theme>();
         let fields = crate::loops::step_fields()
             .into_iter()
             .filter(|f| (f.applies)(&step.work))
+            // As for the loop's fields: no options, no field.
+            .filter(|f| match f.control {
+                StepControl::Choice(options) => !options(&s.plan, step).is_empty(),
+                _ => true,
+            })
             .enumerate()
             .map(|(i, field)| {
+                let group = field.group;
                 let body = match field.control {
                     StepControl::Text(make) => {
                         let text = make(step.id);
@@ -1989,13 +2069,45 @@ impl Workspace {
                             .into_any_element()
                     }
                 };
-                div()
+                let element = div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(div().text_sm().text_color(style.text).child(field.title))
-                    .child(body)
+                    .child(body);
+                (group, element)
+            })
+            .collect::<Vec<_>>();
+        // What the step does first; how it runs (model, permissions, its
+        // timeout) folded, as for the loop.
+        let (does, runs): (Vec<_>, Vec<_>) = fields
+            .into_iter()
+            .partition(|(g, _)| *g == crate::loops::FieldGroup::Does);
+        let runs_row = (!runs.is_empty()).then(|| {
+            let model = step
+                .model
+                .clone()
+                .unwrap_or_else(|| "the loop's model".into());
+            let mode = step.mode.map_or("the loop's permissions".to_string(), |m| {
+                m.label().to_string()
             });
+            how_it_runs_row(
+                "step-runs",
+                self.how_it_runs,
+                format!("{model} · {mode}"),
+                theme,
+            )
+        });
+        let fields = does
+            .into_iter()
+            .map(|(_, e)| e.into_any_element())
+            .chain(runs_row.map(|r| r.into_any_element()))
+            .chain(
+                runs.into_iter()
+                    .filter(|_| self.how_it_runs)
+                    .map(|(_, e)| e.into_any_element()),
+            )
+            .collect::<Vec<_>>();
         div()
             .flex()
             .flex_col()
@@ -5071,6 +5183,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &ComposeLoopText, window, cx| {
                 this.compose(ComposerMode::LoopText(a.0, a.1), window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::ToggleHowItRuns, _, cx| {
+                    this.how_it_runs = !this.how_it_runs;
+                    cx.notify();
+                }),
+            )
             .on_action(cx.listener(|this, a: &TogglePlanning, _, cx| {
                 let id = a.0;
                 this.refresh_saved_loops(cx);

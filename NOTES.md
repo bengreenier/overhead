@@ -2101,3 +2101,19 @@ first, both planning behaviour changes, all five issues plus minors, and
   to 440 and wraps the rest (`PlanStepFrame.port_rows`); the canvas draws
   those rows (nothing clipped any more).
 - `excerpt` cuts at a word; agent cards quote 80 chars (two lines).
+
+### D. Less text (fix/distill-text, stacked on #123)
+
+- Every setting is one line; how it works, settings.toml keys and caveats
+  sit behind "More ▸" (`SettingDef.details`, from #123's disclosure).
+- The Terminals page showed a "will live here" placeholder that hid its
+  real setting (Font size, reachable only from the palette); it shows the
+  setting now, and `placeholder` is gone.
+- Planning inspector: `FieldGroup::{Does, Runs}` on loop and step fields.
+  What the loop (step) does shows; how it runs (model, permissions,
+  approvals, limits; a step's model, permissions, carry, timeout) folds
+  under "How it runs ▸" with a one-line summary
+  (`Workspace.how_it_runs`, `ToggleHowItRuns`). Choice fields with no
+  options (Check approval with no check command) are left out.
+- Plainer field descriptions: Check command, Judge with, Parallel
+  candidates.

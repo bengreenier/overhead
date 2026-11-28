@@ -5096,8 +5096,19 @@ fn fork_command(
 // inspector both render from this table.
 
 /// A loop parameter and how it's edited.
+/// Which part of the loop inspector a field sits in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldGroup {
+    /// What the loop does: its shape, goal, prompts and check.
+    Does,
+    /// How it runs: model, permissions, approvals and limits (folded away
+    /// until you open it).
+    Runs,
+}
+
 pub struct LoopField {
     pub title: &'static str,
+    pub group: FieldGroup,
     pub description: &'static str,
     pub control: FieldControl,
     /// Whether the field means anything for a template (hidden otherwise).
@@ -5228,6 +5239,7 @@ pub fn fields() -> Vec<LoopField> {
     vec![
         LoopField {
             title: "Template",
+            group: FieldGroup::Does,
             description: "The loop's shape. Picking one replaces the steps you have.",
             control: FieldControl::Choice(|s| {
                 let custom = s.plan.template == LoopTemplate::Custom;
@@ -5253,7 +5265,8 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Parallel candidates",
-            description: "Best-of-N: attempts per round, each in its own worktree.",
+            group: FieldGroup::Does,
+            description: "Attempts per round, each in its own worktree.",
             control: FieldControl::Choice(|s| {
                 [2u8, 3, 4, 5]
                     .map(|n| (n.to_string(), LoopChange::Workers(n), s.plan.workers == n))
@@ -5264,18 +5277,21 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Goal",
+            group: FieldGroup::Does,
             description: "What the swarm works toward. Prompts include it where they say $goal.",
             control: FieldControl::Text(TextField::Goal),
             applies: always,
         },
         LoopField {
             title: "Prompt",
+            group: FieldGroup::Does,
             description: "Sent each round.",
             control: FieldControl::Text(TextField::Prompt),
             applies: |t| t != LoopTemplate::Custom,
         },
         LoopField {
             title: "Each round",
+            group: FieldGroup::Runs,
             description: "What a round starts from.",
             control: FieldControl::Choice(|s| {
                 Carry::ALL
@@ -5293,6 +5309,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Model",
+            group: FieldGroup::Runs,
             description: "For this loop's agents.",
             control: FieldControl::Choice(|s| {
                 std::iter::once((
@@ -5319,6 +5336,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Permissions",
+            group: FieldGroup::Runs,
             description: "What agents may do without asking.",
             control: FieldControl::Choice(|s| {
                 std::iter::once((
@@ -5339,18 +5357,21 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Done marker",
+            group: FieldGroup::Does,
             description: "The agent ends its reply with this to say it's done; the prompt tells it to.",
             control: FieldControl::Text(TextField::Marker),
             applies: |t| matches!(t, LoopTemplate::Ralph | LoopTemplate::Custom),
         },
         LoopField {
             title: "Check command",
-            description: "A shell command after the agents work (e.g. `cargo test`); exit 0 passes. Empty: no check.",
+            group: FieldGroup::Does,
+            description: "A shell command run after the agents work, like cargo test. Exit 0 passes; leave it empty for no check.",
             control: FieldControl::Text(TextField::Check),
             applies: |t| t != LoopTemplate::Custom,
         },
         LoopField {
             title: "Check approval",
+            group: FieldGroup::Runs,
             description: "Commands run only once you approve their exact text.",
             control: FieldControl::Choice(|s| {
                 let command = s.plan.check.trim();
@@ -5372,7 +5393,8 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Judge with",
-            description: "Who judges: an agent session, or Jev (a decision model; one quick request, judged on the goal, final messages, checks and git changes). Who answers is Settings → Agents → Jev judge: TypeSafe's Jev (needs TYPESAFE_API_KEY or JEV_API_KEY), Kev on this machine's Ollama (no key), or any Jev-compatible endpoint.",
+            group: FieldGroup::Does,
+            description: "An agent session, or Jev: a decision model that answers in one quick request. Which Jev answers is set in Settings → Agents.",
             control: FieldControl::Choice(|s| {
                 [("Agent", JudgeWith::Agent), ("Jev", JudgeWith::Jev)]
                     .map(|(label, j)| {
@@ -5389,6 +5411,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Jev passes at",
+            group: FieldGroup::Runs,
             description: "With Jev judging: pass when its probability that the goal is achieved is at least this.",
             control: FieldControl::Choice(|s| {
                 [0.5, 0.6, 0.7, 0.8, 0.9]
@@ -5406,12 +5429,14 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Judge prompt",
+            group: FieldGroup::Does,
             description: "What the judge is asked. It sees the goal, the round and each candidate's work.",
             control: FieldControl::Text(TextField::JudgePrompt),
             applies: LoopTemplate::judged,
         },
         LoopField {
             title: "Max rounds",
+            group: FieldGroup::Runs,
             description: "Stop after this many.",
             control: FieldControl::Choice(|s| {
                 [3, 5, 10, 20, 50]
@@ -5429,6 +5454,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Budget",
+            group: FieldGroup::Runs,
             description: "Total spend; checked between rounds.",
             control: FieldControl::Choice(|s| {
                 [
@@ -5450,6 +5476,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Time limit",
+            group: FieldGroup::Runs,
             description: "Interrupts a running round.",
             control: FieldControl::Choice(|s| {
                 [Some(15), Some(30), Some(60), Some(120), None]
@@ -5468,6 +5495,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Check timeout",
+            group: FieldGroup::Runs,
             description: "A check command running longer is stopped and fails.",
             control: FieldControl::Choice(|s| {
                 [Some(1), Some(5), Some(10), Some(30), None]
@@ -5486,6 +5514,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Agents at once",
+            group: FieldGroup::Runs,
             description: "Across parallel branches and candidates; a branch waits for room before it starts.",
             control: FieldControl::Choice(|s| {
                 [None, Some(1), Some(2), Some(3), Some(4), Some(6)]
@@ -5504,6 +5533,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Stop when stalled",
+            group: FieldGroup::Runs,
             description: "Stop when this many rounds in a row end with the same reply.",
             control: FieldControl::Choice(|s| {
                 [0, 2, 3, 5]
@@ -5530,6 +5560,7 @@ pub fn fields() -> Vec<LoopField> {
 /// A field of one step, for the planning inspector.
 pub struct StepField {
     pub title: &'static str,
+    pub group: FieldGroup,
     pub applies: fn(&StepWork) -> bool,
     pub control: StepControl,
 }
@@ -5691,21 +5722,25 @@ pub fn step_fields() -> Vec<StepField> {
     vec![
         StepField {
             title: "Title",
+            group: FieldGroup::Does,
             applies: |_| true,
             control: StepControl::Text(TextField::StepTitle),
         },
         StepField {
             title: "Prompt",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
             control: StepControl::Text(TextField::StepPrompt),
         },
         StepField {
             title: "Question",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Human { .. }),
             control: StepControl::Text(TextField::StepPrompt),
         },
         StepField {
             title: "Results it can use",
+            group: FieldGroup::Does,
             applies: |w| {
                 matches!(
                     w,
@@ -5716,11 +5751,13 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Command",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Check { .. }),
             control: StepControl::Text(TextField::StepCommand),
         },
         StepField {
             title: "Approval",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Check { command, .. } if !command.trim().is_empty()),
             control: StepControl::Choice(|plan, step| match &step.work {
                 StepWork::Check { command, .. } => {
@@ -5740,6 +5777,7 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Agents",
+            group: FieldGroup::Does,
             applies: agent,
             control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Agent { workers, .. } => [1u8, 2, 3, 4, 5]
@@ -5762,6 +5800,7 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Each round",
+            group: FieldGroup::Runs,
             applies: |w| matches!(w, StepWork::Agent { workers: 1, .. }),
             control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Agent { carry, .. } => Carry::ALL
@@ -5779,6 +5818,7 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Passes when",
+            group: FieldGroup::Does,
             applies: agent,
             control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Agent { decides, .. } => vec![
@@ -5799,11 +5839,13 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Other outcomes",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Judge { .. } | StepWork::Human { .. }),
             control: StepControl::Text(TextField::StepOptions),
         },
         StepField {
             title: "Model",
+            group: FieldGroup::Runs,
             applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
             control: StepControl::Choice(|plan, step| {
                 let loops = match &plan.model {
@@ -5832,6 +5874,7 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Permissions",
+            group: FieldGroup::Runs,
             applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
             control: StepControl::Choice(|plan, step| {
                 let loops = match plan.mode {
@@ -5855,6 +5898,7 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Timeout",
+            group: FieldGroup::Runs,
             applies: |w| matches!(w, StepWork::Check { .. }),
             control: StepControl::Choice(|plan, step| {
                 let loops = match plan.guards.check_timeout_minutes {
@@ -5882,11 +5926,13 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Branches",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Split { .. }),
             control: StepControl::Text(TextField::StepLanes),
         },
         StepField {
             title: "Goes on when",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Join { .. }),
             control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Join { wait } => JoinWait::ALL
@@ -5904,11 +5950,13 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Exit codes with outcomes",
+            group: FieldGroup::Does,
             applies: |w| matches!(w, StepWork::Check { .. }),
             control: StepControl::Text(TextField::StepCodes),
         },
         StepField {
             title: "Where it goes",
+            group: FieldGroup::Does,
             applies: |_| true,
             control: StepControl::Exits(exit_rows),
         },
