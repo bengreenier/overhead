@@ -1161,6 +1161,9 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 }
                 RunState::Running if run.merging() => "merging".to_string(),
                 RunState::Running if run.judge().is_some() => "judging".to_string(),
+                RunState::Running if run.branches() > 1 => {
+                    format!("{} branches running", run.branches())
+                }
                 RunState::Running if run.active().len() > 1 => {
                     format!("{} candidates working", run.active().len())
                 }

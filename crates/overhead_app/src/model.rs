@@ -1697,8 +1697,12 @@ impl Board {
     /// After loading from disk: nothing can still be running or awaiting an
     /// approval, since the agent processes didn't survive.
     pub fn settle_after_load(&mut self) {
+        let mut dropped = Vec::new();
         for swarm in &mut self.swarms {
-            crate::loops::settle_after_load(&mut swarm.plan, swarm.run.as_mut());
+            dropped.extend(crate::loops::settle_after_load(
+                &mut swarm.plan,
+                swarm.run.as_mut(),
+            ));
         }
         for session in &mut self.sessions {
             self.revs.insert(session.id, next_revision());
@@ -1719,6 +1723,14 @@ impl Board {
                         session.status = Status::Idle;
                     }
                 }
+            }
+        }
+        // A loop's cut-off turns: it starts new sessions on Resume.
+        for target in dropped {
+            if let Some(node) = self.node_mut(&target)
+                && node.status == Status::Waiting
+            {
+                node.status = Status::Idle;
             }
         }
         let ids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
@@ -2683,16 +2695,11 @@ impl Board {
             AgentUpdate::BoardRequest { .. } => false,
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
-                let Some(run) = self
-                    .swarms
+                // (Any branch's judge: each keeps its own.)
+                self.swarms
                     .iter_mut()
                     .filter_map(|s| s.run.as_mut())
-                    .find(|r| r.judge().is_some_and(|j| j.target == target))
-                else {
-                    return false;
-                };
-                run.set_verdict(verdict);
-                true
+                    .any(|r| r.set_verdict(&target, verdict.clone()))
             }
             AgentUpdate::Usage { target, usage } => {
                 let Some(node) = self.node_mut(&target) else {

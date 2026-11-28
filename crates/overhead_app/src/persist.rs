@@ -463,6 +463,12 @@ fn reconcile_worktrees(board: &mut Board, saved: Vec<Worktree>) {
     for session in &mut board.sessions {
         session.worktree = session.worktree.and_then(|w| remap.get(&w).copied());
     }
+    // Loop runs remember where their branches work.
+    for swarm in &mut board.swarms {
+        if let Some(run) = &mut swarm.run {
+            run.remap_worktrees(|w| remap.get(&w).copied());
+        }
+    }
 }
 
 pub fn load_settings(data_dir: &Path) -> Settings {
