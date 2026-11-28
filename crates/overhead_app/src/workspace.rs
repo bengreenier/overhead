@@ -61,7 +61,7 @@ const PLAN_UNDO_DEPTH: usize = 100;
 
 /// Where this workspace's board is saved.
 /// A loop text field's first lines as people read them: `{{goal}}` shown
-/// as "‹goal›" in the accent colour (editing still shows the raw text).
+/// as "$goal" in the accent colour (editing still shows the raw text).
 fn prompt_preview(text: &str, accent: gpui::Hsla) -> gpui::AnyElement {
     let (shown, ranges) = crate::loops::prompt_display(text);
     gpui::StyledText::new(shown)

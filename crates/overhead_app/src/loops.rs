@@ -5264,7 +5264,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Goal",
-            description: "What the swarm works toward. Prompts include it where they say ‹goal›.",
+            description: "What the swarm works toward. Prompts include it where they say $goal.",
             control: FieldControl::Text(TextField::Goal),
             applies: always,
         },
@@ -5761,7 +5761,7 @@ pub fn step_fields() -> Vec<StepField> {
             }),
         },
         StepField {
-            title: "Each iteration",
+            title: "Each round",
             applies: |w| matches!(w, StepWork::Agent { workers: 1, .. }),
             control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Agent { carry, .. } => Carry::ALL
@@ -6340,11 +6340,11 @@ impl LoopPlan {
 }
 
 /// A prompt as people read it: each `{{variable}}` shown by name
-/// ("‹goal›", "‹round›"), with the byte ranges of those names for
+/// ("$goal", "$round"), with the byte ranges of those names for
 /// highlighting. Unknown `{{…}}` stay as written.
 pub fn prompt_display(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
-    // One word each: text wraps at any space (gpui breaks even at a
-    // non-breaking one), and a name must not.
+    // One word each, after a `$` (a word character to gpui's wrapper, so
+    // "$limit" never breaks across lines; brackets like ‹› would).
     let name = |var: &str| match var {
         "goal" => Some("goal"),
         "iteration" => Some("round"),
@@ -6366,7 +6366,7 @@ pub fn prompt_display(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
         match name(rest[open + 2..close].trim()) {
             Some(label) => {
                 let start = out.len();
-                out.push_str(&format!("‹{label}›"));
+                out.push_str(&format!("${label}"));
                 ranges.push(start..out.len());
             }
             None => out.push_str(&rest[open..close + 2]),
@@ -6598,9 +6598,9 @@ mod tests {
     fn prompts_show_their_variables_by_name() {
         let (text, ranges) =
             prompt_display("{{goal}}\n\nRound {{iteration}} of {{max_iterations}}. {{odd}}");
-        assert_eq!(text, "‹goal›\n\nRound ‹round› of ‹limit›. {{odd}}");
+        assert_eq!(text, "$goal\n\nRound $round of $limit. {{odd}}");
         let named: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
-        assert_eq!(named, ["‹goal›", "‹round›", "‹limit›"]);
+        assert_eq!(named, ["$goal", "$round", "$limit"]);
         // An unclosed one is left alone.
         assert_eq!(prompt_display("a {{goal").0, "a {{goal");
     }

@@ -2085,9 +2085,10 @@ first, both planning behaviour changes, all five issues plus minors, and
   disclosure (lookup order, ACP); the overlay's `More` / `more_block` /
   `SettingDef.details` are generic for the settings pass that follows.
   Agent path shown with `~` (`repo::tilde`; `display_path` also shortens).
-- Prompts show variables by name (`loops::prompt_display`: ‹goal›
-  ‹round› ‹limit› ‹feedback› ‹marker› ‹candidates› ‹winner›, one word
-  each because gpui wraps even at a non-breaking space) in the inspector
+- Prompts show variables by name (`loops::prompt_display`: $goal $round
+  $limit $feedback $marker $candidates $winner; `$` because gpui's line
+  wrapper treats it as a word character, so a name never breaks across
+  lines, while brackets like ‹› and even non-breaking spaces break) in the inspector
   previews; editing still shows `{{…}}` ("placeholders:" in the hint).
 - Limits: `Guards::lines` ("Up to 5 rounds · $5 · 60 min", "Stops on 2
   identical replies") on the Goal card; "round" replaces "iteration" in
