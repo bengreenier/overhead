@@ -847,6 +847,14 @@ impl SettingsOverlay {
                         .child(div().text_color(theme.text).child("Zoom at cursor / pan"))
                         .child(div().text_color(theme.text_muted).child("scroll / drag")),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_sm()
+                        .child(div().text_color(theme.text).child("Move between branches"))
+                        .child(div().text_color(theme.text_muted).child("← ↑ → ↓")),
+                )
                 .into_any_element(),
             section => div()
                 .flex()

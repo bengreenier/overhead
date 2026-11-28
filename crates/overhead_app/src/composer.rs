@@ -537,6 +537,7 @@ impl Render for Composer {
         let board = self.board.read(cx);
         let target = self.target(cx);
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
+        let terminal_selected = self.selected_terminal(cx).is_some();
 
         // What the composer is aimed at.
         let (aim, ready) = match (self.mode.clone(), &target) {
@@ -828,6 +829,9 @@ impl Render for Composer {
             )
             .child(div().text_color(theme.text_faint).child(if focused {
                 "↵ send · ⇧↵ newline · esc canvas"
+            } else if terminal_selected {
+                // ⌘L goes into the terminal, not a reply.
+                "⌘L to type"
             } else {
                 "⌘L to reply"
             }));

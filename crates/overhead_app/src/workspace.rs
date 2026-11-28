@@ -5023,6 +5023,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &ComposeLoopText, window, cx| {
                 this.compose(ComposerMode::LoopText(a.0, a.1), window, cx)
             }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::SelectNeighbor, _, cx| {
+                    let dir = a.0;
+                    this.with_canvas(cx, |c, cx| c.select_neighbor(dir, cx));
+                }),
+            )
             .on_action(cx.listener(|this, a: &TogglePlanning, _, cx| {
                 let id = a.0;
                 this.refresh_saved_loops(cx);

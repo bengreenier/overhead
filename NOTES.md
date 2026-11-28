@@ -2052,3 +2052,21 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### E. Accessibility floor (fix/accessibility)
+
+- Contrast, measured (WCAG relative luminance): theme text colours pass AA
+  on every surface (faint 5.66:1 at worst). Two places didn't: the swarm
+  glow's doubled core took faint captions and the failed red to 2.8–4.1:1
+  (glow now at its colour's own alpha: worst 4.85:1), and auto-applied
+  labels at 0.6 opacity fell to 3.58:1 (0.75: worst 4.99:1).
+- State never by colour alone: far out (< FAR_ZOOM, no captions) stars
+  that need you get a ring and "needs input", failed ones "failed";
+  done / running / idle already differ in brightness and glow.
+- Arrow keys move between branches and terminals (`SelectNeighbor`,
+  `canvas::neighbor`: a candidate must lie wholly past the current one's
+  edge that way; straying sideways costs double), panning if off screen,
+  zoom kept. Bound under "Workspace && !Terminal && !SettingsOverlay" so
+  terminals and inputs keep their arrows. Listed on the Keybindings page.
+- README: screen readers can't read gpui apps yet; what overhead does
+  instead. The bar's hint says "⌘L to type" when a terminal is selected.
