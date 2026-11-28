@@ -602,6 +602,12 @@ impl Render for Composer {
                     crate::loops::TextField::StepCommand(_) => {
                         format!("{name}: check command (exit 0 passes)")
                     }
+                    crate::loops::TextField::StepCodes(_) => format!(
+                        "{name}: exit codes that mean their own outcome, e.g. 2 = flaky, 3 = needs setup (0 passes; others fail)"
+                    ),
+                    crate::loops::TextField::StepOptions(_) => format!(
+                        "{name}: judge outcomes besides pass and fail, comma-separated (e.g. needs tests, wrong approach)"
+                    ),
                     crate::loops::TextField::Check => {
                         format!("{name}: check command (exit 0 passes; empty for none)")
                     }

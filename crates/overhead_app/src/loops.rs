@@ -220,7 +220,7 @@ pub const DEFAULT_JUDGE_PROMPT: &str = "You are reviewing round {{iteration}} of
 {{goal}}\n\n\
 {{candidates}}\n\n\
 Inspect the work itself (files on disk, `git diff`, run the tests as needed), not just the messages. \
-Then submit your verdict with the `submit_verdict` tool if you have it. If you don't, end your reply with these lines:\n\
+Then call the `submit_verdict` tool once with your verdict. Only if you don't have that tool, end your reply with these lines instead:\n\
 VERDICT: PASS if the goal is fully achieved, otherwise VERDICT: FAIL\n\
 {{winner}}\
 FEEDBACK: concrete guidance for the next attempt.";
@@ -336,28 +336,104 @@ pub enum Next {
 }
 
 /// How a step's work came out. Each outcome a step can have needs an exit.
+/// Judges can have named outcomes of their own ("needs tests") besides
+/// pass and fail. Saved as a string (`"pass"`, `"fail"` or the name).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(from = "String", into = "String")]
 pub enum Outcome {
     Pass,
     Fail,
+    Named(String),
 }
 
-impl Outcome {
-    /// "passes" / "fails", for messages.
-    fn verb(&self) -> &'static str {
-        match self {
-            Outcome::Pass => "passes",
-            Outcome::Fail => "fails",
+impl From<String> for Outcome {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "pass" => Outcome::Pass,
+            "fail" => Outcome::Fail,
+            _ => Outcome::Named(s),
         }
     }
 }
 
-/// Where a step goes for one of its outcomes.
+impl From<Outcome> for String {
+    fn from(o: Outcome) -> Self {
+        match o {
+            Outcome::Pass => "pass".into(),
+            Outcome::Fail => "fail".into(),
+            Outcome::Named(name) => name,
+        }
+    }
+}
+
+impl Outcome {
+    /// "passes" / "fails" / "says “needs tests”", for messages.
+    fn verb(&self) -> String {
+        match self {
+            Outcome::Pass => "passes".into(),
+            Outcome::Fail => "fails".into(),
+            Outcome::Named(name) => format!("says “{name}”"),
+        }
+    }
+}
+
+/// `name` trimmed, if it can be a new named outcome: not blank, not pass /
+/// fail, not already in `taken`.
+fn outcome_name(name: &str, taken: &[String]) -> Option<String> {
+    let name = name.trim();
+    let reserved = same_name(name, "pass") || same_name(name, "fail");
+    (!name.is_empty() && !reserved && !taken.iter().any(|t| same_name(t, name)))
+        .then(|| name.to_string())
+}
+
+/// A check's exit code that means a named outcome ("2 = flaky").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodeOutcome {
+    pub code: i32,
+    pub outcome: String,
+}
+
+/// Two outcome names mean the same thing: case, spaces, `-` and `_` aside
+/// ("needs tests" = "NEEDS_TESTS").
+pub fn same_name(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let a = norm(a);
+    !a.is_empty() && a == norm(b)
+}
+
+/// Where a step goes for one of its outcomes. With `max`, the exit can be
+/// taken that many times per round; after that the outcome goes to `then`
+/// (Done when unset). That's how an inner retry ("fix it up to 3 times")
+/// gets a limit of its own.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Exit {
     pub outcome: Outcome,
     pub to: Next,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<Next>,
+}
+
+impl Exit {
+    pub fn new(outcome: Outcome, to: Next) -> Self {
+        Exit {
+            outcome,
+            to,
+            max: None,
+            then: None,
+        }
+    }
+
+    /// Where it goes once its `max` is used up.
+    pub fn fallback(&self) -> Option<Next> {
+        self.max.map(|_| self.then.unwrap_or(Next::Finish))
+    }
 }
 
 /// One step of a loop: what it does and where each outcome leads. Steps
@@ -391,14 +467,8 @@ impl Step {
             title: title.into(),
             work,
             exits: vec![
-                Exit {
-                    outcome: Outcome::Pass,
-                    to: pass,
-                },
-                Exit {
-                    outcome: Outcome::Fail,
-                    to: fail,
-                },
+                Exit::new(Outcome::Pass, pass),
+                Exit::new(Outcome::Fail, fail),
             ],
             legacy_pass: None,
             legacy_fail: None,
@@ -407,39 +477,80 @@ impl Step {
 
     /// Where `outcome` leads (`None`: nowhere yet).
     pub fn next(&self, outcome: &Outcome) -> Option<Next> {
-        self.exits
-            .iter()
-            .find(|e| &e.outcome == outcome)
-            .map(|e| e.to)
+        self.exit(outcome).map(|e| e.to)
     }
 
-    /// Where the outcomes this step can actually have lead (a non-deciding
-    /// agent's leftover fail exit is never taken).
+    pub fn exit(&self, outcome: &Outcome) -> Option<&Exit> {
+        self.exits.iter().find(|e| &e.outcome == outcome)
+    }
+
+    /// Everywhere the outcomes this step can actually have may lead,
+    /// fallbacks of capped exits included (a non-deciding agent's leftover
+    /// fail exit is never taken).
     pub fn takeable(&self) -> impl Iterator<Item = Next> + '_ {
-        self.outcomes().into_iter().filter_map(|o| self.next(&o))
+        self.outcomes()
+            .into_iter()
+            .filter_map(|o| self.exit(&o))
+            .flat_map(|e| std::iter::once(e.to).chain(e.fallback()))
     }
 
     /// The outcomes this step's work can have. An agent step that doesn't
-    /// decide always passes.
+    /// decide always passes; a judge can also have its named outcomes.
     pub fn outcomes(&self) -> Vec<Outcome> {
-        match self.work {
+        match &self.work {
             StepWork::Agent { decides: false, .. } => vec![Outcome::Pass],
+            StepWork::Judge { options, .. } => [Outcome::Pass, Outcome::Fail]
+                .into_iter()
+                .chain(options.iter().map(|o| Outcome::Named(o.clone())))
+                .collect(),
+            StepWork::Check { codes, .. } => {
+                let mut out = vec![Outcome::Pass, Outcome::Fail];
+                for c in codes {
+                    let named = Outcome::Named(c.outcome.clone());
+                    if !out.contains(&named) {
+                        out.push(named);
+                    }
+                }
+                out
+            }
             _ => vec![Outcome::Pass, Outcome::Fail],
         }
     }
 
-    fn set_exit(&mut self, outcome: Outcome, to: Next) {
-        match self.exits.iter_mut().find(|e| e.outcome == outcome) {
-            Some(exit) => exit.to = to,
-            None => self.exits.push(Exit { outcome, to }),
+    /// A judge's named outcome matching `name` loosely (see [`same_name`]).
+    pub fn option_named(&self, name: &str) -> Option<Outcome> {
+        match &self.work {
+            StepWork::Judge { options, .. } => options
+                .iter()
+                .find(|o| same_name(o, name))
+                .map(|o| Outcome::Named(o.clone())),
+            _ => None,
         }
     }
 
-    /// Every exit pointing at `from` points at `to` instead.
+    fn exit_mut(&mut self, outcome: Outcome) -> &mut Exit {
+        let i = match self.exits.iter().position(|e| e.outcome == outcome) {
+            Some(i) => i,
+            None => {
+                self.exits.push(Exit::new(outcome, Next::Finish));
+                self.exits.len() - 1
+            }
+        };
+        &mut self.exits[i]
+    }
+
+    fn set_exit(&mut self, outcome: Outcome, to: Next) {
+        self.exit_mut(outcome).to = to;
+    }
+
+    /// Every exit (and fallback) pointing at `from` points at `to` instead.
     fn redirect(&mut self, from: Next, to: Next) {
         for exit in &mut self.exits {
             if exit.to == from {
                 exit.to = to;
+            }
+            if exit.then == Some(from) {
+                exit.then = Some(to);
             }
         }
     }
@@ -468,18 +579,79 @@ impl Step {
             }
             (
                 StepChange::Prompt(p),
-                StepWork::Agent { prompt, .. } | StepWork::Judge { prompt },
+                StepWork::Agent { prompt, .. } | StepWork::Judge { prompt, .. },
             ) => *prompt = p.clone(),
             (StepChange::Workers(n), StepWork::Agent { workers, .. }) => {
                 *workers = (*n).clamp(1, 8)
             }
             (StepChange::Carry(c), StepWork::Agent { carry, .. }) => *carry = *c,
             (StepChange::Decides(d), StepWork::Agent { decides, .. }) => *decides = *d,
-            (StepChange::Command(c), StepWork::Check { command }) => {
+            (StepChange::Command(c), StepWork::Check { command, .. }) => {
                 *command = c.trim().to_string()
             }
             (StepChange::Exit(outcome, next), _) => self.set_exit(outcome.clone(), *next),
+            (StepChange::Max(outcome, max), _) => {
+                let exit = self.exit_mut(outcome.clone());
+                exit.max = max.map(|n| n.max(1));
+                if exit.max.is_none() {
+                    exit.then = None;
+                }
+            }
+            (StepChange::Then(outcome, next), _) => {
+                self.exit_mut(outcome.clone()).then = Some(*next)
+            }
+            (StepChange::Options(names), StepWork::Judge { options, .. }) => {
+                let mut kept: Vec<String> = Vec::new();
+                for name in names {
+                    if let Some(name) = outcome_name(name, &kept) {
+                        kept.push(name);
+                    }
+                }
+                *options = kept;
+                self.sync_named_exits();
+            }
+            (StepChange::Codes(list), StepWork::Check { codes, .. }) => {
+                let mut kept: Vec<CodeOutcome> = Vec::new();
+                for (code, name) in list {
+                    let name = name.trim();
+                    // 0 passes; a code maps to one outcome. Codes may share
+                    // a name (the existing spelling wins).
+                    if *code == 0 || kept.iter().any(|c| c.code == *code) {
+                        continue;
+                    }
+                    let names: Vec<String> = kept.iter().map(|c| c.outcome.clone()).collect();
+                    let name = match names.iter().find(|n| same_name(n, name)) {
+                        Some(existing) => existing.clone(),
+                        None => match outcome_name(name, &names) {
+                            Some(name) => name,
+                            None => continue,
+                        },
+                    };
+                    kept.push(CodeOutcome {
+                        code: *code,
+                        outcome: name,
+                    });
+                }
+                *codes = kept;
+                self.sync_named_exits();
+            }
             _ => {}
+        }
+    }
+
+    /// After a step's named outcomes changed: new ones start where a fail
+    /// goes, dropped ones lose their exits.
+    fn sync_named_exits(&mut self) {
+        let outcomes = self.outcomes();
+        let fail = self.next(&Outcome::Fail).unwrap_or(Next::Finish);
+        self.exits.retain(|e| match &e.outcome {
+            Outcome::Named(_) => outcomes.contains(&e.outcome),
+            _ => true,
+        });
+        for outcome in outcomes {
+            if self.next(&outcome).is_none() && matches!(outcome, Outcome::Named(_)) {
+                self.set_exit(outcome, fail);
+            }
         }
     }
 }
@@ -495,12 +667,23 @@ pub enum StepWork {
         carry: Carry,
         decides: bool,
     },
-    /// An agent reviews the latest work and decides (`VERDICT:` lines).
-    Judge { prompt: String },
+    /// An agent reviews the latest work and decides (`VERDICT:` lines):
+    /// pass, fail, or one of `options` (named outcomes, each with its own
+    /// exit).
+    Judge {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
     /// A shell command; exit 0 passes. With several candidates it runs in
     /// each one's worktree and passes if any does (failing candidates aren't
-    /// judged).
-    Check { command: String },
+    /// judged). `codes` name other exit codes' outcomes ("2 = flaky"); any
+    /// other failure (or a timeout) is a fail.
+    Check {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codes: Vec<CodeOutcome>,
+    },
 }
 
 /// An edit to one step.
@@ -514,6 +697,15 @@ pub enum StepChange {
     Command(String),
     /// Where an outcome leads.
     Exit(Outcome, Next),
+    /// How many times per round an outcome's exit can be taken (`None`:
+    /// no limit of its own).
+    Max(Outcome, Option<u32>),
+    /// Where an outcome goes once its exit's `max` is used up.
+    Then(Outcome, Next),
+    /// A judge's named outcomes (replaces the list).
+    Options(Vec<String>),
+    /// A check's exit codes that mean named outcomes (replaces the list).
+    Codes(Vec<(i32, String)>),
 }
 
 /// A kind of step to add.
@@ -556,6 +748,8 @@ pub struct CheckRun {
     /// Which candidate it checks (index into the run's candidates).
     pub candidate: Option<usize>,
     pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
     pub output: String,
 }
 
@@ -603,9 +797,17 @@ pub enum LoopChange {
     Approve(String),
     /// Edit one step (makes the plan Custom).
     Step(StepId, StepChange),
-    /// Insert a new step after another (makes the plan Custom).
+    /// Insert a new step after another, on its pass exit (makes the plan
+    /// Custom).
     AddStep {
         after: StepId,
+        kind: NewStep,
+    },
+    /// Insert a new step on one of a step's exits: the exit leads to the new
+    /// step, which passes on to where the exit went (makes the plan Custom).
+    InsertStep {
+        from: StepId,
+        outcome: Outcome,
         kind: NewStep,
     },
     /// Remove a step; edges into it follow its pass edge instead.
@@ -670,7 +872,15 @@ impl LoopPlan {
             }
             LoopChange::AddStep { after, kind } => {
                 self.template = LoopTemplate::Custom;
-                self.add_step(*after, *kind);
+                self.add_step(*after, Outcome::Pass, *kind);
+            }
+            LoopChange::InsertStep {
+                from,
+                outcome,
+                kind,
+            } => {
+                self.template = LoopTemplate::Custom;
+                self.add_step(*from, outcome.clone(), *kind);
             }
             LoopChange::RemoveStep(id) => {
                 self.template = LoopTemplate::Custom;
@@ -700,7 +910,7 @@ impl LoopPlan {
         self.steps.first().map(|s| s.id)
     }
 
-    fn add_step(&mut self, after: StepId, kind: NewStep) {
+    fn add_step(&mut self, after: StepId, on: Outcome, kind: NewStep) {
         let Some(i) = self.steps.iter().position(|s| s.id == after) else {
             return;
         };
@@ -718,7 +928,7 @@ impl LoopPlan {
             .rev()
             .find(|s| matches!(s.work, StepWork::Agent { .. }))
             .map_or(Next::Step(id), |s| Next::Step(s.id));
-        let previous_pass = self.steps[i].next(&Outcome::Pass).unwrap_or(Next::Finish);
+        let previous = self.steps[i].next(&on).unwrap_or(Next::Finish);
         let (title, work, on_fail) = match kind {
             NewStep::Agent => (
                 "Agent",
@@ -734,6 +944,7 @@ impl LoopPlan {
                 "Judge",
                 StepWork::Judge {
                     prompt: DEFAULT_JUDGE_PROMPT.into(),
+                    options: Vec::new(),
                 },
                 back,
             ),
@@ -741,13 +952,14 @@ impl LoopPlan {
                 "Check",
                 StepWork::Check {
                     command: String::new(),
+                    codes: Vec::new(),
                 },
                 back,
             ),
         };
-        self.steps[i].set_exit(Outcome::Pass, Next::Step(id));
+        self.steps[i].set_exit(on, Next::Step(id));
         self.steps
-            .insert(i + 1, Step::new(id, title, work, previous_pass, on_fail));
+            .insert(i + 1, Step::new(id, title, work, previous, on_fail));
     }
 
     fn remove_step(&mut self, id: StepId) {
@@ -797,16 +1009,25 @@ impl LoopPlan {
         };
         for step in &self.steps {
             for outcome in step.outcomes() {
-                match step.next(&outcome) {
-                    None => out.push(format!(
+                let Some(exit) = step.exit(&outcome) else {
+                    out.push(format!(
                         "“{}” has nowhere to go when it {}.",
                         step.title,
                         outcome.verb()
-                    )),
-                    Some(next) if !exists(next) => {
-                        out.push(format!("“{}” leads to a missing step.", step.title))
-                    }
-                    Some(_) => {}
+                    ));
+                    continue;
+                };
+                if !exists(exit.to) || exit.fallback().is_some_and(|n| !exists(n)) {
+                    out.push(format!("“{}” leads to a missing step.", step.title));
+                }
+                // Caps count per round, and going back to the entry starts
+                // a new one, so a cap there would never be reached.
+                if exit.max.is_some() && exit.to == Next::Step(entry) {
+                    out.push(format!(
+                        "“{}” starts a new round when it {}, so its limit never applies (Max iterations limits rounds).",
+                        step.title,
+                        outcome.verb()
+                    ));
                 }
             }
             match &step.work {
@@ -826,8 +1047,16 @@ impl LoopPlan {
                         step.title
                     ));
                 }
-                StepWork::Check { command } if command.trim().is_empty() => {
+                StepWork::Check { command, .. } if command.trim().is_empty() => {
                     out.push(format!("“{}” has no command.", step.title));
+                }
+                StepWork::Judge { options, .. }
+                    if !options.is_empty() && self.judge_with == JudgeWith::Jev =>
+                {
+                    out.push(format!(
+                        "“{}” has outcomes besides pass and fail, but Jev only passes or fails: judge with an agent.",
+                        step.title
+                    ));
                 }
                 _ => {}
             }
@@ -903,6 +1132,7 @@ impl LoopPlan {
                 "Check",
                 StepWork::Check {
                     command: self.check.clone(),
+                    codes: Vec::new(),
                 },
                 if judged {
                     Next::Step(JUDGE)
@@ -922,6 +1152,7 @@ impl LoopPlan {
                 },
                 StepWork::Judge {
                     prompt: self.judge_prompt.clone(),
+                    options: Vec::new(),
                 },
                 Next::Finish,
                 Next::Step(AGENT),
@@ -1098,6 +1329,9 @@ pub struct LoopRun {
     /// (capped at `max_iterations` per step, which bounds in-round cycles).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visits: Vec<(StepId, u32)>,
+    /// How many times each capped exit (step, outcome) was taken this round.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken: Vec<(StepId, Outcome, u32)>,
     /// The judge's pick this iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winner: Option<u8>,
@@ -1136,6 +1370,7 @@ impl Default for LoopRun {
             pending_iteration: false,
             iteration_targets: Vec::new(),
             visits: Vec::new(),
+            taken: Vec::new(),
             winner: None,
         }
     }
@@ -1581,7 +1816,8 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
                     token.active.clear();
                 }
             }
-            follow(board, swarm, &step, passed, feedback, env, out);
+            let outcome = if passed { Outcome::Pass } else { Outcome::Fail };
+            follow(board, swarm, &step, outcome, feedback, env, out);
         }
         StepWork::Judge { .. } => {
             let Some(judge) = run.judge() else {
@@ -1631,7 +1867,17 @@ fn apply_verdict(
             token.active.clear();
         }
     }
-    follow(board, swarm, step, verdict.pass, verdict.feedback, env, out);
+    // A named outcome the judge has; else pass or fail.
+    let outcome = match verdict
+        .outcome
+        .as_deref()
+        .and_then(|o| step.option_named(o))
+    {
+        Some(named) => named,
+        None if verdict.pass => Outcome::Pass,
+        None => Outcome::Fail,
+    };
+    follow(board, swarm, step, outcome, verdict.feedback, env, out);
 }
 
 /// The request for a Jev judge step.
@@ -1769,6 +2015,8 @@ pub struct CheckReport {
     pub key: usize,
     /// Exited 0.
     pub ok: bool,
+    /// Its exit code (`None`: killed, timed out, or couldn't run).
+    pub code: Option<i32>,
     /// (The tail of) what it printed.
     pub output: String,
 }
@@ -1780,6 +2028,7 @@ pub fn check_done(board: &mut Board, report: CheckReport, env: &LoopEnv) -> Vec<
         step,
         key,
         ok,
+        code,
         output,
     } = report;
     let mut out = Vec::new();
@@ -1802,6 +2051,7 @@ pub fn check_done(board: &mut Board, report: CheckReport, env: &LoopEnv) -> Vec<
         return out;
     };
     token.checks[key].ok = Some(ok);
+    token.checks[key].code = code;
     token.checks[key].output = output;
     if token.checks.iter().any(|c| c.ok.is_none()) {
         return out;
@@ -1821,7 +2071,22 @@ pub fn check_done(board: &mut Board, report: CheckReport, env: &LoopEnv) -> Vec<
         .collect::<Vec<_>>()
         .join("\n\n");
     if let Some(step) = plan.step(step).cloned() {
-        follow(board, swarm, &step, passed, feedback, env, &mut out);
+        // Pass if any passed; else the first failure's named exit code, if
+        // the step names it; else a fail.
+        let named = match &step.work {
+            StepWork::Check { codes, .. } => checks
+                .iter()
+                .filter(|c| c.ok == Some(false))
+                .find_map(|c| codes.iter().find(|n| Some(n.code) == c.code))
+                .map(|n| Outcome::Named(n.outcome.clone())),
+            _ => None,
+        };
+        let outcome = match (passed, named) {
+            (true, _) => Outcome::Pass,
+            (false, Some(named)) => named,
+            (false, None) => Outcome::Fail,
+        };
+        follow(board, swarm, &step, outcome, feedback, env, &mut out);
     }
     out
 }
@@ -1832,7 +2097,7 @@ fn follow(
     board: &mut Board,
     swarm: SwarmId,
     step: &Step,
-    passed: bool,
+    outcome: Outcome,
     feedback: String,
     env: &LoopEnv,
     out: &mut Out,
@@ -1841,8 +2106,8 @@ fn follow(
         return;
     };
     let plan = s.plan.clone();
-    let outcome = if passed { Outcome::Pass } else { Outcome::Fail };
-    let Some(next) = step.next(&outcome) else {
+    let passed = outcome == Outcome::Pass;
+    let Some(exit) = step.exit(&outcome).cloned() else {
         finish(
             board,
             swarm,
@@ -1854,6 +2119,24 @@ fn follow(
         );
         return;
     };
+    // A capped exit taken `max` times this round goes to its fallback.
+    let mut next = exit.to;
+    let mut used_up = None;
+    if let (Some(max), Some(run)) = (exit.max, run_mut(board, swarm)) {
+        let key = (step.id, outcome.clone());
+        match run
+            .taken
+            .iter_mut()
+            .find(|(id, o, _)| (*id, o.clone()) == key)
+        {
+            Some((_, _, n)) if *n >= max => {
+                next = exit.fallback().unwrap_or(Next::Finish);
+                used_up = Some(max);
+            }
+            Some((_, _, n)) => *n += 1,
+            None => run.taken.push((step.id, outcome.clone(), 1)),
+        }
+    }
     // Going back to the entry (or finishing) ends the round.
     let ends_round = match next {
         Next::Finish => true,
@@ -1901,11 +2184,19 @@ fn follow(
     }
     match next {
         Next::Finish if passed => finish(board, swarm, FinishReason::Completed),
-        Next::Finish => finish(
-            board,
-            swarm,
-            FinishReason::Error(format!("“{}” failed", step.title)),
-        ),
+        Next::Finish => {
+            let why = match (used_up, &outcome) {
+                (Some(max), _) => format!(
+                    "“{}” still {} after {max} {}",
+                    step.title,
+                    outcome.verb(),
+                    if max == 1 { "retry" } else { "retries" }
+                ),
+                (None, Outcome::Named(name)) => format!("“{}” said “{name}”", step.title),
+                (None, _) => format!("“{}” failed", step.title),
+            };
+            finish(board, swarm, FinishReason::Error(why))
+        }
         Next::Step(id) => {
             if stalled(&run.history, plan.guards.stall_after) {
                 finish(board, swarm, FinishReason::Stalled);
@@ -1987,6 +2278,7 @@ fn advance(
             run.iteration += 1;
             run.iteration_targets.clear();
             run.visits.clear();
+            run.taken.clear();
             run.winner = None;
         }
     }
@@ -2050,7 +2342,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                 run.at(step_id).active = started;
             }
         }
-        StepWork::Judge { prompt } => {
+        StepWork::Judge { prompt, options } => {
             let eligible: Vec<&Candidate> = run
                 .candidates()
                 .iter()
@@ -2062,7 +2354,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                     board,
                     swarm,
                     &step,
-                    false,
+                    Outcome::Fail,
                     run.feedback
                         .clone()
                         .unwrap_or_else(|| "No candidate passed the check.".into()),
@@ -2072,10 +2364,10 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                 return;
             }
             start_judge(
-                board, swarm, step.id, &plan, &goal, &run, prompt, &eligible, env, out,
+                board, swarm, step.id, &plan, &goal, &run, prompt, options, &eligible, env, out,
             );
         }
-        StepWork::Check { command } => {
+        StepWork::Check { command, .. } => {
             if !plan.approved.contains(command) {
                 // Shell commands run only once a human approved this text.
                 if let Some(run) = run_mut(board, swarm) {
@@ -2098,6 +2390,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                 checks.push(CheckRun {
                     candidate,
                     ok: None,
+                    code: None,
                     output: String::new(),
                 });
                 out.push(LoopEffect::RunCheck {
@@ -2125,6 +2418,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                 checks.push(CheckRun {
                     candidate: None,
                     ok: None,
+                    code: None,
                     output: String::new(),
                 });
                 out.push(LoopEffect::RunCheck {
@@ -2311,6 +2605,7 @@ fn start_judge(
     goal: &str,
     run: &LoopRun,
     prompt: &str,
+    options: &[String],
     candidates: &[&Candidate],
     env: &LoopEnv,
     out: &mut Out,
@@ -2359,11 +2654,24 @@ fn start_judge(
     } else {
         ""
     };
-    let prompt = prompt
+    let mut prompt = prompt
         .replace("{{goal}}", goal.trim())
         .replace("{{iteration}}", &iteration.to_string())
         .replace("{{candidates}}", &text)
         .replace("{{winner}}", winner);
+    // Named outcomes are added whatever the prompt says, so edited prompts
+    // still offer them.
+    if !options.is_empty() {
+        let names = options
+            .iter()
+            .map(|o| format!("“{o}”"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        prompt.push_str(&format!(
+            "\n\nBesides pass and fail, your verdict can be one of these outcomes: {names}. \
+             Use one when it fits better than fail (as the tool's verdict, or `VERDICT: <outcome>`)."
+        ));
+    }
     // Many candidates: judge from the main worktree (paths are in the
     // prompt). One: review where it worked.
     let placement = if many {
@@ -2392,6 +2700,7 @@ fn start_judge(
             // Judges get the app's `submit_verdict` tool.
             defaults: AgentDefaults {
                 verdict_tool: true,
+                verdict_outcomes: options.to_vec(),
                 ..env.defaults.clone()
             },
         }
@@ -2444,10 +2753,15 @@ pub struct Verdict {
     pub pass: bool,
     pub winner: Option<u8>,
     pub feedback: String,
+    /// A verdict other than pass / fail: one of the judge's named outcomes
+    /// (matched loosely by the engine; an unknown name counts as a fail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 pub fn parse_verdict(reply: &str) -> Verdict {
     let mut pass = false;
+    let mut outcome = None;
     let mut winner = None;
     let mut feedback = Vec::new();
     let mut in_feedback = false;
@@ -2455,7 +2769,16 @@ pub fn parse_verdict(reply: &str) -> Verdict {
         let trimmed = line.trim().trim_start_matches(['*', '#', '-', ' ']);
         let upper = trimmed.to_ascii_uppercase();
         if let Some(rest) = upper.strip_prefix("VERDICT:") {
-            pass = rest.trim().trim_matches('*').starts_with("PASS");
+            let word = rest.trim().trim_matches('*').trim();
+            pass = word.starts_with("PASS");
+            // Anything but PASS / FAIL may name an outcome (original case).
+            outcome = (!pass && !word.starts_with("FAIL") && !word.is_empty()).then(|| {
+                trimmed["VERDICT:".len()..]
+                    .trim()
+                    .trim_matches(['*', '“', '”', '"', '`', '.'])
+                    .trim()
+                    .to_string()
+            });
             in_feedback = false;
         } else if let Some(rest) = upper.strip_prefix("WINNER:") {
             winner = rest
@@ -2476,6 +2799,7 @@ pub fn parse_verdict(reply: &str) -> Verdict {
     Verdict {
         pass,
         winner,
+        outcome,
         feedback: if feedback.is_empty() {
             reply.trim().to_string()
         } else {
@@ -2623,6 +2947,10 @@ pub enum TextField {
     StepTitle(StepId),
     StepPrompt(StepId),
     StepCommand(StepId),
+    /// A judge's named outcomes, comma- or line-separated.
+    StepOptions(StepId),
+    /// A check's named exit codes ("2 = flaky, 3 = needs setup").
+    StepCodes(StepId),
 }
 
 impl TextField {
@@ -2639,11 +2967,25 @@ impl TextField {
                 .map(|s| s.title.clone())
                 .unwrap_or_default(),
             TextField::StepPrompt(id) => match swarm.plan.step(id).map(|s| &s.work) {
-                Some(StepWork::Agent { prompt, .. } | StepWork::Judge { prompt }) => prompt.clone(),
+                Some(StepWork::Agent { prompt, .. } | StepWork::Judge { prompt, .. }) => {
+                    prompt.clone()
+                }
                 _ => String::new(),
             },
             TextField::StepCommand(id) => match swarm.plan.step(id).map(|s| &s.work) {
-                Some(StepWork::Check { command }) => command.clone(),
+                Some(StepWork::Check { command, .. }) => command.clone(),
+                _ => String::new(),
+            },
+            TextField::StepOptions(id) => match swarm.plan.step(id).map(|s| &s.work) {
+                Some(StepWork::Judge { options, .. }) => options.join(", "),
+                _ => String::new(),
+            },
+            TextField::StepCodes(id) => match swarm.plan.step(id).map(|s| &s.work) {
+                Some(StepWork::Check { codes, .. }) => codes
+                    .iter()
+                    .map(|c| format!("{} = {}", c.code, c.outcome))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 _ => String::new(),
             },
         }
@@ -2659,8 +3001,30 @@ impl TextField {
             TextField::StepTitle(id) => LoopChange::Step(id, StepChange::Title(text)),
             TextField::StepPrompt(id) => LoopChange::Step(id, StepChange::Prompt(text)),
             TextField::StepCommand(id) => LoopChange::Step(id, StepChange::Command(text)),
+            TextField::StepCodes(id) => LoopChange::Step(id, StepChange::Codes(parse_codes(&text))),
+            TextField::StepOptions(id) => LoopChange::Step(
+                id,
+                StepChange::Options(
+                    text.split([',', '\n'])
+                        .map(|o| o.trim().to_string())
+                        .collect(),
+                ),
+            ),
         }
     }
+}
+
+/// "2 = flaky, 3: needs setup" → [(2, "flaky"), (3, "needs setup")].
+/// Entries without a number and a name are skipped.
+pub fn parse_codes(text: &str) -> Vec<(i32, String)> {
+    text.split([',', '\n'])
+        .filter_map(|entry| {
+            let (code, name) = entry.split_once(['=', ':'])?;
+            let code = code.trim().parse().ok()?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| (code, name.to_string()))
+        })
+        .collect()
 }
 
 pub fn fields() -> Vec<LoopField> {
@@ -2966,21 +3330,102 @@ pub enum StepControl {
     Text(fn(StepId) -> TextField),
     /// (label, change, selected) for the given plan and step.
     Choice(StepChoices),
+    /// One row per outcome the step can have.
+    Exits(fn(&LoopPlan, &Step) -> Vec<ExitRow>),
 }
 
-/// Where a step's edge can point: every step, or Done.
-fn edge_options(plan: &LoopPlan, step: &Step, outcome: Outcome) -> Vec<(String, LoopChange, bool)> {
-    let current = step.next(&outcome);
+/// Where one of a step's outcomes leads, for the inspector. Each list is
+/// (label, change, selected).
+pub struct ExitRow {
+    /// "When it passes", "When it says “needs tests”".
+    pub title: String,
+    pub to: Vec<(String, LoopChange, bool)>,
+    /// How many times per round it may go there. Empty when a limit
+    /// wouldn't apply (to Done, or back to the entry: a new round).
+    pub limit: Vec<(String, LoopChange, bool)>,
+    /// Where it goes once the limit is used up (empty: no limit set).
+    pub then: Vec<(String, LoopChange, bool)>,
+    /// Insert a new step on this path.
+    pub insert: Vec<(String, LoopChange, bool)>,
+}
+
+/// Every step, then Done, as (label, next).
+fn destinations(plan: &LoopPlan) -> Vec<(String, Next)> {
     plan.steps
         .iter()
         .map(|s| (s.title.clone(), Next::Step(s.id)))
         .chain(std::iter::once(("Done".to_string(), Next::Finish)))
-        .map(|(label, next)| {
-            (
-                label,
-                LoopChange::Step(step.id, StepChange::Exit(outcome.clone(), next)),
-                current == Some(next),
-            )
+        .collect()
+}
+
+/// Limits offered for an exit.
+const EXIT_LIMITS: [Option<u32>; 5] = [None, Some(1), Some(2), Some(3), Some(5)];
+
+fn exit_rows(plan: &LoopPlan, step: &Step) -> Vec<ExitRow> {
+    let change = |c: StepChange| LoopChange::Step(step.id, c);
+    step.outcomes()
+        .into_iter()
+        .map(|outcome| {
+            let exit = step.exit(&outcome);
+            let to = exit.map(|e| e.to);
+            let to_list = destinations(plan)
+                .into_iter()
+                .map(|(label, next)| {
+                    let c = change(StepChange::Exit(outcome.clone(), next));
+                    (label, c, to == Some(next))
+                })
+                .collect();
+            let limited = matches!(to, Some(Next::Step(id)) if plan.entry() != Some(id));
+            let max = exit.and_then(|e| e.max);
+            let limit = if limited {
+                EXIT_LIMITS
+                    .iter()
+                    .map(|n| {
+                        let label = n.map_or("Any number".to_string(), |n| format!("{n}×"));
+                        (
+                            label,
+                            change(StepChange::Max(outcome.clone(), *n)),
+                            max == *n,
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let fallback = exit.and_then(Exit::fallback);
+            let then = if limited && max.is_some() {
+                destinations(plan)
+                    .into_iter()
+                    .filter(|(_, next)| Some(*next) != to)
+                    .map(|(label, next)| {
+                        let c = change(StepChange::Then(outcome.clone(), next));
+                        (label, c, fallback == Some(next))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let insert = NewStep::ALL
+                .iter()
+                .map(|kind| {
+                    (
+                        format!("+ {}", kind.label()),
+                        LoopChange::InsertStep {
+                            from: step.id,
+                            outcome: outcome.clone(),
+                            kind: *kind,
+                        },
+                        false,
+                    )
+                })
+                .collect();
+            ExitRow {
+                title: format!("When it {}", outcome.verb()),
+                to: to_list,
+                limit,
+                then,
+                insert,
+            }
         })
         .collect()
 }
@@ -3006,9 +3451,9 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Approval",
-            applies: |w| matches!(w, StepWork::Check { command } if !command.trim().is_empty()),
+            applies: |w| matches!(w, StepWork::Check { command, .. } if !command.trim().is_empty()),
             control: StepControl::Choice(|plan, step| match &step.work {
-                StepWork::Check { command } => {
+                StepWork::Check { command, .. } => {
                     let approved = plan.approved.contains(command);
                     vec![(
                         if approved {
@@ -3082,14 +3527,19 @@ pub fn step_fields() -> Vec<StepField> {
             }),
         },
         StepField {
-            title: "On pass, go to",
-            applies: |_| true,
-            control: StepControl::Choice(|plan, step| edge_options(plan, step, Outcome::Pass)),
+            title: "Other outcomes",
+            applies: |w| matches!(w, StepWork::Judge { .. }),
+            control: StepControl::Text(TextField::StepOptions),
         },
         StepField {
-            title: "On fail, go to",
-            applies: |w| !matches!(w, StepWork::Agent { decides: false, .. }),
-            control: StepControl::Choice(|plan, step| edge_options(plan, step, Outcome::Fail)),
+            title: "Exit codes with outcomes",
+            applies: |w| matches!(w, StepWork::Check { .. }),
+            control: StepControl::Text(TextField::StepCodes),
+        },
+        StepField {
+            title: "Where it goes",
+            applies: |_| true,
+            control: StepControl::Exits(exit_rows),
         },
     ]
 }
@@ -3259,7 +3709,7 @@ impl LoopPlan {
                         ]
                     },
                 ),
-                StepWork::Check { command } => (
+                StepWork::Check { command, codes } => (
                     StepKind::Check,
                     vec![
                         format!("$ {command}"),
@@ -3268,7 +3718,16 @@ impl LoopPlan {
                         } else {
                             "Asks for approval before it first runs".into()
                         },
-                    ],
+                    ]
+                    .into_iter()
+                    .chain((!codes.is_empty()).then(|| {
+                        codes
+                            .iter()
+                            .map(|c| format!("exit {} = {}", c.code, c.outcome))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    }))
+                    .collect(),
                 ),
             };
             steps.push(PlanStep {
@@ -3316,33 +3775,61 @@ impl LoopPlan {
                 StepWork::Judge { .. } if fans_out => ("pass", "fail: feedback"),
                 StepWork::Judge { .. } => ("approved", "changes requested"),
             };
-            let on_pass = step.next(&Outcome::Pass);
-            if let Some(next) = on_pass {
-                edges.push(PlanEdge {
-                    from: step.id.0,
-                    to: target(next),
-                    label: pass.into(),
-                    back: back.contains(&(step.id, next)),
-                    over: false,
-                });
+            // One edge per destination; outcomes that share one share it.
+            let mut drawn: Vec<(Next, Vec<String>)> = Vec::new();
+            let mut add =
+                |next: Next, label: String| match drawn.iter_mut().find(|(n, _)| *n == next) {
+                    Some((_, labels)) => {
+                        if !label.is_empty() && !labels.contains(&label) {
+                            labels.push(label);
+                        }
+                    }
+                    None => drawn.push((
+                        next,
+                        vec![label].into_iter().filter(|l| !l.is_empty()).collect(),
+                    )),
+                };
+            // Only outcomes the step can have (a non-deciding agent always
+            // passes: no fail edge to draw).
+            for outcome in step.outcomes() {
+                let Some(exit) = step.exit(&outcome) else {
+                    continue;
+                };
+                let name = match &outcome {
+                    Outcome::Pass => pass.to_string(),
+                    Outcome::Fail => fail.to_string(),
+                    Outcome::Named(name) => name.clone(),
+                };
+                let failing = outcome != Outcome::Pass;
+                let label = |next: Next| -> String {
+                    // Back to the entry starts a new round, which the guards bound.
+                    let new_round = matches!(next, Next::Step(id) if self.entry() == Some(id));
+                    match next {
+                        Next::Finish if failing => format!("{name}: stop"),
+                        _ if new_round && failing => format!("{name} ↺ {guards}"),
+                        _ => name.clone(),
+                    }
+                };
+                // A capped exit: "≤3" on it, and its fallback as an edge of
+                // its own (stopping is said in the label, not drawn to Done).
+                match (exit.max, exit.fallback()) {
+                    (Some(max), Some(Next::Finish)) => {
+                        let end = if failing { "stop" } else { "done" };
+                        add(exit.to, format!("{} ≤{max}, then {end}", label(exit.to)));
+                    }
+                    (Some(max), Some(then)) if then != exit.to => {
+                        add(exit.to, format!("{} ≤{max}", label(exit.to)));
+                        add(then, format!("{name} again"));
+                    }
+                    _ => add(exit.to, label(exit.to)),
+                }
             }
-            // A non-deciding agent always passes: no fail edge to draw.
-            if let Some(next) = step.next(&Outcome::Fail)
-                && step.outcomes().contains(&Outcome::Fail)
-                && Some(next) != on_pass
-            {
-                let is_back = back.contains(&(step.id, next));
-                // Back to the entry starts a new round, which the guards bound.
-                let new_round = matches!(next, Next::Step(id) if self.entry() == Some(id));
+            for (next, labels) in drawn {
                 edges.push(PlanEdge {
                     from: step.id.0,
                     to: target(next),
-                    label: match next {
-                        Next::Finish => format!("{fail}: stop"),
-                        _ if new_round => format!("{fail} ↺ {guards}"),
-                        _ => fail.into(),
-                    },
-                    back: is_back,
+                    label: labels.join(" / "),
+                    back: back.contains(&(step.id, next)),
                     over: false,
                 });
             }
@@ -3493,6 +3980,7 @@ mod tests {
                 mode: "default".into(),
                 model: "default".into(),
                 verdict_tool: false,
+                verdict_outcomes: Vec::new(),
                 board_tools: false,
                 hide_agent_tool: false,
             },
@@ -4066,6 +4554,7 @@ mod tests {
         // Stale answers are ignored.
         assert!(jev_done(&mut board, swarm, iteration + 1, step, Err("x".into()), &e).is_empty());
         let verdict = Verdict {
+            outcome: None,
             pass: true,
             winner: Some(2),
             feedback: "Jev judged it achieved".into(),
@@ -4365,6 +4854,7 @@ mod tests {
         assert!(!board.apply(AgentUpdate::Verdict {
             target: implementer.clone(),
             verdict: Verdict {
+                outcome: None,
                 pass: false,
                 winner: None,
                 feedback: "x".into()
@@ -4373,6 +4863,7 @@ mod tests {
         assert!(board.apply(AgentUpdate::Verdict {
             target: review.clone(),
             verdict: Verdict {
+                outcome: None,
                 pass: true,
                 winner: None,
                 feedback: "lgtm".into()
@@ -4636,6 +5127,7 @@ mod tests {
                 step,
                 key,
                 ok: false,
+                code: None,
                 output: "2 tests failed".into(),
             },
             &e,
@@ -4664,6 +5156,7 @@ mod tests {
                     step,
                     key,
                     ok: true,
+                    code: None,
                     output: String::new()
                 },
                 &e
@@ -4678,6 +5171,7 @@ mod tests {
                 step,
                 key,
                 ok: true,
+                code: None,
                 output: "ok".into(),
             },
             &e,
@@ -4727,6 +5221,7 @@ mod tests {
                     step,
                     key,
                     ok: key != 1,
+                    code: None,
                     output: "out".into(),
                 },
                 &e,
@@ -4772,6 +5267,7 @@ mod tests {
                     step,
                     key,
                     ok: false,
+                    code: None,
                     output: "broke the build".into(),
                 },
                 &e,
@@ -5022,6 +5518,7 @@ mod tests {
             step: check,
             key: 0,
             ok,
+            code: None,
             output: "1 failed".into(),
         };
         // The check fails: the Fix agent starts, still in round 1, with the
@@ -5117,8 +5614,476 @@ mod tests {
             step: check,
             key: 0,
             ok: false,
+            code: None,
             output: "1 failed".into(),
         }
+    }
+
+    /// Run the fix loop until it stops (or 40 steps), failing every check.
+    /// Returns how many times Fix ran.
+    fn fail_every_check(board: &mut Board, swarm: SwarmId, e: &LoopEnv) -> u32 {
+        let mut fixes = 0;
+        for _ in 0..40 {
+            let Some(run) = board.swarm(swarm).and_then(|s| s.run.as_ref()) else {
+                break;
+            };
+            let (iteration, step) = (run.iteration, run.step().unwrap());
+            if run.checks().is_empty() {
+                // An agent is working (Fix, or the implementer in a new round).
+                let Some(t) = active(board, swarm) else {
+                    break;
+                };
+                if board.swarm(swarm).unwrap().plan.step(step).unwrap().title == "Fix" {
+                    fixes += 1;
+                }
+                reply(board, &t, "done");
+                tick(board, e);
+                continue;
+            }
+            check_done(
+                board,
+                CheckReport {
+                    iteration,
+                    ..failed_check(swarm, step)
+                },
+                e,
+            );
+        }
+        fixes
+    }
+
+    #[test]
+    fn a_capped_retry_stops_when_its_tries_are_used_up() {
+        let mut plan = fix_loop_plan();
+        let check = plan.steps[1].id;
+        plan.apply(&LoopChange::MaxIterations(10));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(2)),
+        ));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (mut board, swarm, _) = fix_loop_at_fix(plan, &e);
+        // The first fail already started Fix (1 of 2).
+        assert_eq!(fail_every_check(&mut board, swarm, &e), 2);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Error(
+                "“Check” still fails after 2 retries".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_capped_retry_can_go_elsewhere_and_its_count_resets_each_round() {
+        let mut plan = fix_loop_plan();
+        let (implement, check) = (plan.steps[0].id, plan.steps[1].id);
+        // Every round fails the same way; that's not what this tests.
+        plan.apply(&LoopChange::StallAfter(0));
+        plan.apply(&LoopChange::MaxIterations(3));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(1)),
+        ));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Then(Outcome::Fail, Next::Step(implement)),
+        ));
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (mut board, swarm, _) = fix_loop_at_fix(plan, &e);
+        // Each round: one Fix, then the next fail starts over at the
+        // implementer. Three rounds, then max iterations.
+        assert_eq!(fail_every_check(&mut board, swarm, &e), 3);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::MaxIterations)
+        );
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(run.history.len(), 3);
+    }
+
+    /// Agent → Review; the review can pass, fail (back to the agent: a new
+    /// round) or say "needs tests", which goes to a Tests agent that hands
+    /// back to the review.
+    fn three_way_plan() -> (LoopPlan, StepId, StepId) {
+        let mut plan = LoopPlan::default();
+        let agent = plan.steps[0].id;
+        plan.apply(&LoopChange::Step(agent, StepChange::Decides(false)));
+        plan.apply(&LoopChange::AddStep {
+            after: agent,
+            kind: NewStep::Judge,
+        });
+        let review = plan.steps[1].id;
+        plan.apply(&LoopChange::Step(
+            review,
+            StepChange::Options(vec!["needs tests".into(), " ".into(), "PASS".into()]),
+        ));
+        let needs_tests = Outcome::Named("needs tests".into());
+        plan.apply(&LoopChange::InsertStep {
+            from: review,
+            outcome: needs_tests.clone(),
+            kind: NewStep::Agent,
+        });
+        let tests = plan.steps[2].id;
+        assert_eq!(
+            plan.step(review).unwrap().next(&needs_tests),
+            Some(Next::Step(tests))
+        );
+        plan.apply(&LoopChange::Step(tests, StepChange::Title("Tests".into())));
+        plan.apply(&LoopChange::Step(
+            tests,
+            StepChange::Exit(Outcome::Pass, Next::Step(review)),
+        ));
+        (plan, review, tests)
+    }
+
+    #[test]
+    fn a_judges_named_outcome_takes_its_own_exit() {
+        let (plan, review, tests) = three_way_plan();
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        assert_eq!(
+            plan.step(review).unwrap().outcomes(),
+            [
+                Outcome::Pass,
+                Outcome::Fail,
+                Outcome::Named("needs tests".into())
+            ],
+            "blank and reserved names are dropped"
+        );
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "Implemented.");
+        // The judge is told about its outcomes, and the tool offers them.
+        let judge = match &agent_cmds(tick(&mut board, &e))[..] {
+            [
+                AgentCommand::Start {
+                    target,
+                    prompt,
+                    defaults,
+                    ..
+                },
+            ] => {
+                assert!(prompt.contains("“needs tests”"), "{prompt}");
+                assert_eq!(defaults.verdict_outcomes, ["needs tests"]);
+                target.clone()
+            }
+            other => panic!("expected the judge, got {other:?}"),
+        };
+        reply(
+            &mut board,
+            &judge,
+            "No tests.\n\nVERDICT: **Needs Tests**\nFEEDBACK: cover the parser",
+        );
+        let cmds = agent_cmds(tick(&mut board, &e));
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!((run.step(), run.iteration), (Some(tests), 1), "{cmds:?}");
+        assert!(
+            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("cover the parser")),
+            "the named outcome's feedback is {{{{previous}}}}: {cmds:?}"
+        );
+        // Tests hands back to the review; a tool verdict passes it.
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "Added tests.");
+        let judge = match &agent_cmds(tick(&mut board, &e))[..] {
+            [AgentCommand::Start { target, .. }] => target.clone(),
+            other => panic!("expected the judge again, got {other:?}"),
+        };
+        reply(&mut board, &judge, "VERDICT: PASS");
+        tick(&mut board, &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+    }
+
+    #[test]
+    fn a_tool_verdict_can_name_an_outcome_and_unknown_names_fail() {
+        let (plan, review, tests) = three_way_plan();
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        for (name, expect) in [("needs_tests", Some(tests)), ("ship it later", None)] {
+            let (mut board, swarm) = board_with_swarm();
+            board.swarm_mut(swarm).unwrap().plan = plan.clone();
+            control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+            let t = active(&board, swarm).unwrap();
+            reply(&mut board, &t, "Implemented.");
+            tick(&mut board, &e);
+            let judge = active(&board, swarm).unwrap();
+            board.apply(AgentUpdate::Verdict {
+                target: judge.clone(),
+                verdict: Verdict {
+                    pass: false,
+                    winner: None,
+                    feedback: "x".into(),
+                    outcome: Some(name.into()),
+                },
+            });
+            reply(&mut board, &judge, "Submitted.");
+            tick(&mut board, &e);
+            let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+            match expect {
+                Some(step) => assert_eq!(run.step(), Some(step)),
+                // Not one of its outcomes: a fail, back to the agent (round 2).
+                None => assert_eq!((run.step(), run.iteration), (plan.entry(), 2)),
+            }
+            let _ = review;
+        }
+    }
+
+    #[test]
+    fn a_checks_exit_codes_can_name_outcomes() {
+        let mut plan = fix_loop_plan();
+        let (check, fix) = (plan.steps[1].id, plan.steps[2].id);
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Codes(parse_codes(
+                "2 = flaky, 3: FLAKY, 0 = ok, 4 = pass, nope, 2 = twice",
+            )),
+        ));
+        let step = plan.step(check).unwrap();
+        assert_eq!(
+            step.outcomes(),
+            [Outcome::Pass, Outcome::Fail, Outcome::Named("flaky".into())],
+            "0, pass/fail and repeated codes are dropped; names are shared"
+        );
+        assert_eq!(
+            step.next(&Outcome::Named("flaky".into())),
+            Some(Next::Step(fix)),
+            "starts where a fail goes"
+        );
+        // Flaky: run the check again once, then stop.
+        let flaky = Outcome::Named("flaky".into());
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(flaky.clone(), Next::Step(check)),
+        ));
+        plan.apply(&LoopChange::Step(check, StepChange::Max(flaky, Some(1))));
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        assert!(
+            plan.graph("g").steps.iter().any(|s| s
+                .detail
+                .iter()
+                .any(|d| d == "exit 2 = flaky · exit 3 = flaky")),
+            "the diagram lists the codes"
+        );
+        let text = toml::to_string(&plan).unwrap();
+        assert_eq!(toml::from_str::<LoopPlan>(&text).unwrap(), plan);
+
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let report = |code: i32| CheckReport {
+            code: Some(code),
+            ..failed_check(SwarmId(0), check)
+        };
+        // A plain failure (exit 1) still goes to Fix.
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan.clone();
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "implemented");
+        tick(&mut board, &e);
+        check_done(&mut board, CheckReport { swarm, ..report(1) }, &e);
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(run.step(), Some(fix));
+        // Exit 2 re-runs the check; exit 3 (also flaky) has no retries left.
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "implemented");
+        tick(&mut board, &e);
+        let again = check_done(&mut board, CheckReport { swarm, ..report(2) }, &e);
+        assert_eq!(checks_of(&again).len(), 1, "the check runs again");
+        check_done(&mut board, CheckReport { swarm, ..report(3) }, &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Error(
+                "“Check” still says “flaky” after 1 retry".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn verdict_lines_can_name_an_outcome() {
+        let v = parse_verdict("Hmm.\nVERDICT: needs tests.\nFEEDBACK: add some");
+        assert_eq!((v.pass, v.outcome.as_deref()), (false, Some("needs tests")));
+        let v = parse_verdict("VERDICT: **FAIL**");
+        assert_eq!((v.pass, v.outcome), (false, None));
+        let v = parse_verdict("VERDICT: PASS");
+        assert_eq!((v.pass, v.outcome), (true, None));
+    }
+
+    #[test]
+    fn editing_outcomes_keeps_their_exits_in_step() {
+        let (mut plan, review, tests) = three_way_plan();
+        let fail = plan.step(review).unwrap().next(&Outcome::Fail);
+        plan.apply(&LoopChange::Step(
+            review,
+            StepChange::Options(vec!["needs tests".into(), "Wrong approach".into()]),
+        ));
+        let step = plan.step(review).unwrap();
+        assert_eq!(
+            step.next(&Outcome::Named("needs tests".into())),
+            Some(Next::Step(tests))
+        );
+        assert_eq!(
+            step.next(&Outcome::Named("Wrong approach".into())),
+            fail,
+            "starts where a fail goes"
+        );
+        plan.apply(&LoopChange::Step(review, StepChange::Options(Vec::new())));
+        assert_eq!(
+            plan.step(review).unwrap().exits.len(),
+            2,
+            "dropped outcomes lose their exits"
+        );
+        // Tests is now unreachable but still valid.
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+    }
+
+    #[test]
+    fn limits_on_a_new_round_are_a_problem_and_named_outcomes_need_exits() {
+        let mut plan = fix_loop_plan();
+        let (implement, check) = (plan.steps[0].id, plan.steps[1].id);
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Exit(Outcome::Fail, Next::Step(implement)),
+        ));
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(2)),
+        ));
+        assert!(
+            plan.problems()
+                .iter()
+                .any(|p| p.contains("its limit never applies")),
+            "{:?}",
+            plan.problems()
+        );
+        let (mut plan, review, _) = three_way_plan();
+        plan.apply(&LoopChange::JudgeWith(JudgeWith::Jev));
+        assert!(
+            plan.problems()
+                .iter()
+                .any(|p| p.contains("Jev only passes or fails")),
+            "{:?}",
+            plan.problems()
+        );
+        plan.apply(&LoopChange::JudgeWith(JudgeWith::Agent));
+        plan.steps[1]
+            .exits
+            .retain(|e| !matches!(e.outcome, Outcome::Named(_)));
+        assert!(
+            plan.problems()
+                .contains(&"“Judge” has nowhere to go when it says “needs tests”.".to_string()),
+            "{:?}",
+            plan.problems()
+        );
+        let _ = review;
+    }
+
+    #[test]
+    fn plans_with_named_outcomes_and_limits_round_trip() {
+        let (mut plan, review, tests) = three_way_plan();
+        let named = Outcome::Named("needs tests".into());
+        plan.apply(&LoopChange::Step(
+            review,
+            StepChange::Max(named.clone(), Some(3)),
+        ));
+        plan.apply(&LoopChange::Step(
+            review,
+            StepChange::Then(named.clone(), Next::Finish),
+        ));
+        let text = toml::to_string(&plan).unwrap();
+        assert!(text.contains("outcome = \"needs tests\""), "{text}");
+        assert!(
+            !text.contains("max = ") || text.contains("max = 3"),
+            "{text}"
+        );
+        let back: LoopPlan = toml::from_str(&text).unwrap();
+        assert_eq!(back, plan);
+        let exit = back.step(review).unwrap().exit(&named).unwrap();
+        assert_eq!(
+            (exit.to, exit.max, exit.fallback()),
+            (Next::Step(tests), Some(3), Some(Next::Finish))
+        );
+    }
+
+    #[test]
+    fn the_diagram_shows_named_outcomes_and_limits() {
+        let mut plan = fix_loop_plan();
+        let (implement, check) = (plan.steps[0].id, plan.steps[1].id);
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Max(Outcome::Fail, Some(3)),
+        ));
+        let labels = |plan: &LoopPlan| -> Vec<(u8, u8, String)> {
+            plan.graph("goal")
+                .edges
+                .into_iter()
+                .map(|e| (e.from, e.to, e.label))
+                .collect()
+        };
+        let fix = plan.steps[2].id;
+        assert!(
+            labels(&plan).contains(&(check.0, fix.0, "fails ≤3, then stop".into())),
+            "{:?}",
+            labels(&plan)
+        );
+        plan.apply(&LoopChange::Step(
+            check,
+            StepChange::Then(Outcome::Fail, Next::Step(implement)),
+        ));
+        let l = labels(&plan);
+        assert!(l.contains(&(check.0, fix.0, "fails ≤3".into())), "{l:?}");
+        assert!(
+            l.iter()
+                .any(|(f, t, label)| (*f, *t) == (check.0, implement.0)
+                    && label.starts_with("fails again")),
+            "{l:?}"
+        );
+        let (plan, review, tests) = three_way_plan();
+        assert!(
+            labels(&plan).contains(&(review.0, tests.0, "needs tests".into())),
+            "{:?}",
+            labels(&plan)
+        );
     }
 
     #[test]
@@ -5382,6 +6347,70 @@ mod tests {
                 assert_eq!(run.history[1].winner, Some(2));
             }
         }
+    }
+
+    /// The demo's custom loop runs on the mock backend: the review first
+    /// says "flaky numbers" (the check runs again), says it again (its one
+    /// retry is used up: back to Measure, round 2), then approves.
+    #[test]
+    fn mock_backend_completes_the_demo_custom_loop() {
+        let (mut board, swarm) = board_with_swarm();
+        let mut plan = crate::mock::perf_plan();
+        let command = "scripts/startup-ms.sh --under 300";
+        plan.apply(&LoopChange::Approve(command.into()));
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let mut backend = MockBackend::default();
+        let mut checks = 0;
+        let mut pending = control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        for _ in 0..5000 {
+            for effect in std::mem::take(&mut pending) {
+                match effect {
+                    LoopEffect::Agent(c) => backend.submit(c),
+                    LoopEffect::RunCheck {
+                        swarm,
+                        iteration,
+                        step,
+                        key,
+                        ..
+                    } => {
+                        checks += 1;
+                        let report = CheckReport {
+                            swarm,
+                            iteration,
+                            step,
+                            key,
+                            ok: true,
+                            code: None,
+                            output: "ok".into(),
+                        };
+                        pending.extend(check_done(&mut board, report, &e));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            for u in backend.poll() {
+                board.apply(u);
+            }
+            pending.extend(tick(&mut board, &e));
+            if matches!(state(&board, swarm), RunState::Finished(_)) {
+                break;
+            }
+        }
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        assert_eq!(run.history.len(), 2, "flaky twice ends round 1");
+        assert_eq!(checks, 3, "round 1 checks twice, round 2 once");
     }
 
     /// The demo agent loops on its own: done on iteration 3.

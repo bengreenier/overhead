@@ -26,6 +26,8 @@ pub struct AgentDefaults {
     /// Offer the app's `submit_verdict` MCP tool (loop judges), when the
     /// agent supports MCP over ACP.
     pub verdict_tool: bool,
+    /// The judge's named outcomes, offered as verdicts besides pass / fail.
+    pub verdict_outcomes: Vec<String>,
     /// Offer the board tools (Settings → Agents → "Agent board tools").
     pub board_tools: bool,
     /// Take away Claude Code's own subagent tool (Agent), so helpers are
@@ -259,8 +261,9 @@ impl MockBackend {
     }
 }
 
-/// A scripted judge / reviewer for `loops` judge prompts: asks for changes in
-/// round 1, approves (picking candidate 2) from round 2.
+/// A scripted judge / reviewer for `loops` judge prompts: asks for changes
+/// (or gives its first named outcome) in round 1, approves (picking
+/// candidate 2) from round 2.
 fn demo_judge(prompt: &str) -> Option<Vec<Entry>> {
     use EntryKind::*;
     if !prompt.contains("VERDICT: PASS") {
@@ -275,7 +278,17 @@ fn demo_judge(prompt: &str) -> Option<Vec<Entry>> {
         .ok()?;
     let picks = prompt.contains("WINNER:");
     let winner = if picks { "WINNER: 2\n" } else { "" };
-    let verdict = if round >= 2 {
+    // A judge with named outcomes answers with the first one in round 1
+    // (e.g. "needs a benchmark", which can send the loop somewhere else).
+    let named = prompt
+        .split_once("your verdict can be one of these outcomes: “")
+        .and_then(|(_, rest)| rest.split_once('”'))
+        .map(|(name, _)| name.to_string());
+    let verdict = if let (1, Some(name)) = (round, &named) {
+        format!(
+            "Faster, but there's no benchmark to hold the gain.\n\nVERDICT: {name}\n{winner}FEEDBACK: Add a startup benchmark first."
+        )
+    } else if round >= 2 {
         format!(
             "Candidate work holds up: tests pass and cold start is 288ms.\n\nVERDICT: PASS\n{winner}FEEDBACK: Ship it."
         )
@@ -615,6 +628,7 @@ mod tests {
             mode: "default".into(),
             model: "default".into(),
             verdict_tool: false,
+            verdict_outcomes: Vec::new(),
             board_tools: false,
             hide_agent_tool: false,
         }

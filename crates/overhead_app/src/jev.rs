@@ -155,6 +155,7 @@ pub fn verdict(response: &Value, many: bool, pass_at: f64) -> Result<Verdict, St
         pass,
         winner,
         feedback,
+        outcome: None,
     })
 }
 

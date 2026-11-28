@@ -791,6 +791,7 @@ impl Workspace {
                                 pass,
                                 winner: many.then_some(1),
                                 feedback: "(demo) Jev judged it.".into(),
+                                outcome: None,
                             });
                         }
                         let evidence: Vec<_> = candidates
@@ -828,7 +829,7 @@ impl Workspace {
                             std::thread::sleep(Duration::from_millis(800));
                             let ok = !command.contains("fail");
                             return (
-                                ok,
+                                Some(if ok { 0 } else { 1 }),
                                 format!(
                                     "(demo) $ {command}\n{}",
                                     if ok { "ok" } else { "1 failed" }
@@ -838,9 +839,9 @@ impl Workspace {
                         crate::repo::run_check(&cwd, &command, timeout)
                     });
                     cx.spawn(async move |this, cx| {
-                        let (ok, output) = job.await;
+                        let (code, output) = job.await;
                         let _ = this.update(cx, |this, cx| {
-                            this.on_check_done(swarm, iteration, step, key, ok, output, cx)
+                            this.on_check_done(swarm, iteration, step, key, code, output, cx)
                         });
                     })
                     .detach();
@@ -888,7 +889,7 @@ impl Workspace {
         iteration: u32,
         step: crate::loops::StepId,
         key: usize,
-        ok: bool,
+        code: Option<i32>,
         output: String,
         cx: &mut Context<Self>,
     ) {
@@ -911,7 +912,8 @@ impl Workspace {
                     iteration,
                     step,
                     key,
-                    ok,
+                    ok: code == Some(0),
+                    code,
                     output,
                 },
                 &env,
@@ -1400,6 +1402,77 @@ impl Workspace {
                             },
                         ))
                         .into_any_element(),
+                    StepControl::Exits(rows) => {
+                        // One block per outcome: where it goes, an optional
+                        // per-round limit and where it goes after, and
+                        // steps to insert on that path.
+                        let chips =
+                            |key: String,
+                             label: &'static str,
+                             list: Vec<(String, LoopChange, bool)>| {
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(52.))
+                                            .text_xs()
+                                            .text_color(style.faint)
+                                            .child(label),
+                                    )
+                                    .children(list.into_iter().enumerate().map(
+                                        |(j, (label, change, on))| {
+                                            style.chip(
+                                                format!("{key}-{j}"),
+                                                label,
+                                                on,
+                                                Box::new(UpdateLoop(swarm, change)),
+                                            )
+                                        },
+                                    ))
+                            };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(rows(&s.plan, step).into_iter().enumerate().map(
+                                |(r, row)| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .pl_2()
+                                        .border_l_2()
+                                        .border_color(style.faint.opacity(0.4))
+                                        .child(
+                                            div().text_xs().text_color(style.text).child(row.title),
+                                        )
+                                        .child(chips(format!("exit-{i}-{r}-to"), "Go to", row.to))
+                                        .when(!row.limit.is_empty(), |d| {
+                                            d.child(chips(
+                                                format!("exit-{i}-{r}-max"),
+                                                "Up to",
+                                                row.limit,
+                                            ))
+                                        })
+                                        .when(!row.then.is_empty(), |d| {
+                                            d.child(chips(
+                                                format!("exit-{i}-{r}-then"),
+                                                "Then",
+                                                row.then,
+                                            ))
+                                        })
+                                        .child(chips(
+                                            format!("exit-{i}-{r}-add"),
+                                            "Insert",
+                                            row.insert,
+                                        ))
+                                },
+                            ))
+                            .into_any_element()
+                    }
                 };
                 div()
                     .flex()
@@ -1986,6 +2059,7 @@ impl Workspace {
             mode: settings.agent_mode.acp_id().into(),
             model: settings.agent_model.clone(),
             verdict_tool: false,
+            verdict_outcomes: Vec::new(),
             board_tools: settings.agent_tools != crate::settings::AgentTools::Off,
             hide_agent_tool: !settings.claude_subagents,
         }
