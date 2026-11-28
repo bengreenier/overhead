@@ -1716,6 +1716,28 @@ impl Workspace {
                                 .text_base()
                                 .child(format!("Plan · {}", s.name)),
                         )
+                        // Start from here too: the swarm's own ▶ Start is
+                        // tiny while the canvas is zoomed out to fit the plan.
+                        .when(
+                            dry.is_none()
+                                && problems.is_empty()
+                                && !s.goal.trim().is_empty()
+                                && s
+                                    .run
+                                    .as_ref()
+                                    .is_none_or(|r| matches!(r.state, crate::loops::RunState::Finished(_))),
+                            |d| {
+                                d.child(chip(
+                                    "plan-start".into(),
+                                    "▶ Start".into(),
+                                    false,
+                                    Box::new(crate::commands::ControlLoop(
+                                        swarm,
+                                        crate::loops::LoopControl::Start,
+                                    )),
+                                ))
+                            },
+                        )
                         .when(dry.is_none(), |d| {
                             d.child(chip(
                                 "plan-dry-run".into(),

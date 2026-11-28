@@ -3051,16 +3051,14 @@ fn render_cluster(
                     Box::new(ComposeLoopText(rail.swarm, crate::loops::TextField::Goal)),
                 )
             } else {
+                // The rail right above has ▶ Start: no second button.
                 (
-                    "No sessions yet. Starting the loop runs its first iteration here.",
+                    "No sessions yet. ▶ Start runs the loop's first round here.",
                     Box::new(ControlLoop(rail.swarm, LoopControl::Start)),
                 )
             };
-            let label = if rail.goal_missing {
-                "Set goal…"
-            } else {
-                "▶ Start loop"
-            };
+            let button = rail.goal_missing;
+            let label = "Set goal…";
             d.child(
                 div()
                     .absolute()
@@ -3075,22 +3073,24 @@ fn render_cluster(
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(div().min_w_0().truncate().child(hint))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("empty-{}", rail.swarm)))
-                            .flex_none()
-                            .px(px(8. * z))
-                            .rounded(px(4. * z))
-                            .border(px(z.max(0.5)))
-                            .border_color(theme.accent)
-                            .text_color(theme.accent)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.accent.opacity(0.15)))
-                            .on_click(move |_, window, cx| {
-                                window.dispatch_action(action.boxed_clone(), cx)
-                            })
-                            .child(label),
-                    ),
+                    .when(button, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("empty-{}", rail.swarm)))
+                                .flex_none()
+                                .px(px(8. * z))
+                                .rounded(px(4. * z))
+                                .border(px(z.max(0.5)))
+                                .border_color(theme.accent)
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme.accent.opacity(0.15)))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(action.boxed_clone(), cx)
+                                })
+                                .child(label),
+                        )
+                    }),
             )
         })
         .when_some(rail, |d, rail| {
