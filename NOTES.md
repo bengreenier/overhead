@@ -1813,3 +1813,6 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   candidates' `git commit` needed approval in Accept edits (approved with
   ⌘Y). The step's model override was set (opus) but every alias maps to
   the local model there, so that part is covered by tests only.
+- Landed as #110. One `cargo fmt` reflow in `layout.rs` (the label-gap
+  loop) was missed before pushing; fixed right after. Run `cargo fmt`
+  after the last edit, not before it.
