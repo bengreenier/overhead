@@ -4697,9 +4697,17 @@ impl Workspace {
                 .px_2()
                 .py(px(2.))
                 .rounded_md()
+                // A hairline at rest: these are controls, unlike the counts
+                // and labels beside them ("Grouped by …" read as plain text).
+                .border_1()
+                .border_color(theme.border)
                 .text_color(theme.text_muted)
                 .cursor_pointer()
-                .hover(|d| d.bg(theme.surface_raised).text_color(theme.text))
+                .hover(|d| {
+                    d.bg(theme.surface_raised)
+                        .border_color(theme.border_strong)
+                        .text_color(theme.text)
+                })
                 .tooltip(crate::tooltip::tip_with_keys(tip, action.boxed_clone()))
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                 .child(label)

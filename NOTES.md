@@ -2052,3 +2052,13 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### F. Minor polish (fix/minor-polish), partial
+
+- Top-bar controls (needs input, grouping, zoom, commands) get a hairline
+  border at rest, so "Grouped by …" reads as a control, not a label.
+- A Jev dry-run step notes why it offers two picks and where the line is
+  ("…passes at 0.80 or more"); test covers it.
+- Still to do: a scroll cue in Settings; two overlaps at ~23% zoom (the
+  "No swarm" header over "scratch", a caption into a neighbour's label);
+  then polish and a fresh critique.
