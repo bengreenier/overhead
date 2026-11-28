@@ -1175,11 +1175,16 @@ impl LoopPlan {
                 .unwrap_or(0)
                 .saturating_add(1),
         );
-        // Fail edges go back to the nearest agent step at or before it.
+        // Fail edges go back to the nearest agent step at or before it (in
+        // a parallel branch, one of that branch's own).
+        let branch = self.branch_at(after, &on);
         let back = self.steps[..=i]
             .iter()
             .rev()
-            .find(|s| matches!(s.work, StepWork::Agent { .. }))
+            .find(|s| {
+                matches!(s.work, StepWork::Agent { .. })
+                    && branch.as_ref().is_none_or(|b| b.contains(&s.id))
+            })
             .map_or(Next::Step(id), |s| Next::Step(s.id));
         let previous = self.steps[i].next(&on).unwrap_or(Next::Finish);
         if kind == NewStep::Parallel {
@@ -1560,10 +1565,25 @@ impl LoopPlan {
     }
 
     /// The steps one branch of a Split runs (from `start` up to, not
-    /// including, a Join, the entry or Done) and the Joins it reaches.
+    /// including, its Join, the entry or Done) and the Joins it reaches. A
+    /// Split inside the branch counts with all of its own branches and its
+    /// Join, and the branch goes on after that Join.
     fn branch_region(
         &self,
         start: Next,
+    ) -> (
+        std::collections::BTreeSet<StepId>,
+        std::collections::BTreeSet<StepId>,
+    ) {
+        self.region_from(start, &mut Vec::new())
+    }
+
+    /// `branch_region`, with the Splits being walked (so a branch that
+    /// leads back to its own Split doesn't recurse forever).
+    fn region_from(
+        &self,
+        start: Next,
+        splits: &mut Vec<StepId>,
     ) -> (
         std::collections::BTreeSet<StepId>,
         std::collections::BTreeSet<StepId>,
@@ -1582,13 +1602,36 @@ impl LoopPlan {
             if Some(id) == entry || !steps.insert(id) {
                 continue;
             }
+            if let StepWork::Split { lanes } = &step.work
+                && !splits.contains(&id)
+            {
+                splits.push(id);
+                let mut inner = std::collections::BTreeSet::new();
+                for lane in lanes {
+                    let Some(start) = step.next(&Outcome::Named(lane.clone())) else {
+                        continue;
+                    };
+                    let (region, reached) = self.region_from(start, splits);
+                    steps.extend(region);
+                    inner.extend(reached);
+                }
+                splits.pop();
+                // Its own problems are reported for it; the branch goes on
+                // only after one Join.
+                if let [join] = inner.iter().copied().collect::<Vec<_>>()[..]
+                    && steps.insert(join)
+                    && let Some(join) = self.step(join)
+                {
+                    stack.extend(join.takeable());
+                }
+                continue;
+            }
             stack.extend(step.takeable());
         }
         (steps, joins)
     }
 
     /// The Join a Split's branches meet at, if they all reach the same one.
-    #[cfg(test)]
     pub fn join_of(&self, split: StepId) -> Option<StepId> {
         let step = self.step(split)?;
         let mut join = None;
@@ -1605,17 +1648,40 @@ impl LoopPlan {
         join
     }
 
+    /// The steps of the innermost parallel branch that a step added on
+    /// `after`'s `on` exit would be in (`None`: not in a branch).
+    fn branch_at(&self, after: StepId, on: &Outcome) -> Option<std::collections::BTreeSet<StepId>> {
+        let mut best: Option<std::collections::BTreeSet<StepId>> = None;
+        for split in &self.steps {
+            let StepWork::Split { lanes } = &split.work else {
+                continue;
+            };
+            for lane in lanes {
+                let Some(start) = split.next(&Outcome::Named(lane.clone())) else {
+                    continue;
+                };
+                let (region, _) = self.branch_region(start);
+                let inside = region.contains(&after)
+                    || (split.id == after && *on == Outcome::Named(lane.clone()));
+                if inside && best.as_ref().is_none_or(|b| region.len() < b.len()) {
+                    best = Some(region);
+                }
+            }
+        }
+        best
+    }
+
     /// What would keep parallel branches from running: each Split's
-    /// branches must meet at one Join, run steps of their own, and not
-    /// split again, merge, or fan out inside.
+    /// branches must meet at a Join of its own, run steps of their own, and
+    /// be the only way into that Join.
     fn parallel_problems(&self, out: &mut Vec<String>) {
         let mut push = |p: String| {
             if !out.contains(&p) {
                 out.push(p);
             }
         };
-        // Steps that may lead into each Join: its Split's branches.
-        let mut feeds: Vec<(StepId, StepId)> = Vec::new();
+        // Each Split's Join, and the steps allowed to lead into it.
+        let mut joined: Vec<(StepId, StepId, std::collections::BTreeSet<StepId>)> = Vec::new();
         for split in &self.steps {
             let StepWork::Split { lanes } = &split.work else {
                 continue;
@@ -1625,6 +1691,7 @@ impl LoopPlan {
                 continue;
             }
             let mut joins = std::collections::BTreeSet::new();
+            let mut feeds = std::collections::BTreeSet::from([split.id]);
             let mut seen: Vec<(String, std::collections::BTreeSet<StepId>)> = Vec::new();
             for lane in lanes {
                 let Some(start) = split.next(&Outcome::Named(lane.clone())) else {
@@ -1637,6 +1704,12 @@ impl LoopPlan {
                         split.title
                     ));
                 }
+                if region.contains(&split.id) {
+                    push(format!(
+                        "“{}”'s branch “{lane}” leads back to “{}”: branches go on to their Join.",
+                        split.title, split.title
+                    ));
+                }
                 joins.extend(reached.iter().copied());
                 for (other, theirs) in &seen {
                     if let Some(shared) = region.intersection(theirs).next() {
@@ -1647,47 +1720,51 @@ impl LoopPlan {
                         ));
                     }
                 }
-                for id in &region {
-                    let Some(step) = self.step(*id) else { continue };
-                    let why = match &step.work {
-                        StepWork::Split { .. } => "splits again inside a parallel branch",
-                        StepWork::Merge => "merges inside a parallel branch: merge after the Join",
-                        StepWork::Agent { workers, .. } if *workers > 1 => {
-                            "runs several agents inside a parallel branch: use one per branch"
-                        }
-                        _ => continue,
-                    };
-                    push(format!("“{}” {why}.", step.title));
-                }
-                feeds.extend(region.iter().map(|id| (*id, split.id)));
-                feeds.push((split.id, split.id));
+                feeds.extend(region.iter().copied());
                 seen.push((lane.clone(), region));
             }
-            if joins.len() > 1 {
-                push(format!(
+            match joins.iter().copied().collect::<Vec<_>>()[..] {
+                [join] => {
+                    if let Some((other, _, _)) = joined.iter().find(|(_, j, _)| *j == join) {
+                        let title = |id: StepId| self.step(id).map_or("", |s| s.title.as_str());
+                        push(format!(
+                            "“{}” and “{}” both join at “{}”: give each Split a Join of its own.",
+                            title(*other),
+                            split.title,
+                            title(join)
+                        ));
+                    }
+                    joined.push((split.id, join, feeds));
+                }
+                [] => {}
+                _ => push(format!(
                     "“{}”'s branches must all lead to the same Join.",
                     split.title
-                ));
+                )),
             }
         }
         for join in &self.steps {
             if !matches!(join.work, StepWork::Join { .. }) {
                 continue;
             }
-            let into: Vec<&Step> = self
+            let mine = joined.iter().find(|(_, j, _)| *j == join.id);
+            for step in self
                 .steps
                 .iter()
                 .filter(|s| s.takeable().any(|n| n == Next::Step(join.id)))
-                .collect();
-            if into.is_empty() {
-                continue;
-            }
-            for step in into {
-                if !feeds.iter().any(|(id, _)| *id == step.id) {
-                    push(format!(
+            {
+                match mine {
+                    Some((_, _, feeds)) if feeds.contains(&step.id) => {}
+                    Some((split, _, _)) => push(format!(
+                        "“{}” leads to “{}” from outside “{}”'s branches: only its branches go to its Join.",
+                        step.title,
+                        join.title,
+                        self.step(*split).map_or("", |s| s.title.as_str())
+                    )),
+                    None => push(format!(
                         "“{}” leads to “{}” outside a parallel branch: only a Split's branches go to a Join.",
                         step.title, join.title
-                    ));
+                    )),
                 }
             }
         }
@@ -1954,6 +2031,9 @@ pub struct LoopRun {
     /// Splits entered so far (numbers each one's branches and worktrees).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub splits: u32,
+    /// Worktrees the run made (branches, candidates, joins), for cleanup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<crate::model::WorktreeId>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1998,6 +2078,7 @@ impl Default for LoopRun {
             results: Vec::new(),
             resume_step: false,
             splits: 0,
+            made: Vec::new(),
         }
     }
 }
@@ -2051,20 +2132,90 @@ pub struct Token {
     /// A branch's latest worker (the run's `head` is the main line's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<Target>,
+    /// The Split that made this branch (its Join is where it waits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<StepId>,
+    /// The branches this one is inside, outermost first (a Split inside a
+    /// branch): restored, innermost first, as each inner Join finishes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outer: Vec<Frame>,
     /// Waiting at its Join: whether it got there passing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrived: Option<bool>,
-    /// The branches a Join is merging (their worktree branches).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub joining: Vec<String>,
-    /// Waiting for room under the run's cap on agents at once.
+    /// The Join merge it's doing, once its branches are in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<JoinWork>,
+    /// Waiting for room under the run's cap on agents at once (or for
+    /// another branch's merge into the same checkout).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// After a restart: Resume starts its step again (its sessions, checks,
+    /// question or merge were lost; its worktree wasn't).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
+}
+
+/// A branch a token is inside of, set aside while an inner Split's branches
+/// run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    pub lane: String,
+    pub group: u32,
+    pub split: Option<StepId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<Target>,
+}
+
+/// A Join's merge: the branches that count, into a worktree of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JoinWork {
+    /// The Split group it joins (names its worktree).
+    pub group: u32,
+    /// Their worktree branches, merged in order.
+    pub branches: Vec<String>,
+    /// The join's worktree and branch, once made (a restart reuses them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl Token {
     fn is_empty(&self) -> bool {
         *self == Token::default()
+    }
+
+    /// This branch, to set aside while an inner Split's branches run.
+    fn frame(&self) -> Option<Frame> {
+        Some(Frame {
+            lane: self.lane.clone()?,
+            group: self.group?,
+            split: self.split,
+            placement: self.placement,
+            branch: self.branch.clone(),
+            head: self.head.clone(),
+        })
+    }
+
+    /// Become the branch it was inside of again (`None`: the main line).
+    fn restore(&mut self, frame: Option<Frame>) {
+        self.lane = frame.as_ref().map(|f| f.lane.clone());
+        self.group = frame.as_ref().map(|f| f.group);
+        self.split = frame.as_ref().and_then(|f| f.split);
+        self.placement = frame.as_ref().and_then(|f| f.placement);
+        self.branch = frame.as_ref().and_then(|f| f.branch.clone());
+        self.head = frame.and_then(|f| f.head);
+        self.arrived = None;
+        self.candidates.clear();
+    }
+
+    /// Inside the branches of Split group `group` (directly or nested).
+    fn within(&self, group: u32) -> bool {
+        self.group == Some(group) || self.outer.iter().any(|f| f.group == group)
     }
 
     /// Stop its sessions, checks, approval and merge (the step stays).
@@ -2228,6 +2379,26 @@ impl LoopRun {
         if self.tokens.is_empty() && !legacy.is_empty() {
             self.tokens.push(legacy);
         }
+    }
+
+    /// Re-point every worktree the run refers to after loading (worktree
+    /// ids can shift between launches); `map` gives each saved id's new one.
+    pub fn remap_worktrees(
+        &mut self,
+        map: impl Fn(crate::model::WorktreeId) -> Option<crate::model::WorktreeId>,
+    ) {
+        let fix = |p: &mut Placement| p.worktree = p.worktree.and_then(&map);
+        fix(&mut self.placement);
+        for t in &mut self.tokens {
+            t.placement.iter_mut().for_each(fix);
+            for f in &mut t.outer {
+                f.placement.iter_mut().for_each(fix);
+            }
+            if let Some(j) = &mut t.join {
+                j.placement.iter_mut().for_each(fix);
+            }
+        }
+        self.made = self.made.iter().filter_map(|id| map(*id)).collect();
     }
 }
 
@@ -2437,11 +2608,30 @@ pub fn control(
             {
                 run.pending_iteration = false;
                 advance(board, swarm, tid, step, true, env, &mut out);
-            } else if run.resume_step
-                && let Some(step) = run.step()
-            {
-                run.resume_step = false;
-                enter(board, swarm, tid, step, env, &mut out);
+            } else {
+                // What a restart interrupted starts again: the main line's
+                // step, or each branch's.
+                let main = std::mem::take(&mut run.resume_step);
+                let mut again = Vec::new();
+                for (i, t) in run.tokens.iter_mut().enumerate() {
+                    if (t.resume || (main && i == 0))
+                        && let Some(step) = t.step
+                    {
+                        t.resume = false;
+                        again.push((t.id, step));
+                    }
+                }
+                for (tid, step) in again {
+                    let live = board
+                        .swarm(swarm)
+                        .and_then(|s| s.run.as_ref())
+                        .is_some_and(|r| {
+                            !matches!(r.state, RunState::Finished(_)) && r.token_by(tid).is_some()
+                        });
+                    if live {
+                        enter(board, swarm, tid, step, env, &mut out);
+                    }
+                }
             }
         }
         LoopControl::Stop => {
@@ -2765,12 +2955,27 @@ fn apply_verdict(
         .or(candidates.first())
         .cloned();
     let lane = run.token_by(tid).is_some_and(|t| t.lane.is_some());
+    let chosen_worktree = chosen
+        .as_ref()
+        .and_then(|c| board.session(c.target.session))
+        .and_then(|s| s.worktree);
     if let Some(run) = run_mut(board, swarm) {
         if let Some(chosen) = &chosen {
             run.set_head(tid, chosen.target.clone());
-            // Inside a branch the work stays on the branch's worktree.
-            if chosen.branch.is_some() && !lane {
-                run.head_branch = chosen.branch.clone();
+            match (&chosen.branch, lane) {
+                // Inside a parallel branch, the branch goes on from the
+                // winner's worktree (and its Join merges the winner).
+                (Some(branch), true) => {
+                    if let Some(token) = run.token_mut(tid) {
+                        token.branch = Some(branch.clone());
+                        token.placement = Some(Placement {
+                            swarm: Some(swarm),
+                            worktree: chosen_worktree,
+                        });
+                    }
+                }
+                (Some(branch), false) => run.head_branch = Some(branch.clone()),
+                (None, _) => {}
             }
             if !lane {
                 run.winner = (chosen.n > 0).then_some(chosen.n);
@@ -2879,6 +3084,7 @@ pub fn jev_waiting(board: &Board) -> Vec<(SwarmId, u32, StepId, u32)> {
                     && t.active.is_empty()
                     && t.checks.is_empty()
                     && !t.queued
+                    && !t.resume
                     && t.awaiting_approval.is_none())
                 .then_some((s.id, run.iteration, step, t.id))
             })
@@ -3155,17 +3361,35 @@ fn follow(
     {
         run.feedback = Some(feedback.clone());
     }
-    let lane = board
+    let split = board
         .swarm(swarm)
         .and_then(|s| s.run.as_ref())
         .and_then(|r| r.token_by(tid))
-        .is_some_and(|t| t.lane.is_some());
+        .and_then(|t| t.lane.as_ref().map(|_| t.split));
+    let lane = split.is_some();
     if !ends_round {
         let Next::Step(id) = next else {
             return;
         };
         // A branch reaching its Join waits there for the others.
-        if lane && matches!(plan.step(id).map(|s| &s.work), Some(StepWork::Join { .. })) {
+        if let Some(split) = split
+            && matches!(plan.step(id).map(|s| &s.work), Some(StepWork::Join { .. }))
+        {
+            let ours = split.is_none_or(|s| plan.join_of(s) == Some(id));
+            if !ours {
+                let title = plan.step(id).map_or("", |s| s.title.as_str());
+                finish(
+                    board,
+                    swarm,
+                    FinishReason::Error(format!(
+                        "a branch of “{}” reached “{title}”, which isn't its Join",
+                        split
+                            .and_then(|s| plan.step(s))
+                            .map_or("", |s| s.title.as_str())
+                    )),
+                );
+                return;
+            }
             arrive(board, swarm, tid, id, passed, env, out);
             return;
         }
@@ -3177,7 +3401,7 @@ fn follow(
     // A branch leaving for Done or the entry ends the round for every
     // branch: the others stop, and this one goes on as the main line.
     if lane {
-        collapse(board, swarm, tid, out);
+        collapse(board, swarm, tid, None, out);
     }
     // The iteration ends here.
     let Some(run) = run_mut(board, swarm) else {
@@ -3311,17 +3535,20 @@ fn advance(
     enter(board, swarm, tid, step, env, out);
 }
 
-/// End parallel branches early: every token but `keep` stops (sessions
-/// interrupted, questions taken down) and `keep` becomes the main line.
-fn collapse(board: &mut Board, swarm: SwarmId, keep: u32, out: &mut Out) {
+/// End parallel branches: the other branches of Split group `group` (and
+/// any branches nested in them) stop, sessions interrupted and questions
+/// taken down, and `keep` becomes the branch that Split was in (the main
+/// line at the top). `group` `None`: every other token stops and `keep`
+/// becomes the main line (the round ends).
+fn collapse(board: &mut Board, swarm: SwarmId, keep: u32, group: Option<u32>, out: &mut Out) {
     let others: Vec<u32> = board
         .swarm(swarm)
         .and_then(|s| s.run.as_ref())
         .map(|r| {
             r.tokens
                 .iter()
+                .filter(|t| t.id != keep && group.is_none_or(|g| t.within(g)))
                 .map(|t| t.id)
-                .filter(|id| *id != keep)
                 .collect()
         })
         .unwrap_or_default();
@@ -3345,14 +3572,101 @@ fn collapse(board: &mut Board, swarm: SwarmId, keep: u32, out: &mut Out) {
         }
     }
     if let Some(token) = run.token_mut(keep) {
-        token.lane = None;
-        token.group = None;
-        token.placement = None;
-        token.branch = None;
-        token.head = None;
-        token.arrived = None;
-        token.candidates.clear();
+        let frame = match group {
+            Some(_) => token.outer.pop(),
+            None => {
+                token.outer.clear();
+                None
+            }
+        };
+        token.restore(frame);
     }
+}
+
+/// A parallel branch that fanned out with no judge after it: it goes on
+/// with its first candidate that didn't fail a check (so what it merges or
+/// splits from has the candidates' work).
+fn pick_candidate(board: &mut Board, swarm: SwarmId, tid: u32) {
+    let Some(token) = board
+        .swarm(swarm)
+        .and_then(|s| s.run.as_ref())
+        .and_then(|r| r.token_by(tid))
+    else {
+        return;
+    };
+    if token.lane.is_none()
+        || token.candidates.len() < 2
+        || token
+            .candidates
+            .iter()
+            .any(|c| c.branch.is_some() && c.branch == token.branch)
+    {
+        return;
+    }
+    let Some(chosen) = token
+        .candidates
+        .iter()
+        .find(|c| c.branch.is_some() && c.check != Some(false))
+        .or_else(|| token.candidates.iter().find(|c| c.branch.is_some()))
+        .cloned()
+    else {
+        return;
+    };
+    let worktree = board
+        .session(chosen.target.session)
+        .and_then(|s| s.worktree);
+    if let Some(token) = run_mut(board, swarm).and_then(|r| r.token_mut(tid)) {
+        token.branch = chosen.branch;
+        token.head = Some(chosen.target);
+        token.placement = Some(Placement {
+            swarm: Some(swarm),
+            worktree,
+        });
+    }
+}
+
+/// Make a worktree for the run, named `name` (or `name-2`, … when that's
+/// taken, e.g. by an earlier try of the same step), on a new branch from
+/// `base`; the run remembers it for cleanup. Returns its id and branch.
+fn new_worktree(
+    board: &mut Board,
+    swarm: SwarmId,
+    name: &str,
+    base: Option<&str>,
+    env: &LoopEnv,
+) -> Result<(crate::model::WorktreeId, String), String> {
+    let mut last = format!("every worktree name like {name} is taken");
+    for k in 1..=20 {
+        let candidate = if k == 1 {
+            name.to_string()
+        } else {
+            format!("{name}-{k}")
+        };
+        let branch = format!("overhead/{candidate}");
+        let suffix = format!("/{candidate}");
+        if board
+            .worktrees
+            .iter()
+            .any(|w| w.branch == branch || w.path.ends_with(&suffix))
+        {
+            continue;
+        }
+        match (env.make_worktree)(&candidate, base) {
+            Ok((path, branch)) => {
+                let id = board.add_worktree(path, branch.clone());
+                if let Some(run) = run_mut(board, swarm)
+                    && !run.made.contains(&id)
+                {
+                    run.made.push(id);
+                }
+                return Ok((id, branch));
+            }
+            // Left over from an earlier run: try the next name.
+            Err(e) if e.contains("already exists") => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
 }
 
 /// A branch got to its Join (`passed`: how its last step came out). When
@@ -3377,6 +3691,7 @@ fn arrive(
     let StepWork::Join { wait } = join_step.work else {
         return;
     };
+    pick_candidate(board, swarm, tid);
     let Some(run) = run_mut(board, swarm) else {
         return;
     };
@@ -3385,14 +3700,24 @@ fn arrive(
     };
     token.step = Some(join);
     token.arrived = Some(passed);
-    let group = token.group;
-    let siblings: Vec<Token> = run
+    let Some(group) = token.group else {
+        return;
+    };
+    // Its Split's branches; one that split again counts once all of its
+    // own branches joined back.
+    let related: Vec<Token> = run
         .tokens
         .iter()
-        .filter(|t| t.group == group)
+        .filter(|t| t.within(group))
         .cloned()
         .collect();
-    let all_in = siblings.iter().all(|t| t.arrived.is_some());
+    let all_in = related
+        .iter()
+        .all(|t| t.group == Some(group) && t.arrived.is_some());
+    let siblings: Vec<Token> = related
+        .into_iter()
+        .filter(|t| t.group == Some(group))
+        .collect();
     let ok = |t: &&Token| t.arrived == Some(true);
     let branches = |list: Vec<&Token>| -> Vec<String> {
         list.into_iter().filter_map(|t| t.branch.clone()).collect()
@@ -3417,8 +3742,9 @@ fn arrive(
     let Some((pass, merging)) = decided else {
         return;
     };
-    // The branches become one line: this token.
-    collapse(board, swarm, tid, out);
+    // The branches become one line: this token, back in the branch the
+    // Split was in (or the main line).
+    collapse(board, swarm, tid, Some(group), out);
     let Some(run) = run_mut(board, swarm) else {
         return;
     };
@@ -3446,7 +3772,12 @@ fn arrive(
         return;
     }
     if let Some(token) = run.token_mut(tid) {
-        token.joining = merging;
+        token.join = Some(JoinWork {
+            group,
+            branches: merging,
+            placement: None,
+            branch: None,
+        });
     }
     enter(board, swarm, tid, join, env, out);
 }
@@ -3510,7 +3841,9 @@ fn enter(
             // `{{goal}}` isn't filled in again.
             let prompt = plan.fill_results(prompt, &run.results);
             let mut prompt = plan.render_with(&prompt, &goal, iteration, run.feedback.as_deref());
-            if let Some(lane) = &token.lane {
+            if let Some(lane) = &token.lane
+                && *workers <= 1
+            {
                 prompt.push_str(&format!(
                     "\n\nYou are working on the “{lane}” branch, in its own worktree, while other \
                      branches work in parallel. Work only in the current directory and commit \
@@ -3519,7 +3852,7 @@ fn enter(
             }
             let started = if *workers > 1 {
                 start_candidates(
-                    board, swarm, &plan, &name, &goal, &run, *workers, &prompt, env, out,
+                    board, swarm, tid, &plan, &name, &goal, &run, *workers, &prompt, env, out,
                 )
             } else {
                 start_worker(board, swarm, tid, &goal, &run, *carry, &prompt, env, out)
@@ -3664,6 +3997,22 @@ fn enter(
             }
         }
         StepWork::Merge => {
+            // One merge into the checkout at a time: a branch merging while
+            // another does waits its turn (`start_queued`).
+            let busy = run
+                .tokens
+                .iter()
+                .any(|t| t.id != tid && t.merging && t.join.is_none());
+            if busy {
+                if let Some(run) = run_mut(board, swarm) {
+                    run.at(tid, step_id).queued = true;
+                }
+                return;
+            }
+            pick_candidate(board, swarm, tid);
+            let Some(run) = board.swarm(swarm).and_then(|s| s.run.clone()) else {
+                return;
+            };
             // Into the checkout the run started from, whatever branch the
             // work is on.
             let into = valid_placement(board, swarm, run.placement)
@@ -3720,15 +4069,23 @@ fn enter(
             }
         }
         StepWork::Split { lanes } => {
-            // Each branch in a worktree of its own, from where the work is.
+            // Each branch in a worktree of its own, from where the work is
+            // (inside a branch: that branch's work).
+            pick_candidate(board, swarm, tid);
+            let Some(run) = board.swarm(swarm).and_then(|s| s.run.clone()) else {
+                return;
+            };
+            let parent = run.token_by(tid).cloned().unwrap_or_default();
             let base = run.head_branch_of(tid);
             let group = run.splits + 1;
+            if let Some(r) = run_mut(board, swarm) {
+                r.splits = group;
+            }
             let mut made = Vec::new();
             for lane in lanes {
                 let wt_name = format!("{}-{iteration}-{group}-{}", slug(&name), slug(lane));
-                match (env.make_worktree)(&wt_name, base.as_deref()) {
-                    Ok((path, branch)) => {
-                        let worktree = board.add_worktree(path, branch.clone());
+                match new_worktree(board, swarm, &wt_name, base.as_deref(), env) {
+                    Ok((worktree, branch)) => {
                         made.push((lane.clone(), worktree, branch));
                     }
                     Err(e) => {
@@ -3744,9 +4101,11 @@ fn enter(
             let Some(run) = run_mut(board, swarm) else {
                 return;
             };
-            run.splits = group;
-            // This line of work becomes the branches.
+            // This line of work becomes the branches; a branch splitting
+            // again is set aside until their Join.
             run.tokens.retain(|t| t.id != tid);
+            let mut outer = parent.outer.clone();
+            outer.extend(parent.frame());
             let mut lanes_started = Vec::new();
             for (lane, worktree, branch) in made {
                 let id = run.next_token_id();
@@ -3755,6 +4114,8 @@ fn enter(
                     step: Some(step_id),
                     lane: Some(lane.clone()),
                     group: Some(group),
+                    split: Some(step_id),
+                    outer: outer.clone(),
                     placement: Some(Placement {
                         swarm: Some(swarm),
                         worktree: Some(worktree),
@@ -3791,7 +4152,12 @@ fn enter(
             // Branches arrive through `arrive`, which sets what to merge;
             // here, merge it into a fresh worktree from the work before
             // the split, which the run goes on in.
-            if token.joining.is_empty() {
+            let Some(work) = token.join.clone().filter(|j| !j.branches.is_empty()) else {
+                if let Some(run) = run_mut(board, swarm)
+                    && let Some(t) = run.token_mut(tid)
+                {
+                    t.join = None;
+                }
                 let got = Got {
                     output: "Nothing to join.".into(),
                     ..Got::default()
@@ -3808,33 +4174,38 @@ fn enter(
                     out,
                 );
                 return;
-            }
-            let (placement, branch) = match (token.placement, token.branch.clone()) {
+            };
+            let made = match (work.placement, work.branch.clone()) {
                 // Restarted mid-merge: the join's worktree already exists.
-                (Some(p), Some(b)) => (p, b),
-                _ => {
-                    let wt_name = format!("{}-{iteration}-{}-join", slug(&name), run.splits);
-                    let base = run.head_branch.clone();
-                    match (env.make_worktree)(&wt_name, base.as_deref()) {
-                        Ok((path, branch)) => {
-                            let worktree = board.add_worktree(path, branch.clone());
-                            (
-                                Placement {
-                                    swarm: Some(swarm),
-                                    worktree: Some(worktree),
-                                },
-                                branch,
-                            )
-                        }
-                        Err(e) => {
-                            finish(
-                                board,
-                                swarm,
-                                FinishReason::Error(format!("couldn't create a worktree: {e}")),
-                            );
-                            return;
-                        }
-                    }
+                (Some(p), Some(b)) => Ok((p, b)),
+                // From the work before the split (inside a branch: that
+                // branch's).
+                _ => new_worktree(
+                    board,
+                    swarm,
+                    &format!("{}-{iteration}-{}-join", slug(&name), work.group),
+                    run.head_branch_of(tid).as_deref(),
+                    env,
+                )
+                .map(|(worktree, branch)| {
+                    (
+                        Placement {
+                            swarm: Some(swarm),
+                            worktree: Some(worktree),
+                        },
+                        branch,
+                    )
+                }),
+            };
+            let (placement, branch) = match made {
+                Ok(made) => made,
+                Err(e) => {
+                    finish(
+                        board,
+                        swarm,
+                        FinishReason::Error(format!("couldn't create a worktree: {e}")),
+                    );
+                    return;
                 }
             };
             let Some(path) = placement
@@ -3852,16 +4223,19 @@ fn enter(
                 into: PathBuf::from(path),
                 message: format!(
                     "Join {}: {} (overhead loop \"{name}\")",
-                    token.joining.join(", "),
+                    work.branches.join(", "),
                     excerpt(&goal, 60)
                 ),
                 into_branch: branch.clone(),
-                branches: token.joining.clone(),
+                branches: work.branches.clone(),
             });
             if let Some(run) = run_mut(board, swarm) {
                 let t = run.at(tid, step_id);
-                t.placement = Some(placement);
-                t.branch = Some(branch);
+                t.join = Some(JoinWork {
+                    placement: Some(placement),
+                    branch: Some(branch),
+                    ..work
+                });
                 t.merging = true;
             }
         }
@@ -4104,25 +4478,32 @@ pub fn merge_done(board: &mut Board, report: MergeReport, env: &LoopEnv) -> Vec<
     let joining = matches!(step.work, StepWork::Join { .. });
     let names = branches.join(", ");
     if let Some(run) = run_mut(board, swarm) {
-        let join_branch = run.token_by(tid).and_then(|t| t.branch.clone());
+        let (work, lane) = match run.token_mut(tid) {
+            Some(token) => {
+                token.merging = false;
+                (token.join.take(), token.lane.is_some())
+            }
+            None => (None, false),
+        };
         match (&result, joining) {
+            // The joined work carries on from the join's worktree: the
+            // branch the Split was in, or the main line.
             (Ok(()), true) => {
-                // The joined work carries on from the join's worktree.
-                run.head_branch = join_branch;
-                run.head = None;
+                let work = work.unwrap_or_default();
+                if let Some(token) = run.token_mut(tid) {
+                    token.placement = work.placement;
+                    if lane {
+                        token.branch = work.branch.clone();
+                        token.head = None;
+                    }
+                }
+                if !lane {
+                    run.head_branch = work.branch;
+                    run.head = None;
+                }
             }
             (Ok(()), false) => run.merged = branches.last().cloned(),
             (Err(_), _) => {}
-        }
-        if let Some(token) = run.token_mut(tid) {
-            token.merging = false;
-            token.joining.clear();
-            if joining {
-                token.branch = None;
-                if result.is_err() {
-                    token.placement = None;
-                }
-            }
         }
     }
     let branch = if joining {
@@ -4156,6 +4537,14 @@ pub fn merge_done(board: &mut Board, report: MergeReport, env: &LoopEnv) -> Vec<
     follow(
         board, swarm, tid, &step, outcome, feedback, got, env, &mut out,
     );
+    // A branch waiting for this merge to finish can go now.
+    if board
+        .swarm(swarm)
+        .and_then(|s| s.run.as_ref())
+        .is_some_and(|r| !matches!(r.state, RunState::Finished(_)))
+    {
+        start_queued(board, swarm, env, &mut out);
+    }
     out
 }
 
@@ -4246,11 +4635,12 @@ fn start_worker(
 }
 
 /// N candidates, each in a fresh worktree branched from the last winner (or
-/// HEAD in the first round).
+/// HEAD in the first round; inside a parallel branch, from that branch).
 #[allow(clippy::too_many_arguments)]
 fn start_candidates(
     board: &mut Board,
     swarm: SwarmId,
+    tid: u32,
     plan: &LoopPlan,
     name: &str,
     goal: &str,
@@ -4261,11 +4651,25 @@ fn start_candidates(
     out: &mut Out,
 ) -> Option<Vec<Active>> {
     let iteration = run.iteration;
-    let base = run.head_branch.clone();
+    let base = run.head_branch_of(tid);
+    // Inside a branch: "slug-1-2-tests-1", titled "↺ 1.tests.1".
+    let (wt_prefix, tag) = match run
+        .token_by(tid)
+        .and_then(|t| Some((t.lane.as_deref()?, t.group?)))
+    {
+        Some((lane, group)) => (
+            format!("{}-{iteration}-{group}-{}", slug(name), slug(lane)),
+            format!(
+                "{iteration}.{}",
+                slug(lane).chars().take(8).collect::<String>()
+            ),
+        ),
+        None => (format!("{}-{iteration}", slug(name)), iteration.to_string()),
+    };
     let mut started: Vec<Active> = Vec::new();
     for n in 1..=workers {
-        let wt_name = format!("{}-{iteration}-{n}", slug(name));
-        let (path, branch) = match (env.make_worktree)(&wt_name, base.as_deref()) {
+        let wt_name = format!("{wt_prefix}-{n}");
+        let (worktree, branch) = match new_worktree(board, swarm, &wt_name, base.as_deref(), env) {
             Ok(made) => made,
             Err(e) => {
                 for a in &started {
@@ -4284,7 +4688,6 @@ fn start_candidates(
                 return None;
             }
         };
-        let worktree = board.add_worktree(path, branch.clone());
         let placement = Placement {
             swarm: Some(swarm),
             worktree: Some(worktree),
@@ -4296,7 +4699,7 @@ fn start_candidates(
         let target = board.create_agent_session(placement, &prompt, env.model_label);
         board.retitle(
             target.session,
-            format!("↺ {iteration}.{n} · {}", excerpt(goal, 36)),
+            format!("↺ {tag}.{n} · {}", excerpt(goal, 36)),
         );
         out.push(
             AgentCommand::Start {
@@ -5610,6 +6013,14 @@ impl LoopPlan {
                 goal.trim().into()
             }],
         }];
+        // Steps inside a parallel branch (their candidates branch from it).
+        let in_branch: std::collections::BTreeSet<StepId> = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s.work, StepWork::Split { .. }))
+            .flat_map(|s| s.takeable().collect::<Vec<_>>())
+            .flat_map(|start| self.branch_region(start).0)
+            .collect();
         let mut done_detail = Vec::new();
         for step in &self.steps {
             let (kind, detail) = match &step.work {
@@ -5625,7 +6036,11 @@ impl LoopPlan {
                     let detail = if *workers > 1 {
                         vec![
                             "In parallel, each in its own worktree".into(),
-                            "Round 2+ branch from the winner".into(),
+                            if in_branch.contains(&step.id) {
+                                "Each from its branch's work".into()
+                            } else {
+                                "Round 2+ branch from the winner".into()
+                            },
                             model_mode(step),
                         ]
                     } else {
@@ -5854,7 +6269,8 @@ pub struct Cleanup {
 /// no winner every branch is kept.
 pub fn cleanup_plan(board: &Board, swarm: SwarmId) -> Option<Cleanup> {
     let run = board.swarm(swarm)?.run.as_ref()?;
-    if !matches!(run.state, RunState::Finished(_)) || run.cleaned {
+    // A run stopped before any round finished keeps everything.
+    if !matches!(run.state, RunState::Finished(_)) || run.cleaned || run.history.is_empty() {
         return None;
     }
     let keep = run
@@ -5866,32 +6282,37 @@ pub fn cleanup_plan(board: &Board, swarm: SwarmId) -> Option<Cleanup> {
     let made_by_loop = |w: &&crate::model::Worktree| {
         w.path.contains("/.claude/worktrees/") && w.branch.starts_with("overhead/")
     };
-    let mut worktrees: Vec<(String, String, bool)> = run
+    // Where its sessions worked, and every worktree it made (a Join's or a
+    // branch's may have had no sessions of their own).
+    let ids: Vec<crate::model::WorktreeId> = run
         .history
         .iter()
         .flat_map(|r| r.targets.iter().chain(std::iter::once(&r.target)))
         .filter_map(|t| board.session(t.session)?.worktree)
+        .chain(run.made.iter().copied())
         .filter(|id| seen.insert(*id))
+        .collect();
+    let found: Vec<&crate::model::Worktree> = ids
+        .into_iter()
         .filter_map(|id| board.worktree(id))
         .filter(made_by_loop)
+        .collect();
+    // Branches go only when a judge picked a winner; with none, the latest
+    // Join's branch (the joined work) is still the result to point at.
+    let worktrees: Vec<(String, String, bool)> = found
+        .iter()
         .map(|w| {
             let delete_branch = keep.is_some() && keep.as_deref() != Some(w.branch.as_str());
             (w.path.clone(), w.branch.clone(), delete_branch)
         })
         .collect();
-    // A Join's worktree may have had no sessions of its own: it goes too,
-    // and its branch (the joined work) is the result to keep.
-    let mut keep = keep;
-    if let Some(joined) = &run.head_branch
-        && let Some(w) = board
-            .worktrees
+    let keep = keep.or_else(|| {
+        let joined = run.head_branch.as_ref()?;
+        found
             .iter()
-            .filter(made_by_loop)
-            .find(|w| &w.branch == joined && seen.insert(w.id))
-    {
-        worktrees.push((w.path.clone(), w.branch.clone(), false));
-        keep = keep.or_else(|| Some(joined.clone()));
-    }
+            .any(|w| &w.branch == joined)
+            .then(|| joined.clone())
+    });
     (!worktrees.is_empty()).then_some(Cleanup { worktrees, keep })
 }
 
@@ -5950,36 +6371,49 @@ pub fn edits_pending(swarm: &crate::model::Swarm) -> bool {
 
 /// After loading from disk: the agents (and checks) of a running iteration
 /// are gone. Pause the run and retry that iteration from its first step on
-/// Resume. Plans saved before steps existed get theirs.
-pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) {
+/// Resume. Plans saved before steps existed get theirs. Returns the sessions
+/// whose turns were cut off: the loop starts new ones, so they don't wait
+/// for you.
+pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) -> Vec<Target> {
     plan.normalize();
     let Some(run) = run else {
-        return;
+        return Vec::new();
+    };
+    let dropped: Vec<Target> = if matches!(run.state, RunState::Finished(_)) {
+        Vec::new()
+    } else {
+        run.active().into_iter().map(|a| a.target.clone()).collect()
     };
     run.migrate();
     if run.state == RunState::Running {
         run.state = RunState::Paused;
     }
     let finished = matches!(run.state, RunState::Finished(_));
-    // Parallel branches don't survive a restart: retry the round.
+    // Parallel branches keep their worktrees (and what they committed):
+    // each branch that was mid-step starts that step again on Resume;
+    // branches waiting at their Join or for approval stay as they were.
     if run.tokens.len() > 1 || run.tokens.iter().any(|t| t.lane.is_some()) {
         if !finished {
-            run.clear_work();
-            run.tokens = vec![Token::default()];
-            run.iteration = run.iteration.saturating_sub(1);
-            if let Some(entry) = plan.entry() {
-                run.at(0, entry);
+            for t in &mut run.tokens {
+                let busy = !t.active.is_empty()
+                    || !t.checks.is_empty()
+                    || t.asking.is_some()
+                    || t.merging
+                    || t.queued;
+                if busy {
+                    t.clear_work();
+                    t.resume = true;
+                }
             }
-            run.pending_iteration = true;
         }
-        return;
+        return dropped;
     }
     // A question or a merge in flight: Resume starts that step again (the
     // card lost its question; a merge that went through merges no more).
     if (run.asking().is_some() || run.merging()) && !finished {
         run.clear_work();
         run.resume_step = true;
-        return;
+        return dropped;
     }
     let mid_iteration =
         !run.active().is_empty() || !run.checks().is_empty() || run.awaiting_approval().is_some();
@@ -5992,6 +6426,7 @@ pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) {
         }
         run.pending_iteration = true;
     }
+    dropped
 }
 
 #[cfg(test)]
@@ -9642,8 +10077,8 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_during_branches_retries_the_round() {
-        let (plan, [spec, ..]) = parallel_plan(JoinWait::All);
+    fn a_restart_during_branches_keeps_them() {
+        let (plan, [_, _, implement, tests, join, _]) = parallel_plan(JoinWait::All);
         let (mut board, swarm) = board_with_swarm();
         board.swarm_mut(swarm).unwrap().plan = plan;
         let (defaults, cwd) = env(0);
@@ -9651,20 +10086,447 @@ mod tests {
         let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         reply(&mut board, &t, "SPEC");
         tick(&mut board, &e);
+        let now = working(&board, swarm);
+        let code = now.iter().find(|(l, _)| l == "code").unwrap().1.clone();
+        // "code" got to the Join; "tests" is mid-step when the app quits.
+        reply(&mut board, &code, "coded");
+        tick(&mut board, &e);
+        let worktrees = board.worktrees.len();
         let s = board.swarm_mut(swarm).unwrap();
         let mut run: LoopRun =
             toml::from_str(&toml::to_string(s.run.as_ref().unwrap()).unwrap()).unwrap();
         assert_eq!(run.branches(), 2, "branches are saved");
-        settle_after_load(&mut s.plan, Some(&mut run));
-        assert_eq!(run.tokens.len(), 1);
+        let cut_off: Vec<Target> = run.active().into_iter().map(|a| a.target.clone()).collect();
+        assert_eq!(cut_off.len(), 1);
         assert_eq!(
-            (run.step(), run.state.clone(), run.pending_iteration),
-            (Some(spec), RunState::Paused, true)
+            settle_after_load(&mut s.plan, Some(&mut run)),
+            cut_off,
+            "its cut-off session is handed back (to stop waiting for you)"
         );
+        assert_eq!(run.state, RunState::Paused);
+        assert!(!run.pending_iteration, "the round isn't retried");
+        let by_lane = |run: &LoopRun, lane: &str| {
+            run.tokens
+                .iter()
+                .find(|t| t.lane.as_deref() == Some(lane))
+                .cloned()
+                .unwrap()
+        };
+        let waiting = by_lane(&run, "code");
+        assert_eq!(
+            (waiting.step, waiting.arrived, waiting.resume),
+            (Some(join), Some(true), false)
+        );
+        let busy = by_lane(&run, "tests");
+        assert!(busy.resume && busy.active.is_empty());
+        assert_eq!(busy.step, Some(tests));
         s.run = Some(run);
-        let (_, prompt) =
-            started_prompt(control(&mut board, swarm, LoopControl::Resume, &e).unwrap());
-        assert!(prompt.contains("Make the tests pass"));
+        // Resume: only "tests" starts again, in its own worktree.
+        let starts = agent_cmds(control(&mut board, swarm, LoopControl::Resume, &e).unwrap());
+        let [AgentCommand::Start { target, prompt, .. }] = &starts[..] else {
+            panic!("{starts:?}")
+        };
+        assert!(prompt.contains("Write tests"));
+        assert_eq!(worktree_of(&board, target), "/tmp/wt/loop-1-1-tests");
+        assert_eq!(board.worktrees.len(), worktrees, "no new worktrees");
+        // It finishes: the Join merges both.
+        reply(&mut board, target, "tested");
+        let effects = tick(&mut board, &e);
+        let [LoopEffect::Merge { branches, .. }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(branches.len(), 2);
+        let _ = implement;
+    }
+
+    #[test]
+    fn a_restart_mid_join_reuses_its_worktree() {
+        let (plan, [..]) = parallel_plan(JoinWait::All);
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = penv(&defaults, &cwd);
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "SPEC");
+        tick(&mut board, &e);
+        for (_, t) in working(&board, swarm) {
+            reply(&mut board, &t, "done");
+        }
+        let first = tick(&mut board, &e);
+        let [LoopEffect::Merge { into, .. }] = &first[..] else {
+            panic!("{first:?}")
+        };
+        let s = board.swarm_mut(swarm).unwrap();
+        let mut run: LoopRun =
+            toml::from_str(&toml::to_string(s.run.as_ref().unwrap()).unwrap()).unwrap();
+        settle_after_load(&mut s.plan, Some(&mut run));
+        assert!(run.resume_step && !run.merging());
+        s.run = Some(run);
+        let again = control(&mut board, swarm, LoopControl::Resume, &e).unwrap();
+        let [LoopEffect::Merge { into: again, .. }] = &again[..] else {
+            panic!("{again:?}")
+        };
+        assert_eq!(again, into, "the same join worktree");
+    }
+
+    /// A step's id by title.
+    fn titled(plan: &LoopPlan, title: &str) -> StepId {
+        plan.steps.iter().find(|s| s.title == title).unwrap().id
+    }
+
+    /// The one merge among `effects`: (token, step, into, branches).
+    fn one_merge(effects: &[LoopEffect]) -> (u32, StepId, PathBuf, String, Vec<String>) {
+        let merges: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                LoopEffect::Merge {
+                    token,
+                    step,
+                    into,
+                    into_branch,
+                    branches,
+                    ..
+                } => Some((
+                    *token,
+                    *step,
+                    into.clone(),
+                    into_branch.clone(),
+                    branches.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let [one] = &merges[..] else {
+            panic!("expected one merge, got {effects:?}")
+        };
+        one.clone()
+    }
+
+    fn merged(
+        board: &mut Board,
+        swarm: SwarmId,
+        m: (u32, StepId, PathBuf, String, Vec<String>),
+        e: &LoopEnv,
+    ) -> Vec<LoopEffect> {
+        merge_done(
+            board,
+            MergeReport {
+                swarm,
+                iteration: 1,
+                step: m.1,
+                token: m.0,
+                branches: m.4,
+                into_branch: m.3,
+                result: Ok(()),
+            },
+            e,
+        )
+    }
+
+    #[test]
+    fn a_branch_can_run_several_agents_and_judge_them() {
+        let (mut plan, [_, _, implement, _, join, _]) = parallel_plan(JoinWait::All);
+        plan.apply(&LoopChange::Step(implement, StepChange::Workers(2)));
+        plan.apply(&LoopChange::InsertStep {
+            from: implement,
+            outcome: Outcome::Pass,
+            kind: NewStep::Judge,
+        });
+        let judge = titled(&plan, "Judge");
+        // The judge's fail goes back to the branch's own agent step.
+        assert_eq!(
+            plan.step(judge).unwrap().next(&Outcome::Fail),
+            Some(Next::Step(implement))
+        );
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = penv(&defaults, &cwd);
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "SPEC");
+        let starts = agent_cmds(tick(&mut board, &e));
+        assert_eq!(starts.len(), 3, "two candidates and the tests branch");
+        let now = working(&board, swarm);
+        let mut code: Vec<String> = now
+            .iter()
+            .filter(|(l, _)| l == "code")
+            .map(|(_, t)| worktree_of(&board, t))
+            .collect();
+        code.sort();
+        assert_eq!(
+            code,
+            vec!["/tmp/wt/loop-1-1-code-1", "/tmp/wt/loop-1-1-code-2"],
+            "candidates branch from the branch, in worktrees of their own"
+        );
+        let first = now.iter().find(|(l, _)| l == "code").unwrap().1.clone();
+        assert!(
+            board
+                .session(first.session)
+                .unwrap()
+                .title
+                .starts_with("↺ 1.code."),
+            "{}",
+            board.session(first.session).unwrap().title
+        );
+        for (_, t) in &now {
+            reply(&mut board, t, "done");
+        }
+        let (judge_target, prompt) = started_prompt(tick(&mut board, &e));
+        assert!(prompt.contains("loop-1-1-code-2"), "{prompt}");
+        reply(&mut board, &judge_target, "WINNER: 2\nVERDICT: pass");
+        let effects = tick(&mut board, &e);
+        let (_, step, _, _, branches) = one_merge(&effects);
+        assert_eq!(step, join);
+        assert!(
+            branches.contains(&"overhead/loop-1-1-code-2".to_string()),
+            "the Join merges the winner: {branches:?}"
+        );
+        assert!(branches.contains(&"overhead/loop-1-1-tests".to_string()));
+    }
+
+    #[test]
+    fn a_split_inside_a_branch_joins_back_into_it() {
+        let (mut plan, [_, _, implement, _, join, check]) = parallel_plan(JoinWait::All);
+        plan.apply(&LoopChange::InsertStep {
+            from: implement,
+            outcome: Outcome::Pass,
+            kind: NewStep::Parallel,
+        });
+        let inner_split = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(s.work, StepWork::Split { .. }))
+            .nth(1)
+            .unwrap()
+            .id;
+        let inner_join = plan.join_of(inner_split).unwrap();
+        assert_ne!(inner_join, join);
+        // The inner Join's fail goes back to the branch's agent step.
+        assert_eq!(
+            plan.step(inner_join).unwrap().next(&Outcome::Fail),
+            Some(Next::Step(implement))
+        );
+        for (lane, title) in [("branch 1", "Docs"), ("branch 2", "Bench")] {
+            plan.apply(&LoopChange::InsertStep {
+                from: inner_split,
+                outcome: Outcome::Named(lane.into()),
+                kind: NewStep::Agent,
+            });
+            let id = titled(&plan, "Agent");
+            plan.apply(&LoopChange::Step(id, StepChange::Title(title.into())));
+        }
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        assert_eq!(plan.join_of(plan.steps[1].id), Some(join));
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let made = std::cell::RefCell::new(Vec::new());
+        let make = |name: &str, base: Option<&str>| {
+            made.borrow_mut()
+                .push((name.to_string(), base.map(str::to_string)));
+            fake_worktree(name, base)
+        };
+        let e = LoopEnv {
+            make_worktree: &make,
+            ..penv(&defaults, &cwd)
+        };
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "SPEC");
+        tick(&mut board, &e);
+        let now = working(&board, swarm);
+        let lane = |name: &str| now.iter().find(|(l, _)| l == name).unwrap().1.clone();
+        let (code, tests) = (lane("code"), lane("tests"));
+        // "code" splits again, from its own work.
+        reply(&mut board, &code, "coded");
+        let starts = agent_cmds(tick(&mut board, &e));
+        assert_eq!(starts.len(), 2);
+        let base_of = |name: &str| {
+            made.borrow()
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_else(|| panic!("no worktree {name}: {:?}", made.borrow()))
+        };
+        assert_eq!(
+            base_of("loop-1-2-branch-1"),
+            Some("overhead/loop-1-1-code".into())
+        );
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(run.branches(), 3);
+        // "tests" at the outer Join waits for "code"'s inner branches.
+        reply(&mut board, &tests, "tested");
+        assert!(tick(&mut board, &e).is_empty());
+        for (_, t) in working(&board, swarm) {
+            reply(&mut board, &t, "side work");
+        }
+        // The inner Join merges into a worktree from "code"'s branch...
+        let inner = one_merge(&tick(&mut board, &e));
+        assert_eq!(inner.1, inner_join);
+        assert_eq!(inner.2, PathBuf::from("/tmp/wt/loop-1-2-join"));
+        assert_eq!(
+            base_of("loop-1-2-join"),
+            Some("overhead/loop-1-1-code".into())
+        );
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(run.branches(), 2, "code is one branch again");
+        // ...and "code" goes on from there to the outer Join, which merges
+        // the inner join's branch with "tests".
+        let outer = one_merge(&merged(&mut board, swarm, inner, &e));
+        assert_eq!(outer.1, join);
+        let mut branches = outer.4.clone();
+        branches.sort();
+        assert_eq!(
+            branches,
+            vec!["overhead/loop-1-1-tests", "overhead/loop-1-2-join"]
+        );
+        assert_eq!(base_of("loop-1-1-join"), None, "from the run's own work");
+        let checks = merged(&mut board, swarm, outer, &e);
+        assert!(
+            matches!(&checks[..], [LoopEffect::RunCheck { step, .. }] if *step == check),
+            "{checks:?}"
+        );
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!((run.tokens.len(), run.branches()), (1, 0));
+        assert_eq!(run.head_branch.as_deref(), Some("overhead/loop-1-1-join"));
+        assert!(run.tokens[0].outer.is_empty());
+    }
+
+    #[test]
+    fn branches_merging_into_the_checkout_take_turns() {
+        let (mut plan, [_, _, implement, tests, join, _]) = parallel_plan(JoinWait::All);
+        for from in [implement, tests] {
+            plan.apply(&LoopChange::InsertStep {
+                from,
+                outcome: Outcome::Pass,
+                kind: NewStep::Merge,
+            });
+        }
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let (mut board, swarm) = board_with_swarm();
+        board.add_worktree("/repo".into(), "main".into());
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = penv(&defaults, &cwd);
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "SPEC");
+        tick(&mut board, &e);
+        for (_, t) in working(&board, swarm) {
+            reply(&mut board, &t, "done");
+        }
+        // Both reach their Merge: one merges, the other waits.
+        let first = one_merge(&tick(&mut board, &e));
+        assert_eq!(first.2, PathBuf::from("/repo"));
+        assert_eq!(first.4.len(), 1);
+        assert!(
+            tick(&mut board, &e)
+                .iter()
+                .all(|e| !matches!(e, LoopEffect::Merge { .. }))
+        );
+        // Its merge done: the other's starts.
+        let second = one_merge(&merged(&mut board, swarm, first.clone(), &e));
+        assert_eq!(second.2, PathBuf::from("/repo"));
+        assert_ne!(second.4, first.4);
+        // Then both are at the Join, which joins them.
+        let joined = one_merge(&merged(&mut board, swarm, second, &e));
+        assert_eq!(joined.1, join);
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert!(run.merged.is_some());
+    }
+
+    #[test]
+    fn nested_branches_must_join_where_they_split() {
+        let (mut plan, [_, _, implement, _, join, _]) = parallel_plan(JoinWait::All);
+        plan.apply(&LoopChange::InsertStep {
+            from: implement,
+            outcome: Outcome::Pass,
+            kind: NewStep::Parallel,
+        });
+        let inner_split = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(s.work, StepWork::Split { .. }))
+            .nth(1)
+            .unwrap()
+            .id;
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        // An inner branch skipping its own Join for the outer one.
+        let mut p = plan.clone();
+        p.apply(&LoopChange::Step(
+            inner_split,
+            StepChange::Exit(Outcome::Named("branch 1".into()), Next::Step(join)),
+        ));
+        assert!(
+            p.problems()
+                .iter()
+                .any(|x| x.contains("must all lead to the same Join")),
+            "{:?}",
+            p.problems()
+        );
+        // Every inner branch going to the outer Join: two Splits, one Join.
+        p.apply(&LoopChange::Step(
+            inner_split,
+            StepChange::Exit(Outcome::Named("branch 2".into()), Next::Step(join)),
+        ));
+        assert!(
+            p.problems().iter().any(|x| x.contains("both join at")),
+            "{:?}",
+            p.problems()
+        );
+        // A branch leading back to its own Split.
+        let mut p = plan.clone();
+        p.apply(&LoopChange::Step(implement, StepChange::Decides(true)));
+        p.apply(&LoopChange::Step(
+            implement,
+            StepChange::Exit(Outcome::Fail, Next::Step(plan.steps[1].id)),
+        ));
+        assert!(
+            p.problems().iter().any(|x| x.contains("leads back to")),
+            "{:?}",
+            p.problems()
+        );
+    }
+
+    #[test]
+    fn loaded_runs_follow_their_worktrees_new_ids() {
+        use crate::model::WorktreeId;
+        let mut run = LoopRun {
+            placement: Placement {
+                swarm: None,
+                worktree: Some(WorktreeId(1)),
+            },
+            made: vec![WorktreeId(2), WorktreeId(9)],
+            tokens: vec![Token {
+                placement: Some(Placement {
+                    swarm: None,
+                    worktree: Some(WorktreeId(2)),
+                }),
+                outer: vec![Frame {
+                    placement: Some(Placement {
+                        swarm: None,
+                        worktree: Some(WorktreeId(1)),
+                    }),
+                    ..Frame::default()
+                }],
+                ..Token::default()
+            }],
+            ..LoopRun::default()
+        };
+        run.remap_worktrees(|w| match w.0 {
+            1 => Some(WorktreeId(5)),
+            2 => Some(WorktreeId(6)),
+            _ => None,
+        });
+        assert_eq!(run.placement.worktree, Some(WorktreeId(5)));
+        assert_eq!(
+            run.tokens[0].placement.unwrap().worktree,
+            Some(WorktreeId(6))
+        );
+        assert_eq!(
+            run.tokens[0].outer[0].placement.unwrap().worktree,
+            Some(WorktreeId(5))
+        );
+        assert_eq!(run.made, vec![WorktreeId(6)]);
     }
 
     #[test]
@@ -9730,22 +10592,17 @@ mod tests {
             }),
             "branch “tests” never reaches a Join",
         );
-        // Several agents inside a branch.
-        has(
-            problems(&|p| p.apply(&LoopChange::Step(implement, StepChange::Workers(3)))),
-            "several agents inside a parallel branch",
-        );
-        // A merge inside a branch.
-        has(
-            problems(&|p| {
-                p.apply(&LoopChange::InsertStep {
-                    from: implement,
-                    outcome: Outcome::Pass,
-                    kind: NewStep::Merge,
-                })
-            }),
-            "merges inside a parallel branch",
-        );
+        // Several agents, a merge, or another Split inside a branch are fine.
+        for kind in [NewStep::Judge, NewStep::Merge, NewStep::Parallel] {
+            let mut p = plan.clone();
+            p.apply(&LoopChange::Step(implement, StepChange::Workers(3)));
+            p.apply(&LoopChange::InsertStep {
+                from: implement,
+                outcome: Outcome::Pass,
+                kind,
+            });
+            assert!(p.problems().is_empty(), "{kind:?}: {:?}", p.problems());
+        }
         // Something else leading into the Join.
         has(
             problems(&|p| {
@@ -9754,7 +10611,7 @@ mod tests {
                     StepChange::Exit(Outcome::Fail, Next::Step(join)),
                 ))
             }),
-            "outside a parallel branch",
+            "from outside “Split”'s branches",
         );
         // Branch names: renames keep their exits; one name isn't enough.
         let mut p = plan.clone();
@@ -9806,7 +10663,7 @@ mod tests {
             first,
             StepChange::Decides(rng.below(2) == 0),
         ));
-        for _ in 0..(1 + rng.below(5)) {
+        for _ in 0..(1 + rng.below(7)) {
             let from = plan.steps[rng.below(plan.steps.len())].clone();
             let outcomes = from.outcomes();
             let outcome = outcomes[rng.below(outcomes.len())].clone();
@@ -9817,7 +10674,38 @@ mod tests {
                 kind,
             });
         }
+        // Often a Split inside a branch, or another step there.
+        for _ in 0..rng.below(3) {
+            let splits: Vec<Step> = plan
+                .steps
+                .iter()
+                .filter(|s| matches!(s.work, StepWork::Split { .. }))
+                .cloned()
+                .collect();
+            if splits.is_empty() {
+                break;
+            }
+            let split = &splits[rng.below(splits.len())];
+            let lanes = split.outcomes();
+            let kind = [
+                NewStep::Parallel,
+                NewStep::Merge,
+                NewStep::Judge,
+                NewStep::Agent,
+            ][rng.below(4)];
+            plan.apply(&LoopChange::InsertStep {
+                from: split.id,
+                outcome: lanes[rng.below(lanes.len())].clone(),
+                kind,
+            });
+        }
         let ids: Vec<StepId> = plan.steps.iter().map(|s| s.id).collect();
+        // Rewiring breaks most plans with branches; do less of it there.
+        let rewire = if plan.fans_out() || ids.len() > 6 {
+            6
+        } else {
+            3
+        };
         for step in plan.steps.clone() {
             if let StepWork::Check { command, .. } = &step.work {
                 let command = if command.is_empty() { "true" } else { command };
@@ -9826,6 +10714,9 @@ mod tests {
                     StepChange::Command(command.into()),
                 ));
                 plan.apply(&LoopChange::Approve(command.into()));
+            }
+            if matches!(step.work, StepWork::Agent { .. }) && rng.below(4) == 0 {
+                plan.apply(&LoopChange::Step(step.id, StepChange::Workers(2)));
             }
             if matches!(step.work, StepWork::Judge { .. } | StepWork::Human { .. })
                 && rng.below(2) == 0
@@ -9837,7 +10728,7 @@ mod tests {
             }
             // Rewire some exits anywhere.
             for outcome in plan.step(step.id).unwrap().outcomes() {
-                if rng.below(3) == 0 {
+                if rng.below(rewire) == 0 {
                     let to = if rng.below(4) == 0 {
                         Next::Finish
                     } else {
@@ -9859,27 +10750,44 @@ mod tests {
         plan
     }
 
-    /// Random plans with random outcomes: every run the plan check accepts
-    /// ends (never hangs with nothing to wait for), within its guards, and
-    /// never panics.
+    /// Random plans with random outcomes (and restarts): every run the plan
+    /// check accepts ends (never hangs with nothing to wait for), within its
+    /// guards, and never panics.
     #[test]
     fn random_plans_always_end_within_their_guards() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let (defaults, cwd) = env(0);
         let e = penv(&defaults, &cwd);
-        let (mut ran, mut parallel) = (0, 0);
-        for case in 0..3000 {
+        let (mut ran, mut parallel, mut nested, mut restarts) = (0, 0, 0, 0);
+        for case in 0..6000 {
             let plan = random_plan(&mut rng);
             if !plan.problems().is_empty() {
                 continue;
             }
             ran += 1;
-            if plan
+            let splits = plan
                 .steps
                 .iter()
-                .any(|s| matches!(s.work, StepWork::Split { .. }))
-            {
+                .filter(|s| matches!(s.work, StepWork::Split { .. }))
+                .count();
+            if splits > 0 {
                 parallel += 1;
+            }
+            let inside = plan.steps.iter().any(|outer| {
+                outer.outcomes().iter().any(|lane| {
+                    matches!(outer.work, StepWork::Split { .. })
+                        && outer.next(lane).is_some_and(|start| {
+                            plan.branch_region(start).0.iter().any(|id| {
+                                matches!(
+                                    plan.step(*id).map(|s| &s.work),
+                                    Some(StepWork::Split { .. })
+                                )
+                            })
+                        })
+                })
+            });
+            if splits > 1 && inside {
+                nested += 1;
             }
             let max_iterations = plan.guards.max_iterations;
             let (mut board, swarm) = board_with_swarm();
@@ -9987,6 +10895,20 @@ mod tests {
                     progressed = true;
                 }
                 pending.extend(tick(&mut board, &e));
+                // Now and then the app quits (what was in flight is lost) and
+                // comes back: save, load, Resume.
+                let live = board.swarm(swarm).unwrap().run.clone().unwrap();
+                if !matches!(live.state, RunState::Finished(_)) && rng.below(25) == 0 {
+                    restarts += 1;
+                    pending.clear();
+                    let s = board.swarm_mut(swarm).unwrap();
+                    let mut saved: LoopRun =
+                        toml::from_str(&toml::to_string(&live).unwrap()).unwrap();
+                    settle_after_load(&mut s.plan, Some(&mut saved));
+                    s.run = Some(saved);
+                    pending.extend(control(&mut board, swarm, LoopControl::Resume, &e).unwrap());
+                    progressed = true;
+                }
                 let still = board.swarm(swarm).unwrap().run.clone().unwrap();
                 assert!(
                     progressed || !pending.is_empty() || still != run,
@@ -9996,6 +10918,8 @@ mod tests {
         }
         assert!(ran > 300, "only {ran} plans were valid");
         assert!(parallel > 50, "only {parallel} had parallel branches");
+        assert!(nested > 10, "only {nested} had a split inside a branch");
+        assert!(restarts > 50, "only {restarts} restarts");
     }
 
     #[test]

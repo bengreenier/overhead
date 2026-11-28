@@ -584,12 +584,24 @@ fn plan_positions(
     for step in graph.steps.iter().filter(|s| s.kind == StepKind::Done) {
         column.insert(step.id, last + 1);
     }
-    let mut row = HashMap::new();
-    let mut used: HashMap<usize, usize> = HashMap::new();
-    for step in &graph.steps {
-        let n = used.entry(column[&step.id]).or_insert(0);
-        row.insert(step.id, *n);
-        *n += 1;
+    // Row: a step stays on the row of the topmost step leading into it (so
+    // a branch's steps, and the Join of a Split inside it, stay on that
+    // branch's row), or the next free row under it.
+    let mut order: Vec<&crate::loops::PlanStep> = graph.steps.iter().collect();
+    order.sort_by_key(|s| column[&s.id]);
+    let mut row: HashMap<u8, usize> = HashMap::new();
+    let mut taken: std::collections::HashSet<(usize, usize)> = Default::default();
+    for step in order {
+        let c = column[&step.id];
+        let want = forward
+            .iter()
+            .filter(|(_, to)| *to == step.id)
+            .filter_map(|(from, _)| row.get(from).copied())
+            .min()
+            .unwrap_or(0);
+        let r = (want..).find(|r| !taken.contains(&(c, *r))).unwrap_or(want);
+        taken.insert((c, r));
+        row.insert(step.id, r);
     }
     (column, row)
 }
@@ -2157,5 +2169,41 @@ mod tests {
         assert_eq!(at(3), (3, 0));
         assert_eq!(at(4), (3, 1), "Fix stacks under Review");
         assert_eq!(at(255), (4, 0), "Done is last");
+
+        // A Split whose second branch splits again: the inner Join stays on
+        // that branch's row, so the first branch's edge to the outer Join
+        // doesn't run through it (ids in plan order, inner Join last).
+        let graph = PlanGraph {
+            steps: vec![
+                step(0, StepKind::Start),
+                step(1, StepKind::Split),
+                step(2, StepKind::Agent),
+                step(3, StepKind::Judge),
+                step(4, StepKind::Split),
+                step(5, StepKind::Agent),
+                step(6, StepKind::Agent),
+                step(8, StepKind::Join),
+                step(7, StepKind::Join),
+                step(255, StepKind::Done),
+            ],
+            edges: vec![
+                edge(0, 1, false),
+                edge(1, 2, false),
+                edge(1, 4, false),
+                edge(2, 3, false),
+                edge(3, 8, false),
+                edge(4, 5, false),
+                edge(4, 6, false),
+                edge(5, 7, false),
+                edge(6, 7, false),
+                edge(7, 8, false),
+                edge(8, 255, false),
+            ],
+        };
+        let (column, row) = plan_positions(&graph);
+        let at = |id: u8| (column[&id], row[&id]);
+        assert_eq!(at(3), (3, 0), "the first branch's judge");
+        assert_eq!(at(7), (4, 1), "the inner Join, on its branch's row");
+        assert_eq!(at(8), (5, 0));
     }
 }

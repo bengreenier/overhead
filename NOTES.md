@@ -1861,3 +1861,45 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
 - Not done: Best-of-N inside a branch, nested splits, Merge inside a
   branch (all flagged by the plan checks); branches don't survive a
   restart (the round retries).
+
+## Custom loops, phase 4b: branches without the limits (2026-11-28)
+
+- Asked to handle the cases phase 4 left out (same PR, #112):
+  - **Best-of-N inside a branch**: candidates branch from the branch's
+    worktree (`slug-1-1-code-1`, cards "↺ 1.code.1"); a judge's winner
+    becomes the branch's work, so its Join merges the winner; with no
+    judge the first candidate that didn't fail a check goes on.
+  - **Splits inside a branch**: the branch is set aside (`Token.outer`)
+    while its inner branches run; the inner Join merges them into a
+    worktree from that branch and the branch goes on from there to the
+    outer Join. A sibling that split again counts at the outer Join once
+    its own branches joined.
+  - **Merge inside a branch**: merges the branch into the checkout; two
+    branches merging at once take turns.
+  - **Restarts**: branches keep their worktrees; Resume restarts only the
+    steps that were cut off (in their own worktrees); branches waiting at
+    their Join stay put. Worktree ids saved by a run are remapped on load.
+    Sessions a restart cut off no longer show "needs input".
+- Plan checks now: a Join of its own per Split, branches don't share steps
+  or lead back to their Split, only a Split's own branches lead into its
+  Join. Steps added inside a branch get fail edges inside it.
+- Worktree names that are taken get `-2`, `-3` (a retried fan-out used to
+  collide with its old worktrees). Cleanup covers every worktree the run
+  made (`run.made`); branches are deleted only when a judge picked a
+  winner, as before.
+- Diagram: a step takes the row of the topmost step leading into it, so a
+  nested Join stays on its branch's row instead of sitting in the way of
+  the main row's edges. Fan-out cards inside a branch say "Each from its
+  branch's work".
+- Fuzz test: 6000 random plans, now with nested splits, merges and judges
+  in branches, two-agent steps, and random restarts (save, load, Resume)
+  mid-run: ~890 valid plans, ~180 with branches, ~30 nested, ~90
+  restarts; every run ends within its guards.
+- Verified: 275 / 276 tests, clippy both feature sets, fmt. Live on Ollama
+  (gemma4:e4b-mxfp8): Split ‖ (code: Implement ×2 → Pick judge; tests:
+  Inner split ‖ (unit, docs) → Inner join) → Join → Check → Merge, with
+  the app killed and relaunched mid-branches. Resume restarted the four
+  cut-off steps (new candidate worktrees `code-1-2` / `code-2-2`; unit and
+  docs in their old ones), the judge picked candidate 2, the inner Join
+  merged unit + docs, the outer Join merged both, the check passed and
+  Merge put greet.py, test_greet.py and GREET.md on main. ~3 minutes.

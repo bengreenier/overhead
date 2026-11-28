@@ -21,8 +21,11 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
   and `tokens`: where the run is. A `Token` (stable `id`) holds its `step`,
   the `active` sessions (with their `Role`), `candidates`, `checks`, a
   pending `awaiting_approval`, the judge's `verdict`, `asking`, `merging`,
-  and for a parallel branch its `lane`, `group`, `placement` (worktree),
-  `branch` and own `head`. Outside a Split there's one token. Engine
+  and for a parallel branch its `lane`, `group`, `split`, `placement`
+  (worktree), `branch` and own `head`; `outer` stacks the branches it is
+  nested in (`Frame`s, restored innermost first as inner Joins finish);
+  `join` (`JoinWork`) is a Join's merge in flight; `resume` marks a step a
+  restart cut off. Outside a Split there's one token. Engine
   functions take a token id (`tid`) and every report carries one
   (`CheckReport.token`, `MergeReport.token`, `jev_done(…, token, …)`);
   `run.active()` / `checks()` / `awaiting_approval()` / `asking()` span all
@@ -83,9 +86,28 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     `branches`), and the run goes on there with `head_branch` = the join's
     branch (so a later Merge step merges it). A fail takes the Join's fail
     exit. A lane leaving for Done or the entry collapses everything too.
-    `parallel_problems()`: one Join per Split, lanes don't share steps,
-    no Split / Merge / fan-out inside a lane, only lanes lead into a
-    Join. A restart mid-branches retries the round.
+    Inside a lane anything goes: fan-out (`start_candidates` branches from
+    the lane; a judge's winner becomes the lane's `branch` / `placement`;
+    with no judge `pick_candidate` takes the first that didn't fail a
+    check), Merge (merges into the checkout one at a time: a second
+    waits `queued` until `merge_done` runs `start_queued`), and Splits
+    (child tokens push the parent's `Frame` onto `outer`; `arrive` counts
+    a sibling that split again as in only once its own branches joined;
+    `collapse(.., Some(group))` removes the group's tokens and their
+    descendants and pops the frame; the inner Join's worktree branches from
+    the outer lane's branch, and its result becomes the lane's branch).
+    `branch_region` walks nested Splits as part of a lane, continuing after
+    their Join. `parallel_problems()`: each Split has a Join of its own,
+    lanes don't share steps or lead back to their Split, and only a Split's
+    own lanes lead into its Join (`follow` also refuses a lane reaching a
+    Join that isn't `join_of(token.split)`). New steps added inside a lane
+    get fail edges within it (`branch_at`). Worktrees come from
+    `new_worktree` (adds `-2`, … when a name is taken; records them in
+    `run.made` for `cleanup_plan`). A restart mid-branches keeps them: each
+    busy token gets `resume`, Resume re-enters its step in its own worktree
+    (a fan-out gets fresh candidate worktrees), tokens at their Join stay;
+    `remap_worktrees` (called from `persist::reconcile_worktrees`) keeps
+    every saved worktree id pointing at the right place.
   - `Check { command, codes }`: shell command, exit 0 passes; needs the
     user's approval before it first runs (`LoopControl::Approve`). `codes`
     (`CodeOutcome { code, outcome }`, edited as "2 = flaky, 3 = needs setup",
@@ -99,6 +121,9 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
   none) for checks. Inspector rows "Model", "Permissions", "Timeout".
 - After a restart, a question or merge in flight sets `run.resume_step`:
   Resume enters that step again instead of retrying the round.
+  `settle_after_load` returns the sessions whose turns were cut off, and
+  `Board::settle_after_load` marks them idle (the loop starts new ones, so
+  they don't show "needs input").
 - **Step results**: `follow` records what each step produced as a
   `StepResult` in `run.results` (one per step, latest wins, kept across
   rounds): `reply` (agent's final message, numbered per candidate; a judge's
