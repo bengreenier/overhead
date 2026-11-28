@@ -2052,3 +2052,23 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### C. Planning behaviour (fix/planning-behaviour)
+
+- While a plan is open the bottom bar edits it (`Composer.following`,
+  `follow_plan`, driven by the composer's existing canvas observer): the
+  selected step's main text (`loops::main_text_field`: prompt / command /
+  branches / title), else the Goal; a "Plan" chip replaces Reply / Fork,
+  the hint says "↵ apply" / "⌘L to edit", and ⌘L / Reply map to it. A
+  reply being written is parked and comes back when the plan closes; text
+  typed but not applied is never replaced (the bar stays on its field).
+  After applying, the bar stays on that field.
+- Replacing a loop whose steps were edited by hand (template Custom) asks
+  first, with a native alert ("Replace your steps?" · Replace / Cancel):
+  template buttons, a saved loop, paste and import all go through
+  `Workspace::confirm_replace`. ⌘Z in the plan still brings them back.
+- Verified: park → Goal → step prompt → ⌘⇧L restores "half a reply";
+  alert shows, Esc cancels, Return replaces, ⌘Z undoes ("Undone").
+- Test-harness note: synthetic clicks at the window's top-right (the
+  inspector's Done) land on macOS Notification Center's banner area when
+  banners are up; use ⌘⇧L there.

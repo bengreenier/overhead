@@ -1228,7 +1228,52 @@ impl Workspace {
         outcome
     }
 
-    fn update_loop(&mut self, a: &UpdateLoop, _: &mut Window, cx: &mut Context<Self>) {
+    fn update_loop(&mut self, a: &UpdateLoop, window: &mut Window, cx: &mut Context<Self>) {
+        // A template regenerates the steps: hand-edited ones get asked about.
+        if matches!(&a.1, crate::loops::LoopChange::Template(t) if *t != crate::loops::LoopTemplate::Custom)
+        {
+            let a = a.clone();
+            return self.confirm_replace(a.0, window, cx, move |this, cx| {
+                this.apply_loop_update(&a, cx)
+            });
+        }
+        self.apply_loop_update(a, cx);
+    }
+
+    /// Before something replaces a loop's steps: if they were edited by
+    /// hand (a Custom loop), ask first (a native alert; ⌘Z in the plan
+    /// still brings them back after). Otherwise go ahead.
+    fn confirm_replace(
+        &mut self,
+        swarm: SwarmId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let custom = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .is_some_and(|s| s.plan.template == crate::loops::LoopTemplate::Custom);
+        if !custom {
+            return apply(self, cx);
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Replace your steps?",
+            Some("This loop has steps you edited; they'll be replaced. ⌘Z in the plan brings them back."),
+            &["Replace", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| apply(this, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn apply_loop_update(&mut self, a: &UpdateLoop, cx: &mut Context<Self>) {
         self.change_plan(a.0, &a.1, cx);
         // Follow structural edits in planning mode: select what was added,
         // clear what was removed.
@@ -4313,14 +4358,14 @@ impl Workspace {
     }
 
     /// Replace a swarm's loop with a TOML file the person picks.
-    fn import_loop_file(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+    fn import_loop_file(&mut self, swarm: SwarmId, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Use this loop".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
@@ -4334,11 +4379,12 @@ impl Workspace {
             let loaded = std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| crate::loop_library::from_toml(&text, &stem));
-            let _ = this.update(cx, |this, cx| match loaded {
+            let _ = this.update_in(cx, |this, window, cx| match loaded {
                 Ok(saved) => this.replace_loop(
                     swarm,
                     &saved.name,
                     crate::loops::LoopChange::Plan(Box::new(saved.plan)),
+                    window,
                     cx,
                 ),
                 Err(e) => this.flash(format!("{} isn't a loop: {e}", path.display()), cx),
@@ -4430,6 +4476,7 @@ impl Workspace {
         swarm: SwarmId,
         name: &str,
         change: crate::loops::LoopChange,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let running = self
@@ -4441,6 +4488,20 @@ impl Workspace {
         if running {
             return self.flash("Stop the loop before replacing it.", cx);
         }
+        let name = name.to_string();
+        self.confirm_replace(swarm, window, cx, move |this, cx| {
+            this.install_loop(swarm, &name, change, cx)
+        });
+    }
+
+    /// Put `change` (a whole plan) in place, and say how it went.
+    fn install_loop(
+        &mut self,
+        swarm: SwarmId,
+        name: &str,
+        change: crate::loops::LoopChange,
+        cx: &mut Context<Self>,
+    ) {
         self.change_plan(swarm, &change, cx);
         let problems = self
             .board
@@ -4457,9 +4518,14 @@ impl Workspace {
         );
     }
 
-    fn use_loop(&mut self, a: &crate::commands::UseLoop, cx: &mut Context<Self>) {
+    fn use_loop(
+        &mut self,
+        a: &crate::commands::UseLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.saved_loop_change(a.1, &a.2) {
-            Ok((name, change)) => self.replace_loop(a.0, &name, change, cx),
+            Ok((name, change)) => self.replace_loop(a.0, &name, change, window, cx),
             Err(e) => self.flash(e, cx),
         }
     }
@@ -4477,7 +4543,12 @@ impl Workspace {
         }
     }
 
-    fn paste_loop(&mut self, a: &crate::commands::PasteLoop, cx: &mut Context<Self>) {
+    fn paste_loop(
+        &mut self,
+        a: &crate::commands::PasteLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return self.flash("The clipboard has no text.", cx);
         };
@@ -4486,6 +4557,7 @@ impl Workspace {
                 a.0,
                 &saved.name,
                 crate::loops::LoopChange::Plan(Box::new(saved.plan)),
+                window,
                 cx,
             ),
             Err(e) => self.flash(format!("The clipboard isn't a loop: {e}"), cx),
@@ -5035,8 +5107,8 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
-                cx.listener(|this, a: &crate::commands::ImportLoopFile, _, cx| {
-                    this.import_loop_file(a.0, cx)
+                cx.listener(|this, a: &crate::commands::ImportLoopFile, window, cx| {
+                    this.import_loop_file(a.0, window, cx)
                 }),
             )
             .on_action(cx.listener(Self::toggle_planning_selected))
@@ -5243,13 +5315,17 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::new_swarm_from_loop))
             .on_action(
-                cx.listener(|this, a: &crate::commands::UseLoop, _, cx| this.use_loop(a, cx)),
+                cx.listener(|this, a: &crate::commands::UseLoop, window, cx| {
+                    this.use_loop(a, window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, a: &crate::commands::CopyLoop, _, cx| this.copy_loop(a, cx)),
             )
             .on_action(
-                cx.listener(|this, a: &crate::commands::PasteLoop, _, cx| this.paste_loop(a, cx)),
+                cx.listener(|this, a: &crate::commands::PasteLoop, window, cx| {
+                    this.paste_loop(a, window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, a: &crate::commands::ComposeSaveLoop, window, cx| {

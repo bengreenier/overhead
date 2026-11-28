@@ -5133,6 +5133,24 @@ pub enum TextField {
     StepLanes(StepId),
 }
 
+/// The text a step is mostly about, which the bottom bar edits while the
+/// step is selected on an open plan: an agent's, judge's or question's
+/// prompt, a check's command, a Split's branches, else its title. No step:
+/// the goal.
+pub fn main_text_field(step: Option<&Step>) -> TextField {
+    match step {
+        None => TextField::Goal,
+        Some(step) => match &step.work {
+            StepWork::Agent { .. } | StepWork::Judge { .. } | StepWork::Human { .. } => {
+                TextField::StepPrompt(step.id)
+            }
+            StepWork::Check { .. } => TextField::StepCommand(step.id),
+            StepWork::Split { .. } => TextField::StepLanes(step.id),
+            StepWork::Join { .. } | StepWork::Merge => TextField::StepTitle(step.id),
+        },
+    }
+}
+
 impl TextField {
     pub fn value(self, swarm: &crate::model::Swarm) -> String {
         match self {
@@ -6510,6 +6528,28 @@ pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) -> Vec<
 mod tests {
     use super::*;
     use crate::backend::{AgentBackend, MockBackend};
+
+    #[test]
+    fn the_bar_edits_what_a_step_is_about() {
+        let plan = crate::loop_library::from_json(
+            &serde_json::json!({"steps": [
+                {"id": "work", "kind": "agent", "prompt": "x"},
+                {"id": "split", "kind": "split", "lanes": ["a", "b"],
+                 "exits": {"a": "join", "b": "join"}},
+                {"id": "join", "kind": "join", "exits": {"pass": "test"}},
+                {"id": "test", "kind": "check", "command": "make test"}
+            ]}),
+            &LoopPlan::default(),
+        )
+        .unwrap();
+        let field = |i: usize| main_text_field(plan.steps.get(i));
+        let id = |i: usize| plan.steps[i].id;
+        assert_eq!(main_text_field(None), TextField::Goal);
+        assert_eq!(field(0), TextField::StepPrompt(id(0)));
+        assert_eq!(field(1), TextField::StepLanes(id(1)));
+        assert_eq!(field(2), TextField::StepTitle(id(2)));
+        assert_eq!(field(3), TextField::StepCommand(id(3)));
+    }
 
     /// The agent commands among the engine's effects.
     fn agent_cmds(effects: Vec<LoopEffect>) -> Vec<AgentCommand> {
