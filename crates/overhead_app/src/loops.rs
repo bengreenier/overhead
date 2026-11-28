@@ -225,6 +225,10 @@ VERDICT: PASS if the goal is fully achieved, otherwise VERDICT: FAIL\n\
 {{winner}}\
 FEEDBACK: concrete guidance for the next attempt.";
 
+/// Default question for a Human step.
+pub const DEFAULT_HUMAN_PROMPT: &str =
+    "Round {{iteration}} is ready for you. Approve it, or send it back with feedback.";
+
 /// Who answers a judge or review step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JudgeWith {
@@ -554,6 +558,15 @@ pub struct Step {
     pub work: StepWork,
     #[serde(default)]
     pub exits: Vec<Exit>,
+    /// Model for this step's agents (`None`: the loop's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Permission mode for this step's agents (`None`: the loop's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::settings::AgentMode>,
+    /// A check step's timeout in minutes (`None`: the loop's; 0: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
     /// Plans saved before exits had `on_pass` / `on_fail`; moved into
     /// `exits` by `LoopPlan::normalize`.
     #[serde(default, rename = "on_pass", skip_serializing)]
@@ -578,6 +591,9 @@ impl Step {
                 Exit::new(Outcome::Pass, pass),
                 Exit::new(Outcome::Fail, fail),
             ],
+            model: None,
+            mode: None,
+            timeout: None,
             legacy_pass: None,
             legacy_fail: None,
         }
@@ -607,10 +623,12 @@ impl Step {
     pub fn outcomes(&self) -> Vec<Outcome> {
         match &self.work {
             StepWork::Agent { decides: false, .. } => vec![Outcome::Pass],
-            StepWork::Judge { options, .. } => [Outcome::Pass, Outcome::Fail]
-                .into_iter()
-                .chain(options.iter().map(|o| Outcome::Named(o.clone())))
-                .collect(),
+            StepWork::Judge { options, .. } | StepWork::Human { options, .. } => {
+                [Outcome::Pass, Outcome::Fail]
+                    .into_iter()
+                    .chain(options.iter().map(|o| Outcome::Named(o.clone())))
+                    .collect()
+            }
             StepWork::Check { codes, .. } => {
                 let mut out = vec![Outcome::Pass, Outcome::Fail];
                 for c in codes {
@@ -625,10 +643,11 @@ impl Step {
         }
     }
 
-    /// A judge's named outcome matching `name` loosely (see [`same_name`]).
+    /// A judge's (or human's) named outcome matching `name` loosely (see
+    /// [`same_name`]).
     pub fn option_named(&self, name: &str) -> Option<Outcome> {
         match &self.work {
-            StepWork::Judge { options, .. } => options
+            StepWork::Judge { options, .. } | StepWork::Human { options, .. } => options
                 .iter()
                 .find(|o| same_name(o, name))
                 .map(|o| Outcome::Named(o.clone())),
@@ -687,8 +706,13 @@ impl Step {
             }
             (
                 StepChange::Prompt(p),
-                StepWork::Agent { prompt, .. } | StepWork::Judge { prompt, .. },
+                StepWork::Agent { prompt, .. }
+                | StepWork::Judge { prompt, .. }
+                | StepWork::Human { prompt, .. },
             ) => *prompt = p.clone(),
+            (StepChange::Model(m), _) => self.model = m.clone(),
+            (StepChange::Mode(m), _) => self.mode = *m,
+            (StepChange::Timeout(t), _) => self.timeout = *t,
             (StepChange::Workers(n), StepWork::Agent { workers, .. }) => {
                 *workers = (*n).clamp(1, 8)
             }
@@ -708,7 +732,10 @@ impl Step {
             (StepChange::Then(outcome, next), _) => {
                 self.exit_mut(outcome.clone()).then = Some(*next)
             }
-            (StepChange::Options(names), StepWork::Judge { options, .. }) => {
+            (
+                StepChange::Options(names),
+                StepWork::Judge { options, .. } | StepWork::Human { options, .. },
+            ) => {
                 let mut kept: Vec<String> = Vec::new();
                 for name in names {
                     if let Some(name) = outcome_name(name, &kept) {
@@ -792,6 +819,17 @@ pub enum StepWork {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         codes: Vec<CodeOutcome>,
     },
+    /// The run stops and asks you: `prompt` appears as a question on the
+    /// latest work's card. You approve (pass), send it back (fail) or pick
+    /// one of `options`, optionally with feedback for later prompts.
+    Human {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
+    /// Merge the latest work's branch into the checkout the run started
+    /// from. Nothing to merge passes; a conflict or a dirty checkout fails.
+    Merge,
 }
 
 /// An edit to one step.
@@ -814,6 +852,12 @@ pub enum StepChange {
     Options(Vec<String>),
     /// A check's exit codes that mean named outcomes (replaces the list).
     Codes(Vec<(i32, String)>),
+    /// The model for this step's agents (`None`: the loop's).
+    Model(Option<String>),
+    /// The permission mode for this step's agents (`None`: the loop's).
+    Mode(Option<crate::settings::AgentMode>),
+    /// A check step's timeout in minutes (`None`: the loop's; 0: none).
+    Timeout(Option<u32>),
 }
 
 /// A kind of step to add.
@@ -822,16 +866,26 @@ pub enum NewStep {
     Agent,
     Judge,
     Check,
+    Human,
+    Merge,
 }
 
 impl NewStep {
-    pub const ALL: [NewStep; 3] = [NewStep::Agent, NewStep::Judge, NewStep::Check];
+    pub const ALL: [NewStep; 5] = [
+        NewStep::Agent,
+        NewStep::Judge,
+        NewStep::Check,
+        NewStep::Human,
+        NewStep::Merge,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             NewStep::Agent => "Agent",
             NewStep::Judge => "Judge",
             NewStep::Check => "Check",
+            NewStep::Human => "Ask me",
+            NewStep::Merge => "Merge",
         }
     }
 }
@@ -1074,6 +1128,16 @@ impl LoopPlan {
                 },
                 back,
             ),
+            NewStep::Human => (
+                "Human",
+                StepWork::Human {
+                    prompt: DEFAULT_HUMAN_PROMPT.into(),
+                    options: Vec::new(),
+                },
+                back,
+            ),
+            // A merge that fails stops the run: the branch is left as is.
+            NewStep::Merge => ("Merge", StepWork::Merge, Next::Finish),
         };
         self.steps[i].set_exit(on, Next::Step(id));
         self.steps
@@ -1125,7 +1189,9 @@ impl LoopPlan {
     /// Rewrite `{{old.field}}` to `{{new.field}}` in every step's prompt.
     fn rename_refs(&mut self, old: &str, new: &str) {
         for step in &mut self.steps {
-            if let StepWork::Agent { prompt, .. } | StepWork::Judge { prompt, .. } = &mut step.work
+            if let StepWork::Agent { prompt, .. }
+            | StepWork::Judge { prompt, .. }
+            | StepWork::Human { prompt, .. } = &mut step.work
             {
                 *prompt = replace_refs(prompt, |name, field| {
                     (name == old).then(|| format!("{{{{{new}.{field}}}}}"))
@@ -1172,6 +1238,8 @@ impl LoopPlan {
                     StepWork::Agent { .. } => &["reply", "branch"],
                     StepWork::Judge { .. } => &["feedback", "outcome", "reply", "branch"],
                     StepWork::Check { .. } => &["output", "feedback", "outcome"],
+                    StepWork::Human { .. } => &["feedback", "outcome"],
+                    StepWork::Merge => &["branch", "output", "feedback", "outcome"],
                 };
                 let vars = fields
                     .iter()
@@ -1272,6 +1340,20 @@ impl LoopPlan {
                 StepWork::Check { command, .. } if command.trim().is_empty() => {
                     out.push(format!("“{}” has no command.", step.title));
                 }
+                // It asks about the latest work, on that work's card.
+                StepWork::Human { .. }
+                    if step.id == entry
+                        || !self.steps.iter().any(|s| {
+                            matches!(s.work, StepWork::Agent { .. })
+                                && s.id != step.id
+                                && self.reachable(s.id).contains(&step.id)
+                        }) =>
+                {
+                    out.push(format!(
+                        "“{}” has no agent step before it to ask you about.",
+                        step.title
+                    ));
+                }
                 StepWork::Judge { options, .. }
                     if !options.is_empty() && self.judge_with == JudgeWith::Jev =>
                 {
@@ -1286,7 +1368,9 @@ impl LoopPlan {
         // `{{name.field}}` must name one step that runs, and a field.
         let runs = self.reachable(entry);
         for step in &self.steps {
-            let (StepWork::Agent { prompt, .. } | StepWork::Judge { prompt, .. }) = &step.work
+            let (StepWork::Agent { prompt, .. }
+            | StepWork::Judge { prompt, .. }
+            | StepWork::Human { prompt, .. }) = &step.work
             else {
                 continue;
             };
@@ -1597,6 +1681,10 @@ pub struct LoopRun {
     /// Each step's latest result, for `{{name.field}}` in prompts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<StepResult>,
+    /// After a restart: Resume starts the current step again (a question or
+    /// merge that was in flight), not a new round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_step: bool,
 }
 
 /// Runs saved before parallel workers stored one `active` table.
@@ -1635,6 +1723,7 @@ impl Default for LoopRun {
             taken: Vec::new(),
             winner: None,
             results: Vec::new(),
+            resume_step: false,
         }
     }
 }
@@ -1662,6 +1751,12 @@ pub struct Token {
     /// made one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// A Human step's question is on this branch's card, waiting for you.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asking: Option<Target>,
+    /// A Merge step's merge is running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging: bool,
 }
 
 impl Token {
@@ -1715,6 +1810,16 @@ impl LoopRun {
         self.token().and_then(|t| t.awaiting_approval.as_deref())
     }
 
+    /// Where a Human step's question waits for you.
+    pub fn asking(&self) -> Option<&Target> {
+        self.token().and_then(|t| t.asking.as_ref())
+    }
+
+    /// A Merge step is merging.
+    pub fn merging(&self) -> bool {
+        self.token().is_some_and(|t| t.merging)
+    }
+
     /// Stop every session, check and approval in flight (the step stays).
     fn clear_work(&mut self) -> Vec<Active> {
         let mut stopped = Vec::new();
@@ -1722,6 +1827,8 @@ impl LoopRun {
             stopped.append(&mut token.active);
             token.checks.clear();
             token.awaiting_approval = None;
+            token.asking = None;
+            token.merging = false;
         }
         stopped
     }
@@ -1863,6 +1970,17 @@ pub enum LoopEffect {
         /// Pass when p(achieved) is at least this.
         pass_at: f64,
     },
+    /// Merge `branch` into the checkout at `into` (a Merge step); report
+    /// back with [`merge_done`] and the same `swarm`, `iteration`, `step`.
+    Merge {
+        swarm: SwarmId,
+        iteration: u32,
+        step: StepId,
+        into: PathBuf,
+        into_branch: String,
+        branch: String,
+        message: String,
+    },
 }
 
 impl From<AgentCommand> for LoopEffect {
@@ -1906,6 +2024,7 @@ pub fn control(
                 return Err("the loop has no steps".into());
             };
             let placement = placement_for(board, swarm);
+            withdraw_question(board, swarm);
             board.swarm_mut(swarm).expect("checked").run = Some(LoopRun {
                 placement,
                 started_at: env.now,
@@ -1933,15 +2052,24 @@ pub fn control(
             {
                 run.pending_iteration = false;
                 advance(board, swarm, step, true, env, &mut out);
+            } else if run.resume_step
+                && let Some(step) = run.step()
+            {
+                run.resume_step = false;
+                enter(board, swarm, step, env, &mut out);
             }
         }
         LoopControl::Stop => {
+            if s.run
+                .as_ref()
+                .is_none_or(|r| matches!(r.state, RunState::Finished(_)))
+            {
+                return Ok(out);
+            }
+            withdraw_question(board, swarm);
             let Some(run) = run_mut(board, swarm) else {
                 return Ok(out);
             };
-            if matches!(run.state, RunState::Finished(_)) {
-                return Ok(out);
-            }
             for active in run.clear_work() {
                 out.push(
                     AgentCommand::Interrupt {
@@ -2118,8 +2246,9 @@ fn tick_swarm(board: &mut Board, swarm: SwarmId, env: &LoopEnv, out: &mut Out) {
                 .unwrap_or_else(|| parse_verdict(&reply));
             apply_verdict(board, swarm, &step, verdict, reply, env, out);
         }
-        // Checks report through `check_done`.
-        StepWork::Check { .. } => {}
+        // Checks report through `check_done`, answers through
+        // `human_done`, merges through `merge_done`.
+        StepWork::Check { .. } | StepWork::Human { .. } | StepWork::Merge => {}
     }
 }
 
@@ -2651,7 +2780,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
     if let Some(run) = run_mut(board, swarm) {
         run.at(step_id);
     }
-    let (defaults, model_label) = overrides(&plan, env);
+    let (defaults, model_label) = overrides(&plan, Some(&step), env);
     let env = &LoopEnv {
         defaults: &defaults,
         model_label: &model_label,
@@ -2718,6 +2847,11 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                 }
                 return;
             }
+            // The step's own timeout (0: none), else the loop's.
+            let timeout = step
+                .timeout
+                .map_or(plan.guards.check_timeout_minutes, |m| (m > 0).then_some(m))
+                .map(|m| std::time::Duration::from_secs(u64::from(m) * 60));
             // One run per candidate (in its worktree), else where the run works.
             let mut checks = Vec::new();
             let targets: Vec<(Option<usize>, SessionId)> = if run.candidates().is_empty() {
@@ -2743,10 +2877,7 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                     key,
                     cwd: (env.cwd_for)(board, session),
                     command: command.clone(),
-                    timeout: plan
-                        .guards
-                        .check_timeout_minutes
-                        .map(|m| std::time::Duration::from_secs(u64::from(m) * 60)),
+                    timeout,
                 });
             }
             if checks.is_empty() {
@@ -2771,17 +2902,317 @@ fn enter(board: &mut Board, swarm: SwarmId, step_id: StepId, env: &LoopEnv, out:
                     key: 0,
                     cwd,
                     command: command.clone(),
-                    timeout: plan
-                        .guards
-                        .check_timeout_minutes
-                        .map(|m| std::time::Duration::from_secs(u64::from(m) * 60)),
+                    timeout,
                 });
             }
             if let Some(run) = run_mut(board, swarm) {
                 run.at(step_id).checks = checks;
             }
         }
+        StepWork::Human { prompt, .. } => {
+            // Asked on the latest work's card, where ⌘J and notifications
+            // already find branches that need you.
+            let Some(target) = run
+                .head
+                .clone()
+                .or_else(|| run.candidates().first().map(|c| c.target.clone()))
+                .filter(|t| board.node(t).is_some())
+            else {
+                finish(
+                    board,
+                    swarm,
+                    FinishReason::Error(format!("“{}” has no work to ask you about", step.title)),
+                );
+                return;
+            };
+            let question = plan.fill_results(prompt, &run.results);
+            let question = plan.render_with(&question, &goal, iteration, None);
+            board.apply(AgentUpdate::QuestionAsked {
+                target: target.clone(),
+                form: human_form(&plan, &step, &question),
+            });
+            if let Some(run) = run_mut(board, swarm) {
+                run.at(step_id).asking = Some(target);
+            }
+        }
+        StepWork::Merge => {
+            let into = valid_placement(board, swarm, run.placement)
+                .worktree
+                .and_then(|id| board.worktree(id))
+                .map(|w| (w.path.clone(), w.branch.clone()));
+            // The judge's winner, else the branch the latest work is on.
+            let branch = run.head_branch.clone().or_else(|| {
+                let head = run.head.as_ref()?;
+                let wt = board.session(head.session)?.worktree?;
+                Some(board.worktree(wt)?.branch.clone())
+            });
+            match (into, branch) {
+                (Some((path, into_branch)), Some(branch)) if branch != into_branch => {
+                    out.push(LoopEffect::Merge {
+                        swarm,
+                        iteration,
+                        step: step_id,
+                        into: PathBuf::from(path),
+                        message: format!(
+                            "Merge {branch}: {} (overhead loop \"{name}\")",
+                            excerpt(&goal, 60)
+                        ),
+                        into_branch,
+                        branch,
+                    });
+                    if let Some(run) = run_mut(board, swarm) {
+                        run.at(step_id).merging = true;
+                    }
+                }
+                (into, _) => {
+                    let output = match into {
+                        Some((_, b)) => format!("Nothing to merge: the work is already on {b}."),
+                        None => "Nothing to merge.".to_string(),
+                    };
+                    let got = Got {
+                        output,
+                        ..Got::default()
+                    };
+                    follow(
+                        board,
+                        swarm,
+                        &step,
+                        Outcome::Pass,
+                        String::new(),
+                        got,
+                        env,
+                        out,
+                    );
+                }
+            }
+        }
     }
+}
+
+/// Form keys of a Human step's question.
+const HUMAN_DECISION: &str = "loop_decision";
+const HUMAN_FEEDBACK: &str = "loop_feedback";
+
+/// A Human step's question card: one pick per outcome (saying where it
+/// goes), and optional feedback typed before picking.
+fn human_form(plan: &LoopPlan, step: &Step, question: &str) -> crate::model::QuestionForm {
+    use crate::model::{FieldKind, FormField, FormOption, QuestionForm};
+    let goes = |outcome: &Outcome| -> Option<String> {
+        let exit = step.exit(outcome)?;
+        Some(match exit.to {
+            Next::Finish if *outcome == Outcome::Pass => "Finishes the loop".into(),
+            Next::Finish => "Stops the loop".into(),
+            Next::Step(id) => format!("Goes to {}", plan.step(id)?.title),
+        })
+    };
+    let options = step
+        .outcomes()
+        .into_iter()
+        .map(|outcome| {
+            let (value, label) = match &outcome {
+                Outcome::Pass => ("pass".to_string(), "Approve".to_string()),
+                Outcome::Fail => ("fail".to_string(), "Send back".to_string()),
+                Outcome::Named(n) => (n.clone(), n.clone()),
+            };
+            FormOption {
+                value,
+                label,
+                description: goes(&outcome),
+            }
+        })
+        .collect();
+    QuestionForm {
+        message: question.trim().to_string(),
+        fields: vec![
+            FormField {
+                key: HUMAN_DECISION.into(),
+                title: Some("Your call".into()),
+                prompt: None,
+                kind: FieldKind::Choice {
+                    options,
+                    multi: false,
+                },
+                required: true,
+            },
+            FormField {
+                key: HUMAN_FEEDBACK.into(),
+                title: Some("Feedback".into()),
+                prompt: Some("Optional: type it before you pick; later prompts get it.".into()),
+                kind: FieldKind::Text,
+                required: false,
+            },
+        ],
+        answers: Default::default(),
+        url: None,
+        focus: None,
+    }
+}
+
+/// Take a run's Human question off its card (answered, stopped, finished).
+fn withdraw_question(board: &mut Board, swarm: SwarmId) {
+    let Some(target) = board
+        .swarm(swarm)
+        .and_then(|s| s.run.as_ref())
+        .and_then(|r| r.asking().cloned())
+    else {
+        return;
+    };
+    if let Some(token) = run_mut(board, swarm).and_then(|r| r.token_mut()) {
+        token.asking = None;
+    }
+    board.apply(AgentUpdate::QuestionResolved {
+        target: target.clone(),
+    });
+    // The agent's turn there was over before the question went up.
+    if board
+        .node(&target)
+        .is_some_and(|n| n.status == Status::Running && n.permission.is_none())
+    {
+        board.apply(AgentUpdate::SetStatus {
+            target,
+            status: Status::Done,
+        });
+    }
+}
+
+/// The swarm whose Human step asked its question on `target`, if any.
+/// Answers there go to [`human_done`], not to an agent.
+pub fn asked_by_loop(board: &Board, target: &Target) -> Option<SwarmId> {
+    board
+        .swarms
+        .iter()
+        .find(|s| {
+            s.run.as_ref().is_some_and(|r| {
+                !matches!(r.state, RunState::Finished(_)) && r.asking() == Some(target)
+            })
+        })
+        .map(|s| s.id)
+}
+
+/// You answered a Human step: take the exit for your pick, with your
+/// feedback as its result. Skip sends the work back; Cancel stops the run.
+/// `Err` when there's nothing to decide yet (no pick).
+pub fn human_done(
+    board: &mut Board,
+    swarm: SwarmId,
+    response: crate::model::FormResponse,
+    env: &LoopEnv,
+) -> Result<Vec<LoopEffect>, String> {
+    use crate::model::{FormAnswer, FormResponse};
+    let mut out = Vec::new();
+    let Some(s) = board.swarm(swarm) else {
+        return Ok(out);
+    };
+    let Some(run) = s.run.as_ref().filter(|r| r.asking().is_some()) else {
+        return Ok(out);
+    };
+    let Some(step) = run.step().and_then(|id| s.plan.step(id)).cloned() else {
+        return Ok(out);
+    };
+    let text = |answer: Option<&FormAnswer>| match answer {
+        Some(FormAnswer::Text(t)) => t.trim().to_string(),
+        Some(FormAnswer::Choices(c)) => c.first().cloned().unwrap_or_default(),
+        _ => String::new(),
+    };
+    let (outcome, feedback) = match response {
+        FormResponse::Cancel => return control(board, swarm, LoopControl::Stop, env),
+        FormResponse::Decline => (Outcome::Fail, String::new()),
+        FormResponse::Accept(answers) => {
+            let pick = text(answers.get(HUMAN_DECISION));
+            let feedback = text(answers.get(HUMAN_FEEDBACK));
+            let outcome = match pick.as_str() {
+                "" => return Err("Pick Approve, Send back or another outcome.".into()),
+                "pass" => Outcome::Pass,
+                "fail" => Outcome::Fail,
+                other => step.option_named(other).unwrap_or(Outcome::Fail),
+            };
+            (outcome, feedback)
+        }
+    };
+    withdraw_question(board, swarm);
+    let got = Got {
+        reply: feedback.clone(),
+        feedback: feedback.clone(),
+        ..Got::default()
+    };
+    follow(board, swarm, &step, outcome, feedback, got, env, &mut out);
+    Ok(out)
+}
+
+/// What a Merge step's merge did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeReport {
+    pub swarm: SwarmId,
+    pub iteration: u32,
+    pub step: StepId,
+    pub branch: String,
+    pub into_branch: String,
+    /// `Err`: why it didn't merge (a conflict is aborted; a dirty checkout
+    /// isn't touched).
+    pub result: Result<(), String>,
+}
+
+/// A Merge step's merge finished: pass when it merged, fail with why not.
+pub fn merge_done(board: &mut Board, report: MergeReport, env: &LoopEnv) -> Vec<LoopEffect> {
+    let MergeReport {
+        swarm,
+        iteration,
+        step,
+        branch,
+        into_branch,
+        result,
+    } = report;
+    let mut out = Vec::new();
+    let Some(s) = board.swarm(swarm) else {
+        return out;
+    };
+    let Some(run) = s.run.as_ref() else {
+        return out;
+    };
+    // Stale (the run moved on, stopped or restarted).
+    if matches!(run.state, RunState::Finished(_))
+        || run.iteration != iteration
+        || run.step() != Some(step)
+        || !run.merging()
+    {
+        return out;
+    }
+    let Some(step) = s.plan.step(step).cloned() else {
+        return out;
+    };
+    if let Some(run) = run_mut(board, swarm) {
+        if result.is_ok() {
+            run.merged = Some(branch.clone());
+        }
+        if let Some(token) = run.token_mut() {
+            token.merging = false;
+        }
+    }
+    let (outcome, got) = match result {
+        Ok(()) => (
+            Outcome::Pass,
+            Got {
+                output: format!("Merged {branch} into {into_branch}."),
+                branch: Some(branch),
+                ..Got::default()
+            },
+        ),
+        Err(e) => {
+            let why = format!("Couldn't merge {branch} into {into_branch}: {e}");
+            (
+                Outcome::Fail,
+                Got {
+                    output: why.clone(),
+                    feedback: why,
+                    branch: Some(branch),
+                    ..Got::default()
+                },
+            )
+        }
+    };
+    let feedback = got.feedback.clone();
+    follow(board, swarm, &step, outcome, feedback, got, env, &mut out);
+    out
 }
 
 /// One worker, per the carry mode (relative to the last worker).
@@ -3173,35 +3604,50 @@ fn with_plan(plan: &LoopPlan, base: &AgentDefaults) -> AgentDefaults {
     defaults
 }
 
+/// `base` with the loop's overrides, then `step`'s.
+fn with_step(plan: &LoopPlan, step: Option<&Step>, base: &AgentDefaults) -> AgentDefaults {
+    let mut defaults = with_plan(plan, base);
+    if let Some(model) = step.and_then(|s| s.model.as_ref()) {
+        defaults.model = model.clone();
+    }
+    if let Some(mode) = step.and_then(|s| s.mode) {
+        defaults.mode = mode.acp_id().into();
+    }
+    defaults
+}
+
 /// The app's mode or model changed: reconfigure every agent session, except
-/// that a running loop's own agents keep the loop's overrides.
+/// that a running loop's own agents keep the loop's (and their step's)
+/// overrides.
 pub fn reconfigure(board: &Board, base: &AgentDefaults) -> Vec<AgentCommand> {
     board
         .sessions
         .iter()
         .filter(|s| matches!(s.body, crate::model::SessionBody::Agent(_)))
         .map(|s| {
-            let plan = s.swarm.and_then(|id| {
+            let looped = s.swarm.and_then(|id| {
                 let swarm = board.swarms.iter().find(|w| w.id == id)?;
                 let run = swarm.run.as_ref()?;
                 run.active()
                     .iter()
                     .any(|a| a.target.session == s.id)
-                    .then_some(&swarm.plan)
+                    .then(|| (&swarm.plan, run.step().and_then(|st| swarm.plan.step(st))))
             });
             AgentCommand::Reconfigure {
                 session: s.id,
-                defaults: plan.map_or_else(|| base.clone(), |p| with_plan(p, base)),
+                defaults: looped
+                    .map_or_else(|| base.clone(), |(plan, step)| with_step(plan, step, base)),
             }
         })
         .collect()
 }
 
 /// Agent defaults and card label with this loop's model / permission
-/// overrides applied.
-fn overrides(plan: &LoopPlan, env: &LoopEnv) -> (AgentDefaults, String) {
-    let defaults = with_plan(plan, env.defaults);
-    let label = match &plan.model {
+/// overrides applied, and then `step`'s own.
+fn overrides(plan: &LoopPlan, step: Option<&Step>, env: &LoopEnv) -> (AgentDefaults, String) {
+    let defaults = with_step(plan, step, env.defaults);
+    let model = step.and_then(|s| s.model.as_ref()).or(plan.model.as_ref());
+    let label = match model {
         Some(m) if m != "default" => format!("claude · {m}"),
         Some(_) => "claude".to_string(),
         None => env.model_label.to_string(),
@@ -3233,6 +3679,7 @@ fn stalled(history: &[IterationRecord], n: u32) -> bool {
 }
 
 fn finish(board: &mut Board, swarm: SwarmId, reason: FinishReason) {
+    withdraw_question(board, swarm);
     if let Some(run) = board.swarm_mut(swarm).and_then(|s| s.run.as_mut()) {
         run.clear_work();
         run.state = RunState::Finished(reason);
@@ -3311,9 +3758,11 @@ impl TextField {
                 .map(|s| s.title.clone())
                 .unwrap_or_default(),
             TextField::StepPrompt(id) => match swarm.plan.step(id).map(|s| &s.work) {
-                Some(StepWork::Agent { prompt, .. } | StepWork::Judge { prompt, .. }) => {
-                    prompt.clone()
-                }
+                Some(
+                    StepWork::Agent { prompt, .. }
+                    | StepWork::Judge { prompt, .. }
+                    | StepWork::Human { prompt, .. },
+                ) => prompt.clone(),
                 _ => String::new(),
             },
             TextField::StepCommand(id) => match swarm.plan.step(id).map(|s| &s.work) {
@@ -3321,7 +3770,9 @@ impl TextField {
                 _ => String::new(),
             },
             TextField::StepOptions(id) => match swarm.plan.step(id).map(|s| &s.work) {
-                Some(StepWork::Judge { options, .. }) => options.join(", "),
+                Some(StepWork::Judge { options, .. } | StepWork::Human { options, .. }) => {
+                    options.join(", ")
+                }
                 _ => String::new(),
             },
             TextField::StepCodes(id) => match swarm.plan.step(id).map(|s| &s.work) {
@@ -3797,6 +4248,14 @@ fn result_lines(plan: &LoopPlan, step: &Step) -> Vec<NoteGroup> {
     }
 }
 
+/// A model id's label ("opus" → "Opus"), else the id.
+fn model_label(id: &str) -> String {
+    crate::settings::AGENT_MODELS
+        .iter()
+        .find(|(_, m)| *m == id)
+        .map_or_else(|| id.to_string(), |(label, _)| label.to_string())
+}
+
 /// Every editable part of a step, defined once.
 pub fn step_fields() -> Vec<StepField> {
     let agent = |w: &StepWork| matches!(w, StepWork::Agent { .. });
@@ -3812,8 +4271,18 @@ pub fn step_fields() -> Vec<StepField> {
             control: StepControl::Text(TextField::StepPrompt),
         },
         StepField {
+            title: "Question",
+            applies: |w| matches!(w, StepWork::Human { .. }),
+            control: StepControl::Text(TextField::StepPrompt),
+        },
+        StepField {
             title: "Results it can use",
-            applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
+            applies: |w| {
+                matches!(
+                    w,
+                    StepWork::Agent { .. } | StepWork::Judge { .. } | StepWork::Human { .. }
+                )
+            },
             control: StepControl::Note(result_lines),
         },
         StepField {
@@ -3900,8 +4369,86 @@ pub fn step_fields() -> Vec<StepField> {
         },
         StepField {
             title: "Other outcomes",
-            applies: |w| matches!(w, StepWork::Judge { .. }),
+            applies: |w| matches!(w, StepWork::Judge { .. } | StepWork::Human { .. }),
             control: StepControl::Text(TextField::StepOptions),
+        },
+        StepField {
+            title: "Model",
+            applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
+            control: StepControl::Choice(|plan, step| {
+                let loops = match &plan.model {
+                    Some(m) => format!("Loop setting ({})", model_label(m)),
+                    None => "Loop setting".into(),
+                };
+                std::iter::once((
+                    loops,
+                    LoopChange::Step(step.id, StepChange::Model(None)),
+                    step.model.is_none(),
+                ))
+                .chain(
+                    crate::settings::AGENT_MODELS
+                        .iter()
+                        .filter(|(_, id)| *id != "default")
+                        .map(|(label, id)| {
+                            (
+                                label.to_string(),
+                                LoopChange::Step(step.id, StepChange::Model(Some(id.to_string()))),
+                                step.model.as_deref() == Some(*id),
+                            )
+                        }),
+                )
+                .collect()
+            }),
+        },
+        StepField {
+            title: "Permissions",
+            applies: |w| matches!(w, StepWork::Agent { .. } | StepWork::Judge { .. }),
+            control: StepControl::Choice(|plan, step| {
+                let loops = match plan.mode {
+                    Some(m) => format!("Loop setting ({})", m.label()),
+                    None => "Loop setting".into(),
+                };
+                std::iter::once((
+                    loops,
+                    LoopChange::Step(step.id, StepChange::Mode(None)),
+                    step.mode.is_none(),
+                ))
+                .chain(crate::settings::AgentMode::ALL.iter().map(|m| {
+                    (
+                        m.label().to_string(),
+                        LoopChange::Step(step.id, StepChange::Mode(Some(*m))),
+                        step.mode == Some(*m),
+                    )
+                }))
+                .collect()
+            }),
+        },
+        StepField {
+            title: "Timeout",
+            applies: |w| matches!(w, StepWork::Check { .. }),
+            control: StepControl::Choice(|plan, step| {
+                let loops = match plan.guards.check_timeout_minutes {
+                    Some(m) => format!("Loop setting ({m} min)"),
+                    None => "Loop setting (none)".into(),
+                };
+                std::iter::once((
+                    loops,
+                    LoopChange::Step(step.id, StepChange::Timeout(None)),
+                    step.timeout.is_none(),
+                ))
+                .chain([1, 5, 10, 30, 0].map(|m| {
+                    (
+                        if m == 0 {
+                            "No limit".to_string()
+                        } else {
+                            format!("{m} min")
+                        },
+                        LoopChange::Step(step.id, StepChange::Timeout(Some(m))),
+                        step.timeout == Some(m),
+                    )
+                }))
+                .collect()
+            }),
         },
         StepField {
             title: "Exit codes with outcomes",
@@ -3926,6 +4473,8 @@ pub enum StepKind {
     Agent,
     Judge,
     Check,
+    Human,
+    Merge,
     Done,
 }
 
@@ -4016,8 +4565,19 @@ impl LoopPlan {
     pub fn graph(&self, goal: &str) -> PlanGraph {
         const START: u8 = 0;
         const DONE: u8 = u8::MAX;
-        let model = self.model.as_deref().unwrap_or("app model");
-        let mode = self.mode.map_or("app permissions", |m| m.label());
+        // The step's own model and permissions, else the loop's.
+        let model_mode = |step: &Step| {
+            let model = step
+                .model
+                .as_deref()
+                .or(self.model.as_deref())
+                .unwrap_or("app model");
+            let mode = step
+                .mode
+                .or(self.mode)
+                .map_or("app permissions", |m| m.label());
+            format!("{model} · {mode}")
+        };
         let first_line = |prompt: &str| -> String {
             let rendered = self.render_with(prompt, goal, 1, None);
             rendered
@@ -4056,12 +4616,12 @@ impl LoopPlan {
                         vec![
                             "In parallel, each in its own worktree".into(),
                             "Round 2+ branch from the winner".into(),
-                            format!("{model} · {mode}"),
+                            model_mode(step),
                         ]
                     } else {
                         vec![
                             carry.label().into(),
-                            format!("{model} · {mode}"),
+                            model_mode(step),
                             format!("“{}”", first_line(prompt)),
                         ]
                     };
@@ -4079,7 +4639,29 @@ impl LoopPlan {
                             "Reads the diff, runs the tests".into(),
                             "Approves or requests changes".into(),
                         ]
-                    },
+                    }
+                    .into_iter()
+                    // Only when it differs from the loop's, to keep it short.
+                    .chain((step.model.is_some() || step.mode.is_some()).then(|| model_mode(step)))
+                    .collect(),
+                ),
+                StepWork::Human { prompt, .. } => (
+                    StepKind::Human,
+                    vec![
+                        "Waits for you on the latest work".into(),
+                        format!("“{}”", first_line(prompt)),
+                    ],
+                ),
+                StepWork::Merge => (
+                    StepKind::Merge,
+                    vec![
+                        if fans_out {
+                            "Merges the winner's branch".into()
+                        } else {
+                            "Merges the work's branch".into()
+                        },
+                        "Into the checkout the run started from".into(),
+                    ],
                 ),
                 StepWork::Check { command, codes } => (
                     StepKind::Check,
@@ -4146,6 +4728,8 @@ impl LoopPlan {
                 StepWork::Check { .. } => ("passes", "fails"),
                 StepWork::Judge { .. } if fans_out => ("pass", "fail: feedback"),
                 StepWork::Judge { .. } => ("approved", "changes requested"),
+                StepWork::Human { .. } => ("you approve", "you send it back"),
+                StepWork::Merge => ("merged", "didn't merge"),
             };
             // One edge per destination; outcomes that share one share it.
             let mut drawn: Vec<(Next, Vec<String>)> = Vec::new();
@@ -4317,6 +4901,13 @@ pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) {
     if run.state == RunState::Running {
         run.state = RunState::Paused;
     }
+    // A question or a merge in flight: Resume starts that step again (the
+    // card lost its question; a merge that went through merges no more).
+    if (run.asking().is_some() || run.merging()) && !matches!(run.state, RunState::Finished(_)) {
+        run.clear_work();
+        run.resume_step = true;
+        return;
+    }
     let mid_iteration =
         !run.active().is_empty() || !run.checks().is_empty() || run.awaiting_approval().is_some();
     if mid_iteration && !matches!(run.state, RunState::Finished(_)) {
@@ -4340,7 +4931,9 @@ mod tests {
             .into_iter()
             .filter_map(|e| match e {
                 LoopEffect::Agent(c) => Some(c),
-                LoopEffect::RunCheck { .. } | LoopEffect::Jev { .. } => None,
+                LoopEffect::RunCheck { .. } | LoopEffect::Jev { .. } | LoopEffect::Merge { .. } => {
+                    None
+                }
             })
             .collect()
     }
@@ -5436,7 +6029,7 @@ mod tests {
                     command,
                     ..
                 } => Some((*iteration, *step, *key, command.clone())),
-                LoopEffect::Agent(_) | LoopEffect::Jev { .. } => None,
+                LoopEffect::Agent(_) | LoopEffect::Jev { .. } | LoopEffect::Merge { .. } => None,
             })
             .collect()
     }
@@ -6787,7 +7380,7 @@ mod tests {
             make_worktree: &fake_worktree,
         };
         let mut backend = MockBackend::default();
-        let mut checks = 0;
+        let (mut checks, mut asked) = (0, 0);
         let mut pending = control(&mut board, swarm, LoopControl::Start, &e).unwrap();
         for _ in 0..5000 {
             for effect in std::mem::take(&mut pending) {
@@ -6819,6 +7412,19 @@ mod tests {
                 board.apply(u);
             }
             pending.extend(tick(&mut board, &e));
+            // "Ship it?" asks you: approve (the merge has nothing to merge).
+            if board
+                .swarm(swarm)
+                .unwrap()
+                .run
+                .as_ref()
+                .unwrap()
+                .asking()
+                .is_some()
+            {
+                asked += 1;
+                pending.extend(human_done(&mut board, swarm, accept("pass", ""), &e).unwrap());
+            }
             if matches!(state(&board, swarm), RunState::Finished(_)) {
                 break;
             }
@@ -6827,6 +7433,7 @@ mod tests {
             state(&board, swarm),
             RunState::Finished(FinishReason::Completed)
         );
+        assert_eq!(asked, 1);
         let run = board.swarm(swarm).unwrap().run.clone().unwrap();
         assert_eq!(run.history.len(), 2, "flaky twice ends round 1");
         assert_eq!(checks, 3, "round 1 checks twice, round 2 once");
@@ -7134,5 +7741,459 @@ mod tests {
             plan.fill_results("{{implement.reply}} {{nope.reply}} {{goal}}", &results),
             "built {{nope.reply}} {{goal}}"
         );
+    }
+
+    /// Implement → Human: approve finishes, send back retries Implement
+    /// (which reads your feedback), "rethink" goes back to the entry too.
+    fn ask_plan() -> (LoopPlan, StepId, StepId) {
+        let mut plan = LoopPlan::default();
+        let implement = plan.steps[0].id;
+        plan.apply(&LoopChange::Step(
+            implement,
+            StepChange::Title("Implement".into()),
+        ));
+        plan.apply(&LoopChange::Step(implement, StepChange::Decides(false)));
+        plan.apply(&LoopChange::Step(
+            implement,
+            StepChange::Prompt("Do it. You said: {{human.feedback}}".into()),
+        ));
+        plan.apply(&LoopChange::AddStep {
+            after: implement,
+            kind: NewStep::Human,
+        });
+        let human = plan.steps[1].id;
+        plan.apply(&LoopChange::Step(
+            human,
+            StepChange::Prompt("Ship round {{iteration}}? It said: {{implement.reply}}".into()),
+        ));
+        plan.apply(&LoopChange::Step(
+            human,
+            StepChange::Options(vec!["rethink".into()]),
+        ));
+        (plan, implement, human)
+    }
+
+    fn accept(pick: &str, feedback: &str) -> crate::model::FormResponse {
+        use crate::model::FormAnswer;
+        let mut answers = std::collections::BTreeMap::new();
+        if !pick.is_empty() {
+            answers.insert(HUMAN_DECISION.to_string(), FormAnswer::Text(pick.into()));
+        }
+        if !feedback.is_empty() {
+            answers.insert(
+                HUMAN_FEEDBACK.to_string(),
+                FormAnswer::Text(feedback.into()),
+            );
+        }
+        crate::model::FormResponse::Accept(answers)
+    }
+
+    #[test]
+    fn a_human_step_waits_on_the_works_card_and_goes_where_you_pick() {
+        let (plan, implement, human) = ask_plan();
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (t, prompt) =
+            started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        assert_eq!(prompt, "Do it. You said: ");
+        reply(&mut board, &t, "Built v1.");
+        assert!(tick(&mut board, &e).is_empty(), "nothing to start: it asks");
+        // The question is on the work's card: ⌘J and notifications find it.
+        let node = board.node(&t).unwrap();
+        let form = node.question.as_ref().unwrap();
+        assert_eq!(form.message, "Ship round 1? It said: Built v1.");
+        let crate::model::FieldKind::Choice { options, .. } = &form.fields[0].kind else {
+            panic!("expected a choice");
+        };
+        let picks: Vec<_> = options
+            .iter()
+            .map(|o| (o.label.as_str(), o.description.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            picks,
+            vec![
+                ("Approve", "Finishes the loop"),
+                ("Send back", "Goes to Implement"),
+                ("rethink", "Goes to Implement"),
+            ]
+        );
+        assert_eq!(node.status, Status::Blocked);
+        assert!(board.waiting_targets().contains(&t));
+        assert_eq!(asked_by_loop(&board, &t), Some(swarm));
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!((run.step(), run.asking()), (Some(human), Some(&t)));
+        // Ticks while it waits change nothing.
+        assert!(tick(&mut board, &e).is_empty());
+        // No pick yet: nothing happens.
+        assert!(human_done(&mut board, swarm, accept("", "hm"), &e).is_err());
+        // Send back with feedback: a new round, and Implement reads it.
+        let effects = human_done(&mut board, swarm, accept("fail", "add tests"), &e).unwrap();
+        let (t2, prompt) = started_prompt(effects);
+        assert_eq!(prompt, "Do it. You said: add tests");
+        let node = board.node(&t).unwrap();
+        assert!(node.question.is_none());
+        assert_eq!(node.status, Status::Done);
+        assert_eq!(asked_by_loop(&board, &t), None);
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!((run.step(), run.iteration), (Some(implement), 2));
+        let result = run.results.iter().find(|r| r.step == human).unwrap();
+        assert_eq!(
+            (&result.outcome, result.feedback.as_str()),
+            (&Outcome::Fail, "add tests")
+        );
+        // Approve: done.
+        reply(&mut board, &t2, "Built v2 with tests.");
+        tick(&mut board, &e);
+        human_done(&mut board, swarm, accept("pass", ""), &e).unwrap();
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+        assert!(board.node(&t2).unwrap().question.is_none());
+    }
+
+    #[test]
+    fn skipping_a_human_step_sends_it_back_and_cancelling_stops_the_loop() {
+        let (plan, implement, _) = ask_plan();
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "v1");
+        tick(&mut board, &e);
+        let effects =
+            human_done(&mut board, swarm, crate::model::FormResponse::Decline, &e).unwrap();
+        let (t, _) = started_prompt(effects);
+        assert_eq!(
+            board.swarm(swarm).unwrap().run.as_ref().unwrap().step(),
+            Some(implement)
+        );
+        reply(&mut board, &t, "v2");
+        tick(&mut board, &e);
+        // A named outcome works too; then Cancel stops the run.
+        let (t, _) =
+            started_prompt(human_done(&mut board, swarm, accept("Rethink", ""), &e).unwrap());
+        reply(&mut board, &t, "v3");
+        tick(&mut board, &e);
+        human_done(&mut board, swarm, crate::model::FormResponse::Cancel, &e).unwrap();
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Stopped)
+        );
+        assert!(board.node(&t).unwrap().question.is_none());
+        assert_eq!(board.node(&t).unwrap().status, Status::Done);
+    }
+
+    #[test]
+    fn stopping_or_restarting_while_a_human_step_waits() {
+        let (plan, human_entry, _) = ask_plan();
+        let _ = human_entry;
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "v1");
+        tick(&mut board, &e);
+        // A restart: the card's question is gone; Resume asks again.
+        let s = board.swarm_mut(swarm).unwrap();
+        let mut run = s.run.clone().unwrap();
+        let saved: LoopRun = toml::from_str(&toml::to_string(&run).unwrap()).unwrap();
+        assert_eq!(saved.asking(), Some(&t));
+        run = saved;
+        settle_after_load(&mut s.plan, Some(&mut run));
+        assert_eq!(run.state, RunState::Paused);
+        assert!(run.resume_step && run.asking().is_none() && !run.pending_iteration);
+        s.run = Some(run);
+        board.apply(AgentUpdate::QuestionResolved { target: t.clone() });
+        control(&mut board, swarm, LoopControl::Resume, &e).unwrap();
+        assert!(board.node(&t).unwrap().question.is_some(), "asked again");
+        assert_eq!(asked_by_loop(&board, &t), Some(swarm));
+        // Stop takes the question down.
+        control(&mut board, swarm, LoopControl::Stop, &e).unwrap();
+        assert!(board.node(&t).unwrap().question.is_none());
+        assert_eq!(asked_by_loop(&board, &t), None);
+    }
+
+    #[test]
+    fn a_human_step_needs_work_before_it() {
+        let mut plan = LoopPlan::default();
+        let first = plan.steps[0].id;
+        plan.apply(&LoopChange::Step(first, StepChange::Decides(false)));
+        plan.apply(&LoopChange::AddStep {
+            after: first,
+            kind: NewStep::Human,
+        });
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        plan.apply(&LoopChange::RemoveStep(first));
+        assert!(
+            plan.problems()
+                .iter()
+                .any(|p| p.contains("has no agent step before it to ask you about")),
+            "{:?}",
+            plan.problems()
+        );
+    }
+
+    /// Best-of-2 → Judge → Merge, with a main checkout to merge into.
+    fn merge_board() -> (Board, SwarmId, StepId) {
+        let (mut board, swarm) = board_with_swarm();
+        board.add_worktree("/repo".into(), "main".into());
+        board.update_loop(swarm, &LoopChange::Template(LoopTemplate::BestOfN));
+        board.update_loop(swarm, &LoopChange::Workers(2));
+        let judge = board.swarm(swarm).unwrap().plan.steps[1].id;
+        board.update_loop(
+            swarm,
+            &LoopChange::AddStep {
+                after: judge,
+                kind: NewStep::Merge,
+            },
+        );
+        let plan = &board.swarm(swarm).unwrap().plan;
+        assert!(plan.problems().is_empty(), "{:?}", plan.problems());
+        let merge = plan.steps[2].id;
+        (board, swarm, merge)
+    }
+
+    /// Run `merge_board`'s round up to its Merge step; returns the effect.
+    fn up_to_the_merge(board: &mut Board, swarm: SwarmId, e: &LoopEnv) -> LoopEffect {
+        control(board, swarm, LoopControl::Start, e).unwrap();
+        let run = board.swarm(swarm).unwrap().run.clone().unwrap();
+        for a in run.active() {
+            reply(board, &a.target, "done");
+        }
+        tick(board, e);
+        let judge = board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .judge()
+            .unwrap()
+            .target
+            .clone();
+        reply(board, &judge, "VERDICT: PASS\nWINNER: 2");
+        let mut effects = tick(board, e);
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        effects.remove(0)
+    }
+
+    #[test]
+    fn a_merge_step_merges_the_winner_and_a_failed_merge_fails_it() {
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (mut board, swarm, merge) = merge_board();
+        let effect = up_to_the_merge(&mut board, swarm, &e);
+        let LoopEffect::Merge {
+            iteration,
+            step,
+            into,
+            into_branch,
+            branch,
+            ..
+        } = effect
+        else {
+            panic!("expected a merge, got {effect:?}");
+        };
+        assert_eq!(
+            (into, into_branch.as_str(), branch.as_str(), step),
+            (PathBuf::from("/repo"), "main", "overhead/loop-1-2", merge)
+        );
+        assert!(board.swarm(swarm).unwrap().run.as_ref().unwrap().merging());
+        let report = |result| MergeReport {
+            swarm,
+            iteration,
+            step,
+            branch: branch.clone(),
+            into_branch: into_branch.clone(),
+            result,
+        };
+        merge_done(&mut board, report(Ok(())), &e);
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(run.state, RunState::Finished(FinishReason::Completed));
+        assert_eq!(run.merged.as_deref(), Some("overhead/loop-1-2"));
+        let result = run.results.iter().find(|r| r.step == merge).unwrap();
+        assert_eq!(result.output, "Merged overhead/loop-1-2 into main.");
+        assert_eq!(merge_plan(&board, swarm, false), None, "already merged");
+        // A late report changes nothing.
+        merge_done(&mut board, report(Err("late".into())), &e);
+        assert_eq!(
+            state(&board, swarm),
+            RunState::Finished(FinishReason::Completed)
+        );
+
+        let (mut board, swarm, _) = merge_board();
+        up_to_the_merge(&mut board, swarm, &e);
+        merge_done(&mut board, report(Err("merge conflict".into())), &e);
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(
+            run.state,
+            RunState::Finished(FinishReason::Error("“Merge” failed".into()))
+        );
+        assert_eq!(run.merged, None);
+        assert_eq!(
+            run.results.last().unwrap().feedback,
+            "Couldn't merge overhead/loop-1-2 into main: merge conflict"
+        );
+    }
+
+    #[test]
+    fn a_merge_with_nothing_to_merge_passes() {
+        // One agent in the main checkout: its work is already there.
+        let mut plan = LoopPlan::default();
+        let agent = plan.steps[0].id;
+        plan.apply(&LoopChange::Step(agent, StepChange::Decides(false)));
+        plan.apply(&LoopChange::AddStep {
+            after: agent,
+            kind: NewStep::Merge,
+        });
+        let (mut board, swarm) = board_with_swarm();
+        board.add_worktree("/repo".into(), "main".into());
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let (t, _) = started_prompt(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
+        reply(&mut board, &t, "done");
+        assert!(tick(&mut board, &e).is_empty());
+        let run = board.swarm(swarm).unwrap().run.as_ref().unwrap();
+        assert_eq!(run.state, RunState::Finished(FinishReason::Completed));
+        assert_eq!(
+            run.results.last().unwrap().output,
+            "Nothing to merge: the work is already on main."
+        );
+    }
+
+    #[test]
+    fn steps_have_their_own_model_permissions_and_timeout() {
+        use crate::settings::AgentMode;
+        let (mut plan, _, implement, review) = spec_plan();
+        plan.apply(&LoopChange::Model(Some("sonnet".into())));
+        plan.apply(&LoopChange::Step(
+            review,
+            StepChange::Model(Some("opus".into())),
+        ));
+        plan.apply(&LoopChange::Step(
+            review,
+            StepChange::Mode(Some(AgentMode::Plan)),
+        ));
+        let g = plan.graph("g");
+        let card = |id: StepId| {
+            g.steps
+                .iter()
+                .find(|s| s.id == id.0)
+                .unwrap()
+                .detail
+                .join(" | ")
+        };
+        assert!(
+            card(implement).contains("sonnet · app permissions"),
+            "{}",
+            card(implement)
+        );
+        assert!(
+            card(review).contains("opus · Plan only"),
+            "{}",
+            card(review)
+        );
+        let (mut board, swarm) = board_with_swarm();
+        board.swarm_mut(swarm).unwrap().plan = plan.clone();
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        let model_of = |effects: Vec<LoopEffect>| match &agent_cmds(effects)[..] {
+            [AgentCommand::Start { defaults, .. }] => {
+                (defaults.model.clone(), defaults.mode.clone())
+            }
+            other => panic!("expected one start, got {other:?}"),
+        };
+        let first = control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        assert_eq!(model_of(first), ("sonnet".into(), "default".into()));
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "spec");
+        let second = tick(&mut board, &e);
+        assert_eq!(model_of(second).0, "sonnet");
+        let t = active(&board, swarm).unwrap();
+        reply(&mut board, &t, "built");
+        let judged = tick(&mut board, &e);
+        assert_eq!(
+            model_of(judged),
+            ("opus".into(), AgentMode::Plan.acp_id().to_string())
+        );
+        // The judge keeps its own settings when the app's change.
+        let commands = reconfigure(&board, &defaults);
+        let judge = active(&board, swarm).unwrap();
+        let mine = commands.iter().find_map(|c| match c {
+            AgentCommand::Reconfigure { session, defaults } if *session == judge.session => {
+                Some(defaults.model.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(mine.as_deref(), Some("opus"));
+
+        // A check's own timeout (0: none) beats the loop's.
+        let mut plan = fix_loop_plan();
+        let check = plan.steps[1].id;
+        let timeout = |plan: &LoopPlan| {
+            let (mut board, swarm) = board_with_swarm();
+            board.swarm_mut(swarm).unwrap().plan = plan.clone();
+            control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+            let t = active(&board, swarm).unwrap();
+            reply(&mut board, &t, "done");
+            tick(&mut board, &e)
+                .into_iter()
+                .find_map(|e| match e {
+                    LoopEffect::RunCheck { timeout, .. } => Some(timeout),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(timeout(&plan), Some(std::time::Duration::from_secs(600)));
+        plan.apply(&LoopChange::Step(check, StepChange::Timeout(Some(1))));
+        assert_eq!(timeout(&plan), Some(std::time::Duration::from_secs(60)));
+        plan.apply(&LoopChange::Step(check, StepChange::Timeout(Some(0))));
+        assert_eq!(timeout(&plan), None);
+        // Saved and loaded.
+        let back: LoopPlan = toml::from_str(&toml::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(back.step(check).unwrap().timeout, Some(0));
     }
 }

@@ -633,11 +633,22 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
         let c = column[&step.id];
         col_w[c] = col_w[c].max(step.rect.w);
     }
+    // A gap fits the labels of the edges crossing it (11px chips; a rough
+    // per-character width is enough to keep a chip off the next card).
+    let mut gap = vec![PLAN_GAP; columns];
+    for edge in graph.edges.iter().filter(|e| !e.back && !e.label.is_empty()) {
+        if let (Some(&a), Some(&b)) = (column.get(&edge.from), column.get(&edge.to))
+            && b == a + 1
+        {
+            let chip = edge.label.chars().count() as f32 * 6.0 + 16.0;
+            gap[a] = gap[a].max(chip + 24.0);
+        }
+    }
     let mut col_x = Vec::with_capacity(columns);
     let mut x = 0.0;
-    for w in &col_w {
+    for (c, w) in col_w.iter().enumerate() {
         col_x.push(x);
-        x += w + PLAN_GAP;
+        x += w + gap[c];
     }
     let row_h = steps.iter().map(|s| s.rect.h).fold(0.0, f32::max);
     for step in &mut steps {
@@ -649,7 +660,7 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
             step.rect.h,
         );
     }
-    let w = (x - PLAN_GAP).max(0.0);
+    let w = (x - gap.last().copied().unwrap_or(PLAN_GAP)).max(0.0);
     let rows_h = rows as f32 * row_h + rows.saturating_sub(1) as f32 * PLAN_ROW_GAP;
     // A loop-back dips under the rows, unless a step sits under one of its
     // ends (it would cut through it) and both ends are in the top row: then
@@ -663,11 +674,21 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
                     .any(|s| column[&s.id] == *c && row[&s.id] > row[&id])
             })
         };
+        // A step stacked below the row between its ends: dipping under,
+        // the arc would sweep through it.
+        let between = match (column.get(&edge.from), column.get(&edge.to)) {
+            (Some(&a), Some(&b)) => steps.iter().any(|s| {
+                let c = column[&s.id];
+                row[&s.id] > 0 && c > a.min(b) && c < a.max(b)
+            }),
+            _ => false,
+        };
         // Over the top only works from the top row; lower down it would cut
         // through the steps above, so it stays under.
         let top_row = |id: u8| row.get(&id).is_none_or(|r| *r == 0);
-        edge.over =
-            (blocked(edge.from) || blocked(edge.to)) && top_row(edge.from) && top_row(edge.to);
+        edge.over = (blocked(edge.from) || blocked(edge.to) || between)
+            && top_row(edge.from)
+            && top_row(edge.to);
     }
     // Each labelled loop-back gets its own label row, under or over.
     let room = |over: bool| {
@@ -2066,7 +2087,7 @@ mod tests {
             &mut FixedTextMeasure { advance: 6.5 },
         );
         let plan = &scene.plans[0];
-        assert_eq!(plan.steps.len(), 6, "Goal, four steps, Done");
+        assert_eq!(plan.steps.len(), 8, "Goal, six steps, Done");
         for (i, a) in plan.steps.iter().enumerate() {
             for b in &plan.steps[i + 1..] {
                 let apart = a.rect.right() <= b.rect.x

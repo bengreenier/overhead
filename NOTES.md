@@ -1769,3 +1769,47 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   guard never stops a run and the swarm header leaves out "$x / $y", like
   the cards already did. Checked in the app on the finished scratch run.
 
+
+## Custom loops, phase 3: Human and Merge steps, per-step settings (2026-11-27)
+
+- **Human step** (`StepWork::Human { prompt, options }`, palette/inspector
+  "+ Ask me"): the run stops and asks you on the latest work's card (the
+  judge's winner, else the last worker), reusing the agents' question card
+  (`QuestionForm`): "Approve" / "Send back" / each named option, with where
+  it goes, plus optional feedback typed in the composer first. Because it's
+  an ordinary `needs answer` card, ⌘J, the pulse, the dock badge and
+  notifications work unchanged. Answers route to `loops::human_done` via
+  `asked_by_loop` instead of the agent; Skip = send back, Cancel = stop.
+  Feedback becomes `{{name.feedback}}` and `{{previous}}`. Question text
+  takes `{{…}}` like prompts. Needs an agent step before it.
+- **Merge step** (`StepWork::Merge`): merges the judge's winner (or the
+  head's worktree branch) into the run's checkout with the existing
+  `repo::merge_branch` (dirty checkout refused, conflicts aborted) through
+  `LoopEffect::Merge` / `merge_done`. Nothing to merge passes; a failure
+  fails (default exit: stop). Sets `run.merged`, so the finish-time
+  auto-merge doesn't merge twice.
+- **Per-step settings**: `Step.model` / `.mode` for agent and judge steps
+  (inspector "Model", "Permissions"; "Loop setting" by default, also used
+  by `reconfigure`), `Step.timeout` for checks (0 = none). Agent-step
+  timeouts aren't in: the loop's time limit still covers them.
+- Restart while asking or merging: `run.resume_step`, and Resume enters
+  that step again (asks again) rather than redoing the round.
+- Diagram: kinds "You" and "Merge"; a column gap now fits the labels
+  crossing it ("merged / didn't merge: stop" covered Done), and a loop-back
+  with a stacked step between its ends arcs over the top instead of
+  through it.
+- Demo: perf-sweep's approved review now goes Ship it? (Human) → Merge,
+  and its Review step uses Opus.
+- Verified: 259 / 260 tests (Human: ask, send back with feedback read by
+  the next prompt, named option, Skip, Cancel, Stop, restart + Resume,
+  needs work before it; Merge: winner merged, failure, stale report,
+  nothing to merge; per-step model/mode/timeout incl. reconfigure and
+  save), clippy both feature sets, release demo diagram + inspector.
+- **Live run on Ollama** (gemma4:e4b-mxfp8, MLX; scratch repo): 2
+  candidates in worktrees → judge (`submit_verdict`, winner 1) → Ship it?
+  card on candidate 1 ("The review said: fine / Merge
+  overhead/greet-1-1?") → clicked Approve → Merge made a real `--no-ff`
+  merge commit on main → Completed, card cleared, worktrees cleaned. The
+  candidates' `git commit` needed approval in Accept edits (approved with
+  ⌘Y). The step's model override was set (opus) but every alias maps to
+  the local model there, so that part is covered by tests only.

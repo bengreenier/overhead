@@ -813,6 +813,43 @@ impl Workspace {
                     })
                     .detach();
                 }
+                LoopEffect::Merge {
+                    swarm,
+                    iteration,
+                    step,
+                    into,
+                    into_branch,
+                    branch,
+                    message,
+                } => {
+                    let demo = self.persistence.is_none();
+                    let merging = branch.clone();
+                    let job = cx.background_executor().spawn(async move {
+                        if demo {
+                            // The demo has no repo: pretend, quickly.
+                            std::thread::sleep(Duration::from_millis(800));
+                            return Ok(());
+                        }
+                        crate::repo::merge_branch(&into, &merging, &message)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let result = job.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.on_merge_done(
+                                crate::loops::MergeReport {
+                                    swarm,
+                                    iteration,
+                                    step,
+                                    branch,
+                                    into_branch,
+                                    result,
+                                },
+                                cx,
+                            )
+                        });
+                    })
+                    .detach();
+                }
                 LoopEffect::RunCheck {
                     swarm,
                     iteration,
@@ -878,6 +915,32 @@ impl Workspace {
             cx.notify();
             effects
         });
+        self.apply_loop_effects(effects, cx);
+        self.after_runs_finish(before, cx);
+    }
+
+    fn on_merge_done(&mut self, report: crate::loops::MergeReport, cx: &mut Context<Self>) {
+        let message = match &report.result {
+            Ok(()) => format!("Merged {} into {}", report.branch, report.into_branch),
+            Err(e) => format!("Didn't merge {}: {e}", report.branch),
+        };
+        let defaults = Self::agent_defaults(cx);
+        let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
+        let env = crate::loops::LoopEnv {
+            defaults: &defaults,
+            model_label: &label,
+            now: Self::now_unix(),
+            cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
+        };
+        let before = Self::unfinished_swarms(self.board.read(cx));
+        let effects = self.board.update(cx, |board, cx| {
+            let effects = crate::loops::merge_done(board, report, &env);
+            cx.notify();
+            effects
+        });
+        self.flash(message, cx);
         self.apply_loop_effects(effects, cx);
         self.after_runs_finish(before, cx);
     }
@@ -3374,10 +3437,40 @@ impl Workspace {
             FormDecision::Skip => FormResponse::Decline,
             FormDecision::Cancel => FormResponse::Cancel,
         };
+        // A loop's Human step asked this, not the agent.
+        if let Some(swarm) = crate::loops::asked_by_loop(self.board.read(cx), target) {
+            self.answer_loop(swarm, response, cx);
+            return;
+        }
         self.backend.submit(AgentCommand::Answer {
             target: target.clone(),
             response,
         });
+    }
+
+    /// Your answer to a loop's Human step moves the run on.
+    fn answer_loop(&mut self, swarm: SwarmId, response: FormResponse, cx: &mut Context<Self>) {
+        let defaults = Self::agent_defaults(cx);
+        let label = Self::model_label(&defaults);
+        let make_worktree = self.worktree_maker();
+        let env = crate::loops::LoopEnv {
+            defaults: &defaults,
+            model_label: &label,
+            now: Self::now_unix(),
+            cwd_for: &cwd_for,
+            make_worktree: &make_worktree,
+        };
+        let before = Self::unfinished_swarms(self.board.read(cx));
+        let result = self.board.update(cx, |board, cx| {
+            let result = crate::loops::human_done(board, swarm, response, &env);
+            cx.notify();
+            result
+        });
+        match result {
+            Ok(effects) => self.apply_loop_effects(effects, cx),
+            Err(e) => self.flash(e, cx),
+        }
+        self.after_runs_finish(before, cx);
     }
 
     fn pick_answer(&mut self, action: &PickAnswer, _: &mut Window, cx: &mut Context<Self>) {

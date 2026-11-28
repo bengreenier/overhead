@@ -53,6 +53,20 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     `parse_verdict` keeps any other `VERDICT: <word>` in `Verdict.outcome`.
     The engine matches it loosely (`same_name`); an unknown name is a fail.
     Jev can only pass or fail.
+  - `Human { prompt, options }`: the run stops and asks you. The question
+    goes on the latest work's card as a `QuestionForm` (`human_form`: one
+    pick per outcome, "Approve" / "Send back" / options, each saying where
+    it goes, plus optional feedback typed first), so ⌘J, the pulse and
+    notifications find it with no extra code. `token.asking` holds the
+    card; `asked_by_loop` lets `Workspace::respond_to_form` send the answer
+    to `human_done` instead of the agent (Skip = send back, Cancel = stop).
+    `withdraw_question` takes it down on answer / Stop / finish / Start.
+    Needs an agent step before it (`problems()`).
+  - `Merge`: merges `run.head_branch` (the judge's winner), else the head's
+    worktree branch, into the run's checkout via `LoopEffect::Merge` →
+    `repo::merge_branch` → `merge_done`. Nothing to merge passes; a
+    conflict or dirty checkout fails (default exit: stop). Sets
+    `run.merged`, so the finish-time auto-merge skips it.
   - `Check { command, codes }`: shell command, exit 0 passes; needs the
     user's approval before it first runs (`LoopControl::Approve`). `codes`
     (`CodeOutcome { code, outcome }`, edited as "2 = flaky, 3 = needs setup",
@@ -60,6 +74,12 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     name. `repo::run_check` returns the code (`None` = killed / timed out /
     couldn't run → plain fail); with several candidates any pass passes,
     else the first failure's named code decides.
+- **Per-step settings** (`Step.model`, `.mode`, `.timeout`, all
+  `None` = the loop's): `overrides(plan, Some(step), env)` / `with_step`
+  for agents and judges (also in `reconfigure`), `timeout` (minutes, 0 =
+  none) for checks. Inspector rows "Model", "Permissions", "Timeout".
+- After a restart, a question or merge in flight sets `run.resume_step`:
+  Resume enters that step again instead of retrying the round.
 - **Step results**: `follow` records what each step produced as a
   `StepResult` in `run.results` (one per step, latest wins, kept across
   rounds): `reply` (agent's final message, numbered per candidate; a judge's

@@ -1156,6 +1156,10 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                     "waiting for check approval".to_string()
                 }
                 RunState::Running if !run.checks().is_empty() => "checking".to_string(),
+                RunState::Running | RunState::Paused if run.asking().is_some() => {
+                    "waiting for you".to_string()
+                }
+                RunState::Running if run.merging() => "merging".to_string(),
                 RunState::Running if run.judge().is_some() => "judging".to_string(),
                 RunState::Running if run.active().len() > 1 => {
                     format!("{} candidates working", run.active().len())
