@@ -6,8 +6,11 @@
 #   scripts/with-ollama.sh claude -p "hello"
 #
 # Env:
-#   OVERHEAD_OLLAMA_MODEL    base model (default gemma4:latest, 8B: ~20 s a tool turn on an
-#                            M3 Pro; needs tool support)
+#   OVERHEAD_OLLAMA_MODEL    base model; needs tool support. Default on Apple
+#                            silicon: gemma4:e4b-mxfp8 (8-bit, Ollama's MLX
+#                            engine: 6-19 s a tool turn on an M3 Pro vs ~20 s
+#                            for GGUF); everywhere else gemma4:latest (GGUF,
+#                            llama.cpp), as MLX builds only run on arm64 macOS
 #   OVERHEAD_OLLAMA_CONTEXT  context window in tokens (default 65536; Claude
 #                            Code's prompt and tools need well over 32k)
 #   OLLAMA_HOST              server (default http://localhost:11434)
@@ -16,7 +19,16 @@
 # Claude Code resolves (sonnet, opus, haiku, the background model) maps to the
 # local model, because overhead asks for models by alias.
 set -euo pipefail
-MODEL=${OVERHEAD_OLLAMA_MODEL:-gemma4:latest}
+# Ollama picks the engine from the weight format: safetensors tags (-mlx,
+# -mxfp8, -nvfp4) run on MLX, GGUF tags on llama.cpp; `ollama ps` shows which
+# in its RUNNER column. Not the 4-bit gemma4:e4b-mlx: it skipped Claude Code's
+# tool call in 6 of 9 runs, where mxfp8 and the GGUF build made it every time.
+if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
+  DEFAULT_MODEL=gemma4:e4b-mxfp8
+else
+  DEFAULT_MODEL=gemma4:latest
+fi
+MODEL=${OVERHEAD_OLLAMA_MODEL:-$DEFAULT_MODEL}
 CTX=${OVERHEAD_OLLAMA_CONTEXT:-65536}
 HOST=${OLLAMA_HOST:-http://localhost:11434}
 [[ $HOST == http* ]] || HOST="http://$HOST"
