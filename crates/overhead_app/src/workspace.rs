@@ -49,6 +49,16 @@ enum Overlay {
     Palette(Entity<CommandPalette>, #[allow(dead_code)] Subscription),
 }
 
+/// A swarm's plan before each edit (undo) and after each undo (redo).
+#[derive(Default)]
+struct PlanHistory {
+    undo: Vec<crate::loops::LoopPlan>,
+    redo: Vec<crate::loops::LoopPlan>,
+}
+
+/// Plan edits kept to undo, per swarm.
+const PLAN_UNDO_DEPTH: usize = 100;
+
 /// Where this workspace's board is saved.
 pub struct Persistence {
     pub path: std::path::PathBuf,
@@ -250,6 +260,10 @@ pub struct Workspace {
     /// Saved loops for the planning inspector (re-read when planning opens
     /// and after a save or import).
     saved_loops: Vec<crate::loop_library::Entry>,
+    /// Each swarm's plan edits to undo and redo (planning mode, ⌘Z / ⇧⌘Z).
+    plan_history: std::collections::HashMap<SwarmId, PlanHistory>,
+    /// A dry run of the planned swarm's loop (planning mode).
+    dry_run: Option<crate::dry_run::DryRun>,
     /// Board tool `wait` calls not yet answered.
     board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
@@ -598,6 +612,8 @@ impl Workspace {
             board_waits: Vec::new(),
             jev_in_flight: Default::default(),
             saved_loops: Vec::new(),
+            plan_history: std::collections::HashMap::new(),
+            dry_run: None,
             notifier: crate::notify::system(),
             notices: Default::default(),
             notice_timer: None,
@@ -1213,11 +1229,7 @@ impl Workspace {
     }
 
     fn update_loop(&mut self, a: &UpdateLoop, _: &mut Window, cx: &mut Context<Self>) {
-        self.board.update(cx, |board, cx| {
-            if board.update_loop(a.0, &a.1) {
-                cx.notify();
-            }
-        });
+        self.change_plan(a.0, &a.1, cx);
         // Follow structural edits in planning mode: select what was added,
         // clear what was removed.
         let select = match &a.1 {
@@ -1233,6 +1245,140 @@ impl Workspace {
         if let Some(step) = select {
             self.with_canvas(cx, |c, cx| c.select_plan_step(step, cx));
         }
+    }
+
+    /// Apply a change to a swarm's loop, remembering the plan before it so
+    /// ⌘Z in planning mode can take it back (goals and approvals aside).
+    fn change_plan(
+        &mut self,
+        swarm: SwarmId,
+        change: &crate::loops::LoopChange,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::loops::LoopChange;
+        let before = self.board.read(cx).swarm(swarm).map(|s| s.plan.clone());
+        self.board.update(cx, |board, cx| {
+            if board.update_loop(swarm, change) {
+                cx.notify();
+            }
+        });
+        let after = self.board.read(cx).swarm(swarm).map(|s| s.plan.clone());
+        let undoable = !matches!(change, LoopChange::Goal(_) | LoopChange::Approve(_));
+        if let (Some(before), Some(after), true) = (before, after, undoable) {
+            // `rev` counts edits; it alone changing isn't one.
+            let same = crate::loops::LoopPlan {
+                rev: 0,
+                ..before.clone()
+            } == crate::loops::LoopPlan { rev: 0, ..after };
+            if !same {
+                let h = self.plan_history.entry(swarm).or_default();
+                h.undo.push(before);
+                if h.undo.len() > PLAN_UNDO_DEPTH {
+                    h.undo.remove(0);
+                }
+                h.redo.clear();
+            }
+        }
+        self.refresh_dry_run(cx);
+    }
+
+    /// Start a dry run of `swarm`'s loop (replacing any other).
+    fn start_dry_run(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        match crate::dry_run::DryRun::start(self.board.read(cx), swarm) {
+            Ok(mut run) => {
+                // Its own swarm id is the copy's; the diagram is this one's.
+                run.swarm_shown = swarm;
+                self.dry_run = Some(run);
+            }
+            Err(e) => {
+                self.dry_run = None;
+                self.flash(format!("Can't dry-run yet: {e}"), cx);
+            }
+        }
+        self.show_dry_run(cx);
+    }
+
+    /// Highlight the dry run's steps on the diagram.
+    fn show_dry_run(&mut self, cx: &mut Context<Self>) {
+        let dry = self.dry_run.as_ref().map(|r| (r.swarm_shown, r.steps()));
+        self.with_canvas(cx, |c, cx| c.set_dry_run(dry, cx));
+        cx.notify();
+    }
+
+    /// The plan changed under a dry run (or planning ended): start it over
+    /// on the new plan, or end it.
+    fn refresh_dry_run(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &self.dry_run else {
+            return;
+        };
+        let swarm = run.swarm_shown;
+        if self.canvas.read(cx).planning() != Some(swarm) {
+            self.dry_run = None;
+            return self.show_dry_run(cx);
+        }
+        let rev = self.board.read(cx).swarm(swarm).map(|s| s.plan.rev);
+        if rev != Some(run.rev) {
+            self.start_dry_run(swarm, cx);
+            if let Some(run) = &mut self.dry_run {
+                run.log.insert(0, "The plan changed: started over.".into());
+            }
+        }
+    }
+
+    /// Undo (`redo`: redo) the planned swarm's last plan edit. False when
+    /// there's nothing to take back (or it's running).
+    fn step_plan_history(&mut self, redo: bool, cx: &mut Context<Self>) -> bool {
+        let Some(swarm) = self.canvas.read(cx).planning() else {
+            return false;
+        };
+        let running = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .and_then(|s| s.run.as_ref())
+            .is_some_and(|r| !matches!(r.state, crate::loops::RunState::Finished(_)));
+        let h = self.plan_history.entry(swarm).or_default();
+        let next = if redo { h.redo.pop() } else { h.undo.pop() };
+        let Some(mut plan) = next else {
+            return false;
+        };
+        if running {
+            // Put it back: plans don't change under a running loop this way.
+            if redo {
+                h.redo.push(plan)
+            } else {
+                h.undo.push(plan)
+            }
+            self.flash("Stop the loop to undo plan edits.", cx);
+            return true;
+        }
+        let current = self.board.read(cx).swarm(swarm).map(|s| s.plan.clone());
+        if let Some(current) = current {
+            plan.rev = current.rev + 1;
+            // Approvals given since stay given.
+            plan.approved = current.approved.clone();
+            let h = self.plan_history.entry(swarm).or_default();
+            if redo {
+                h.undo.push(current);
+            } else {
+                h.redo.push(current);
+            }
+        }
+        let steps: Vec<crate::loops::StepId> = plan.steps.iter().map(|s| s.id).collect();
+        self.board.update(cx, |board, cx| {
+            if let Some(s) = board.swarm_mut(swarm) {
+                s.plan = plan;
+            }
+            cx.notify();
+        });
+        // A selected step that's gone isn't selected any more.
+        let selected = self.canvas.read(cx).plan_step();
+        if selected.is_some_and(|id| !steps.contains(&id)) {
+            self.with_canvas(cx, |c, cx| c.select_plan_step(None, cx));
+        }
+        self.flash(if redo { "Redone" } else { "Undone" }, cx);
+        self.refresh_dry_run(cx);
+        true
     }
 
     fn toggle_planning_selected(
@@ -1340,6 +1486,101 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The dry run's panel: where it waits, with a button per outcome, and
+    /// what happened so far.
+    fn render_dry_run<E: IntoElement>(
+        &self,
+        swarm: SwarmId,
+        run: &crate::dry_run::DryRun,
+        chip: &dyn Fn(String, String, bool, Box<dyn Action>) -> E,
+        theme: &Theme,
+    ) -> gpui::AnyElement {
+        let waiting = run.waiting();
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        for (i, w) in waiting.iter().enumerate() {
+            let place = match &w.lane {
+                Some(lane) => format!("{} · {lane}", w.title),
+                None => w.title.clone(),
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(theme.text).child(place))
+                    .when_some(w.note.clone(), |d, note| {
+                        d.child(div().text_color(theme.text_faint).child(note))
+                    })
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        w.choices.iter().enumerate().map(|(j, (label, outcome))| {
+                            chip(
+                                format!("dry-{i}-{j}"),
+                                label.clone(),
+                                false,
+                                Box::new(crate::commands::DryRunPick(w.token, outcome.clone())),
+                            )
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let log: Vec<String> = run.log.iter().rev().take(8).rev().cloned().collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.status(crate::model::Status::Running))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(theme.text)
+                            .child(format!("Dry run · round {}", run.round())),
+                    )
+                    .child(chip(
+                        "dry-restart".into(),
+                        "Restart".into(),
+                        false,
+                        Box::new(crate::commands::StartDryRun(swarm)),
+                    ))
+                    .child(chip(
+                        "dry-end".into(),
+                        "End".into(),
+                        false,
+                        Box::new(crate::commands::EndDryRun),
+                    )),
+            )
+            .child(
+                div()
+                    .text_color(theme.text_faint)
+                    .child("Pick how each step comes out; no agents, checks or merges run."),
+            )
+            .when_some(run.finished(), |d, how| {
+                d.child(
+                    div()
+                        .text_color(theme.status(crate::model::Status::Done))
+                        .child(format!("Finished: {how}.")),
+                )
+            })
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .text_color(theme.text_faint)
+                    .children(log.into_iter().map(|l| div().child(l))),
+            )
+            .into_any_element()
+    }
+
     /// The planning inspector: every loop field, from `loops::fields()`.
     fn render_inspector(&self, swarm: SwarmId, cx: &App) -> Option<impl IntoElement> {
         use crate::loops::FieldControl;
@@ -1348,6 +1589,7 @@ impl Workspace {
         let s = board.swarm(swarm)?;
         let pending = crate::loops::edits_pending(s);
         let problems = s.plan.problems();
+        let dry = self.dry_run.as_ref().filter(|r| r.swarm_shown == swarm);
         let selected = self
             .canvas
             .read(cx)
@@ -1474,6 +1716,14 @@ impl Workspace {
                                 .text_base()
                                 .child(format!("Plan · {}", s.name)),
                         )
+                        .when(dry.is_none(), |d| {
+                            d.child(chip(
+                                "plan-dry-run".into(),
+                                "▶ Dry run".into(),
+                                false,
+                                Box::new(crate::commands::StartDryRun(swarm)),
+                            ))
+                        })
                         .child(chip(
                             "plan-done".into(),
                             "Done".into(),
@@ -1481,6 +1731,7 @@ impl Workspace {
                             Box::new(TogglePlanning(swarm)),
                         )),
                 )
+                .children(dry.map(|run| self.render_dry_run(swarm, run, &chip, &theme)))
                 // The loop's name and state ("Repeat until done · not
                 // started"); loop_status leads with the name already.
                 .child(
@@ -3916,6 +4167,10 @@ impl Workspace {
 
     /// ⌘Z: bring the last deleted session back, while it can be.
     fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        // Planning: ⌘Z takes back plan edits.
+        if self.step_plan_history(false, cx) {
+            return;
+        }
         let Some(d) = self.recently_deleted.take() else {
             self.flash("Nothing to undo", cx);
             return;
@@ -4186,14 +4441,13 @@ impl Workspace {
         if running {
             return self.flash("Stop the loop before replacing it.", cx);
         }
-        let problems = self.board.update(cx, |board, cx| {
-            board.update_loop(swarm, &change);
-            cx.notify();
-            board
-                .swarm(swarm)
-                .map(|s| s.plan.problems())
-                .unwrap_or_default()
-        });
+        self.change_plan(swarm, &change, cx);
+        let problems = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .map(|s| s.plan.problems())
+            .unwrap_or_default();
         self.flash(
             match problems.first() {
                 None => format!("Now running “{name}”."),
@@ -4773,6 +5027,7 @@ impl Render for Workspace {
                 let id = a.0;
                 this.refresh_saved_loops(cx);
                 this.with_canvas(cx, |c, cx| c.toggle_planning(id, cx));
+                this.refresh_dry_run(cx);
             }))
             .on_action(
                 cx.listener(|this, a: &crate::commands::ExportLoopFile, _, cx| {
@@ -4947,6 +5202,42 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::move_to_new_swarm))
             .on_action(cx.listener(Self::new_swarm))
             .on_action(cx.listener(Self::set_up_loop))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::StartDryRun, _, cx| {
+                    this.start_dry_run(a.0, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, a: &crate::commands::DryRunPick, _, cx| {
+                if let Some(run) = &mut this.dry_run {
+                    run.pick(a.0, &a.1);
+                }
+                this.show_dry_run(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::commands::EndDryRun, _, cx| {
+                this.dry_run = None;
+                this.show_dry_run(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::commands::RedoPlan, _, cx| {
+                if !this.step_plan_history(true, cx) {
+                    this.flash("Nothing to redo", cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::DeletePlanStep, _, cx| {
+                    let canvas = this.canvas.read(cx);
+                    match (canvas.planning(), canvas.plan_step()) {
+                        (Some(swarm), Some(step)) => {
+                            this.change_plan(
+                                swarm,
+                                &crate::loops::LoopChange::RemoveStep(step),
+                                cx,
+                            );
+                            this.with_canvas(cx, |c, cx| c.select_plan_step(None, cx));
+                        }
+                        _ => cx.propagate(),
+                    }
+                }),
+            )
             .on_action(
                 cx.listener(|this, a: &crate::commands::SaveLoop, _, cx| this.save_loop(a, cx)),
             )

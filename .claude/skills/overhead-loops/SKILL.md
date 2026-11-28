@@ -226,6 +226,25 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
   reply lists `problems()`. `approve_check` takes a `command` (or the one
   the run waits on, else the first unapproved check step's).
 
+## Editing on the diagram and dry runs
+
+- `PlanGraph` steps carry `ports` (`PlanPort`: outcome, label, where it
+  leads) and `problems` (`step_problems`). Cards draw the ports; dragging
+  one (`canvas::PortDrag`) onto a card dispatches `StepChange::Exit`; × on a
+  port is `StepChange::Unwire`. The selected card has a delete × and an
+  "Add after" toolbar (`render_add_toolbar`). Card height includes
+  `PLAN_PORT_ROW` when a step has ports.
+- Undo: `Workspace::change_plan` records the plan before every undoable
+  change in `plan_history`; `step_plan_history` undoes / redoes (⌘Z /
+  ⇧⌘Z in planning). Route plan edits through `change_plan`, not
+  `board.update_loop`, so they can be undone.
+- `dry_run.rs`: `DryRun::start` copies the swarm into a private board and
+  starts the real engine there; `waiting()` lists each token's choices,
+  `pick(token, outcome)` feeds the matching fake result (reply with or
+  without the marker, `VERDICT:` lines, check exit codes, a Human answer,
+  a merge result). The canvas highlights `Workspace::dry_run`'s steps
+  (`CanvasView::set_dry_run`).
+
 ## Planning mode and the inspector
 
 ⌘⇧L or "✎ Plan" turns a swarm into its loop's flow diagram

@@ -11,6 +11,7 @@ mod bridge;
 mod canvas;
 mod commands;
 mod composer;
+mod dry_run;
 mod find;
 mod forms;
 mod fps;
@@ -174,6 +175,9 @@ fn main() {
                 KeyBinding::new("cmd-shift-y", RejectSelected, None),
                 KeyBinding::new("cmd-backspace", DeleteSelectedSession, None),
                 KeyBinding::new("cmd-z", commands::UndoDelete, Some("Workspace")),
+                KeyBinding::new("cmd-shift-z", commands::RedoPlan, Some("Workspace")),
+                KeyBinding::new("backspace", commands::DeletePlanStep, Some("Workspace")),
+                KeyBinding::new("delete", commands::DeletePlanStep, Some("Workspace")),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
             cx.bind_keys(input::bindings());

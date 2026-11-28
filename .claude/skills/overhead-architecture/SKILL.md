@@ -46,6 +46,8 @@ loops.rs       swarm loops as step graphs; pure engine returning
                `LoopEffect`s (see `overhead-loops`)
 loop_library.rs saved loops: TOML files in <data>/loops and the repo's
                .overhead/loops, the built-ins, and the JSON graph agents use
+dry_run.rs     dry runs: the loop engine on a private board, outcomes picked
+               by hand
 jev.rs         Jev judges: a loop judge step answered by one HTTPS call
 acp.rs         AcpBackend (ACP v1, and `mod v2` behind the acp-v2 feature)
 app_tools.rs   the app's own MCP server (MCP over ACP): judges'

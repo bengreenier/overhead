@@ -23,6 +23,8 @@ actions!(
         ToggleSettings,
         ToggleCommandPalette,
         UndoDelete,
+        RedoPlan,
+        DeletePlanStep,
         ZoomIn,
         ZoomOut,
         ZoomToFit,
@@ -111,6 +113,22 @@ pub struct UseLoop(pub SwarmId, pub crate::loop_library::Source, pub String);
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
 pub struct CopyLoop(pub SwarmId);
+
+/// Dry-run swarm `.0`'s loop (planning mode): pick each step's outcome
+/// by hand; no agents run.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct StartDryRun(pub SwarmId);
+
+/// In the dry run, line of work `.0` comes out as `.1`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct DryRunPick(pub u32, pub crate::loops::Outcome);
+
+/// End the dry run.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct EndDryRun;
 
 /// Write swarm `.0`'s loop to a TOML file (a save dialog).
 #[derive(Clone, Debug, PartialEq, Action)]

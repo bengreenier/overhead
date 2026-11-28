@@ -1971,3 +1971,84 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
     Save to repo… / Import file… / Export file…". The list is cached on the
     workspace (`saved_loops`), re-read when planning opens and after a save.
 
+## Custom loops, phase 6: editing on the diagram, undo, dry runs (2026-11-28)
+
+- Landed #114 (saved loops); main verified.
+- Ports: every plan step card has a row of outcome ports ("pass → Review",
+  "fail → nowhere" in red). Drag a port onto a step (or Done) to wire it
+  (gpui `on_drag` / `on_drop` with `canvas::PortDrag`; a press on a plan
+  card doesn't pan). × on a port unwires it (`StepChange::Unwire`).
+- The selected card gets × (delete) in its header and an "Add after:
+  Agent · Judge · Check · Ask me · Merge · Parallel branches" toolbar under
+  it; Delete / Backspace removes the selected step (`DeletePlanStep`).
+- Badges: "1 problem" on cards whose problems name them
+  (`LoopPlan::step_problems`: the step quoted first in the message).
+- Undo: plan edits (every `UpdateLoop` / saved-loop swap / paste / import,
+  not goals or approvals) go on a per-swarm stack (`plan_history`, 100
+  deep); ⌘Z in planning mode undoes, ⇧⌘Z redoes (outside planning ⌘Z still
+  restores a deleted session). Not while the loop runs.
+- Dry run (`dry_run.rs`): "▶ Dry run" in the inspector runs the real
+  engine on a private one-swarm board (fake worktrees, judges by hand, all
+  checks pre-approved, time frozen). The inspector lists where each line
+  of work waits with a button per outcome (agent: finishes / says it's
+  done / not done; judge: pass / fail / named; check: passes / fails /
+  named codes; you: approve / send back / options; merge: merged /
+  conflict); Joins, branches, caps and guards behave as for real. The
+  diagram highlights its steps ("dry run · Agent", running-colored border).
+  A plan edit restarts it; leaving planning ends it.
+- Verified live (release build): dragged Review's fail port to Done (plan
+  became Custom), ⌘Z restored it; × unwired Implement's pass (red port,
+  badges on Implement and Review), dragged it back; Delete removed a step,
+  ⌘Z restored it; dry run stepped Implement → Review; "Parallel branches"
+  from the card toolbar added Split + Join. 285 / 286 tests (dry-run tests
+  drive branches, a capped retry into a Human step, named outcomes; a test
+  for ports / badges), clippy both feature sets.
+- Rough edges: while a step is unreachable (mid-edit) the diagram can
+  route edges across cards; the dry run can't simulate a Jev judge's
+  probabilities (it asks pass / fail).
+
+
+### Phase 6 rough edges, addressed (2026-11-28)
+
+- Cut-off steps (mid-edit) in the diagram: `plan_positions` now keeps
+  every forward edge pointing right (cut-off steps nothing leads into
+  start at column 2, chains relax from there, then each moves right to just
+  before the step it leads into), and places them in rows under the
+  reached plan. `LoopPlan::back_edges` counts any exit into the entry as a
+  loop-back (it starts a new round): without that, unwiring the entry's
+  pass turned every loop-back into a forward edge and threw the entry to
+  the far right. Tests: a hand graph, and every built-in plus the
+  parallel example with each port unwired in turn (edges point right, no
+  shared cells, entry alone at column 1, row 0); both fail on the old code.
+  Live: unwiring Implement's pass in the parallel plan keeps Implement
+  first, with Split / Join / Review under it.
+- Jev dry runs: the copy keeps `judge_with = Jev`; a line of work at a Jev
+  judge (`loops::jev_waiting`) offers "Jev: achieved (p ≥ T)" / "Jev: not
+  yet (p < T)" with the plan's threshold, and the pick goes through
+  `jev_done` with a verdict just either side of it (feedback states the p).
+  No request is sent. Not offered: "Jev unreachable" (stops the run).
+- 288 / 289 tests; clippy clean on both feature sets.
+
+### Plan edges never touch a card (2026-11-28)
+
+- The arc-grazes-a-corner leftover was not acceptable: layout now decides
+  each plan edge's shape (`layout::plan_edge_shape`, `EdgeShape::{Curve,
+  Route}`, `PlanFrame.grid: PlanGrid`). The usual curve stays unless it (or
+  a forward label) comes within `PLAN_EDGE_CLEARANCE` (10) of a card it
+  doesn't join; then `PlanEdge.routed` and it runs through the gaps
+  between columns and corridors between rows (cards only sit in cells, so
+  those are always clear), drawn with rounded corners. Routed loop-backs
+  drop straight to a lane under the rows when nothing's below, else leave
+  / enter through the card's left side via the gap. A routed forward
+  edge's label sits on its corridor run.
+- The canvas draws the same shapes from the animated rects (the grid is
+  the final one; mid-slide it's approximate, at rest it's exactly what's
+  tested).
+- Test `plan_edges_and_labels_never_touch_a_card`: every sample plan (the
+  built-ins, the parallel example, the Implement → Split → Join → Review
+  plan from the live check), intact and with each port unwired, laid out
+  in full: no edge within 4 of a card it doesn't join, no forward label on
+  a card. Without routing it fails (e.g. the example with Decide unwired:
+  Fix → Check ran through Decide).
+- Live: Implement's pass unwired → Review → Implement routes along the lane;
+  rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.

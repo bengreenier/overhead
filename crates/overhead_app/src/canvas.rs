@@ -516,6 +516,8 @@ pub struct CanvasView {
     pending_swarm: Option<SwarmId>,
     /// Step selected in planning mode.
     plan_step: Option<crate::loops::StepId>,
+    /// A dry run's current steps (its swarm), highlighted on the diagram.
+    dry_run: Option<(SwarmId, Vec<crate::loops::StepId>)>,
     /// Size of the planned swarm's diagram last layout.
     last_plan_size: Option<(f32, f32)>,
     /// Viewport size last frame; planning re-frames when it changes (the
@@ -665,6 +667,7 @@ impl CanvasView {
             last_viewport: (0.0, 0.0),
             fitted: None,
             plan_step: None,
+            dry_run: None,
             last_plan_size: None,
             drag_last: None,
             grids: Default::default(),
@@ -759,6 +762,18 @@ impl CanvasView {
     /// The plan step selected in planning mode.
     pub fn plan_step(&self) -> Option<crate::loops::StepId> {
         self.plan_step
+    }
+
+    /// Highlight a dry run's steps on `swarm`'s diagram (`None`: no dry run).
+    pub fn set_dry_run(
+        &mut self,
+        dry: Option<(SwarmId, Vec<crate::loops::StepId>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dry_run != dry {
+            self.dry_run = dry;
+            cx.notify();
+        }
     }
 
     pub fn select_plan_step(&mut self, step: Option<crate::loops::StepId>, cx: &mut Context<Self>) {
@@ -1317,6 +1332,18 @@ impl CanvasView {
         }
         let (x, y) = self.local(event.position);
         let (wx, wy) = self.current_camera().to_world(x, y);
+        // A press on a plan step is for its ports and buttons (dragging an
+        // outcome onto another step), not for panning.
+        if self
+            .scene
+            .plans
+            .iter()
+            .flat_map(|p| &p.steps)
+            .any(|s| s.rect.contains_point(wx, wy))
+        {
+            self.drag_last = None;
+            return;
+        }
         let node = self
             .hit_nodes
             .iter()
@@ -2140,6 +2167,14 @@ impl Render for CanvasView {
         for plan in self.scene.plans.clone() {
             let place = |r: Rect| -> Rect { r };
             let mut placed_steps = HashMap::new();
+            let titles: HashMap<u8, SharedString> =
+                plan.steps.iter().map(|s| (s.id, s.title.clone())).collect();
+            let dry: Vec<u8> = self
+                .dry_run
+                .iter()
+                .filter(|(id, _)| *id == plan.swarm)
+                .flat_map(|(_, steps)| steps.iter().map(|s| s.0))
+                .collect();
             for step in &plan.steps {
                 let a = self
                     .tracks
@@ -2151,15 +2186,42 @@ impl Render for CanvasView {
                     .and_then(|s| s.run.as_ref())
                     .filter(|r| !matches!(r.state, crate::loops::RunState::Finished(_)))
                     .is_some_and(|r| r.steps().contains(&crate::loops::StepId(step.id)));
+                let activity = if dry.contains(&step.id) {
+                    StepActivity::DryRun
+                } else if running {
+                    StepActivity::Running
+                } else {
+                    StepActivity::Idle
+                };
                 card_layer.push(render_plan_step(
-                    plan.swarm, step, a, &cam, &theme, selected, running,
+                    plan.swarm, step, a, &cam, &theme, selected, activity, &titles,
                 ));
+                // Under the selected step: add a step after it, by mouse.
+                if selected
+                    && !matches!(
+                        step.kind,
+                        crate::loops::StepKind::Start | crate::loops::StepKind::Done
+                    )
+                {
+                    card_layer.push(render_add_toolbar(
+                        plan.swarm,
+                        crate::loops::StepId(step.id),
+                        cam.to_screen(a.rect),
+                        z,
+                        &theme,
+                    ));
+                }
             }
-            // Loop-backs run under the lowest row of steps (or over the top
-            // row, when layout routed them there).
-            let screen: Vec<Rect> = placed_steps.values().map(|r| cam.to_screen(*r)).collect();
-            let rows_bottom = screen.iter().map(|s| s.y + s.h).fold(f32::MIN, f32::max);
-            let rows_top = screen.iter().map(|s| s.y).fold(f32::MAX, f32::min);
+            // Each edge's shape comes from layout (a curve, or a route
+            // through the gaps when the curve would touch a card), drawn
+            // between the steps where they are now (they may be sliding).
+            let origin = (plan.rect.x, plan.rect.y);
+            let cards: Vec<Rect> = placed_steps.values().copied().collect();
+            let to_screen = |(x, y): (f32, f32)| ((x - cam.x) * z, (y - cam.y) * z);
+            // Loop-back labels stack in rows under the rows of steps (or
+            // over them).
+            let rows_top = to_screen((0.0, plan.grid.rows_top() + origin.1)).1;
+            let rows_bottom = to_screen((0.0, plan.grid.rows_bottom() + origin.1)).1;
             let (mut back_row, mut over_row) = (0.0f32, 0.0f32);
             for edge in &plan.edges {
                 let (Some(from), Some(to)) =
@@ -2167,81 +2229,51 @@ impl Render for CanvasView {
                 else {
                     continue;
                 };
-                let from_s = cam.to_screen(*from);
-                let to_s = cam.to_screen(*to);
+                let shape =
+                    crate::layout::plan_edge_shape(edge, *from, *to, &plan.grid, origin, &cards);
+                let color = if edge.back {
+                    theme.status(Status::Blocked)
+                } else if edge.label.is_empty() {
+                    theme.text_faint
+                } else {
+                    theme.status(Status::Done)
+                };
+                let screen_shape = match &shape {
+                    crate::layout::EdgeShape::Curve(p) => {
+                        crate::layout::EdgeShape::Curve(p.map(to_screen))
+                    }
+                    crate::layout::EdgeShape::Route(p) => {
+                        crate::layout::EdgeShape::Route(p.iter().copied().map(to_screen).collect())
+                    }
+                };
+                plan_edges.push((screen_shape.clone(), color));
+                if edge.label.is_empty() {
+                    continue;
+                }
                 if edge.back {
-                    // A loop on one step, or an arc from the later step back
-                    // to the earlier one, under the rows (or over them).
                     let over = edge.over;
-                    let edge_y = |r: &Rect| if over { r.y } else { r.y + r.h };
-                    let (from_p, to_p) = if edge.from == edge.to {
-                        let cx_ = from_s.x + from_s.w / 2.0;
-                        let y = edge_y(&from_s);
-                        ((cx_ + 40.0 * z, y), (cx_ - 40.0 * z, y))
+                    let y = if over {
+                        rows_top - (74.0 + crate::layout::PLAN_BACK_ROW * over_row) * z
                     } else {
-                        (
-                            (from_s.x + from_s.w / 2.0, edge_y(&from_s)),
-                            (to_s.x + to_s.w / 2.0, edge_y(&to_s)),
-                        )
+                        rows_bottom + (74.0 + crate::layout::PLAN_BACK_ROW * back_row) * z
                     };
-                    // Signed: down below the bottom row, or up above the top.
-                    let dip = if over {
-                        rows_top - from_p.1.min(to_p.1) - 70.0 * z
-                    } else {
-                        rows_bottom - from_p.1.max(to_p.1) + 70.0 * z
-                    };
-                    plan_edges.push((
-                        point(px(from_p.0), px(from_p.1)),
-                        point(px(to_p.0), px(to_p.1)),
-                        true,
-                        theme.status(Status::Blocked),
-                        dip,
+                    let (a, b) = (screen_shape.start(), screen_shape.end());
+                    card_layer.push(render_edge_label(
+                        &edge.label,
+                        (a.0 + b.0) / 2.0,
+                        y,
+                        z,
+                        &theme,
+                        color,
                     ));
-                    if !edge.label.is_empty() {
-                        let y = if over {
-                            rows_top - (74.0 + crate::layout::PLAN_BACK_ROW * over_row) * z
-                        } else {
-                            rows_bottom + (74.0 + crate::layout::PLAN_BACK_ROW * back_row) * z
-                        };
-                        card_layer.push(render_edge_label(
-                            &edge.label,
-                            (from_p.0 + to_p.0) / 2.0,
-                            y,
-                            z,
-                            &theme,
-                            theme.status(Status::Blocked),
-                        ));
-                        if over {
-                            over_row += 1.0;
-                        } else {
-                            back_row += 1.0;
-                        }
+                    if over {
+                        over_row += 1.0;
+                    } else {
+                        back_row += 1.0;
                     }
                 } else {
-                    let y = from_s.y + from_s.h / 2.0;
-                    let ty = to_s.y + to_s.h / 2.0;
-                    let color = if edge.label.is_empty() {
-                        theme.text_faint
-                    } else {
-                        theme.status(Status::Done)
-                    };
-                    plan_edges.push((
-                        point(px(from_s.x + from_s.w), px(y)),
-                        point(px(to_s.x), px(ty)),
-                        false,
-                        color,
-                        0.0,
-                    ));
-                    if !edge.label.is_empty() {
-                        card_layer.push(render_edge_label(
-                            &edge.label,
-                            (from_s.x + from_s.w + to_s.x) / 2.0,
-                            (y + ty) / 2.0 - 16.0 * z,
-                            z,
-                            &theme,
-                            color,
-                        ));
-                    }
+                    let (x, y) = to_screen(shape.label_at());
+                    card_layer.push(render_edge_label(&edge.label, x, y, z, &theme, color));
                 }
             }
         }
@@ -2441,16 +2473,9 @@ impl Render for CanvasView {
         let plan_edge_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for (from, to, back, color, drop) in plan_edges {
-                    paint_plan_edge(
-                        bounds.origin + from,
-                        bounds.origin + to,
-                        back,
-                        color,
-                        drop,
-                        z,
-                        window,
-                    );
+                let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                for (shape, color) in plan_edges {
+                    paint_plan_edge(&shape, origin, color, z, window);
                 }
             },
         )
@@ -4833,6 +4858,52 @@ fn star_hash(x: i64, y: i64, salt: u32) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
+/// An outcome port being dragged onto the step it should lead to.
+#[derive(Clone, Debug)]
+pub struct PortDrag {
+    pub swarm: SwarmId,
+    pub step: crate::loops::StepId,
+    pub outcome: crate::loops::Outcome,
+    pub label: String,
+}
+
+impl Render for PortDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>();
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.accent)
+            .bg(theme.surface_raised)
+            .text_xs()
+            .text_color(theme.text)
+            .font_family(UI_FONT)
+            .child(format!("{} → drop on a step (or Done)", self.label))
+    }
+}
+
+/// Where a plan step leads when a port is dropped on it.
+fn drop_target(kind: crate::loops::StepKind, id: u8) -> Option<crate::loops::Next> {
+    use crate::loops::{Next, StepId, StepKind};
+    match kind {
+        StepKind::Start => None,
+        StepKind::Done => Some(Next::Finish),
+        _ => Some(Next::Step(StepId(id))),
+    }
+}
+
+/// How a plan step's card looks while it runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepActivity {
+    Idle,
+    Running,
+    /// Where a dry run is.
+    DryRun,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_plan_step(
     swarm: SwarmId,
     step: &crate::layout::PlanStepFrame,
@@ -4840,10 +4911,12 @@ fn render_plan_step(
     cam: &Camera,
     theme: &Theme,
     selected: bool,
-    running: bool,
+    activity: StepActivity,
+    titles: &HashMap<u8, SharedString>,
 ) -> AnyElement {
-    use crate::layout::{PLAN_STEP_HEADER, PLAN_STEP_PAD};
-    use crate::loops::StepKind;
+    use crate::layout::{PLAN_PORT_ROW, PLAN_STEP_HEADER, PLAN_STEP_PAD};
+    use crate::loops::{LoopChange, StepChange, StepKind};
+    let running = activity != StepActivity::Idle;
     let z = cam.zoom;
     let config = LayoutConfig::default();
     let (accent, label) = match step.kind {
@@ -4860,19 +4933,109 @@ fn render_plan_step(
     // Goal and Done aren't steps you can edit.
     let editable = !matches!(step.kind, StepKind::Start | StepKind::Done);
     let action = SelectPlanStep(swarm, editable.then_some(crate::loops::StepId(step.id)));
+    let target = drop_target(step.kind, step.id);
+    let failed = theme.status(Status::Failed);
+    let ports = step.ports.iter().enumerate().map(|(i, port)| {
+        let drag = PortDrag {
+            swarm,
+            step: crate::loops::StepId(step.id),
+            outcome: port.outcome.clone(),
+            label: port.label.clone(),
+        };
+        let unwire = crate::commands::UpdateLoop(
+            swarm,
+            LoopChange::Step(
+                crate::loops::StepId(step.id),
+                StepChange::Unwire(port.outcome.clone()),
+            ),
+        );
+        let to = match port.to {
+            None => "nowhere".into(),
+            Some(crate::loops::Next::Finish) => SharedString::from("done"),
+            Some(crate::loops::Next::Step(id)) => {
+                titles.get(&id.0).cloned().unwrap_or_else(|| "?".into())
+            }
+        };
+        let wired = port.to.is_some();
+        let color = if wired { theme.text_muted } else { failed };
+        div()
+            .id(SharedString::from(format!(
+                "plan-port-{swarm}-{}-{i}",
+                step.id
+            )))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4. * z))
+            .px(px(6. * z))
+            .h(px(20. * z))
+            .rounded(px(10. * z))
+            .border(px(z.max(0.5)))
+            .border_color(color.opacity(0.7))
+            .bg(theme.surface_raised)
+            .text_size(px(10. * z))
+            .text_color(color)
+            .whitespace_nowrap()
+            .cursor_grab()
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .child(format!("{} → {to}", port.label))
+            .when(wired, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "plan-port-x-{swarm}-{}-{i}",
+                            step.id
+                        )))
+                        .px(px(2. * z))
+                        .cursor_pointer()
+                        .text_color(theme.text_faint)
+                        .hover(|d| d.text_color(failed))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(unwire.boxed_clone(), cx)
+                        })
+                        .child("×"),
+                )
+            })
+    });
+    let problems = step.problems.len();
+    let remove =
+        crate::commands::UpdateLoop(swarm, LoopChange::RemoveStep(crate::loops::StepId(step.id)));
     placed(a, cam)
         .id(SharedString::from(format!("plan-step-{swarm}-{}", step.id)))
         .when(editable, |d| d.cursor_pointer())
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        .when_some(target, |d, next| {
+            let accent = theme.accent;
+            d.drag_over::<PortDrag>(move |style, _, _, _| {
+                style.border_color(accent).bg(accent.opacity(0.12))
+            })
+            .on_drop(move |drag: &PortDrag, window, cx| {
+                window.dispatch_action(
+                    Box::new(crate::commands::UpdateLoop(
+                        drag.swarm,
+                        LoopChange::Step(drag.step, StepChange::Exit(drag.outcome.clone(), next)),
+                    )),
+                    cx,
+                )
+            })
+        })
         .rounded(px(8. * z))
-        .border(px((if selected {
+        .border(px((if selected || running {
             2.5
         } else if step.kind == StepKind::Agent {
             1.5
         } else {
             1.
         }) * z.max(0.5)))
-        .border_color(if selected { theme.accent } else { accent })
+        // Where a run (or a dry run) is: the running color.
+        .border_color(if selected {
+            theme.accent
+        } else if running {
+            theme.status(Status::Running)
+        } else {
+            accent
+        })
         .bg(theme.surface)
         .shadow_md()
         .overflow_hidden()
@@ -4895,18 +5058,53 @@ fn render_plan_step(
                         .child(step.title.clone()),
                 )
                 .child(div().flex_1())
+                .when(problems > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(5. * z))
+                            .rounded(px(8. * z))
+                            .bg(failed.opacity(0.18))
+                            .text_size(px(9. * z))
+                            .text_color(failed)
+                            .child(if problems == 1 {
+                                "1 problem".to_string()
+                            } else {
+                                format!("{problems} problems")
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .text_size(px(9. * z))
                         .when(running, |d| d.text_color(theme.status(Status::Running)))
                         .when(!running, |d| d.text_color(theme.text_faint))
                         // Where the run is now (several steps with branches).
-                        .child(if running {
-                            format!("running · {label}")
-                        } else {
-                            label.to_string()
+                        .child(match activity {
+                            StepActivity::Running => format!("running · {label}"),
+                            StepActivity::DryRun => format!("dry run · {label}"),
+                            StepActivity::Idle => label.to_string(),
                         }),
-                ),
+                )
+                .when(selected && editable, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "plan-step-x-{swarm}-{}",
+                                step.id
+                            )))
+                            .px(px(3. * z))
+                            .cursor_pointer()
+                            .text_size(px(12. * z))
+                            .text_color(theme.text_faint)
+                            .hover(|d| d.text_color(failed))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.dispatch_action(remove.boxed_clone(), cx)
+                            })
+                            .child("×"),
+                    )
+                }),
         )
         .child(
             div()
@@ -4922,6 +5120,73 @@ fn render_plan_step(
                         .child(line.clone())
                 })),
         )
+        .when(!step.ports.is_empty(), |d| {
+            d.child(
+                div()
+                    .h(px(PLAN_PORT_ROW * z))
+                    .px(px(PLAN_STEP_PAD * z))
+                    .flex()
+                    .items_center()
+                    .gap(px(4. * z))
+                    .overflow_hidden()
+                    .children(ports),
+            )
+        })
+        .into_any_element()
+}
+
+/// "Add after: Agent · Judge · …" just under a selected plan step.
+fn render_add_toolbar(
+    swarm: SwarmId,
+    step: crate::loops::StepId,
+    card: Rect,
+    z: f32,
+    theme: &Theme,
+) -> AnyElement {
+    use crate::loops::{LoopChange, NewStep};
+    div()
+        .absolute()
+        .left(px(card.x))
+        .top(px(card.y + card.h + 6.0 * z))
+        .flex()
+        .items_center()
+        .gap(px(4. * z))
+        .px(px(6. * z))
+        .py(px(3. * z))
+        .rounded(px(8. * z))
+        .border(px(z.max(0.5)))
+        .border_color(theme.border)
+        .bg(theme.surface_raised)
+        .shadow_md()
+        .text_size(px(11. * z))
+        .font_family(UI_FONT)
+        .child(div().text_color(theme.text_faint).child("Add after:"))
+        .children(NewStep::ALL.iter().map(|kind| {
+            let action = crate::commands::UpdateLoop(
+                swarm,
+                LoopChange::AddStep {
+                    after: step,
+                    kind: *kind,
+                },
+            );
+            let accent = theme.accent;
+            div()
+                .id(SharedString::from(format!(
+                    "plan-add-{swarm}-{}-{}",
+                    step.0,
+                    kind.label()
+                )))
+                .px(px(6. * z))
+                .rounded(px(6. * z))
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(move |d| d.text_color(accent))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(action.boxed_clone(), cx)
+                })
+                .child(kind.label())
+        }))
         .into_any_element()
 }
 
@@ -4953,55 +5218,70 @@ fn render_edge_label(text: &str, x: f32, y: f32, z: f32, theme: &Theme, color: H
         .into_any_element()
 }
 
-/// Forward edges run right then into the next step; back edges loop below
-/// their step. Both end in an arrowhead.
-/// A plan edge to paint: (from, to, loops back, color, how far a back arc
-/// dips past its ends: positive below, negative above).
-type PlanEdgePaint = (Point<Pixels>, Point<Pixels>, bool, Hsla, f32);
+/// A plan edge to paint: its shape in screen pixels, and its color.
+type PlanEdgePaint = (crate::layout::EdgeShape, Hsla);
 
+/// Paint a plan edge (offset by `origin`, the canvas' corner): a curve, or
+/// a route with rounded corners. It ends in an arrowhead.
 fn paint_plan_edge(
-    from: Point<Pixels>,
-    to: Point<Pixels>,
-    back: bool,
+    shape: &crate::layout::EdgeShape,
+    origin: (f32, f32),
     color: Hsla,
-    // Screen pixels a back arc dips past its ends: positive below the
-    // lower end, negative above the upper one.
-    drop: f32,
     zoom: f32,
     window: &mut Window,
 ) {
+    use crate::layout::EdgeShape;
+    let at = |(x, y): (f32, f32)| point(px(origin.0 + x), px(origin.1 + y));
     let width = px((1.5 * zoom).max(1.0));
     let mut builder = PathBuilder::stroke(width);
-    builder.move_to(from);
-    let (end_dir_x, end_dir_y) = if back {
-        let edge = if drop >= 0.0 {
-            from.y.max(to.y)
-        } else {
-            from.y.min(to.y)
-        };
-        let dip = px(drop);
-        builder.cubic_bezier_to(
-            to,
-            point(from.x + px(30.0 * zoom), edge + dip),
-            point(to.x - px(30.0 * zoom), edge + dip),
-        );
-        // Arrives pointing back toward the step: up from below, down from above.
-        (0.35, if drop >= 0.0 { -1.0 } else { 1.0 })
-    } else {
-        let mid = (f32::from(to.x) - f32::from(from.x)) / 2.0;
-        builder.cubic_bezier_to(
-            to,
-            point(from.x + px(mid), from.y),
-            point(to.x - px(mid), to.y),
-        );
-        (1.0, 0.0)
-    };
+    match shape {
+        EdgeShape::Curve([a, b, c, d]) => {
+            builder.move_to(at(*a));
+            builder.cubic_bezier_to(at(*d), at(*b), at(*c));
+        }
+        EdgeShape::Route(points) => {
+            let Some(first) = points.first() else {
+                return;
+            };
+            builder.move_to(at(*first));
+            // Each corner rounds off, by up to 12px (less on short runs).
+            for i in 1..points.len() {
+                let p = points[i];
+                let Some(&next) = points.get(i + 1) else {
+                    builder.line_to(at(p));
+                    break;
+                };
+                let prev = points[i - 1];
+                let len = |a: (f32, f32), b: (f32, f32)| {
+                    ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()
+                };
+                let (l_in, l_out) = (len(prev, p), len(p, next));
+                if l_in < 0.01 || l_out < 0.01 {
+                    builder.line_to(at(p));
+                    continue;
+                }
+                let r = (12.0 * zoom).min(l_in / 2.0).min(l_out / 2.0);
+                let before = (
+                    p.0 - (p.0 - prev.0) / l_in * r,
+                    p.1 - (p.1 - prev.1) / l_in * r,
+                );
+                let after = (
+                    p.0 + (next.0 - p.0) / l_out * r,
+                    p.1 + (next.1 - p.1) / l_out * r,
+                );
+                builder.line_to(at(before));
+                builder.cubic_bezier_to(at(after), at(p), at(p));
+            }
+        }
+    }
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
+    let (end_dir_x, end_dir_y) = shape.end_dir();
+    let to = at(shape.end());
     // Arrowhead pointing along the end direction.
     let len = 8.0 * zoom;
-    let (dx, dy) = (end_dir_x as f32, end_dir_y as f32);
+    let (dx, dy) = (end_dir_x, end_dir_y);
     let norm = (dx * dx + dy * dy).sqrt();
     let (ux, uy) = (dx / norm, dy / norm);
     let tip = to;
