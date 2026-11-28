@@ -1226,7 +1226,7 @@ fn one_line(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// One line describing a swarm's loop, e.g. "Ralph · iteration 2/5 · running".
+/// One line describing a swarm's loop, e.g. "Repeat until done · round 2/5 · running".
 pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
     use crate::loops::RunState;
     let plan = &swarm.plan;
@@ -1275,7 +1275,7 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 _ => String::new(),
             };
             format!(
-                "{head} · iteration {}/{}{cost} · {state}{winner}",
+                "{head} · round {}/{}{cost} · {state}{winner}",
                 run.iteration, plan.guards.max_iterations
             )
         }

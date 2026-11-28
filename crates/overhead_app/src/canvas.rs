@@ -4935,69 +4935,86 @@ fn render_plan_step(
     let action = SelectPlanStep(swarm, editable.then_some(crate::loops::StepId(step.id)));
     let target = drop_target(step.kind, step.id);
     let failed = theme.status(Status::Failed);
-    let ports = step.ports.iter().enumerate().map(|(i, port)| {
-        let drag = PortDrag {
-            swarm,
-            step: crate::loops::StepId(step.id),
-            outcome: port.outcome.clone(),
-            label: port.label.clone(),
-        };
-        let unwire = crate::commands::UpdateLoop(
-            swarm,
-            LoopChange::Step(
-                crate::loops::StepId(step.id),
-                StepChange::Unwire(port.outcome.clone()),
-            ),
-        );
-        let to = match port.to {
-            None => "nowhere".into(),
-            Some(crate::loops::Next::Finish) => SharedString::from("done"),
-            Some(crate::loops::Next::Step(id)) => {
-                titles.get(&id.0).cloned().unwrap_or_else(|| "?".into())
-            }
-        };
-        let wired = port.to.is_some();
-        let color = if wired { theme.text_muted } else { failed };
-        div()
-            .id(SharedString::from(format!(
-                "plan-port-{swarm}-{}-{i}",
-                step.id
-            )))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4. * z))
-            .px(px(6. * z))
-            .h(px(20. * z))
-            .rounded(px(10. * z))
-            .border(px(z.max(0.5)))
-            .border_color(color.opacity(0.7))
-            .bg(theme.surface_raised)
-            .text_size(px(10. * z))
-            .text_color(color)
-            .whitespace_nowrap()
-            .cursor_grab()
-            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .child(format!("{} → {to}", port.label))
-            .when(wired, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "plan-port-x-{swarm}-{}-{i}",
-                            step.id
-                        )))
-                        .px(px(2. * z))
-                        .cursor_pointer()
-                        .text_color(theme.text_faint)
-                        .hover(|d| d.text_color(failed))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.dispatch_action(unwire.boxed_clone(), cx)
-                        })
-                        .child("×"),
+    let mut ports: Vec<Option<gpui::Stateful<gpui::Div>>> = step
+        .ports
+        .iter()
+        .enumerate()
+        .map(|(i, port)| {
+            let drag = PortDrag {
+                swarm,
+                step: crate::loops::StepId(step.id),
+                outcome: port.outcome.clone(),
+                label: port.label.clone(),
+            };
+            let unwire = crate::commands::UpdateLoop(
+                swarm,
+                LoopChange::Step(
+                    crate::loops::StepId(step.id),
+                    StepChange::Unwire(port.outcome.clone()),
+                ),
+            );
+            let text = crate::layout::port_text(port, |id| titles.get(&id).map(|t| t.to_string()));
+            let wired = port.to.is_some();
+            let color = if wired { theme.text_muted } else { failed };
+            div()
+                .id(SharedString::from(format!(
+                    "plan-port-{swarm}-{}-{i}",
+                    step.id
+                )))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4. * z))
+                .px(px(6. * z))
+                .h(px(20. * z))
+                .rounded(px(10. * z))
+                .border(px(z.max(0.5)))
+                .border_color(color.opacity(0.7))
+                .bg(theme.surface_raised)
+                .text_size(px(10. * z))
+                .text_color(color)
+                .whitespace_nowrap()
+                .cursor_grab()
+                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .child(text)
+                .when(wired, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "plan-port-x-{swarm}-{}-{i}",
+                                step.id
+                            )))
+                            .px(px(2. * z))
+                            .cursor_pointer()
+                            .text_color(theme.text_faint)
+                            .hover(|d| d.text_color(failed))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.dispatch_action(unwire.boxed_clone(), cx)
+                            })
+                            .child("×"),
+                    )
+                })
+        })
+        .map(Some)
+        .collect();
+    // In the rows layout packed them into (so none is cut off).
+    let port_rows: Vec<gpui::Div> = step
+        .port_rows
+        .iter()
+        .map(|row| {
+            div()
+                .h(px(PLAN_PORT_ROW * z))
+                .px(px(PLAN_STEP_PAD * z))
+                .flex()
+                .items_center()
+                .gap(px(crate::layout::PLAN_PORT_GAP * z))
+                .children(
+                    row.iter()
+                        .filter_map(|i| ports.get_mut(*i).and_then(Option::take)),
                 )
-            })
-    });
+        })
+        .collect();
     let problems = step.problems.len();
     let remove =
         crate::commands::UpdateLoop(swarm, LoopChange::RemoveStep(crate::loops::StepId(step.id)));
@@ -5120,18 +5137,7 @@ fn render_plan_step(
                         .child(line.clone())
                 })),
         )
-        .when(!step.ports.is_empty(), |d| {
-            d.child(
-                div()
-                    .h(px(PLAN_PORT_ROW * z))
-                    .px(px(PLAN_STEP_PAD * z))
-                    .flex()
-                    .items_center()
-                    .gap(px(4. * z))
-                    .overflow_hidden()
-                    .children(ports),
-            )
-        })
+        .children(port_rows)
         .into_any_element()
 }
 
