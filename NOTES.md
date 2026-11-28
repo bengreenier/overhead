@@ -291,6 +291,15 @@ project.
       (`acp::session_meta`). New sessions only (live ones keep their
       tools). Verified: same "list your tools" prompt on Ollama, setting
       on → "Agent, AskUserQuestion, Bash…", off → no Agent.
+- [x] Test runs use MLX on Apple silicon (2026-11-27): `with-ollama.sh`
+      defaults to `gemma4:e4b-mxfp8` on arm64 macOS (`uname` gate) and
+      `gemma4:latest` (GGUF) everywhere else. Ollama picks the engine from
+      the weight format (safetensors tags → MLX, GGUF → llama.cpp) and
+      shows it in `ollama ps` RUNNER. Measured on the M3 Pro: decode ~1.6x,
+      harness tool turn 6–19 s vs ~20 s. Claude Code tool calls: mxfp8 6/6,
+      GGUF 5/5, 4-bit `e4b-mlx` (nvfp4) 3/9 (so not that one), `12b-mlx`
+      5/5 at ~55 s. App metadata default (`meta.rs`, `gemma4:latest`)
+      left alone: it's a product default for any platform.
 - [x] Test runs on a local model (2026-11-25): `scripts/with-ollama.sh CMD…`
       points Claude Code (and so overhead's agents via claude-agent-acp) at
       Ollama's Anthropic-compatible API (Ollama ≥0.14; here 0.40.14), maps
