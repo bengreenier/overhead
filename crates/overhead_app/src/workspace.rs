@@ -1689,6 +1689,12 @@ impl Workspace {
                     .child(body)
                     .children(saved)
             });
+        let can_start = dry.is_none()
+            && problems.is_empty()
+            && !s.goal.trim().is_empty()
+            && s.run
+                .as_ref()
+                .is_none_or(|r| matches!(r.state, crate::loops::RunState::Finished(_)));
         Some(
             div()
                 .id("inspector")
@@ -1704,6 +1710,9 @@ impl Workspace {
                 .border_color(theme.border)
                 .overflow_y_scroll()
                 .text_xs()
+                // The title with Done (the way out) beside it; what you can
+                // run from here on a row of its own, so nothing crowds the
+                // panel's edge.
                 .child(
                     div()
                         .flex()
@@ -1712,21 +1721,29 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_color(theme.text)
                                 .text_base()
                                 .child(format!("Plan · {}", s.name)),
                         )
-                        // Start from here too: the swarm's own ▶ Start is
-                        // tiny while the canvas is zoomed out to fit the plan.
-                        .when(
-                            dry.is_none()
-                                && problems.is_empty()
-                                && !s.goal.trim().is_empty()
-                                && s
-                                    .run
-                                    .as_ref()
-                                    .is_none_or(|r| matches!(r.state, crate::loops::RunState::Finished(_))),
-                            |d| {
+                        .child(chip(
+                            "plan-done".into(),
+                            "Done".into(),
+                            true,
+                            Box::new(TogglePlanning(swarm)),
+                        )),
+                )
+                .when(dry.is_none(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            // Start from here too: the swarm's own ▶ Start is
+                            // tiny while the canvas is zoomed out to fit the
+                            // plan.
+                            .when(can_start, |d| {
                                 d.child(chip(
                                     "plan-start".into(),
                                     "▶ Start".into(),
@@ -1736,23 +1753,15 @@ impl Workspace {
                                         crate::loops::LoopControl::Start,
                                     )),
                                 ))
-                            },
-                        )
-                        .when(dry.is_none(), |d| {
-                            d.child(chip(
+                            })
+                            .child(chip(
                                 "plan-dry-run".into(),
                                 "▶ Dry run".into(),
                                 false,
                                 Box::new(crate::commands::StartDryRun(swarm)),
-                            ))
-                        })
-                        .child(chip(
-                            "plan-done".into(),
-                            "Done".into(),
-                            true,
-                            Box::new(TogglePlanning(swarm)),
-                        )),
-                )
+                            )),
+                    )
+                })
                 .children(dry.map(|run| self.render_dry_run(swarm, run, &chip, &theme)))
                 // The loop's name and state ("Repeat until done · not
                 // started"); loop_status leads with the name already.

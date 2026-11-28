@@ -2066,3 +2066,7 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
 - The planning inspector's header has ▶ Start (when the loop can start):
   the rail's button is ~6px tall while the canvas is zoomed out to fit the
   plan, and flooring its size would push it into the plan cards.
+- Follow-up (found by the strict critique): with ▶ Start added, the
+  inspector header overflowed its 360px ("Done" hit the window edge). The
+  title row now holds the title (truncating) and Done; ▶ Start / ▶ Dry run
+  sit on a row of their own.
