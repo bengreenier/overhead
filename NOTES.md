@@ -1714,3 +1714,31 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   loaded → 3 of 3. Not enforced: agents without MCP over ACP still need
   the lines, and they parse fine. Possible follow-up: judges don't need
   the board tools at all.
+
+## Custom loops, phase 2: step results in prompts (2026-11-27)
+
+- Each step's latest result is kept on the run (`LoopRun.results`:
+  outcome, reply, feedback, output, branch), recorded in `follow`, so every
+  path (agent, judge, Jev, check, "nothing passed the check") records one.
+  Kept across rounds: a step that runs later in the round reads as last
+  round's (empty in round 1); `{{previous}}` is unchanged.
+- Prompts use `{{name.field}}`. Names come from titles (`step_name`:
+  lowercase, `_` for anything else), derived rather than stored so there's
+  nothing extra to edit; renaming a step rewrites references to it.
+  (`slug()` already existed for branch names, so the new one is
+  `step_name`.) Results are filled before `{{goal}}` & co., and the scan
+  never re-reads inserted text.
+- `problems()`: unknown step, unknown field, two steps with the same name,
+  a step that never runs. Unknown references are left as written.
+- Inspector: "Results it can use" lists each step's variables (only the
+  fields its kind fills), "(last round's)" when it can't have run earlier in
+  the same round. The composer's prompt hint lists step names too.
+- The plan's "a judge chooses which steps count as evidence" is done with
+  the same references in the judge's prompt; no separate control.
+- Demo: Optimize's prompt reads `{{check.output}}` and `{{review.feedback}}`.
+- Verified: 250 / 251 tests (spec → implement → review passes the spec to
+  both later steps and the review's feedback back to Implement; a check's
+  output reaches Fix; references, renames, problems, save/load), clippy
+  both feature sets, release demo inspector captured. Not run live on
+  Ollama.
+

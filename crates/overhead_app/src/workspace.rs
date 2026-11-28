@@ -1402,6 +1402,26 @@ impl Workspace {
                             },
                         ))
                         .into_any_element(),
+                    StepControl::Note(groups) => div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_xs()
+                        .children(groups(&s.plan, step).into_iter().map(|(label, words)| {
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_x_2()
+                                .child(div().text_color(style.text).child(label))
+                                .children(words.into_iter().map(|w| {
+                                    div()
+                                        .whitespace_nowrap()
+                                        .font_family(crate::text::MONO_FONT)
+                                        .text_color(style.faint)
+                                        .child(w)
+                                }))
+                        }))
+                        .into_any_element(),
                     StepControl::Exits(rows) => {
                         // One block per outcome: where it goes, an optional
                         // per-round limit and where it goes after, and

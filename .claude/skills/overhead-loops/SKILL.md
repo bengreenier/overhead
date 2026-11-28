@@ -60,6 +60,19 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     name. `repo::run_check` returns the code (`None` = killed / timed out /
     couldn't run → plain fail); with several candidates any pass passes,
     else the first failure's named code decides.
+- **Step results**: `follow` records what each step produced as a
+  `StepResult` in `run.results` (one per step, latest wins, kept across
+  rounds): `reply` (agent's final message, numbered per candidate; a judge's
+  reply), `feedback` (judge feedback, check failure), `output` (check),
+  `outcome`, `branch`. Prompts read them as `{{name.field}}`, where `name`
+  is `step_name(title)` ("Write tests" → `write_tests`), filled by
+  `LoopPlan::fill_results` before the built-in `{{goal}}`… (a step that
+  hasn't run yet fills as empty). Renaming a step rewrites references
+  (`rename_refs`); `problems()` flags unknown steps/fields, ambiguous names
+  and steps that never run. `result_variables(step)` feeds the inspector's
+  "Results it can use" (`StepControl::Note`) and the composer hint, marking
+  steps that can only have run last round. A judge picks its evidence the
+  same way: `{{spec.reply}}` in its prompt.
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
   `stall_after` (2 identical replies), `check_timeout_minutes` (10).
   `spent()` sums every session the run touched, this round's included.
