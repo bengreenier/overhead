@@ -4845,6 +4845,8 @@ fn render_plan_step(
         StepKind::Agent => (theme.accent, "Agent"),
         StepKind::Judge => (theme.status(Status::Waiting), "Judge"),
         StepKind::Check => (theme.status(Status::Done), "Check"),
+        StepKind::Human => (theme.status(Status::Blocked), "You"),
+        StepKind::Merge => (theme.status(Status::Done), "Merge"),
         StepKind::Done => (theme.status(Status::Done), "End"),
     };
     // Goal and Done aren't steps you can edit.

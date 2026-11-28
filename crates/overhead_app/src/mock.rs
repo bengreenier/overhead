@@ -287,7 +287,8 @@ pub fn seed() -> (Board, MockBackend) {
 }
 
 /// A custom loop for the demo: measure, check the number, and either
-/// review it or optimize and check again (two branches after the check).
+/// review it or optimize and check again (two branches after the check);
+/// an approved result asks you, then merges.
 pub(crate) fn perf_plan() -> crate::loops::LoopPlan {
     use crate::loops::{LoopChange as C, LoopPlan, NewStep, Next, Outcome, StepChange as S};
     let mut plan = LoopPlan::default();
@@ -345,6 +346,25 @@ pub(crate) fn perf_plan() -> crate::loops::LoopPlan {
         optimize,
         S::Exit(Outcome::Pass, Next::Step(check)),
     ));
+    // An approved result waits for you, then merges. Reviews get a stronger
+    // model than the agents doing the work.
+    plan.apply(&C::InsertStep {
+        from: review,
+        outcome: Outcome::Pass,
+        kind: NewStep::Human,
+    });
+    let ship = step(&plan, 3);
+    plan.apply(&C::Step(ship, S::Title("Ship it?".into())));
+    plan.apply(&C::Step(
+        ship,
+        S::Prompt("The check passed:\n{{check.output}}\n\nMerge it?".into()),
+    ));
+    plan.apply(&C::InsertStep {
+        from: ship,
+        outcome: Outcome::Pass,
+        kind: NewStep::Merge,
+    });
+    plan.apply(&C::Step(review, S::Model(Some("opus".into()))));
     plan
 }
 
@@ -571,7 +591,12 @@ mod tests {
         assert_eq!(plan.template, crate::loops::LoopTemplate::Custom);
         assert!(plan.problems().is_empty(), "{:?}", plan.problems());
         let titles: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(titles, ["Measure", "Check", "Review", "Optimize"]);
+        assert_eq!(
+            titles,
+            [
+                "Measure", "Check", "Review", "Ship it?", "Merge", "Optimize"
+            ]
+        );
         let review = &plan.steps[2];
         assert_eq!(review.outcomes().len(), 3, "a three-way review");
         let flaky = review
