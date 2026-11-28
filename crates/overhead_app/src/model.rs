@@ -2683,16 +2683,11 @@ impl Board {
             AgentUpdate::BoardRequest { .. } => false,
             AgentUpdate::Verdict { target, verdict } => {
                 // Kept on the run whose judge this is; read when it finishes.
-                let Some(run) = self
-                    .swarms
+                // (Any branch's judge: each keeps its own.)
+                self.swarms
                     .iter_mut()
                     .filter_map(|s| s.run.as_mut())
-                    .find(|r| r.judge().is_some_and(|j| j.target == target))
-                else {
-                    return false;
-                };
-                run.set_verdict(verdict);
-                true
+                    .any(|r| r.set_verdict(&target, verdict.clone()))
             }
             AgentUpdate::Usage { target, usage } => {
                 let Some(node) = self.node_mut(&target) else {

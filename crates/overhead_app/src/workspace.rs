@@ -236,7 +236,7 @@ pub struct Workspace {
     /// Risky board actions waiting on an approval card, by the asking branch.
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
     /// Jev judge requests not yet answered: (swarm, iteration, step).
-    jev_in_flight: std::collections::HashSet<(SwarmId, u32, crate::loops::StepId)>,
+    jev_in_flight: std::collections::HashSet<(SwarmId, u32, crate::loops::StepId, u32)>,
     /// Board tool `wait` calls not yet answered.
     board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
@@ -726,7 +726,9 @@ impl Workspace {
             .collect();
         let resumed: Vec<_> = lost
             .into_iter()
-            .filter_map(|(swarm, ..)| crate::loops::resume_jev(self.board.read(cx), swarm, &env))
+            .filter_map(|(swarm, _, _, token)| {
+                crate::loops::resume_jev(self.board.read(cx), swarm, token, &env)
+            })
             .collect();
         self.apply_loop_effects(resumed, cx);
         self.after_runs_finish(before, cx);
@@ -770,11 +772,12 @@ impl Workspace {
                     swarm,
                     iteration,
                     step,
+                    token,
                     goal,
                     candidates,
                     pass_at,
                 } => {
-                    self.jev_in_flight.insert((swarm, iteration, step));
+                    self.jev_in_flight.insert((swarm, iteration, step, token));
                     let settings = cx.global::<Settings>();
                     let config =
                         crate::jev::JevConfig::resolve(&settings.jev_endpoint, &settings.jev_model);
@@ -808,7 +811,7 @@ impl Workspace {
                     cx.spawn(async move |this, cx| {
                         let result = job.await;
                         let _ = this.update(cx, |this, cx| {
-                            this.on_jev_done(swarm, iteration, step, result, cx)
+                            this.on_jev_done(swarm, iteration, step, token, result, cx)
                         });
                     })
                     .detach();
@@ -817,20 +820,26 @@ impl Workspace {
                     swarm,
                     iteration,
                     step,
+                    token,
                     into,
                     into_branch,
-                    branch,
+                    branches,
                     message,
                 } => {
                     let demo = self.persistence.is_none();
-                    let merging = branch.clone();
+                    let merging = branches.clone();
                     let job = cx.background_executor().spawn(async move {
                         if demo {
                             // The demo has no repo: pretend, quickly.
                             std::thread::sleep(Duration::from_millis(800));
                             return Ok(());
                         }
-                        crate::repo::merge_branch(&into, &merging, &message)
+                        // In order; the first that doesn't merge stops it.
+                        for branch in &merging {
+                            crate::repo::merge_branch(&into, branch, &message)
+                                .map_err(|e| format!("{branch}: {e}"))?;
+                        }
+                        Ok(())
                     });
                     cx.spawn(async move |this, cx| {
                         let result = job.await;
@@ -840,7 +849,8 @@ impl Workspace {
                                     swarm,
                                     iteration,
                                     step,
-                                    branch,
+                                    token,
+                                    branches,
                                     into_branch,
                                     result,
                                 },
@@ -854,6 +864,7 @@ impl Workspace {
                     swarm,
                     iteration,
                     step,
+                    token,
                     key,
                     cwd,
                     command,
@@ -878,7 +889,7 @@ impl Workspace {
                     cx.spawn(async move |this, cx| {
                         let (code, output) = job.await;
                         let _ = this.update(cx, |this, cx| {
-                            this.on_check_done(swarm, iteration, step, key, code, output, cx)
+                            this.on_check_done(swarm, iteration, step, token, key, code, output, cx)
                         });
                     })
                     .detach();
@@ -892,10 +903,11 @@ impl Workspace {
         swarm: SwarmId,
         iteration: u32,
         step: crate::loops::StepId,
+        token: u32,
         result: Result<crate::loops::Verdict, String>,
         cx: &mut Context<Self>,
     ) {
-        self.jev_in_flight.remove(&(swarm, iteration, step));
+        self.jev_in_flight.remove(&(swarm, iteration, step, token));
         if let Err(e) = &result {
             eprintln!("overhead: Jev judge: {e}");
         }
@@ -911,7 +923,8 @@ impl Workspace {
         };
         let before = Self::unfinished_swarms(self.board.read(cx));
         let effects = self.board.update(cx, |board, cx| {
-            let effects = crate::loops::jev_done(board, swarm, iteration, step, result, &env);
+            let effects =
+                crate::loops::jev_done(board, swarm, iteration, step, token, result, &env);
             cx.notify();
             effects
         });
@@ -921,8 +934,12 @@ impl Workspace {
 
     fn on_merge_done(&mut self, report: crate::loops::MergeReport, cx: &mut Context<Self>) {
         let message = match &report.result {
-            Ok(()) => format!("Merged {} into {}", report.branch, report.into_branch),
-            Err(e) => format!("Didn't merge {}: {e}", report.branch),
+            Ok(()) => format!(
+                "Merged {} into {}",
+                report.branches.join(", "),
+                report.into_branch
+            ),
+            Err(e) => format!("Didn't merge into {}: {e}", report.into_branch),
         };
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
@@ -951,6 +968,7 @@ impl Workspace {
         swarm: SwarmId,
         iteration: u32,
         step: crate::loops::StepId,
+        token: u32,
         key: usize,
         code: Option<i32>,
         output: String,
@@ -974,6 +992,7 @@ impl Workspace {
                     swarm,
                     iteration,
                     step,
+                    token,
                     key,
                     ok: code == Some(0),
                     code,
@@ -1156,8 +1175,7 @@ impl Workspace {
                     .read(cx)
                     .swarm(swarm)
                     .and_then(|s| s.run.as_ref())
-                    .and_then(|r| r.active().first())
-                    .map(|a| a.target.clone());
+                    .and_then(|r| r.active().first().map(|a| a.target.clone()));
                 if let Some(target) = active.filter(|_| focus) {
                     self.with_canvas(cx, |c, cx| c.focus(target, cx));
                 }
@@ -3439,7 +3457,7 @@ impl Workspace {
         };
         // A loop's Human step asked this, not the agent.
         if let Some(swarm) = crate::loops::asked_by_loop(self.board.read(cx), target) {
-            self.answer_loop(swarm, response, cx);
+            self.answer_loop(swarm, target, response, cx);
             return;
         }
         self.backend.submit(AgentCommand::Answer {
@@ -3449,7 +3467,13 @@ impl Workspace {
     }
 
     /// Your answer to a loop's Human step moves the run on.
-    fn answer_loop(&mut self, swarm: SwarmId, response: FormResponse, cx: &mut Context<Self>) {
+    fn answer_loop(
+        &mut self,
+        swarm: SwarmId,
+        target: &Target,
+        response: FormResponse,
+        cx: &mut Context<Self>,
+    ) {
         let defaults = Self::agent_defaults(cx);
         let label = Self::model_label(&defaults);
         let make_worktree = self.worktree_maker();
@@ -3462,7 +3486,7 @@ impl Workspace {
         };
         let before = Self::unfinished_swarms(self.board.read(cx));
         let result = self.board.update(cx, |board, cx| {
-            let result = crate::loops::human_done(board, swarm, response, &env);
+            let result = crate::loops::human_done_at(board, swarm, target, response, &env);
             cx.notify();
             result
         });

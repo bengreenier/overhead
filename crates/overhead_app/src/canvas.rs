@@ -2146,8 +2146,13 @@ impl Render for CanvasView {
                     .place(&Key::PlanStep(plan.swarm, step.id), place(step.rect));
                 placed_steps.insert(step.id, a.rect);
                 let selected = self.plan_step.map(|s| s.0) == Some(step.id);
+                let running = board
+                    .swarm(plan.swarm)
+                    .and_then(|s| s.run.as_ref())
+                    .filter(|r| !matches!(r.state, crate::loops::RunState::Finished(_)))
+                    .is_some_and(|r| r.steps().contains(&crate::loops::StepId(step.id)));
                 card_layer.push(render_plan_step(
-                    plan.swarm, step, a, &cam, &theme, selected,
+                    plan.swarm, step, a, &cam, &theme, selected, running,
                 ));
             }
             // Loop-backs run under the lowest row of steps (or over the top
@@ -4835,6 +4840,7 @@ fn render_plan_step(
     cam: &Camera,
     theme: &Theme,
     selected: bool,
+    running: bool,
 ) -> AnyElement {
     use crate::layout::{PLAN_STEP_HEADER, PLAN_STEP_PAD};
     use crate::loops::StepKind;
@@ -4847,6 +4853,8 @@ fn render_plan_step(
         StepKind::Check => (theme.status(Status::Done), "Check"),
         StepKind::Human => (theme.status(Status::Blocked), "You"),
         StepKind::Merge => (theme.status(Status::Done), "Merge"),
+        StepKind::Split => (theme.accent, "Split"),
+        StepKind::Join => (theme.accent, "Join"),
         StepKind::Done => (theme.status(Status::Done), "End"),
     };
     // Goal and Done aren't steps you can edit.
@@ -4890,8 +4898,14 @@ fn render_plan_step(
                 .child(
                     div()
                         .text_size(px(9. * z))
-                        .text_color(theme.text_faint)
-                        .child(label),
+                        .when(running, |d| d.text_color(theme.status(Status::Running)))
+                        .when(!running, |d| d.text_color(theme.text_faint))
+                        // Where the run is now (several steps with branches).
+                        .child(if running {
+                            format!("running · {label}")
+                        } else {
+                            label.to_string()
+                        }),
                 ),
         )
         .child(

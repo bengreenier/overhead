@@ -18,12 +18,17 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
   fields.
 - `Swarm.run: Option<LoopRun>`: at most one. `state` (`RunState`, ending in
   `Finished(FinishReason)`), per-iteration `history` (`IterationRecord`),
-  and `tokens`: where the run is. A `Token` holds its `step`, the `active`
-  sessions (with their `Role`), `candidates`, `checks`, a pending
-  `awaiting_approval` and the judge's `verdict`. There's one token today
-  (parallel branches will add more); read through `run.step()`,
-  `run.active()`, `run.candidates()`… and move it with `run.at(step)`.
-  Saves from before tokens are migrated in `settle_after_load`.
+  and `tokens`: where the run is. A `Token` (stable `id`) holds its `step`,
+  the `active` sessions (with their `Role`), `candidates`, `checks`, a
+  pending `awaiting_approval`, the judge's `verdict`, `asking`, `merging`,
+  and for a parallel branch its `lane`, `group`, `placement` (worktree),
+  `branch` and own `head`. Outside a Split there's one token. Engine
+  functions take a token id (`tid`) and every report carries one
+  (`CheckReport.token`, `MergeReport.token`, `jev_done(…, token, …)`);
+  `run.active()` / `checks()` / `awaiting_approval()` / `asking()` span all
+  tokens. Per-token reads: `candidates(tid)`, `head_of(tid)`,
+  `head_branch_of(tid)`, `placement_of(tid)`; move with `run.at(tid,
+  step)`. Saves from before tokens are migrated in `settle_after_load`.
 - **Templates** (`LoopTemplate`) generate the steps (`preset_steps`):
   - `Ralph`: one agent repeated until its reply contains the marker
     (`<promise>DONE</promise>`).
@@ -67,6 +72,20 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
     `repo::merge_branch` → `merge_done`. Nothing to merge passes; a
     conflict or dirty checkout fails (default exit: stop). Sets
     `run.merged`, so the finish-time auto-merge skips it.
+  - `Split { lanes }` / `Join { wait }` (inserted together as
+    `NewStep::Parallel`): entering a Split makes one worktree per lane
+    (`make_worktree`, from `head_branch_of`) and one token per lane, each
+    following its lane's exit. Lane agents get a "commit your changes"
+    suffix and "↺ 1.lane" titles. A lane that reaches the Join `arrive`s
+    and waits; `JoinWait::All` / `Any` / `First` decide, then `collapse`
+    turns the branches back into one token. A pass merges the counted
+    branches into a fresh join worktree (`LoopEffect::Merge` with
+    `branches`), and the run goes on there with `head_branch` = the join's
+    branch (so a later Merge step merges it). A fail takes the Join's fail
+    exit. A lane leaving for Done or the entry collapses everything too.
+    `parallel_problems()`: one Join per Split, lanes don't share steps,
+    no Split / Merge / fan-out inside a lane, only lanes lead into a
+    Join. A restart mid-branches retries the round.
   - `Check { command, codes }`: shell command, exit 0 passes; needs the
     user's approval before it first runs (`LoopControl::Approve`). `codes`
     (`CodeOutcome { code, outcome }`, edited as "2 = flaky, 3 = needs setup",
@@ -94,7 +113,10 @@ trips. All of it lives in `loops.rs`; history and reasons are in `NOTES.md`
   steps that can only have run last round. A judge picks its evidence the
   same way: `{{spec.reply}}` in its prompt.
 - **Guards**: `max_iterations` (5), `budget_usd` ($5), `max_minutes` (60),
-  `stall_after` (2 identical replies), `check_timeout_minutes` (10).
+  `stall_after` (2 identical replies), `check_timeout_minutes` (10),
+  `max_agents` (none): a token whose step would exceed it is `queued` and
+  `start_queued` starts it when there's room. Time limit and Stop reach
+  every branch.
   `spent()` sums every session the run touched, this round's included.
   On a local model (`AgentDefaults.costs_are_estimates`) costs are list
   price estimates: the budget never trips and the header hides them.
@@ -167,7 +189,9 @@ over the top (`over`) when a step sits under one of their ends.
    than doing I/O. New I/O = a new `LoopEffect` variant handled in
    `Workspace::apply_loop_effects`, reported back through an engine call.
 4. Mock: make `--demo` able to exercise it where practical.
-5. Tests (in `loops.rs`): `board_with_swarm()`, `env(now)`,
+5. Tests (in `loops.rs`): `random_plans_always_end_within_their_guards`
+   fuzzes random plans with random outcomes: keep it passing (no hang
+   with nothing to wait for, guards hold). `board_with_swarm()`, `env(now)`,
    `fake_worktree`, and `reply(board, &target, "…")` to finish an iteration;
    assert on the effects returned and on `run.state`/`history`. Cover the
    guard that stops it and a restart (`settle_after_load`).

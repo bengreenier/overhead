@@ -596,6 +596,9 @@ impl Render for Composer {
                         format!("{name}: the loop is done when a reply contains…")
                     }
                     crate::loops::TextField::StepTitle(_) => format!("{name}: step title"),
+                    crate::loops::TextField::StepLanes(_) => {
+                        format!("{name}: branch names, comma-separated (at least two)")
+                    }
                     crate::loops::TextField::StepPrompt(step) => {
                         // Earlier steps' results: {{name.reply}} and friends.
                         let names: Vec<String> = board
