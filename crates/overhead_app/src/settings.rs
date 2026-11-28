@@ -186,6 +186,7 @@ pub enum SettingChange {
     AgentTools(AgentTools),
     MetaProvider(crate::meta::Provider),
     LabelPicker(crate::meta::LabelPicker),
+    JevProvider(crate::jev::JevProvider),
     /// The ACP agent to run (`None`: find it automatically).
     AgentCommand(Option<String>),
 }
@@ -258,9 +259,12 @@ pub struct Settings {
     pub label_picker: crate::meta::LabelPicker,
     /// The status labels it may apply.
     pub label_vocabulary: Vec<String>,
-    /// Jev judges (`jev.rs`): a Jev-compatible endpoint and model. The key
-    /// comes from the environment only (`TYPESAFE_API_KEY`/`JEV_API_KEY`);
+    /// Jev judges (`jev.rs`): who answers (TypeSafe, Kev on Ollama, or a
+    /// custom endpoint), and that provider's endpoint and model (empty: its
+    /// default). The key comes from the environment only
+    /// (`TYPESAFE_API_KEY`/`JEV_API_KEY`) and only TypeSafe needs one;
     /// `JEV_ENDPOINT` / `JEV_MODEL` override these.
+    pub jev_provider: crate::jev::JevProvider,
     pub jev_endpoint: String,
     pub jev_model: String,
     /// Helpers one agent session may start (spawns and forks).
@@ -315,8 +319,9 @@ impl Default for Settings {
             label_vocabulary: ["blocked", "needs review", "done", "risky"]
                 .map(String::from)
                 .to_vec(),
-            jev_endpoint: crate::jev::DEFAULT_ENDPOINT.into(),
-            jev_model: crate::jev::DEFAULT_MODEL.into(),
+            jev_provider: crate::jev::JevProvider::TypeSafe,
+            jev_endpoint: String::new(),
+            jev_model: String::new(),
             agent_max_spawns: 4,
             agent_max_depth: 2,
             agent_max_live: 12,
@@ -424,6 +429,7 @@ impl Settings {
             SettingChange::AgentTools(t) => self.agent_tools = t,
             SettingChange::MetaProvider(p) => self.meta_provider = p,
             SettingChange::LabelPicker(p) => self.label_picker = p,
+            SettingChange::JevProvider(p) => self.jev_provider = p,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
             SettingChange::AgentCommand(c) => {
                 self.agent_command = c.filter(|c| !c.trim().is_empty());
@@ -448,6 +454,7 @@ impl Settings {
             SettingChange::AgentTools(t) => self.agent_tools == t,
             SettingChange::MetaProvider(p) => self.meta_provider == p,
             SettingChange::LabelPicker(p) => self.label_picker == p,
+            SettingChange::JevProvider(p) => self.jev_provider == p,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
         }
@@ -627,11 +634,22 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Status labels picked by",
-            description: "Jev answers yes/no per label with a probability, so only confident labels go on (needs TYPESAFE_API_KEY or JEV_API_KEY). Or the metadata model itself.",
+            description: "Jev answers yes/no per label with a probability, so only confident labels go on (asked through the Jev judge below). Or the metadata model itself.",
             control: Control::Choice(|| {
                 crate::meta::LabelPicker::ALL
                     .into_iter()
                     .map(|p| (p.label().into(), SettingChange::LabelPicker(p)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Jev judge",
+            description: "Who answers when a loop judges with Jev, and for Jev status labels. TypeSafe's hosted Jev needs TYPESAFE_API_KEY (or JEV_API_KEY) in overhead's environment. Ollama runs an open decision model on this machine with no key: Kev by default (ollama pull kev; Ollama 0.35 or later). Custom: any Jev-compatible endpoint (jev_endpoint in settings.toml; a key is sent if set). jev_endpoint / jev_model in settings.toml change a provider's endpoint or model (e.g. kev:4b).",
+            control: Control::Choice(|| {
+                crate::jev::JevProvider::ALL
+                    .into_iter()
+                    .map(|p| (p.label().into(), SettingChange::JevProvider(p)))
                     .collect()
             }),
         },

@@ -779,8 +779,11 @@ impl Workspace {
                 } => {
                     self.jev_in_flight.insert((swarm, iteration, step, token));
                     let settings = cx.global::<Settings>();
-                    let config =
-                        crate::jev::JevConfig::resolve(&settings.jev_endpoint, &settings.jev_model);
+                    let config = crate::jev::JevConfig::resolve(
+                        settings.jev_provider,
+                        &settings.jev_endpoint,
+                        &settings.jev_model,
+                    );
                     let demo = self.persistence.is_none();
                     let job = cx.background_executor().spawn(async move {
                         let many = candidates.len() > 1;
@@ -2545,7 +2548,11 @@ impl Workspace {
             let config = config.clone();
             let picker = settings.label_picker;
             let vocabulary = settings.label_vocabulary.clone();
-            let jev = crate::jev::JevConfig::resolve(&settings.jev_endpoint, &settings.jev_model);
+            let jev = crate::jev::JevConfig::resolve(
+                settings.jev_provider,
+                &settings.jev_endpoint,
+                &settings.jev_model,
+            );
             let ask_job = job.clone();
             let task = cx.background_executor().spawn(async move {
                 use meta::Job;
@@ -2573,11 +2580,11 @@ impl Workspace {
                     }
                     Job::Labels { transcript, .. } => match picker {
                         meta::LabelPicker::Jev => {
-                            if jev.api_key.is_none() {
-                                return Err("status labels by Jev need TYPESAFE_API_KEY (or \
-                                            JEV_API_KEY); or pick the metadata model in \
-                                            Settings → Agents"
-                                    .to_string());
+                            if let Some(why) = jev.missing() {
+                                return Err(format!(
+                                    "status labels by Jev: {why} Or pick the metadata model in \
+                                     Settings → Agents."
+                                ));
                             }
                             let body =
                                 meta::jev_labels_request(&transcript, &vocabulary, &jev.model);
