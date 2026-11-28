@@ -2052,3 +2052,11 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+### 3. One word for "needs you" (fix/needs-input-wording)
+
+- `Status::Waiting.label()` is "needs input" (was "waiting"), matching the
+  canvas and top bar; `ReasoningNode::status_label` says "in background"
+  while tasks it started still run (the canvas's "⧗ N in background").
+  Palette: "N need input"; loop status: "needs input", "check needs
+  approval". Saved boards store the enum name, not the label.
