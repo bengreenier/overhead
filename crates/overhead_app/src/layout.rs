@@ -636,7 +636,11 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
     // A gap fits the labels of the edges crossing it (11px chips; a rough
     // per-character width is enough to keep a chip off the next card).
     let mut gap = vec![PLAN_GAP; columns];
-    for edge in graph.edges.iter().filter(|e| !e.back && !e.label.is_empty()) {
+    for edge in graph
+        .edges
+        .iter()
+        .filter(|e| !e.back && !e.label.is_empty())
+    {
         if let (Some(&a), Some(&b)) = (column.get(&edge.from), column.get(&edge.to))
             && b == a + 1
         {
