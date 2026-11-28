@@ -35,7 +35,7 @@ pub struct Offer {
 /// The board tools' names (answered by the workspace).
 /// (Not "fork" for `branch_self`: Claude Code's Agent tool has a fork of
 /// its own, and models mixed the two up.)
-pub const BOARD_TOOLS: [&str; 15] = [
+pub const BOARD_TOOLS: [&str; 17] = [
     "board",
     "annotate",
     "branch_self",
@@ -46,6 +46,8 @@ pub const BOARD_TOOLS: [&str; 15] = [
     "create_worktree",
     "create_swarm",
     "configure_loop",
+    "list_loop_templates",
+    "save_loop",
     "loop",
     "approve_check",
     "merge_loop",
@@ -216,11 +218,12 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "configure_loop",
-            "description": "Change a swarm's loop. Pass only what to change. Templates: ralph (repeat until done), best_of_n (parallel attempts, a judge picks), implement_review. A check command only runs once a human approved it (approve_check).",
+            "description": format!("Change a swarm's loop. Pass only what to change. `template` starts from a built-in (ralph: repeat until done; best_of_n: parallel attempts, a judge picks; implement_review) or a saved loop (list_loop_templates). `steps` replaces the loop with your own graph of steps; the reply lists any problems that would stop it starting. Settings passed with either apply on top. A check command only runs once a human approved it (approve_check). Graph: {}", crate::loop_library::JSON_HELP),
             "inputSchema": {"type": "object", "properties": {
                 "swarm": swarm.clone(),
                 "goal": {"type": "string"},
-                "template": {"type": "string", "enum": ["ralph", "best_of_n", "implement_review"]},
+                "template": {"type": "string", "description": "ralph, best_of_n, implement_review, or a saved loop's name."},
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "The whole loop as steps (see the tool description), e.g. [{\"id\": \"build\", \"kind\": \"agent\", \"prompt\": \"...\"}, {\"id\": \"test\", \"kind\": \"check\", \"command\": \"cargo test\", \"exits\": {\"fail\": \"build\"}}]."},
                 "prompt": {"type": "string", "description": "Each iteration's prompt ({{goal}}, {{previous}} expand)."},
                 "workers": {"type": "integer", "minimum": 1, "maximum": 8},
                 "judge_prompt": {"type": "string"},
@@ -237,6 +240,24 @@ fn board_tools() -> Vec<Value> {
             }, "required": ["swarm"]}
         }),
         json!({
+            "name": "list_loop_templates",
+            "description": "List the loops a swarm can start from: built-ins, the human's saved loops and the repo's. With `name`, show that loop's steps as JSON (the format configure_loop's `steps` takes); with `swarm`, show that swarm's current loop the same way, to edit it.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "swarm": swarm.clone()
+            }}
+        }),
+        json!({
+            "name": "save_loop",
+            "description": "Save a swarm's loop (its steps and settings, not its goal or check approvals) as a named loop, so new swarms can start from it (list_loop_templates, configure_loop template, the human's ⌘K). `to`: mine (the human's saved loops, every board; default) or repo (.overhead/loops/ in the repo, shared with it). Saving to the repo, or over a saved loop with the same name, waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone(),
+                "name": {"type": "string"},
+                "description": {"type": "string", "description": "What the loop is for, shown when picking one."},
+                "to": {"type": "string", "enum": ["mine", "repo"]}
+            }, "required": ["swarm", "name"]}
+        }),
+        json!({
             "name": "loop",
             "description": "Start, pause, resume or stop a swarm's loop. Starting one with no budget or time limit waits for the human's approval.",
             "inputSchema": {"type": "object", "properties": {
@@ -246,9 +267,10 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "approve_check",
-            "description": "Approve a swarm's check command so its loop may run it (and run it now if the loop is waiting). Waits for the human's approval.",
+            "description": "Approve one of a swarm's check commands so its loop may run it (and run it now if the loop is waiting on it). Without `command`: the one the loop waits on, else the first not approved yet. Waits for the human's approval.",
             "inputSchema": {"type": "object", "properties": {
-                "swarm": swarm.clone()
+                "swarm": swarm.clone(),
+                "command": {"type": "string", "description": "The exact command, as in the loop's check step."}
             }, "required": ["swarm"]}
         }),
         json!({

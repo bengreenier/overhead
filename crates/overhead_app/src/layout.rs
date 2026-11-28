@@ -587,21 +587,41 @@ fn plan_positions(
     // Row: a step stays on the row of the topmost step leading into it (so
     // a branch's steps, and the Join of a Split inside it, stay on that
     // branch's row), or the next free row under it.
+    // A long edge along a row keeps that row clear between its ends: a step
+    // that would sit in its way moves down (repeated until nothing does).
+    // Within a column, steps that only lead back (a fix that loops back to
+    // its check) go last, lowest: their loop-back dips under the rows
+    // without crossing a step.
     let mut order: Vec<&crate::loops::PlanStep> = graph.steps.iter().collect();
-    order.sort_by_key(|s| column[&s.id]);
+    let leads_on = |id: u8| forward.iter().any(|(from, _)| *from == id);
+    order.sort_by_key(|s| (column[&s.id], !leads_on(s.id)));
+    let mut reserved: std::collections::HashSet<(usize, usize)> = Default::default();
     let mut row: HashMap<u8, usize> = HashMap::new();
-    let mut taken: std::collections::HashSet<(usize, usize)> = Default::default();
-    for step in order {
-        let c = column[&step.id];
-        let want = forward
-            .iter()
-            .filter(|(_, to)| *to == step.id)
-            .filter_map(|(from, _)| row.get(from).copied())
-            .min()
-            .unwrap_or(0);
-        let r = (want..).find(|r| !taken.contains(&(c, *r))).unwrap_or(want);
-        taken.insert((c, r));
-        row.insert(step.id, r);
+    for _ in 0..graph.steps.len().max(1) {
+        row.clear();
+        let mut taken = reserved.clone();
+        for step in &order {
+            let c = column[&step.id];
+            let want = forward
+                .iter()
+                .filter(|(_, to)| *to == step.id)
+                .filter_map(|(from, _)| row.get(from).copied())
+                .min()
+                .unwrap_or(0);
+            let r = (want..).find(|r| !taken.contains(&(c, *r))).unwrap_or(want);
+            taken.insert((c, r));
+            row.insert(step.id, r);
+        }
+        let before = reserved.len();
+        for &(from, to) in &forward {
+            let (a, b) = (column[&from], column[&to]);
+            if b > a + 1 && row[&from] == row[&to] {
+                reserved.extend((a + 1..b).map(|c| (c, row[&from])));
+            }
+        }
+        if reserved.len() == before {
+            break;
+        }
     }
     (column, row)
 }
@@ -2205,5 +2225,38 @@ mod tests {
         assert_eq!(at(3), (3, 0), "the first branch's judge");
         assert_eq!(at(7), (4, 1), "the inner Join, on its branch's row");
         assert_eq!(at(8), (5, 0));
+
+        // Check passes on to Review and fails to Fix (which loops back) or,
+        // after its retries, Decide: Fix and Decide share a column, and the
+        // Check → Review edge runs along the row, so neither sits on it.
+        let graph = PlanGraph {
+            steps: vec![
+                step(0, StepKind::Start),
+                step(1, StepKind::Check),
+                step(2, StepKind::Agent),
+                step(3, StepKind::Human),
+                step(4, StepKind::Judge),
+                step(255, StepKind::Done),
+            ],
+            edges: vec![
+                edge(0, 1, false),
+                edge(1, 4, false),
+                edge(1, 2, false),
+                edge(2, 1, true),
+                edge(1, 3, false),
+                edge(3, 4, false),
+                edge(4, 255, false),
+            ],
+        };
+        let (column, row) = plan_positions(&graph);
+        let at = |id: u8| (column[&id], row[&id]);
+        assert_eq!(at(1), (1, 0));
+        assert_eq!(at(4), (3, 0), "Review on the main row");
+        assert_ne!(row[&2], 0, "Fix out of the Check → Review edge's way");
+        assert_ne!(row[&3], 0);
+        assert!(
+            row[&2] > row[&3],
+            "Fix only loops back: below Decide, so its loop-back crosses nothing"
+        );
     }
 }

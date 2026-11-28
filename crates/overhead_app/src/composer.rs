@@ -42,6 +42,8 @@ pub enum ComposerMode {
     Note(crate::model::Subject),
     /// Rename a session, branch or swarm.
     Rename(crate::model::Subject),
+    /// Name a swarm's loop to save it (yours or the repo's).
+    SaveLoop(crate::model::SwarmId, crate::loop_library::Source),
 }
 
 pub enum ComposerEvent {
@@ -390,6 +392,7 @@ impl Composer {
             }
             ComposerMode::Note(subject) => Some(self.board.read(cx).note(*subject).to_string()),
             ComposerMode::Rename(subject) => Some(current_name(self.board.read(cx), *subject)),
+            ComposerMode::SaveLoop(id, _) => self.board.read(cx).swarm(*id).map(|s| s.name.clone()),
             _ => None,
         };
         if let Some(text) = prefill {
@@ -500,6 +503,9 @@ impl Composer {
             ComposerMode::Rename(subject) => {
                 Box::new(crate::commands::RenameSubject(subject, text))
             }
+            ComposerMode::SaveLoop(id, source) => {
+                Box::new(crate::commands::SaveLoop(id, source, text))
+            }
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
@@ -567,6 +573,17 @@ impl Render for Composer {
                 }
                 (aim, true)
             }
+            (ComposerMode::SaveLoop(id, source), _) => (
+                format!(
+                    "Save {}'s loop {} · its steps and settings, not its goal",
+                    board.swarm(id).map_or("the swarm", |s| s.name.as_str()),
+                    match source {
+                        crate::loop_library::Source::Repo => "to this repo (.overhead/loops/)",
+                        _ => "to your saved loops",
+                    }
+                ),
+                true,
+            ),
             (ComposerMode::Rename(subject), _) => (
                 format!(
                     "Rename {} · names you give aren't changed by the metadata model",
@@ -685,6 +702,7 @@ impl Render for Composer {
             ComposerMode::NewWorktree => "feature-name",
             ComposerMode::Labels(_) => "blocked, needs review",
             ComposerMode::Rename(_) => "A short name",
+            ComposerMode::SaveLoop(..) => "A name for the loop",
             ComposerMode::Note(_) => "What you want to remember about this work…",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
             ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {

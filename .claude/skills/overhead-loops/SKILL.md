@@ -193,6 +193,39 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
   empty = the provider's default; `JevConfig::missing()` says why it can't
   ask. Test runs: `jev_provider = "Ollama"` in the scratch settings.toml.
 
+## Saved loops (`loop_library.rs`)
+
+- Files: `<data dir>/loops/<slug>.toml` (yours, every board) and
+  `<repo>/.overhead/loops/` (shared with the repo), beside the three
+  built-ins (`built_ins()`). A file is `name`, `description`, `[plan]` (a
+  bare `LoopPlan` file loads too, named by its file). `to_toml` /
+  `from_toml` drop check approvals (`portable`): whoever runs a loop
+  approves its commands. `list()` returns entries plus parse errors;
+  `find()` is case/punctuation-insensitive, yours over the repo's over
+  built-ins, and built-ins answer to ralph / best_of_n / implement_review.
+- Applying one: a built-in is `LoopChange::Template` (keeps the swarm's
+  prompts and settings); a saved loop is `LoopChange::Plan` (replaces the
+  plan, keeps this swarm's `approved` and `rev`). Not while a run is going.
+- ⌘K: "New swarm from a saved loop…" (then asks the goal), and per swarm
+  "Save loop as…" / "Save loop to this repo…" (composer
+  `ComposerMode::SaveLoop`), "Use a saved loop…", "Copy loop as TOML",
+  "Paste loop from clipboard", "Export loop to a file…" / "Import loop
+  from a file…" (gpui `prompt_for_new_path` / `prompt_for_paths`).
+  `CommandContext.loops` is listed fresh each time the palette opens
+  (`Workspace::loop_library`). The planning inspector repeats these under
+  Template, from `Workspace::saved_loops` (re-read when planning opens and
+  after saves).
+- Agents save with `save_loop` (to mine or repo); the repo, or replacing a
+  saved loop, goes through `ask_or_run` (`BoardAction::SaveLoop`).
+- Agents: `list_loop_templates` (all loops; `name` or `swarm` → that loop
+  as JSON) and `configure_loop` with `template` (any loop's name) or
+  `steps` (`from_json`: string ids, `kind`, settings, `exits` to ids or
+  "done", `{to, max, then}` for capped exits; pass defaults to the next
+  step, fail to done; `JSON_HELP` is the format's description in the tool
+  schema). Whole-plan changes apply first, other settings on top; the
+  reply lists `problems()`. `approve_check` takes a `command` (or the one
+  the run waits on, else the first unapproved check step's).
+
 ## Planning mode and the inspector
 
 ⌘⇧L or "✎ Plan" turns a swarm into its loop's flow diagram

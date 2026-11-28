@@ -1925,3 +1925,49 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   the right greet.py. 276 / 277 tests, clippy both feature sets.
 - Not done: thresholds per model (pass_at stays 0.5), and evidence size vs
   Kev's context (MAX_STATE_CHARS 100k untested against Kev with big diffs).
+
+## Custom loops, phase 5: saved loops and agent-built graphs (2026-11-28)
+
+- Landed #113 (Kev on Ollama); main verified.
+- `loop_library.rs`: saved loops as TOML in `<data>/loops/` (yours) and the
+  repo's `.overhead/loops/` (shared), listed beside the built-ins. Check
+  approvals never travel with a loop. A bare plan TOML loads too.
+- ⌘K: "New swarm from a saved loop…", and per swarm "Save loop as…",
+  "Save loop to this repo…", "Use a saved loop…" (idle loops only), "Copy
+  loop as TOML", "Paste loop from clipboard". `LoopChange::Plan` replaces a
+  plan, keeping the swarm's approvals.
+- Agents: `list_loop_templates` (lists loops; `name` / `swarm` → its graph
+  as JSON) and `configure_loop` `template` (any loop) / `steps` (a whole
+  graph in a small JSON format: string ids, kind, exits to ids or "done",
+  `{to, max, then}`). The reply lists problems that would stop it
+  starting. `approve_check` takes a `command`, since custom graphs have
+  check steps of their own (it used to approve only the old `check`
+  field); approving one no longer runs a different command the loop
+  happens to wait on. The board summary shows custom loops' steps.
+- Diagram: a long edge along a row keeps that row clear (a step in its way
+  moves down), and steps that only loop back sit lowest in their column,
+  so their loop-back crosses nothing. Found on the agent-built graph.
+- Done-when, live (release build, scratch data dir shared by two repos):
+  saved the nested loop on board A ("Nested ship" → data/loops), started a
+  swarm from it on board B (all 10 steps, goal asked). An agent on Ollama
+  (gemma4:e4b-mxfp8) with board tools built the plan doc's example graph
+  on board B from a JSON file: create_swarm → configure_loop steps →
+  list_loop_templates; the plan has the split, join, capped check→fix
+  retry falling back to the Human step, the review's named outcome, and
+  Merge; no problems.
+- 282 / 283 tests, clippy both feature sets.
+- Then (same PR), the three gaps:
+  - `save_loop` board tool: agents save a swarm's loop to yours or the
+    repo's (name, description). A new loop in yours saves directly; the
+    repo, or replacing a saved loop, asks first (`BoardAction::SaveLoop`).
+    Live: gemma asked, ⌘Y approved, `.overhead/loops/agent-saved.toml`
+    written and listed by `list_loop_templates` as a repo loop.
+  - File dialogs: "Export loop to a file…" (`prompt_for_new_path`, starts
+    in the repo, named after the swarm) and "Import loop from a file…"
+    (`prompt_for_paths`; idle loops only), in ⌘K and the inspector. Live:
+    exported shipper.toml, imported nested-ship.toml into another swarm.
+  - Inspector, under Template: "Your saved loops (replace these steps)"
+    (yours and the repo's, idle loops only) and "This loop: Save as… /
+    Save to repo… / Import file… / Export file…". The list is cached on the
+    workspace (`saved_loops`), re-read when planning opens and after a save.
+

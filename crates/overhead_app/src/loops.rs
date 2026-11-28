@@ -1060,12 +1060,27 @@ pub enum LoopChange {
     StallAfter(u32),
     /// The cap on agents working at once (`None`: no cap).
     MaxAgents(Option<u32>),
+    /// Replace the whole loop (a saved loop, or a graph an agent built).
+    /// This swarm's own check approvals stay.
+    Plan(Box<LoopPlan>),
 }
 
 impl LoopPlan {
     pub fn apply(&mut self, change: &LoopChange) {
         match change {
             LoopChange::Goal(_) => return, // lives on the swarm
+            LoopChange::Plan(plan) => {
+                let (rev, approved) = (self.rev, std::mem::take(&mut self.approved));
+                *self = (**plan).clone();
+                self.normalize();
+                self.approved = approved;
+                for command in &plan.approved {
+                    if !self.approved.contains(command) {
+                        self.approved.push(command.clone());
+                    }
+                }
+                self.rev = rev;
+            }
             LoopChange::Prompt(p) => self.prompt = p.clone(),
             LoopChange::Marker(m) => {
                 let m = m.trim();

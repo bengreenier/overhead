@@ -177,8 +177,16 @@ pub fn loop_start_is_risky(board: &Board, swarm: SwarmId) -> bool {
         .is_some_and(|s| s.plan.guards.budget_usd.is_none() || s.plan.guards.max_minutes.is_none())
 }
 
-/// `configure_loop`'s arguments as loop changes (everything but `swarm`).
-pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
+/// `configure_loop`'s arguments as loop changes (everything but `swarm`),
+/// for a swarm whose loop is now `current`. `template` names a built-in or
+/// saved loop (`library`); `steps` is a whole graph (`loop_library`'s JSON).
+/// Replacing the whole loop comes first, so settings passed with it apply
+/// on top.
+pub fn loop_changes(
+    args: &Value,
+    library: &[crate::loop_library::Entry],
+    current: &crate::loops::LoopPlan,
+) -> Result<Vec<LoopChange>, String> {
     let Some(map) = args.as_object() else {
         return Err("Arguments must be an object.".into());
     };
@@ -192,6 +200,9 @@ pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| format!("`{k}` must be a whole number."))
     };
+    if map.contains_key("steps") && map.contains_key("template") {
+        return Err("Pass `template` or `steps`, not both.".into());
+    }
     let mut changes = Vec::new();
     for (k, v) in map {
         let change = match k.as_str() {
@@ -200,18 +211,28 @@ pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
             "prompt" => LoopChange::Prompt(text(v, k)?),
             "judge_prompt" => LoopChange::JudgePrompt(text(v, k)?),
             "check" => LoopChange::Check(text(v, k)?),
-            "template" => LoopChange::Template(
-                match text(v, k)?
-                    .to_ascii_lowercase()
-                    .replace(['-', ' '], "_")
-                    .as_str()
-                {
-                    "ralph" => LoopTemplate::Ralph,
-                    "best_of_n" => LoopTemplate::BestOfN,
-                    "implement_review" => LoopTemplate::ImplementReview,
-                    _ => return Err("`template` is ralph, best_of_n or implement_review.".into()),
-                },
-            ),
+            "template" => {
+                let name = text(v, k)?;
+                let Some(entry) = crate::loop_library::find(library, &name, None) else {
+                    let known: Vec<&str> = library.iter().map(|e| e.name.as_str()).collect();
+                    return Err(format!(
+                        "No loop called \"{name}\" (ralph, best_of_n, implement_review, or a saved one: {}). See list_loop_templates.",
+                        known.join(", ")
+                    ));
+                };
+                // Built-ins keep this loop's prompts and settings; saved
+                // loops replace the whole loop.
+                match entry.source {
+                    crate::loop_library::Source::BuiltIn => {
+                        LoopChange::Template(entry.plan.template)
+                    }
+                    _ => LoopChange::Plan(Box::new(entry.plan.clone())),
+                }
+            }
+            "steps" => LoopChange::Plan(Box::new(crate::loop_library::from_json(
+                &serde_json::json!({ "steps": v }),
+                current,
+            )?)),
             "jev_pass_at" => LoopChange::JevPassAt(
                 v.as_f64()
                     .filter(|p| (0.0..=1.0).contains(p))
@@ -266,7 +287,86 @@ pub fn loop_changes(args: &Value) -> Result<Vec<LoopChange>, String> {
     if changes.is_empty() {
         return Err("Nothing to change: pass at least one loop setting.".into());
     }
+    changes.sort_by_key(|c| !matches!(c, LoopChange::Plan(_) | LoopChange::Template(_)));
     Ok(changes)
+}
+
+/// The check command `approve_check` approves for `swarm`: `requested` (one
+/// of its loop's commands), else the one its run waits on, else the first
+/// not approved yet.
+pub fn check_to_approve(
+    swarm: &crate::model::Swarm,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let plan = &swarm.plan;
+    let mut commands: Vec<String> = plan
+        .steps
+        .iter()
+        .filter_map(|s| match &s.work {
+            crate::loops::StepWork::Check { command, .. } => Some(command.clone()),
+            _ => None,
+        })
+        .collect();
+    if !plan.check.is_empty() && !commands.contains(&plan.check) {
+        commands.push(plan.check.clone());
+    }
+    if commands.is_empty() {
+        return Err("That swarm's loop has no check command.".into());
+    }
+    if let Some(want) = requested.map(str::trim).filter(|c| !c.is_empty()) {
+        return commands
+            .into_iter()
+            .find(|c| c == want)
+            .ok_or_else(|| format!("`{want}` isn't one of that loop's check commands."));
+    }
+    let waiting = swarm
+        .run
+        .as_ref()
+        .and_then(|r| r.awaiting_approval().map(str::to_string));
+    Ok(waiting
+        .or_else(|| {
+            commands
+                .iter()
+                .find(|c| !plan.approved.contains(c))
+                .cloned()
+        })
+        .unwrap_or_else(|| commands[0].clone()))
+}
+
+/// `list_loop_templates`: every loop to start from (no `name`), or one
+/// loop's graph as JSON (`name`, or a swarm's current loop with `swarm`).
+pub fn loop_templates_report(library: &[crate::loop_library::Entry], errors: &[String]) -> String {
+    let mut out = String::from(
+        "Loops to start from (configure_loop with template: \"<name>\"; pass name here to see one's steps as JSON):\n",
+    );
+    for e in library {
+        out.push_str(&format!(
+            "- \"{}\" ({}): {}\n  steps: {}\n",
+            e.name,
+            e.source.key(),
+            e.description,
+            e.outline()
+        ));
+    }
+    for err in errors {
+        out.push_str(&format!("(couldn't read {err})\n"));
+    }
+    out
+}
+
+/// One loop's graph for agents, with what's wrong with it.
+pub fn loop_graph_report(name: &str, plan: &crate::loops::LoopPlan) -> String {
+    let json =
+        serde_json::to_string_pretty(&crate::loop_library::to_json(plan)).unwrap_or_default();
+    let mut out = format!(
+        "{name}: {}\nEdit the steps and pass them to configure_loop as `steps`.\n{json}",
+        crate::loop_library::outline(plan)
+    );
+    let problems = plan.problems();
+    if !problems.is_empty() {
+        out.push_str(&format!("\nProblems: {}", problems.join(" ")));
+    }
+    out
 }
 
 fn loop_line(swarm: &crate::model::Swarm) -> String {
@@ -289,6 +389,9 @@ fn loop_line(swarm: &crate::model::Swarm) -> String {
             .map(|m| format!("{m} min"))
             .unwrap_or("none".into()),
     );
+    if plan.template == LoopTemplate::Custom {
+        line.push_str(&format!(", steps: {}", crate::loop_library::outline(plan)));
+    }
     if !plan.check.is_empty() {
         let approved = plan.approved.contains(&plan.check);
         line.push_str(&format!(
@@ -729,7 +832,10 @@ mod tests {
 
     #[test]
     fn loop_settings_parse_into_changes() {
-        let changes = loop_changes(&json!({
+        let lib = crate::loop_library::built_ins();
+        let cur = crate::loops::LoopPlan::default();
+        let loop_changes = |v: Value| super::loop_changes(&v, &lib, &cur);
+        let changes = loop_changes(json!({
             "swarm": 1,
             "goal": "tests pass",
             "template": "best-of-n",
@@ -742,9 +848,14 @@ mod tests {
             "jev_pass_at": 0.8,
         }))
         .unwrap();
+        assert_eq!(
+            changes[0],
+            LoopChange::Template(LoopTemplate::BestOfN),
+            "the template goes first"
+        );
         assert!(changes.contains(&LoopChange::Goal("tests pass".into())));
         assert!(changes.contains(&LoopChange::JevPassAt(0.8)));
-        assert!(loop_changes(&json!({"jev_pass_at": 2})).is_err());
+        assert!(loop_changes(json!({"jev_pass_at": 2})).is_err());
         assert!(changes.contains(&LoopChange::Template(LoopTemplate::BestOfN)));
         assert!(changes.contains(&LoopChange::Workers(3)));
         assert!(changes.contains(&LoopChange::Budget(Some(2.5))));
@@ -753,16 +864,106 @@ mod tests {
         assert!(changes.contains(&LoopChange::Model(None)));
         assert!(changes.contains(&LoopChange::JudgeWith(crate::loops::JudgeWith::Jev)));
         assert!(
-            loop_changes(&json!({"swarm": 1})).is_err(),
+            loop_changes(json!({"swarm": 1})).is_err(),
             "nothing to change"
         );
         assert!(
-            loop_changes(&json!({"bogus": 1}))
+            loop_changes(json!({"bogus": 1}))
                 .unwrap_err()
                 .contains("bogus")
         );
-        assert!(loop_changes(&json!({"budget_usd": -1})).is_err());
-        assert!(loop_changes(&json!({"template": "spiral"})).is_err());
+        assert!(loop_changes(json!({"budget_usd": -1})).is_err());
+        assert!(loop_changes(json!({"template": "spiral"})).is_err());
+        // A whole graph, and the settings passed with it on top.
+        let changes = loop_changes(json!({
+            "steps": [{"id": "work", "kind": "agent", "prompt": "do it"},
+                      {"id": "test", "kind": "check", "command": "make test"}],
+            "max_iterations": 3,
+        }))
+        .unwrap();
+        let LoopChange::Plan(plan) = &changes[0] else {
+            panic!("{changes:?}")
+        };
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(changes[1], LoopChange::MaxIterations(3));
+        assert!(
+            loop_changes(json!({"steps": [], "template": "ralph"}))
+                .unwrap_err()
+                .contains("not both")
+        );
+        assert!(
+            loop_changes(json!({"steps": [{"id": "x"}]}))
+                .unwrap_err()
+                .contains("kind")
+        );
+    }
+
+    #[test]
+    fn approve_check_picks_a_command_from_the_graph() {
+        let mut board = Board::default();
+        let s = board.create_swarm("x");
+        let plan = crate::loop_library::from_json(
+            &json!({"steps": [
+                {"id": "build", "kind": "agent", "prompt": "build"},
+                {"id": "lint", "kind": "check", "command": "make lint"},
+                {"id": "test", "kind": "check", "command": "make test"}
+            ]}),
+            &crate::loops::LoopPlan::default(),
+        )
+        .unwrap();
+        board.update_loop(s, &LoopChange::Plan(Box::new(plan)));
+        let swarm = board.swarm(s).unwrap();
+        assert_eq!(check_to_approve(swarm, None).unwrap(), "make lint");
+        assert_eq!(
+            check_to_approve(swarm, Some("make test")).unwrap(),
+            "make test"
+        );
+        assert!(check_to_approve(swarm, Some("rm -rf /")).is_err());
+        board.update_loop(s, &LoopChange::Approve("make lint".into()));
+        assert_eq!(
+            check_to_approve(board.swarm(s).unwrap(), None).unwrap(),
+            "make test",
+            "the first not approved yet"
+        );
+        let empty = board.create_swarm("y");
+        assert!(check_to_approve(board.swarm(empty).unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn a_new_loop_keeps_the_swarms_approvals_and_lists_its_steps() {
+        let mut board = Board::default();
+        let s = board.create_swarm("x");
+        board.update_loop(s, &LoopChange::Approve("make test".into()));
+        let lib = crate::loop_library::built_ins();
+        let current = board.swarm(s).unwrap().plan.clone();
+        let changes = loop_changes(
+            &json!({"steps": [
+                {"id": "work", "kind": "agent", "prompt": "go"},
+                {"id": "test", "kind": "check", "command": "make test", "exits": {"fail": "work"}}
+            ]}),
+            &lib,
+            &current,
+        )
+        .unwrap();
+        for c in &changes {
+            board.update_loop(s, c);
+        }
+        let swarm = board.swarm(s).unwrap();
+        assert!(swarm.plan.approved.contains(&"make test".to_string()));
+        assert!(
+            swarm.plan.problems().is_empty(),
+            "{:?}",
+            swarm.plan.problems()
+        );
+        assert!(
+            loop_line(swarm).contains("steps: work → test"),
+            "{}",
+            loop_line(swarm)
+        );
+        let report = loop_graph_report("x", &swarm.plan);
+        assert!(report.contains("\"kind\": \"check\""), "{report}");
+        let list = loop_templates_report(&lib, &[]);
+        assert!(list.contains("\"Best-of-N\" (built_in)"), "{list}");
     }
 
     #[test]

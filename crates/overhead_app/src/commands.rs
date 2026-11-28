@@ -86,6 +86,47 @@ pub struct BranchAt(
 #[action(namespace = overhead, no_json)]
 pub struct SetUpLoop(pub crate::loops::Recipe);
 
+/// Name swarm `.0`'s loop in the composer, to save it to `.1` (yours or
+/// the repo's).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeSaveLoop(pub SwarmId, pub crate::loop_library::Source);
+
+/// Save swarm `.0`'s loop to `.1` as `.2`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SaveLoop(pub SwarmId, pub crate::loop_library::Source, pub String);
+
+/// A new swarm running the saved loop `.1` (from `.0`), then ask its goal.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct NewSwarmFromLoop(pub crate::loop_library::Source, pub String);
+
+/// Replace swarm `.0`'s loop with the saved loop `.2` (from `.1`).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct UseLoop(pub SwarmId, pub crate::loop_library::Source, pub String);
+
+/// Copy swarm `.0`'s loop to the clipboard as TOML.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CopyLoop(pub SwarmId);
+
+/// Write swarm `.0`'s loop to a TOML file (a save dialog).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ExportLoopFile(pub SwarmId);
+
+/// Replace swarm `.0`'s loop with a TOML file (an open dialog).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ImportLoopFile(pub SwarmId);
+
+/// Replace swarm `.0`'s loop with the TOML on the clipboard.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct PasteLoop(pub SwarmId);
+
 /// Edit swarm `.0`'s loop (goal, prompt, carry, guards).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -566,6 +607,8 @@ pub struct CommandContext<'a> {
     pub selected: Option<&'a Target>,
     /// The canvas's label filter, if any.
     pub label_filter: Option<&'a str>,
+    /// Loops to start from (built-in and saved).
+    pub loops: &'a [crate::loop_library::Entry],
 }
 
 /// Places a new session could go: every swarm/worktree pair in use, plus
@@ -1037,6 +1080,28 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
 
     items.push(loop_wizard());
     items.push(PaletteItem::run("Loop", "New swarm…", NewSwarm));
+    if !cx.loops.is_empty() {
+        items.push(
+            PaletteItem::page(
+                "Loop",
+                "New swarm from a saved loop…",
+                cx.loops
+                    .iter()
+                    .map(|e| {
+                        PaletteItem::run(
+                            "Loop",
+                            e.name.clone(),
+                            NewSwarmFromLoop(e.source, e.name.clone()),
+                        )
+                        .detail(e.source.label())
+                        .note(saved_loop_note(e))
+                    })
+                    .collect(),
+            )
+            .asks("Which loop should the new swarm run?")
+            .detail("built in, yours, and this repo's"),
+        );
+    }
     items.push(PaletteItem::run(
         "Loop",
         "Plan selected swarm's loop",
@@ -1047,7 +1112,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
             PaletteItem::page(
                 "Loop",
                 format!("Loop · {}…", swarm.name),
-                loop_items(cx.board, swarm),
+                loop_items(cx.board, swarm, cx.loops),
             )
             .detail(loop_status(cx.board, swarm)),
         );
@@ -1199,7 +1264,21 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
     }
 }
 
-fn loop_items(board: &Board, swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
+/// A saved loop's description and steps, under its palette row.
+fn saved_loop_note(e: &crate::loop_library::Entry) -> String {
+    let steps = format!("Steps: {}", e.outline());
+    if e.description.trim().is_empty() {
+        steps
+    } else {
+        format!("{} {steps}", e.description.trim())
+    }
+}
+
+fn loop_items(
+    board: &Board,
+    swarm: &crate::model::Swarm,
+    loops: &[crate::loop_library::Entry],
+) -> Vec<PaletteItem> {
     use crate::loops::{FieldControl, LoopControl, RunState};
     let id = swarm.id;
     let state = swarm.run.as_ref().map(|r| r.state.clone());
@@ -1233,6 +1312,58 @@ fn loop_items(board: &Board, swarm: &crate::model::Swarm) -> Vec<PaletteItem> {
         );
     }
     items.push(PaletteItem::run("Loop", "Plan loop", TogglePlanning(id)));
+    {
+        use crate::loop_library::Source;
+        items.push(
+            PaletteItem::run("Loop", "Save loop as…", ComposeSaveLoop(id, Source::Mine))
+                .note("Saves this loop's steps and settings (not its goal or check approvals) to your saved loops, for any board."),
+        );
+        items.push(
+            PaletteItem::run("Loop", "Save loop to this repo…", ComposeSaveLoop(id, Source::Repo))
+                .note("Saves it to .overhead/loops/ in the repo, so whoever has the repo can start swarms from it."),
+        );
+        items.push(PaletteItem::run("Loop", "Copy loop as TOML", CopyLoop(id)));
+        items.push(
+            PaletteItem::run("Loop", "Export loop to a file…", ExportLoopFile(id))
+                .note("Writes this loop as a TOML file you can share or keep."),
+        );
+        // Swapping the loop out mid-run would strand the run's steps.
+        let idle = state
+            .as_ref()
+            .is_none_or(|s| matches!(s, RunState::Finished(_)));
+        if idle {
+            items.push(
+                PaletteItem::run("Loop", "Import loop from a file…", ImportLoopFile(id))
+                    .note("Replaces this loop with a loop TOML file (a saved loop, or a plan)."),
+            );
+            items.push(
+                PaletteItem::run("Loop", "Paste loop from clipboard", PasteLoop(id)).note(
+                    "Replaces this loop with TOML from the clipboard (a saved loop, or a plan).",
+                ),
+            );
+            if !loops.is_empty() {
+                items.push(
+                    PaletteItem::page(
+                        "Loop",
+                        "Use a saved loop…",
+                        loops
+                            .iter()
+                            .map(|e| {
+                                PaletteItem::run(
+                                    "Loop",
+                                    e.name.clone(),
+                                    UseLoop(id, e.source, e.name.clone()),
+                                )
+                                .detail(e.source.label())
+                                .note(saved_loop_note(e))
+                            })
+                            .collect(),
+                    )
+                    .asks("Replace this loop with…"),
+                );
+            }
+        }
+    }
     if let Some(merge) = crate::loops::merge_plan(board, id, false) {
         items.push(
             PaletteItem::run("Loop", "Merge winner", MergeWinner(id))
@@ -1348,6 +1479,7 @@ mod tests {
                 settings: &settings,
                 selected,
                 label_filter: None,
+                loops: &[],
             })
             .into_iter()
             .map(|i| i.title.to_string())
@@ -1377,12 +1509,61 @@ mod tests {
             settings: &settings,
             selected: None,
             label_filter: None,
+            loops: &[],
         });
         let settings_items = items
             .iter()
             .filter(|i| i.category == "Settings" && !i.search_only)
             .count();
         assert_eq!(settings_items, settings::definitions().len());
+    }
+
+    #[test]
+    fn saved_loops_start_swarms_and_replace_idle_loops() {
+        let board = crate::mock::board();
+        let settings = Settings::default();
+        let loops = crate::loop_library::built_ins();
+        let items = palette_items(&CommandContext {
+            board: &board,
+            settings: &settings,
+            selected: None,
+            label_filter: None,
+            loops: &loops,
+        });
+        let page = |items: &[PaletteItem], title: &str| -> Vec<String> {
+            let item = items
+                .iter()
+                .find(|i| i.title.as_ref() == title)
+                .unwrap_or_else(|| panic!("no {title}"));
+            let PaletteKind::Page(rows) = &item.kind else {
+                panic!("{title} is a page")
+            };
+            rows.iter().map(|r| r.title.to_string()).collect()
+        };
+        assert_eq!(
+            page(&items, "New swarm from a saved loop…"),
+            vec!["Repeat until done", "Best-of-N", "Implement ↔ Review"]
+        );
+        // Each swarm's loop page can save it, and (when it isn't running)
+        // swap in a saved one.
+        for swarm in &board.swarms {
+            let rows = page(&items, &format!("Loop · {}…", swarm.name));
+            assert!(rows.contains(&"Save loop as…".to_string()), "{rows:?}");
+            assert!(rows.contains(&"Copy loop as TOML".to_string()));
+            let running = swarm
+                .run
+                .as_ref()
+                .is_some_and(|r| !matches!(r.state, crate::loops::RunState::Finished(_)));
+            assert_eq!(
+                rows.contains(&"Use a saved loop…".to_string()),
+                !running,
+                "{rows:?}"
+            );
+            assert_eq!(
+                rows.contains(&"Import loop from a file…".to_string()),
+                !running
+            );
+        }
     }
 
     #[test]
@@ -1394,6 +1575,7 @@ mod tests {
             settings: &settings,
             selected: None,
             label_filter: None,
+            loops: &[],
         });
         let hits: Vec<_> = items
             .iter()
