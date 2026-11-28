@@ -223,6 +223,10 @@ impl Camera {
     }
 }
 
+/// A jump being held on its target: (target, the rect framed, the camera
+/// target it set, when).
+type FocusHold = (Target, Rect, (f32, f32, f32), std::time::Instant);
+
 /// How long after a jump a target that moves (the layout settling) is
 /// followed.
 const FOCUS_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -515,7 +519,7 @@ pub struct CanvasView {
     /// few frames (off-screen sessions catch up later), which can move the
     /// target after it was framed; while the camera is still on its way
     /// there, a moved target is framed again.
-    focus_hold: Option<(Target, Rect, (f32, f32, f32), std::time::Instant)>,
+    focus_hold: Option<FocusHold>,
     /// Frame this entry of the focused branch, not the whole branch.
     pending_entry: Option<usize>,
     /// An entry drawn highlighted (the current find match).
