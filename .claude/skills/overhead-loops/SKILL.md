@@ -209,8 +209,14 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
 - ⌘K: "New swarm from a saved loop…" (then asks the goal), and per swarm
   "Save loop as…" / "Save loop to this repo…" (composer
   `ComposerMode::SaveLoop`), "Use a saved loop…", "Copy loop as TOML",
-  "Paste loop from clipboard". `CommandContext.loops` is listed fresh each
-  time the palette opens (`Workspace::loop_library`).
+  "Paste loop from clipboard", "Export loop to a file…" / "Import loop
+  from a file…" (gpui `prompt_for_new_path` / `prompt_for_paths`).
+  `CommandContext.loops` is listed fresh each time the palette opens
+  (`Workspace::loop_library`). The planning inspector repeats these under
+  Template, from `Workspace::saved_loops` (re-read when planning opens and
+  after saves).
+- Agents save with `save_loop` (to mine or repo); the repo, or replacing a
+  saved loop, goes through `ask_or_run` (`BoardAction::SaveLoop`).
 - Agents: `list_loop_templates` (all loops; `name` or `swarm` → that loop
   as JSON) and `configure_loop` with `template` (any loop's name) or
   `steps` (`from_json`: string ids, `kind`, settings, `exits` to ids or

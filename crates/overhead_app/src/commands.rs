@@ -112,6 +112,16 @@ pub struct UseLoop(pub SwarmId, pub crate::loop_library::Source, pub String);
 #[action(namespace = overhead, no_json)]
 pub struct CopyLoop(pub SwarmId);
 
+/// Write swarm `.0`'s loop to a TOML file (a save dialog).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ExportLoopFile(pub SwarmId);
+
+/// Replace swarm `.0`'s loop with a TOML file (an open dialog).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ImportLoopFile(pub SwarmId);
+
 /// Replace swarm `.0`'s loop with the TOML on the clipboard.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -1313,11 +1323,19 @@ fn loop_items(
                 .note("Saves it to .overhead/loops/ in the repo, so whoever has the repo can start swarms from it."),
         );
         items.push(PaletteItem::run("Loop", "Copy loop as TOML", CopyLoop(id)));
+        items.push(
+            PaletteItem::run("Loop", "Export loop to a file…", ExportLoopFile(id))
+                .note("Writes this loop as a TOML file you can share or keep."),
+        );
         // Swapping the loop out mid-run would strand the run's steps.
         let idle = state
             .as_ref()
             .is_none_or(|s| matches!(s, RunState::Finished(_)));
         if idle {
+            items.push(
+                PaletteItem::run("Loop", "Import loop from a file…", ImportLoopFile(id))
+                    .note("Replaces this loop with a loop TOML file (a saved loop, or a plan)."),
+            );
             items.push(
                 PaletteItem::run("Loop", "Paste loop from clipboard", PasteLoop(id)).note(
                     "Replaces this loop with TOML from the clipboard (a saved loop, or a plan).",
@@ -1540,6 +1558,10 @@ mod tests {
                 rows.contains(&"Use a saved loop…".to_string()),
                 !running,
                 "{rows:?}"
+            );
+            assert_eq!(
+                rows.contains(&"Import loop from a file…".to_string()),
+                !running
             );
         }
     }

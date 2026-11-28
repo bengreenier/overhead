@@ -1956,7 +1956,18 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   retry falling back to the Human step, the review's named outcome, and
   Merge; no problems.
 - 282 / 283 tests, clippy both feature sets.
-- Not done: no save-loop board tool for agents (humans save); no TOML
-  file import/export dialogs (clipboard and the folders cover it); the
-  inspector's Template row still lists only the built-ins.
+- Then (same PR), the three gaps:
+  - `save_loop` board tool: agents save a swarm's loop to yours or the
+    repo's (name, description). A new loop in yours saves directly; the
+    repo, or replacing a saved loop, asks first (`BoardAction::SaveLoop`).
+    Live: gemma asked, ⌘Y approved, `.overhead/loops/agent-saved.toml`
+    written and listed by `list_loop_templates` as a repo loop.
+  - File dialogs: "Export loop to a file…" (`prompt_for_new_path`, starts
+    in the repo, named after the swarm) and "Import loop from a file…"
+    (`prompt_for_paths`; idle loops only), in ⌘K and the inspector. Live:
+    exported shipper.toml, imported nested-ship.toml into another swarm.
+  - Inspector, under Template: "Your saved loops (replace these steps)"
+    (yours and the repo's, idle loops only) and "This loop: Save as… /
+    Save to repo… / Import file… / Export file…". The list is cached on the
+    workspace (`saved_loops`), re-read when planning opens and after a save.
 

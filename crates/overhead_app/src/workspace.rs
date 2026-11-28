@@ -113,6 +113,8 @@ enum BoardAction {
     Merge(SwarmId),
     RemoveWorktree(crate::model::WorktreeId),
     DeleteSession(SessionId),
+    /// Save a swarm's loop as (name, description) to yours or the repo's.
+    SaveLoop(SwarmId, crate::loop_library::Source, String, String),
 }
 
 impl BoardAction {
@@ -145,6 +147,14 @@ impl BoardAction {
                     .session(*id)
                     .map(|s| s.title.clone())
                     .unwrap_or_default()
+            ),
+            BoardAction::SaveLoop(s, source, name, _) => format!(
+                "save {}'s loop as \"{name}\" {}",
+                swarm(s),
+                match source {
+                    crate::loop_library::Source::Repo => "in the repo (.overhead/loops/)",
+                    _ => "to your saved loops, replacing the one with that name",
+                }
             ),
         }
     }
@@ -237,6 +247,9 @@ pub struct Workspace {
     board_approvals: std::collections::HashMap<crate::model::Target, (u64, BoardAction)>,
     /// Jev judge requests not yet answered: (swarm, iteration, step).
     jev_in_flight: std::collections::HashSet<(SwarmId, u32, crate::loops::StepId, u32)>,
+    /// Saved loops for the planning inspector (re-read when planning opens
+    /// and after a save or import).
+    saved_loops: Vec<crate::loop_library::Entry>,
     /// Board tool `wait` calls not yet answered.
     board_waits: Vec<BoardWait>,
     /// OS notifications and the dock badge.
@@ -584,6 +597,7 @@ impl Workspace {
             bridge: None,
             board_waits: Vec::new(),
             jev_in_flight: Default::default(),
+            saved_loops: Vec::new(),
             notifier: crate::notify::system(),
             notices: Default::default(),
             notice_timer: None,
@@ -1236,9 +1250,94 @@ impl Workspace {
                 .and_then(|s| s.swarm)
         });
         match swarm {
-            Some(id) => self.with_canvas(cx, |c, cx| c.toggle_planning(id, cx)),
+            Some(id) => {
+                self.refresh_saved_loops(cx);
+                self.with_canvas(cx, |c, cx| c.toggle_planning(id, cx))
+            }
             None => self.flash("Select a session in a swarm to plan its loop", cx),
         }
+    }
+
+    /// The inspector's saved-loop row: yours and the repo's loops (switching
+    /// to one replaces this loop; not while it runs), then save / import /
+    /// export.
+    fn render_saved_loops<E: IntoElement>(
+        &self,
+        swarm: SwarmId,
+        s: &crate::model::Swarm,
+        chip: &dyn Fn(String, String, bool, Box<dyn Action>) -> E,
+        faint: gpui::Hsla,
+    ) -> gpui::AnyElement {
+        use crate::loop_library::Source;
+        let idle = s
+            .run
+            .as_ref()
+            .is_none_or(|r| matches!(r.state, crate::loops::RunState::Finished(_)));
+        let saved: Vec<&crate::loop_library::Entry> = self
+            .saved_loops
+            .iter()
+            .filter(|e| e.source != Source::BuiltIn)
+            .collect();
+        let mut chips: Vec<gpui::AnyElement> = Vec::new();
+        if idle {
+            for (j, e) in saved.iter().enumerate() {
+                chips.push(
+                    chip(
+                        format!("saved-loop-{j}"),
+                        format!(
+                            "{}{}",
+                            e.name,
+                            if e.source == Source::Repo {
+                                " · repo"
+                            } else {
+                                ""
+                            }
+                        ),
+                        false,
+                        Box::new(crate::commands::UseLoop(swarm, e.source, e.name.clone())),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        let actions: [(&str, Box<dyn Action>); 4] = [
+            (
+                "Save as…",
+                Box::new(crate::commands::ComposeSaveLoop(swarm, Source::Mine)),
+            ),
+            (
+                "Save to repo…",
+                Box::new(crate::commands::ComposeSaveLoop(swarm, Source::Repo)),
+            ),
+            (
+                "Import file…",
+                Box::new(crate::commands::ImportLoopFile(swarm)),
+            ),
+            (
+                "Export file…",
+                Box::new(crate::commands::ExportLoopFile(swarm)),
+            ),
+        ];
+        let tools = actions
+            .into_iter()
+            .filter(|(label, _)| idle || !label.starts_with("Import"))
+            .enumerate()
+            .map(|(j, (label, action))| {
+                chip(format!("loop-file-{j}"), label.into(), false, action).into_any_element()
+            });
+        let caption = |text: &'static str| div().pt_1().text_color(faint).child(text);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_1()
+            .when(!chips.is_empty(), |d| {
+                d.child(caption("Your saved loops (replace these steps):"))
+                    .child(div().flex().flex_wrap().gap_1().children(chips))
+            })
+            .child(caption("This loop:"))
+            .child(div().flex().flex_wrap().gap_1().children(tools))
+            .into_any_element()
     }
 
     /// The planning inspector: every loop field, from `loops::fields()`.
@@ -1330,6 +1429,10 @@ impl Workspace {
                             .into_any_element()
                     }
                 };
+                // Under Template: saved loops to switch to, and saving,
+                // importing and exporting this one.
+                let saved = (field.title == "Template")
+                    .then(|| self.render_saved_loops(swarm, s, &chip, theme.text_faint));
                 div()
                     .flex()
                     .flex_col()
@@ -1342,6 +1445,7 @@ impl Workspace {
                             .child(field.description),
                     )
                     .child(body)
+                    .children(saved)
             });
         Some(
             div()
@@ -3179,6 +3283,30 @@ impl Workspace {
                     .into(),
                 ))
             }
+            "save_loop" => {
+                use crate::loop_library::Source;
+                let swarm = own_swarm(self, cx)?;
+                let name = str_arg("name");
+                if crate::loop_library::slug(&name).is_empty() {
+                    return Err("`name` needs letters or digits.".into());
+                }
+                let source = match str_arg("to").to_ascii_lowercase().as_str() {
+                    "" | "mine" | "yours" => Source::Mine,
+                    "repo" => Source::Repo,
+                    _ => return Err("`to` is mine or repo.".into()),
+                };
+                let dir = self.loop_dir(source)?;
+                let replacing = dir
+                    .join(format!("{}.toml", crate::loop_library::slug(&name)))
+                    .exists();
+                let action = BoardAction::SaveLoop(swarm, source, name, str_arg("description"));
+                // Writing into the repo, or over a saved loop, asks first.
+                if source == Source::Repo || replacing {
+                    self.ask_or_run(id, caller, action, cx)
+                } else {
+                    self.run_board_action(&action, cx).map(Some)
+                }
+            }
             "approve_check" => {
                 let swarm = own_swarm(self, cx)?;
                 let requested = args.get("command").and_then(serde_json::Value::as_str);
@@ -3317,6 +3445,13 @@ impl Workspace {
             BoardAction::DeleteSession(session) => {
                 self.delete_session(*session, cx);
                 Ok(format!("Deleted session {}.", session.0))
+            }
+            BoardAction::SaveLoop(swarm, source, name, description) => {
+                let path = self.write_saved_loop(*swarm, *source, name, description, cx)?;
+                Ok(format!(
+                    "Saved \"{name}\" to {}. It's listed by list_loop_templates and in the human's ⌘K.",
+                    path.display()
+                ))
             }
         }
     }
@@ -3863,19 +3998,108 @@ impl Workspace {
         }
     }
 
-    fn save_loop(&mut self, a: &crate::commands::SaveLoop, cx: &mut Context<Self>) {
-        let crate::commands::SaveLoop(swarm, source, name) = a;
-        let Some(plan) = self.board.read(cx).swarm(*swarm).map(|s| s.plan.clone()) else {
+    /// Save `swarm`'s loop to `source` and refresh the inspector's list.
+    fn write_saved_loop(
+        &mut self,
+        swarm: SwarmId,
+        source: crate::loop_library::Source,
+        name: &str,
+        description: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<std::path::PathBuf, String> {
+        let plan = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .map(|s| s.plan.clone())
+            .ok_or("No such swarm.")?;
+        let path = crate::loop_library::save(&self.loop_dir(source)?, name, description, &plan)?;
+        self.refresh_saved_loops(cx);
+        Ok(path)
+    }
+
+    /// Re-read the saved loops the planning inspector lists.
+    fn refresh_saved_loops(&mut self, cx: &mut Context<Self>) {
+        self.saved_loops = self.loop_library().0;
+        cx.notify();
+    }
+
+    /// Where file dialogs for loops start: the repo, else home.
+    fn loop_file_dir(&self) -> std::path::PathBuf {
+        self.persistence
+            .as_ref()
+            .map(|p| p.repo.clone())
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Write a swarm's loop to a TOML file the person picks.
+    fn export_loop_file(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        let Some(s) = self.board.read(cx).swarm(swarm) else {
             return;
         };
+        let text = match crate::loop_library::to_toml(&s.name, "", &s.plan) {
+            Ok(text) => text,
+            Err(e) => return self.flash(e, cx),
+        };
+        let file = format!("{}.toml", crate::loop_library::slug(&s.name));
+        let picked = cx.prompt_for_new_path(&self.loop_file_dir(), Some(&file));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let message = match std::fs::write(&path, text) {
+                Ok(()) => format!("Exported the loop to {}", path.display()),
+                Err(e) => format!("Couldn't write {}: {e}", path.display()),
+            };
+            let _ = this.update(cx, |this, cx| this.flash(message, cx));
+        })
+        .detach();
+    }
+
+    /// Replace a swarm's loop with a TOML file the person picks.
+    fn import_loop_file(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Use this loop".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let loaded = std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| crate::loop_library::from_toml(&text, &stem));
+            let _ = this.update(cx, |this, cx| match loaded {
+                Ok(saved) => this.replace_loop(
+                    swarm,
+                    &saved.name,
+                    crate::loops::LoopChange::Plan(Box::new(saved.plan)),
+                    cx,
+                ),
+                Err(e) => this.flash(format!("{} isn't a loop: {e}", path.display()), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn save_loop(&mut self, a: &crate::commands::SaveLoop, cx: &mut Context<Self>) {
+        let crate::commands::SaveLoop(swarm, source, name) = a;
         let name = name.trim();
         if name.is_empty() {
             self.flash("Give the loop a name to save it.", cx);
             return;
         }
-        let result = self
-            .loop_dir(*source)
-            .and_then(|dir| crate::loop_library::save(&dir, name, "", &plan));
+        let result = self.write_saved_loop(*swarm, *source, name, "", cx);
         match result {
             Ok(path) => self.flash(
                 format!(
@@ -4547,8 +4771,19 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, a: &TogglePlanning, _, cx| {
                 let id = a.0;
+                this.refresh_saved_loops(cx);
                 this.with_canvas(cx, |c, cx| c.toggle_planning(id, cx));
             }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ExportLoopFile, _, cx| {
+                    this.export_loop_file(a.0, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ImportLoopFile, _, cx| {
+                    this.import_loop_file(a.0, cx)
+                }),
+            )
             .on_action(cx.listener(Self::toggle_planning_selected))
             .on_action(cx.listener(|this, a: &SelectPlanStep, _, cx| {
                 let step = a.1;

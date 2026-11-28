@@ -35,7 +35,7 @@ pub struct Offer {
 /// The board tools' names (answered by the workspace).
 /// (Not "fork" for `branch_self`: Claude Code's Agent tool has a fork of
 /// its own, and models mixed the two up.)
-pub const BOARD_TOOLS: [&str; 16] = [
+pub const BOARD_TOOLS: [&str; 17] = [
     "board",
     "annotate",
     "branch_self",
@@ -47,6 +47,7 @@ pub const BOARD_TOOLS: [&str; 16] = [
     "create_swarm",
     "configure_loop",
     "list_loop_templates",
+    "save_loop",
     "loop",
     "approve_check",
     "merge_loop",
@@ -245,6 +246,16 @@ fn board_tools() -> Vec<Value> {
                 "name": {"type": "string"},
                 "swarm": swarm.clone()
             }}
+        }),
+        json!({
+            "name": "save_loop",
+            "description": "Save a swarm's loop (its steps and settings, not its goal or check approvals) as a named loop, so new swarms can start from it (list_loop_templates, configure_loop template, the human's ⌘K). `to`: mine (the human's saved loops, every board; default) or repo (.overhead/loops/ in the repo, shared with it). Saving to the repo, or over a saved loop with the same name, waits for the human's approval.",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone(),
+                "name": {"type": "string"},
+                "description": {"type": "string", "description": "What the loop is for, shown when picking one."},
+                "to": {"type": "string", "enum": ["mine", "repo"]}
+            }, "required": ["swarm", "name"]}
         }),
         json!({
             "name": "loop",
