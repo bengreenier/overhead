@@ -1164,11 +1164,18 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 RunState::Paused => "paused".to_string(),
                 RunState::Finished(reason) => reason.label(),
             };
-            let spent = crate::loops::spent(board, run);
-            let budget = plan
-                .guards
-                .budget_usd
-                .map_or(String::new(), |b| format!(" / ${b:.2}"));
+            // A local model's dollar figures are estimates: hidden here as
+            // on the cards, and the budget doesn't apply to them.
+            let cost = if crate::backend::costs_are_estimates() {
+                String::new()
+            } else {
+                let spent = crate::loops::spent(board, run);
+                let budget = plan
+                    .guards
+                    .budget_usd
+                    .map_or(String::new(), |b| format!(" / ${b:.2}"));
+                format!(" · ${spent:.2}{budget}")
+            };
             let winner = match (
                 &run.merged,
                 run.history.last().and_then(|r| r.winner_branch.as_ref()),
@@ -1178,7 +1185,7 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
                 _ => String::new(),
             };
             format!(
-                "{head} · iteration {}/{} · ${spent:.2}{budget} · {state}{winner}",
+                "{head} · iteration {}/{}{cost} · {state}{winner}",
                 run.iteration, plan.guards.max_iterations
             )
         }

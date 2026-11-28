@@ -596,9 +596,29 @@ impl Render for Composer {
                         format!("{name}: the loop is done when a reply contains…")
                     }
                     crate::loops::TextField::StepTitle(_) => format!("{name}: step title"),
-                    crate::loops::TextField::StepPrompt(_) => format!(
-                        "{name}: step prompt · {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}"
-                    ),
+                    crate::loops::TextField::StepPrompt(step) => {
+                        // Earlier steps' results: {{name.reply}} and friends.
+                        let names: Vec<String> = board
+                            .swarm(id)
+                            .map(|s| s.plan.result_variables(step))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|(_, vars, _)| {
+                                vars.first()?
+                                    .split('.')
+                                    .next()
+                                    .map(|n| format!("{n}.…}}}}"))
+                            })
+                            .collect();
+                        let results = if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · results: {}", names.join(" "))
+                        };
+                        format!(
+                            "{name}: step prompt · {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}{results}"
+                        )
+                    }
                     crate::loops::TextField::StepCommand(_) => {
                         format!("{name}: check command (exit 0 passes)")
                     }

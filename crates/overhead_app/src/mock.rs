@@ -319,7 +319,10 @@ pub(crate) fn perf_plan() -> crate::loops::LoopPlan {
     plan.apply(&C::Step(
         optimize,
         S::Prompt(
-            "Startup is still too slow. Fix the biggest remaining cost.\n\n{{previous}}".into(),
+            "Startup is still too slow. Fix the biggest remaining cost.\n\n\
+             The check printed:\n{{check.output}}\n\n\
+             The last review said: {{review.feedback}}"
+                .into(),
         ),
     ));
     plan.apply(&C::Step(review, S::Exit(Outcome::Pass, Next::Finish)));

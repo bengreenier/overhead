@@ -1723,3 +1723,49 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   loaded → 3 of 3. Not enforced: agents without MCP over ACP still need
   the lines, and they parse fine. Possible follow-up: judges don't need
   the board tools at all.
+
+## Custom loops, phase 2: step results in prompts (2026-11-27)
+
+- Each step's latest result is kept on the run (`LoopRun.results`:
+  outcome, reply, feedback, output, branch), recorded in `follow`, so every
+  path (agent, judge, Jev, check, "nothing passed the check") records one.
+  Kept across rounds: a step that runs later in the round reads as last
+  round's (empty in round 1); `{{previous}}` is unchanged.
+- Prompts use `{{name.field}}`. Names come from titles (`step_name`:
+  lowercase, `_` for anything else), derived rather than stored so there's
+  nothing extra to edit; renaming a step rewrites references to it.
+  (`slug()` already existed for branch names, so the new one is
+  `step_name`.) Results are filled before `{{goal}}` & co., and the scan
+  never re-reads inserted text.
+- `problems()`: unknown step, unknown field, two steps with the same name,
+  a step that never runs. Unknown references are left as written.
+- Inspector: "Results it can use" lists each step's variables (only the
+  fields its kind fills), "(last round's)" when it can't have run earlier in
+  the same round. The composer's prompt hint lists step names too.
+- The plan's "a judge chooses which steps count as evidence" is done with
+  the same references in the judge's prompt; no separate control.
+- Demo: Optimize's prompt reads `{{check.output}}` and `{{review.feedback}}`.
+- Verified: 250 / 251 tests (spec → implement → review passes the spec to
+  both later steps and the review's feedback back to Implement; a check's
+  output reaches Fix; references, renames, problems, save/load), clippy
+  both feature sets, release demo inspector captured.
+- **Live run on Ollama** (gemma4:e4b-mxfp8 on the MLX runner, AcceptEdits,
+  scratch repo + data dir, seeded Spec → Implement → Review, max 2
+  iterations, ~3 min): Spec's reply was filled into Implement's and
+  Review's prompts, Implement's reply into Review's, and the review's
+  feedback ("add a final line Done.") into Implement's retry, empty on the
+  first pass. Both reviews called `submit_verdict` (alwaysLoad working).
+  gemma copied the period ("Done."), so the second review failed too and
+  the run stopped with "hit max iterations": Implement's third entry hit
+  the per-step-per-round guard (`max_iterations` = 2) before the fail
+  exit's cap of 2 could send it to Done. Local runs also showed a nominal
+  cost ($0.42 here) from Claude Code's list prices.
+- Fixed both: `problems()` flags an exit cap ≥ `max_iterations` ("“Review”
+  can run only 2 times a round under Max iterations, so its limit of 2
+  when it fails is never reached: lower the limit or raise Max iterations
+  to 3"; reaching `then` takes cap + 1 visits). With costs that are
+  estimates (`backend::costs_are_estimates`, now also
+  `AgentDefaults.costs_are_estimates` so the engine stays pure) the budget
+  guard never stops a run and the swarm header leaves out "$x / $y", like
+  the cards already did. Checked in the app on the finished scratch run.
+
