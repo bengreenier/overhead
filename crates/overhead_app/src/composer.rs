@@ -676,6 +676,7 @@ impl Render for Composer {
         let board = self.board.read(cx);
         let target = self.target(cx);
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
+        let terminal_selected = self.selected_terminal(cx).is_some();
 
         // What the composer is aimed at.
         let (aim, ready) = match (self.mode.clone(), &target) {
@@ -991,6 +992,8 @@ impl Render for Composer {
                         (true, false) => "↵ send · ⇧↵ newline · esc canvas",
                         // ⌘L lands here (set_mode turns replying into editing).
                         (false, true) => "⌘L to edit",
+                        // ⌘L goes into the terminal, not a reply.
+                        (false, false) if terminal_selected => "⌘L to type",
                         (false, false) => "⌘L to reply",
                     }),
             );

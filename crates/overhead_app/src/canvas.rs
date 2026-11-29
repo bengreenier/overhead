@@ -727,6 +727,53 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// Select the nearest branch or terminal `dir` from the selected one
+    /// (from the middle of the view when nothing is), and pan to it if it's
+    /// off screen, keeping the zoom.
+    pub fn select_neighbor(&mut self, dir: crate::commands::Direction, cx: &mut Context<Self>) {
+        let board = self.board.read(cx);
+        let mut places: Vec<(Target, Rect)> = self.hit_nodes.clone();
+        places.extend(self.hit_cards.iter().filter_map(|(id, r)| {
+            matches!(board.session(*id)?.body, SessionBody::Terminal(_)).then_some((
+                Target {
+                    session: *id,
+                    node: crate::model::NodeId(0),
+                },
+                *r,
+            ))
+        }));
+        let (w, h) = self.viewport_size();
+        let cam = self.current_camera();
+        let view = cam.visible(w, h);
+        let from = self
+            .selected
+            .as_ref()
+            .and_then(|t| places.iter().find(|(p, _)| p == t).map(|(_, r)| *r));
+        let next = match from {
+            Some(from) => neighbor(from, &places, dir),
+            // Nothing selected: the one nearest the middle of the view.
+            None => {
+                let mid = Rect::new(view.x + view.w / 2., view.y + view.h / 2., 0., 0.);
+                places
+                    .iter()
+                    .min_by(|a, b| distance(mid, a.1).total_cmp(&distance(mid, b.1)))
+                    .map(|(t, _)| t.clone())
+            }
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let rect = places.iter().find(|(t, _)| *t == next).map(|(_, r)| *r);
+        self.selected = Some(next);
+        if let Some(r) = rect {
+            let (cx_, cy_) = (r.x + r.w / 2., r.y + r.h / 2.);
+            if !view.contains_point(cx_, cy_) {
+                self.rig.animate_to(cx_, cy_, self.rig.zoom_target());
+            }
+        }
+        cx.notify();
+    }
+
     /// Select a branch and animate the camera to it once it's laid out.
     pub fn focus(&mut self, target: Target, cx: &mut Context<Self>) {
         self.selected = Some(target.clone());
@@ -3172,8 +3219,10 @@ fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Opt
     let inset_x = r.w * 0.32;
     let inset_y = r.h * 0.34;
     let blur = (r.w.min(r.h) * 0.42).max(8.);
-    let mut glow = color;
-    glow.a = (glow.a * 2.2).min(0.7);
+    // At its colour's own strength: doubled, its bright core took faint
+    // captions and the "failed" red under 4.5:1 (as low as 2.8 on teal);
+    // as is, the worst text in it is 4.85:1.
+    let glow = color;
     Some(
         div()
             .absolute()
@@ -3483,7 +3532,9 @@ fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui
         .children(all.into_iter().take(SHOWN).map(|(l, auto)| {
             let chip = label_chip(l, z);
             if auto {
-                chip.opacity(0.6).italic()
+                // Fainter than yours, and italic; 0.75 keeps every hue above
+                // 4.5:1 on the canvas (0.6 dropped some to 3.6).
+                chip.opacity(0.75).italic()
             } else {
                 chip
             }
@@ -3853,6 +3904,53 @@ fn git_icon(size: f32, theme: &Theme) -> gpui::Svg {
         .text_color(theme.text_muted)
 }
 
+/// Distance between two rects' centres.
+fn distance(a: Rect, b: Rect) -> f32 {
+    let (ax, ay) = (a.x + a.w / 2., a.y + a.h / 2.);
+    let (bx, by) = (b.x + b.w / 2., b.y + b.h / 2.);
+    ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
+}
+
+/// The place nearest `from` going `dir`: it must lie wholly past `from`'s
+/// edge that way (a taller card beside it isn't "below" it), and straying
+/// sideways costs double, so ↓ prefers what's straight below over what's
+/// below and far across.
+fn neighbor(
+    from: Rect,
+    places: &[(Target, Rect)],
+    dir: crate::commands::Direction,
+) -> Option<Target> {
+    use crate::commands::Direction;
+    // How far apart two spans are (0 when they overlap).
+    let apart = |a0: f32, a1: f32, b0: f32, b1: f32| (b0 - a1).max(a0 - b1).max(0.);
+    places
+        .iter()
+        .filter(|(_, r)| *r != from)
+        .filter_map(|(t, r)| {
+            let (gap, across) = match dir {
+                Direction::Right => (
+                    r.x - from.right(),
+                    apart(from.y, from.bottom(), r.y, r.bottom()),
+                ),
+                Direction::Left => (
+                    from.x - r.right(),
+                    apart(from.y, from.bottom(), r.y, r.bottom()),
+                ),
+                Direction::Down => (
+                    r.y - from.bottom(),
+                    apart(from.x, from.right(), r.x, r.right()),
+                ),
+                Direction::Up => (
+                    from.y - r.bottom(),
+                    apart(from.x, from.right(), r.x, r.right()),
+                ),
+            };
+            (gap >= -1.).then_some((t, gap.max(0.) + 2. * across))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(t, _)| t.clone())
+}
+
 fn star_point(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
 }
@@ -4055,6 +4153,46 @@ fn render_star(
             })
     });
 
+    // Far out (no captions): what needs you says so in words, and wears a
+    // ring, so it never rests on colour alone. Done, running and idle
+    // already differ in brightness and glow, and labelling every star at
+    // this size would bury the board.
+    let far = paint.cam.zoom < FAR_ZOOM && r.w >= 4.;
+    let far_word = far
+        .then(|| {
+            if waiting {
+                Some("needs input")
+            } else if frame.status == Status::Failed {
+                Some("failed")
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .map(|word| {
+            div()
+                .absolute()
+                .left(px(sx - 40.))
+                .top(px(sy + core + 3.))
+                .w(px(80.))
+                .text_center()
+                .whitespace_nowrap()
+                .font_family(UI_FONT)
+                .text_size(px(LOD_TEXT - 1.))
+                .text_color(color)
+                .child(word)
+        });
+    let far_ring = (far && waiting).then(|| {
+        div()
+            .absolute()
+            .left(px(sx - core - 3.))
+            .top(px(sy - core - 3.))
+            .size(px(core * 2. + 6.))
+            .rounded_full()
+            .border_1()
+            .border_color(color)
+    });
+
     // A name that didn't fit under its star: shown whole, just above the
     // star, while the pointer is on this branch (and nothing inside it).
     let hidden_name = (paint.hover_titles
@@ -4085,6 +4223,8 @@ fn render_star(
         .opacity(opacity)
         .child(star)
         .children(ring)
+        .children(far_ring)
+        .children(far_word)
         .children(label)
         .children(hidden_name)
         .into_any_element()
@@ -5996,6 +6136,36 @@ fn entry_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_keys_pick_the_nearest_place_that_way() {
+        use crate::commands::Direction;
+        let t = |n: u64| Target {
+            session: SessionId(n),
+            node: crate::model::NodeId(0),
+        };
+        let at = |x: f32, y: f32| Rect::new(x, y, 100., 60.);
+        let places = vec![
+            (t(0), at(0., 0.)),
+            (t(1), at(300., 0.)),   // right
+            (t(2), at(300., 400.)), // down-right, far
+            (t(3), at(20., 200.)),  // below
+            (t(4), at(-300., 10.)), // left
+        ];
+        let from = at(0., 0.);
+        assert_eq!(neighbor(from, &places, Direction::Right), Some(t(1)));
+        assert_eq!(neighbor(from, &places, Direction::Down), Some(t(3)));
+        assert_eq!(neighbor(from, &places, Direction::Left), Some(t(4)));
+        assert_eq!(neighbor(from, &places, Direction::Up), None);
+        // Straying sideways costs double: from the right one, down picks
+        // the one straight below it, not the nearer one across.
+        assert_eq!(neighbor(at(300., 0.), &places, Direction::Down), Some(t(2)));
+        // A taller card beside you isn't below you (its centre is lower,
+        // but its top isn't past your bottom).
+        let side = vec![(t(0), at(0., 0.)), (t(1), Rect::new(-150., 0., 100., 600.))];
+        assert_eq!(neighbor(at(0., 0.), &side, Direction::Down), None);
+        assert_eq!(neighbor(at(0., 0.), &side, Direction::Left), Some(t(1)));
+    }
 
     #[test]
     fn shorten_cuts_to_fit_with_an_ellipsis() {

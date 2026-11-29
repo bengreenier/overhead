@@ -125,6 +125,14 @@ keys, buttons and the composer all dispatch the same actions.
 | **Linux** | Builds, lints and passes every test (including perf smoke) in CI on Ubuntu, but nobody has used the app on a Linux desktop yet. No system notifications or taskbar badge (they're silent there), and no installer: `cargo run --release -p overhead_app`. Needs gpui's system libraries: `pkg-config cmake clang libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libfontconfig1-dev libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev` (Debian/Ubuntu names). Reports welcome. |
 | **Windows** | Not built or tested. |
 
+**Accessibility.** overhead is drawn with gpui, which doesn't expose an
+accessibility tree yet, so screen readers (VoiceOver) can't read it. What
+it does: everything has a keyboard path (⌘K for every command, ⌘J to the
+next branch that needs you, arrow keys between branches); text meets WCAG
+AA contrast (4.5:1) on the canvas, swarm glows included; and state is never
+colour alone (status words on cards and stars, and a ring on stars that
+need you when zoomed far out).
+
 ## Quick start
 
 Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,

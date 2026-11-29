@@ -386,6 +386,21 @@ pub struct ToggleHistory(pub Target);
 #[action(namespace = overhead, no_json)]
 pub struct FocusTarget(pub Target);
 
+/// A way to move on the canvas with the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Select the nearest branch (or terminal) that way from the selected one,
+/// keeping the zoom (arrow keys on the canvas).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SelectNeighbor(pub Direction);
+
 /// Change one setting. The only way settings are mutated.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
