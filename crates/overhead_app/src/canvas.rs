@@ -2349,6 +2349,9 @@ impl Render for CanvasView {
 
         // Planning mode: the plan's steps and edges.
         let mut plan_edges: Vec<PlanEdgePaint> = Vec::new();
+        // The selected step's "Add after" bar: painted over the plan's
+        // lines (under them, a loop arc ran through its words).
+        let mut plan_toolbars: Vec<AnyElement> = Vec::new();
         for plan in self.scene.plans.clone() {
             let place = |r: Rect| -> Rect { r };
             let mut placed_steps = HashMap::new();
@@ -2388,7 +2391,7 @@ impl Render for CanvasView {
                         crate::loops::StepKind::Start | crate::loops::StepKind::Done
                     )
                 {
-                    card_layer.push(render_add_toolbar(
+                    plan_toolbars.push(render_add_toolbar(
                         plan.swarm,
                         crate::loops::StepId(step.id),
                         cam.to_screen(a.rect),
@@ -2736,6 +2739,7 @@ impl Render for CanvasView {
             .children(card_layer)
             .child(connector_layer)
             .child(plan_edge_layer)
+            .children(plan_toolbars)
             .children(popovers)
             .children(render_beacons(
                 beacons,
