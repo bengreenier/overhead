@@ -2544,3 +2544,19 @@ Landing notes:
   shrink, so with the card half off the left edge it read "D [needs
   review] [auth]". The chips are now left out unless the whole title fits
   beside them (`marks_width` estimates them); with room they show as before.
+
+## Wire plan steps by keyboard (feat/wire-steps-by-keyboard, 2026-11-28)
+
+- Planning was mouse-only: selecting a step meant clicking its card, and
+  wiring an outcome meant dragging its port (two critiques in a row).
+  Now, with a plan open, ⌘K offers "Select step…" (every step,
+  `SelectPlanStep`, the selected one ticked); with a step selected it also
+  leads with "Send “<outcome>” to…" for each of its outcomes (named as on
+  the card: done / not done, approved / changes requested, …), detail
+  "now: <where>", a page of every step, "End the run" and, when wired,
+  "Nowhere (unwire it)" — the same `StepChange::Exit` / `Unwire` a drag or
+  × sends, so ⌘Z undoes it. `CommandContext::plan_step` carries the open
+  plan and its selected step; `plan_step_items` builds the rows.
+- Verified live: ⌘K "select step" → Agent; ⌘K → Send “not done” to… →
+  Nowhere turned the port red ("not done → nowhere", 1 problem).
+- Not done: arrow keys in planning still move between branches, not steps.

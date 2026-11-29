@@ -619,6 +619,99 @@ pub struct CommandContext<'a> {
     pub loops: &'a [crate::loop_library::Entry],
     /// The demo board (demo-only settings are offered).
     pub demo: bool,
+    /// The open plan and its selected step, if any: steps can be selected
+    /// and their exits wired from here (the keyboard's way to do what
+    /// clicking a card and dragging a port do).
+    pub plan_step: Option<(SwarmId, Option<crate::loops::StepId>)>,
+}
+
+/// With a step selected on an open plan: "Send “done” to…" for each of its
+/// outcomes, a page of where it can go (every step, the end of the run,
+/// nowhere). What dragging a port onto a step does, by keyboard.
+fn plan_step_items(cx: &CommandContext) -> Vec<PaletteItem> {
+    use crate::loops::{LoopChange, Next, Outcome, StepChange};
+    let Some((swarm_id, selected)) = cx.plan_step else {
+        return Vec::new();
+    };
+    let Some(swarm) = cx.board.swarm(swarm_id) else {
+        return Vec::new();
+    };
+    let plan = &swarm.plan;
+    // Choosing a step (what clicking its card does).
+    let select = PaletteItem::page(
+        "Step",
+        "Select step…",
+        plan.steps
+            .iter()
+            .map(|s| {
+                PaletteItem::run(
+                    "Step",
+                    s.title.clone(),
+                    SelectPlanStep(swarm_id, Some(s.id)),
+                )
+                .checked(selected == Some(s.id))
+            })
+            .collect(),
+    );
+    let Some(step) = selected.and_then(|id| plan.step(id)) else {
+        return vec![select];
+    };
+    let step_id = step.id;
+    let (pass, fail) = crate::loops::outcome_words(&step.work, plan.fans_out());
+    let title_of = |next: &Next| match next {
+        Next::Step(id) => plan
+            .step(*id)
+            .map_or_else(|| "a missing step".to_string(), |s| s.title.clone()),
+        Next::Finish => "the end of the run".to_string(),
+    };
+    step.outcomes()
+        .into_iter()
+        .map(|outcome| {
+            let name = match &outcome {
+                Outcome::Pass if pass.is_empty() => "next".to_string(),
+                Outcome::Pass => pass.to_string(),
+                Outcome::Fail if fail.is_empty() => "fails".to_string(),
+                Outcome::Fail => fail.to_string(),
+                Outcome::Named(name) => name.clone(),
+            };
+            let now = step.exit(&outcome).map(|e| e.to);
+            let wire = |next: Next| {
+                UpdateLoop(
+                    swarm_id,
+                    LoopChange::Step(step_id, StepChange::Exit(outcome.clone(), next)),
+                )
+            };
+            let mut rows: Vec<PaletteItem> = plan
+                .steps
+                .iter()
+                .map(|to| {
+                    PaletteItem::run("Step", to.title.clone(), wire(Next::Step(to.id)))
+                        .checked(now == Some(Next::Step(to.id)))
+                })
+                .collect();
+            rows.push(
+                PaletteItem::run("Step", "End the run", wire(Next::Finish))
+                    .checked(now == Some(Next::Finish)),
+            );
+            if now.is_some() {
+                rows.push(PaletteItem::run(
+                    "Step",
+                    "Nowhere (unwire it)",
+                    UpdateLoop(
+                        swarm_id,
+                        LoopChange::Step(step_id, StepChange::Unwire(outcome.clone())),
+                    ),
+                ));
+            }
+            PaletteItem::page("Step", format!("Send “{name}” to…"), rows)
+                .asks(format!("Where “{name}” goes from {}", step.title))
+                .detail(
+                    now.as_ref()
+                        .map_or_else(|| "nowhere yet".into(), |n| format!("now: {}", title_of(n))),
+                )
+        })
+        .chain(std::iter::once(select))
+        .collect()
 }
 
 /// Places a new session could go: every swarm/worktree pair in use, plus
@@ -840,6 +933,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     // The selected branch's own actions, moved to the top below: with a
     // branch selected, ⌘K opens on what you can do to it, not on "Zoom in".
     let branch_start = items.len();
+    items.extend(plan_step_items(cx));
     if let Some(target) = cx.selected
         && let Some(SessionBody::Agent(_)) = cx.board.session(target.session).map(|s| &s.body)
     {
@@ -1542,6 +1636,7 @@ mod tests {
                 label_filter: None,
                 loops: &[],
                 demo: false,
+                plan_step: None,
             })
             .into_iter()
             .map(|i| i.title.to_string())
@@ -1585,6 +1680,7 @@ mod tests {
             label_filter: None,
             loops: &[],
             demo: false,
+            plan_step: None,
         });
         let settings_items = items
             .iter()
@@ -1598,6 +1694,71 @@ mod tests {
                 .filter(|d| !d.demo_only())
                 .count()
         );
+    }
+
+    #[test]
+    fn plan_steps_are_selected_and_wired_from_the_palette() {
+        use crate::loops::{LoopChange, LoopTemplate, Next, Outcome, StepChange};
+        let mut board = Board::default();
+        let swarm = board.create_swarm("s");
+        let plan = &mut board
+            .swarms
+            .iter_mut()
+            .find(|s| s.id == swarm)
+            .unwrap()
+            .plan;
+        plan.apply(&LoopChange::Template(LoopTemplate::ImplementReview));
+        let review = plan.steps.iter().find(|s| s.title == "Review").unwrap().id;
+        let settings = Settings::default();
+        let items = |step| {
+            palette_items(&CommandContext {
+                board: &board,
+                settings: &settings,
+                selected: None,
+                label_filter: None,
+                loops: &[],
+                demo: false,
+                plan_step: Some((swarm, step)),
+            })
+        };
+        // Plan open, nothing selected: choose a step.
+        let none = items(None);
+        let select = none
+            .iter()
+            .find(|i| i.title.as_ref() == "Select step…")
+            .unwrap();
+        let PaletteKind::Page(rows) = &select.kind else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        // Review selected: its two outcomes, each with where it goes now,
+        // leading the list.
+        let with = items(Some(review));
+        let titles: Vec<&str> = with.iter().map(|i| i.title.as_ref()).collect();
+        assert_eq!(titles[0], "Send “approved” to…", "{titles:?}");
+        assert_eq!(titles[1], "Send “changes requested” to…");
+        let back = &with[1];
+        assert_eq!(
+            back.detail.as_ref().map(|d| d.as_ref()),
+            Some("now: Implement")
+        );
+        let PaletteKind::Page(rows) = &back.kind else {
+            panic!()
+        };
+        // Every step, the end of the run, and unwiring.
+        let names: Vec<&str> = rows.iter().map(|r| r.title.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["Implement", "Review", "End the run", "Nowhere (unwire it)"]
+        );
+        assert!(rows[0].checked, "Implement is where it goes now");
+        let PaletteKind::Run(action) = &rows[2].kind else {
+            panic!()
+        };
+        assert!(action.partial_eq(&UpdateLoop(
+            swarm,
+            LoopChange::Step(review, StepChange::Exit(Outcome::Fail, Next::Finish))
+        )));
     }
 
     #[test]
@@ -1622,6 +1783,7 @@ mod tests {
                 label_filter: None,
                 loops: &[],
                 demo: false,
+                plan_step: None,
             })
             .into_iter()
             .map(|i| i.title.to_string())
@@ -1661,6 +1823,7 @@ mod tests {
             label_filter: None,
             loops: &loops,
             demo: false,
+            plan_step: None,
         });
         let page = |items: &[PaletteItem], title: &str| -> Vec<String> {
             let item = items
@@ -1709,6 +1872,7 @@ mod tests {
             label_filter: None,
             loops: &[],
             demo: false,
+            plan_step: None,
         });
         let hits: Vec<_> = items
             .iter()

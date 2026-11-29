@@ -2706,6 +2706,10 @@ impl Workspace {
             demo: cx
                 .try_global::<crate::settings::AgentInfo>()
                 .is_some_and(|i| i.demo),
+            plan_step: {
+                let canvas = self.canvas.read(cx);
+                canvas.planning().map(|swarm| (swarm, canvas.plan_step()))
+            },
         });
         let palette = cx.new(|cx| CommandPalette::new(items, cx));
         let sub = cx.subscribe_in(
