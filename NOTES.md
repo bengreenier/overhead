@@ -2510,9 +2510,12 @@ Landing notes:
 
 ## Far-out overlaps (fix/far-out-overlaps, 2026-11-28)
 
-- When a group's header band is too thin for its name (far out), the name
-  sits beside the group, to its left and whole, instead of over its first
-  stars (it was the Follow-up "at 4% the outermost swarm name overlaps").
+- When a group's header band is too thin for its name and only stars are
+  drawn (below FAR_ZOOM, 22%), the name sits beside the group, to its left
+  and whole, instead of over its first stars (it was the Follow-up "at 4%
+  the outermost swarm name overlaps"). From 22% up it stays centred over
+  the group with its labels: the first version moved it at 25–38% too,
+  where centred had room, and lost the "q3" chip.
 - Far-out status words ("needs input", "failed") go below their star, else
   above or right, whichever covers no other star (`far_word_spot`; never
   left, where the names now are). If every side is taken the word is left

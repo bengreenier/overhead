@@ -3304,10 +3304,11 @@ fn render_cluster(
         let pad = (16. * z).max(6.);
         // A name cut down to "Pr…" says nothing: when it won't fit across
         // the cluster, hide it and show it whole on hover instead.
-        // Too far out for the name to fit its band: beside the group, to
-        // its left (over its band, it sat on the group's first stars), and
-        // whole (the sky beside it is open).
-        let beside = outermost && !fits;
+        // Stars only (no captions) and the name can't fit its band: beside
+        // the group, to its left and whole (over the band it sat on the
+        // group's first stars). With captions, centred over the group still
+        // has room, and keeps its labels.
+        let beside = outermost && !fits && z < FAR_ZOOM;
         let hidden = !beside && hover_titles && cluster_title_hidden(frame, r_w(a, cam), z);
         let name_w = frame.title.chars().count() as f32 * size * 0.55 + 4.;
         return placed(a, cam)
