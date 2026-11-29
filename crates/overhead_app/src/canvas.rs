@@ -2492,7 +2492,14 @@ impl Render for CanvasView {
                 let _timed = crate::perf::Timed::start(crate::perf::Work::Paths);
                 paint_connectors(&connectors, edge_alpha, straight, bounds, z, window);
                 for (from, to, color) in lineage {
-                    paint_lineage(bounds.origin + from, bounds.origin + to, color, z, window);
+                    paint_lineage(
+                        bounds.origin + from,
+                        bounds.origin + to,
+                        color,
+                        z,
+                        !straight,
+                        window,
+                    );
                 }
                 for (cx_, cy_, r, ang, len, color) in arcs {
                     paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
@@ -2577,7 +2584,7 @@ fn push_session(
 
     for (a, frame) in nodes {
         if let Some(parent) = frame.parent
-            && let Some((pa, _)) = nodes.get(parent)
+            && let Some((pa, pa_frame)) = nodes.get(parent)
         {
             let from = paint.cam.to_screen(pa.rect);
             let to = paint.cam.to_screen(a.rect);
@@ -2589,9 +2596,10 @@ fn push_session(
                 paint.theme.text_muted.opacity(0.35)
             };
             let (start, end) = if paint.lod {
-                // Zoomed out: constellation lines, star to star.
-                let (fx, fy) = star_point(from);
+                // Zoomed out: constellation lines, star to star, leaving
+                // from under the parent's caption so they never cross it.
                 let (tx, ty) = star_point(to);
+                let (fx, fy) = star_line_start(pa_frame, from, paint, (tx, ty));
                 (point(px(fx), px(fy)), point(px(tx), px(ty)))
             } else {
                 (
@@ -2637,6 +2645,13 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .sum();
     let show_chips = whole && !labels.is_empty() && r.w >= chips_w + text_left + 60.;
     let hovered = paint.hovered == Some(&HoverTitle::Session(session.id));
+    // Centred over the card, so it sits right above the session's stars
+    // (laid out down the middle) rather than off at the card's left edge.
+    // gpui's own "…" misplaces centred text, so the title arrives cut.
+    // `shorten` errs short (0.55em a character); centred, the title may
+    // also run a little past the card's edges into the gap beside it.
+    let room = r.w + 24. - text_left - if show_chips { chips_w + 8. } else { 0. };
+    let title = shorten(&session.title, size * 0.92, room.max(0.));
     div()
         .absolute()
         .left(px(r.x))
@@ -2650,43 +2665,26 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .text_size(px(size))
         .line_height(px(band.min(r.h)))
         .text_color(theme.text)
-        // Not a flex row: gpui only ellipsizes text laid out in a block.
-        .child(
-            div()
-                .absolute()
-                .left(px(8.))
-                .top(px((band.min(r.h) - 7.) / 2.))
-                .child(star_dot(session.status, 7., theme)),
-        )
-        .when(whole, |d| {
-            d.child(
-                div()
-                    .ml(px(text_left))
-                    .mr(px(if show_chips { chips_w + 12. } else { 8. }))
-                    .whitespace_nowrap()
-                    .truncate()
-                    .child(session.title.clone()),
-            )
-        })
+        .flex()
+        .justify_center()
+        .items_center()
+        .gap(px(6.))
+        .child(star_dot(session.status, 7., theme))
+        .when(whole, |d| d.child(div().whitespace_nowrap().child(title)))
         .when(show_chips, |d| {
-            // Right after the title (estimated), else as far as fits.
-            let title_w = session.title.chars().count() as f32 * size * 0.45;
-            let left = (text_left + title_w + 8.).min(r.w - 8. - chips_w);
             d.child(
                 div()
-                    .absolute()
-                    .left(px(left))
-                    .top(px((band.min(r.h) - 18.) / 2.))
                     .flex()
                     .gap(px(4.))
                     .children(labels.into_iter().map(|l| label_chip(l, 1.))),
             )
         })
         .when(!whole && hovered, |d| {
+            let est = session.title.chars().count() as f32 * size * 0.55 + 16.;
             d.child(hover_label(
                 session.title.clone().into(),
                 size,
-                text_left - 6.,
+                r.w / 2. - est / 2.,
                 theme,
             ))
         })
@@ -3811,6 +3809,82 @@ fn star_point(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
 }
 
+/// A star's core radius: 2.2px for an empty branch, up to ~5px for a long
+/// one.
+fn star_core(frame: &NodeFrame) -> f32 {
+    let lines: usize = frame.entries.iter().map(|e| e.lines.len()).sum();
+    2.2 + (lines as f32).sqrt().min(12.) * 0.24
+}
+
+/// The middle band's caption under a star (`r`: the branch on screen):
+/// whether its name shows, and how many lines of its latest words may.
+/// `None`: no caption at this zoom.
+fn star_caption(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<(bool, usize)> {
+    if paint.cam.zoom < FAR_ZOOM || r.w < 48. {
+        return None;
+    }
+    let line_h = LOD_TEXT + 4.;
+    let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
+    let whole = paint.branch_name(frame).is_some()
+        && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
+    Some((whole, room))
+}
+
+/// The box a star's caption takes on screen (estimated, a little
+/// generous), so lines to its children can keep out of the words.
+fn star_caption_box(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<Rect> {
+    let (whole, room) = star_caption(frame, r, paint)?;
+    let line_h = LOD_TEXT + 4.;
+    let width = r.w.max(60.);
+    // Text runs about 0.52em a character (as `fit_words` estimates).
+    let em = LOD_TEXT * 0.55;
+    let mut text_w = frame.status.label().chars().count().max(11) as f32 * em;
+    if whole {
+        text_w = text_w.max(frame.label.chars().count() as f32 * em);
+    }
+    let preview = if room > 0 && !frame.preview.is_empty() {
+        let text = fit_words(&frame.preview, width, room);
+        let chars = text.chars().count() as f32;
+        text_w = text_w.max(chars * em);
+        let per_line = (width / (LOD_TEXT * 0.52)).max(8.);
+        ((chars / per_line).ceil() as usize).clamp(1, room)
+    } else {
+        0
+    };
+    let text_w = text_w.min(width);
+    let (sx, sy) = star_point(r);
+    let top = sy + star_core(frame) + 4.;
+    let lines = usize::from(whole) + 1 + preview;
+    Some(Rect::new(
+        sx - text_w / 2. - 4.,
+        top,
+        text_w + 8.,
+        lines as f32 * line_h + 6.,
+    ))
+}
+
+/// Where a zoomed-out line to a child star at `(tx, ty)` leaves its parent
+/// star (`r`, on screen): under the parent's caption when there's room,
+/// else from the caption's side nearest the child, so it never crosses the
+/// words.
+fn star_line_start(frame: &NodeFrame, r: Rect, paint: &Paint, (tx, ty): (f32, f32)) -> (f32, f32) {
+    let (sx, sy) = star_point(r);
+    let Some(cap) = star_caption_box(frame, r, paint) else {
+        return (sx, sy);
+    };
+    if cap.bottom() < ty - 8. {
+        return (sx, cap.bottom());
+    }
+    let y = cap.y + cap.h / 2.;
+    if tx < cap.x {
+        (cap.x, y)
+    } else if tx > cap.right() {
+        (cap.right(), y)
+    } else {
+        (sx, sy)
+    }
+}
+
 /// A branch seen from far away: a star whose size is how much it has
 /// produced and whose colour is its state, with (in the middle band) its
 /// name, state and latest line beneath it. No box.
@@ -3825,9 +3899,7 @@ fn render_star(
     let theme = paint.theme;
     let r = paint.cam.to_screen(a.rect);
     let (sx, sy) = star_point(r);
-    let lines: usize = frame.entries.iter().map(|e| e.lines.len()).sum();
-    // 2.2px for an empty branch, up to ~5px for a long one.
-    let core = 2.2 + (lines as f32).sqrt().min(12.) * 0.24;
+    let core = star_core(frame);
     let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
     let mut halo = color;
     halo.a = 0.8;
@@ -3863,7 +3935,7 @@ fn render_star(
     });
 
     // Middle band: name, state and the latest line, centred under the star.
-    let label = (paint.cam.zoom >= FAR_ZOOM && r.w >= 48.).then(|| {
+    let label = star_caption(frame, r, paint).map(|(whole, room)| {
         let word = if waiting {
             "needs input"
         } else if frame.in_background() {
@@ -3872,11 +3944,7 @@ fn render_star(
             frame.status.label()
         };
         let line_h = LOD_TEXT + 4.;
-        let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
         let width = r.w.max(60.);
-        let name = paint.branch_name(frame);
-        let whole = name.is_some()
-            && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -5671,14 +5739,21 @@ fn paint_lineage(
     to: Point<Pixels>,
     color: Hsla,
     zoom: f32,
+    // Bowed upward, so it reads as a link rather than a rule. Zoomed out
+    // it runs straight, star to star: the stars sit between the names
+    // above them and the captions below, and a bow would cut the names.
+    bowed: bool,
     window: &mut Window,
 ) {
     let (x0, y0) = (f32::from(from.x), f32::from(from.y));
     let (x3, y3) = (f32::from(to.x), f32::from(to.y));
     let dir = if x3 >= x0 { 1. } else { -1. };
     let pull = ((x3 - x0).abs() * 0.5).max(40. * zoom);
-    // Bowed upward, so it reads as a link rather than a rule.
-    let bow = ((x3 - x0).abs() * 0.18).min(90. * zoom.max(0.3));
+    let bow = if bowed {
+        ((x3 - x0).abs() * 0.18).min(90. * zoom.max(0.3))
+    } else {
+        0.
+    };
     let (x1, y1, x2, y2) = (x0 + pull * dir, y0 - bow, x3 - pull * dir, y3 - bow);
     let at = |t: f32| {
         let u = 1. - t;

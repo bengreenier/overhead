@@ -2052,3 +2052,21 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+- 2026-11-28: landed #115 (loops phase 6 + rough-edge fixes) as 17f8f77; main verified (fmt, 289/290 tests, clippy both), validation dispatched.
+
+## Review fixes from the r/dev-style review (2026-11-28)
+
+### 1. Zoomed-out view (fix/lod-overview)
+
+- Captions: `strip_links` reads a link still streaming in ("See [RFC
+  6749](https://data…") as its text (was raw markdown, wrapped mid-URL).
+- Lines to child stars leave from under the parent's caption, or from its
+  side when the children sit too close below (`star_caption_box`,
+  `star_line_start`); they used to run through "done" and the preview.
+- Session titles centre over the card (over the stars, which are laid out
+  down the middle), cut by `shorten` with a little overflow room; a
+  terminal's "bench" no longer floats ~200px from its star.
+- Lineage (helper) arcs run straight star to star when zoomed out: the
+  upward bow cut through the now-centred titles and chips.
+- Checked by screenshot at 44% (demo). No unit test for the canvas parts
+  (they need a window); the caption fix has one.
