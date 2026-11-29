@@ -2646,3 +2646,17 @@ Landing notes:
 - Verified live: ⌘, opens it beside the board; picking "Kind → Swarm"
   regrouped the board behind it; esc and ⌘W close, also after a click and
   after ⌘, re-fronts it. README keybindings shot redone as the window.
+
+## Idle CPU at fit under 30% (perf/far-lines, 2026-11-29)
+
+- After #149 an untouched 1,024-session board (10% streaming) at fit sat
+  at 39% CPU; the line layer took ~46 ms/s. Not the connectors: with
+  sparks off it fell to 5 ms/s. Each spark is ~15 quads (head + tail) and
+  hundreds were in flight, on lines a few pixels long far out. Far out
+  (z < FAR_ZOOM) no sparks now; the lit trail (#151) shows work there.
+  Result: untouched CPU 39 → 26% (target ≤ 30% met), and frames come only
+  with output (24 → 11 fps; each includes a relayout, so frame_avg reads
+  higher, total work lower). Pan@fit unchanged (~96 fps, max ~15 ms).
+- Tried and dropped: straight connectors built as triangles
+  (`Path::push_triangle`) instead of the stroke tessellator: ~10% of the
+  layer, not worth losing the stroke's anti-aliasing.
