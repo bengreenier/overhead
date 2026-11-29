@@ -2416,8 +2416,13 @@ impl Render for CanvasView {
                     .spark
                     .map(|t| now.duration_since(t).as_secs_f32() / SPARK_SECS)
                     .filter(|p| *p < 1.0);
+                // Far out a spark would run down a line a few pixels long:
+                // unseen, yet ~15 shapes each, and a streaming board had
+                // hundreds (most of the line layer's time). The lit trail
+                // already says the branch is working.
                 if let (Some(t), Some(parent)) = (progress, n.parent)
                     && window_active
+                    && z >= FAR_ZOOM
                     && let Some((pa, _)) = nodes.get(parent)
                     && a.rect.intersects(&visible)
                 {
