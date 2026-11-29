@@ -181,7 +181,10 @@ impl Render for HelpOverlay {
                 };
                 row(label, keys)
             }))
-            .child(row("Move between branches".into(), "← ↑ → ↓".into()))
+            .child(row(
+                "Move between branches (plan steps, in a plan)".into(),
+                "← ↑ → ↓".into(),
+            ))
             .child(row(
                 "Zoom at the pointer / pan".into(),
                 "scroll / drag".into(),
