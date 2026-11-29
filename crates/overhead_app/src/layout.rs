@@ -257,8 +257,17 @@ pub struct LayoutConfig {
 }
 
 /// A branch's (or terminal grid's) height in the compact zoomed-out layout:
-/// room for its star and a caption of a few lines below it.
+/// room for its star and a caption of a few lines below it. Every branch
+/// gets all of it (a short one too): its star's name and state need about
+/// 50px under the star, which at the middle band's least zoom (22%) is 200
+/// canvas units with the gap to the next row; less and captions ran into
+/// the row below.
 pub const COMPACT_HEIGHT: f32 = 200.0;
+
+/// A card's title band in the compact layout. The zoomed-out title is about
+/// 20px tall; at 22% that's 92 canvas units. With the full-size band (44)
+/// it rose out of the card into the swarm's own title above it.
+pub const COMPACT_CARD_HEADER: f32 = 92.0;
 
 impl Default for LayoutConfig {
     fn default() -> Self {
@@ -293,6 +302,16 @@ impl Default for LayoutConfig {
 }
 
 impl LayoutConfig {
+    /// The card's title band, taller in the compact layout (see
+    /// [`COMPACT_CARD_HEADER`]).
+    pub fn card_header(&self) -> f32 {
+        if self.compact.is_some() {
+            self.card_header.max(COMPACT_CARD_HEADER)
+        } else {
+            self.card_header
+        }
+    }
+
     fn axis(&self, depth: usize) -> Axis {
         self.axes
             .get(depth)
@@ -1554,7 +1573,7 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
     let frame = match &session.body {
         SessionBody::Agent(agent) => {
             let mut nodes = Vec::new();
-            let (w, h) = layout_node(cx, &agent.root, pad, config.card_header, None, &mut nodes);
+            let (w, h) = layout_node(cx, &agent.root, pad, config.card_header(), None, &mut nodes);
             // The first branch is named for the worktree it works in (the
             // Git logo, then "auth/tokens"), not a generic "main line" (kept
             // when it has none). Long names truncate where they're drawn.
@@ -1567,7 +1586,7 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             }
             SessionFrame {
                 id,
-                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header + h + pad),
+                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header() + h + pad),
                 nodes,
                 cell_width: 0.0,
             }
@@ -1580,10 +1599,11 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             let w = f32::from(term.cols) * cell_width + inset;
             let h =
                 f32::from(term.rows) * crate::terminal::line_height(config.terminal_font) + inset;
-            let h = config.compact.map_or(h, |c| h.min(c));
+            // Compact: every grid takes the same room (see COMPACT_HEIGHT).
+            let h = config.compact.unwrap_or(h);
             SessionFrame {
                 id,
-                rect: Rect::new(0.0, 0.0, w, config.card_header + h),
+                rect: Rect::new(0.0, 0.0, w, config.card_header() + h),
                 nodes: Vec::new(),
                 cell_width,
             }
@@ -1869,7 +1889,8 @@ fn layout_node(
         &entries,
         &card_heights(config, permission.as_ref(), question.as_ref()),
     );
-    let node_h = config.compact.map_or(node_h, |c| node_h.min(c));
+    // Compact: every branch takes the same room (see COMPACT_HEIGHT).
+    let node_h = config.compact.unwrap_or(node_h);
 
     // The node first (its x is set once its children's width is known),
     // then its children left to right from 0, shifted under it after: each
@@ -1985,7 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_layout_packs_branches_into_a_stars_room() {
+    fn compact_layout_gives_every_branch_a_stars_room() {
         let board = mock::board();
         let clusters = build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]);
         let mut measure = FixedTextMeasure { advance: 7.0 };
@@ -2001,27 +2022,30 @@ mod tests {
             ..LayoutConfig::default()
         };
         let compact = layout_with(&board, &clusters, &config, &mut measure, None);
-        // No branch or terminal takes more than a star's room...
+        // Every branch and terminal takes exactly a star's room: tall
+        // ones shrink to it, short ones grow to it (their caption needs it
+        // at the middle band's least zoom, or it runs into the next row).
         for s in &compact.sessions {
             for n in &s.nodes {
-                assert!(n.rect.h <= COMPACT_HEIGHT, "{:?}", n.rect);
+                assert_eq!(n.rect.h, COMPACT_HEIGHT, "{:?}", n.rect);
             }
             if s.nodes.is_empty() {
-                assert!(
-                    s.rect.h <= config.card_header + COMPACT_HEIGHT,
+                assert_eq!(
+                    s.rect.h,
+                    config.card_header() + COMPACT_HEIGHT,
                     "{:?}",
                     s.rect
                 );
             }
         }
-        // ...so the board is shorter, and nothing else changes: same
-        // sessions, same branches, same widths.
-        assert!(
-            compact.bounds.h + 150.0 < full.bounds.h,
-            "{:?} vs {:?}",
-            compact.bounds,
-            full.bounds
-        );
+        let tall = full
+            .sessions
+            .iter()
+            .flat_map(|s| &s.nodes)
+            .filter(|n| n.rect.h > COMPACT_HEIGHT)
+            .count();
+        assert!(tall > 0, "the board has tall branches to shrink");
+        // Nothing else changes: same sessions, same branches, same widths.
         assert_eq!(compact.sessions.len(), full.sessions.len());
         for (c, f) in compact.sessions.iter().zip(&full.sessions) {
             assert_eq!(c.id, f.id);

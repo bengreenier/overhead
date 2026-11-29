@@ -324,6 +324,8 @@ struct GhostSession {
 /// Per-frame drawing state shared by the render helpers.
 struct Paint<'a> {
     cam: Camera,
+    /// The card's title band in the current layout (canvas units).
+    card_header: f32,
     theme: &'a Theme,
     lod: bool,
     selected: Option<&'a Target>,
@@ -1133,7 +1135,7 @@ impl CanvasView {
             }
             // A session's area includes its title band, which can rise above
             // the card when zoomed out (see `lod_title`).
-            let header = LayoutConfig::default().card_header * camera.zoom;
+            let header = self.layout_config.card_header() * camera.zoom;
             let band = header.max(LOD_TEXT + 9.);
             if let Some((id, _)) = self.hit_cards.iter().rev().find(|(_, r)| {
                 let s = camera.to_screen(*r);
@@ -1987,6 +1989,7 @@ impl Render for CanvasView {
         let annotations = self.board.read(cx).annotations.clone();
         let find_query = self.find_query.clone();
         let paint = Paint {
+            card_header: self.layout_config.card_header(),
             find_query: find_query.as_deref(),
             annotations: &annotations,
             cam,
@@ -2675,6 +2678,7 @@ fn push_session(
         paint.theme,
         paint.terms.get(&session.id),
         annotation,
+        paint.card_header,
     ));
 
     for (a, frame) in nodes {
@@ -2718,7 +2722,7 @@ fn push_session(
 fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     let theme = paint.theme;
     let r = paint.cam.to_screen(card.rect);
-    let header = LayoutConfig::default().card_header * paint.cam.zoom;
+    let header = paint.card_header * paint.cam.zoom;
     let band = header.max(LOD_TEXT + 9.);
     if r.w < 16. {
         return div().into_any_element();
@@ -3285,6 +3289,7 @@ fn render_card(
     theme: &Theme,
     term_view: Option<&TermView>,
     annotation: Option<&crate::model::Annotation>,
+    card_header: f32,
 ) -> AnyElement {
     let z = cam.zoom;
     let (detail, cost) = match &session.body {
@@ -3367,7 +3372,7 @@ fn render_card(
         };
         let r = cam.to_screen(a.rect);
         let middle = cam.zoom >= FAR_ZOOM;
-        let header = LayoutConfig::default().card_header * cam.zoom;
+        let header = card_header * cam.zoom;
         let (sx, sy) = if middle {
             (r.x + r.w / 2., r.y + header + 10f32.min(r.h / 2.))
         } else {

@@ -31,7 +31,7 @@ pub struct Waiting {
     /// What can happen next: (label, outcome). Empty: nothing to pick (it
     /// waits for the other branches, or for room under the agent cap).
     pub choices: Vec<(String, Outcome)>,
-    /// Why there's nothing to pick, when there isn't.
+    /// Why there's nothing to pick, or what the picks mean (Jev).
     pub note: Option<String>,
 }
 
@@ -238,7 +238,10 @@ impl DryRun {
                     c
                 } else if jev.contains(&t.id) {
                     // Jev passes at its threshold; the labels say which side
-                    // of it each pick is.
+                    // of it each pick is, and the note why there are two.
+                    note = Some(format!(
+                        "Jev answers how likely the goal is met; the loop passes at {pass_at:.2} or more."
+                    ));
                     vec![
                         (format!("Jev: achieved (p ≥ {pass_at:.2})"), Outcome::Pass),
                         (format!("Jev: not yet (p < {pass_at:.2})"), Outcome::Fail),
@@ -560,6 +563,11 @@ mod tests {
         let w = run.waiting();
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].title, "review");
+        // It says why there are two choices and where the line is.
+        assert!(
+            w[0].note.as_deref().is_some_and(|n| n.contains("0.80")),
+            "{w:#?}"
+        );
         pick(&mut run, "Jev: not yet (p < 0.80)");
         assert_eq!(run.round(), 2, "fail goes back to work");
         pick(&mut run, "Finishes its turn");
