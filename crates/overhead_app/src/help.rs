@@ -45,6 +45,10 @@ pub const TERMS: &[(&str, &str)] = &[
         "One pass through a loop's steps. Limits count rounds, dollars and minutes.",
     ),
     (
+        "Trail",
+        "How long a branch has worked: its line lights a fifth at once, all of it after five minutes.",
+    ),
+    (
         "$goal · $round · $limit",
         "In a prompt: the goal, this round's number, the most rounds. $step.reply is an earlier step's reply.",
     ),
