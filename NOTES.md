@@ -96,10 +96,18 @@ project.
       (the harness counted each phase's idle tail). 8.3: Metal System Trace
       (pan at fit, 1,024 sessions): GPU busy 32%, 4.3 ms/frame avg, p95
       9.6 ms (over 120 Hz's 8.3 ms), mostly fragment work.
-- [ ] GPU at fit: p95 9.6 ms a frame. Suspect blurred glows (stars, card
-      shadows) and the nebula; cut blur/shadow counts when zoomed out and
-      re-trace (`xcrun xctrace record --template 'Metal System Trace'
-      --attach PID`; export `metal-gpu-intervals`).
+- [x] GPU at fit (2026-11-28, `perf/zoom-to-fit-gpu`): re-traced first
+      (Metal System Trace, pan at fit, 1,024 sessions, 10% live, ~526
+      waiting): p95 7.1–7.5 ms, max ~17.6 ms. Nebula off / background stars
+      off: no change (noise). Bright-star glows off: p95 3.4, max ~5.
+      The halo is invisible at that size even magnified with contrast
+      boosted, so below FAR_ZOOM (dots only) bright stars don't glow; from
+      FAR_ZOOM in they look as before. After: p95 3.4 ms, max 5.6–6.3, GPU
+      busy 22 → 14%; CPU frame time unchanged (4.4–4.8 ms). Tried: a
+      smaller blur (p95 5.1–5.4) and two flat translucent disks (GPU as
+      cheap as none, but much louder than the real glow).
+      Visible change: hundreds of overlapping halos left a grey haze over
+      the whole board at fit; that's gone (darker sky, swarm colours show).
 - [x] Relayout budget (2026-11-26, plan item 4 part 1, `perf/relayout`):
       `layout::layout_budgeted` always lays out changed sessions on or near
       screen (2× the view), then gives off-screen changed sessions 2 ms,
