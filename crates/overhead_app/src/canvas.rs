@@ -4594,9 +4594,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .map(|d| match paint.branch_name(frame) {
                     Some(name) => d.child(name.clone()),
                     // The first branch, named for the worktree the group
-                    // header above already names: call it what it is
-                    // rather than leave the header blank.
-                    None => d.text_color(theme.text_muted).child("Trunk"),
+                    // header above already names: no heading at all. The
+                    // session's name is on the line above and its prompt
+                    // is the first thing in the card ("Trunk" meant
+                    // nothing; either name repeated a neighbour).
+                    None => d,
                 }),
         )
         .children(
