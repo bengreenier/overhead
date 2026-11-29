@@ -794,7 +794,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     if !waiting.is_empty() {
         items.push(
             PaletteItem::run("Agent", "Next branch needing input", NextNeedsInput)
-                .detail(format!("{} waiting", waiting.len())),
+                .detail(format!("{} need input", waiting.len())),
         );
         items.push(PaletteItem::page(
             "Agent",
@@ -1236,11 +1236,11 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
         Some(run) => {
             let state = match &run.state {
                 RunState::Running if run.awaiting_approval().is_some() => {
-                    "waiting for check approval".to_string()
+                    "check needs approval".to_string()
                 }
                 RunState::Running if !run.checks().is_empty() => "checking".to_string(),
                 RunState::Running | RunState::Paused if run.asking().is_some() => {
-                    "waiting for you".to_string()
+                    "needs input".to_string()
                 }
                 RunState::Running if run.merging() => "merging".to_string(),
                 RunState::Running if run.judge().is_some() => "judging".to_string(),

@@ -2081,3 +2081,11 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   headed where the jump sent it; any other camera move drops it.
 - Checked by screenshot: ⌘J from 44% lands Proposal C whole, ⌘J again
   lands Profile cold start.
+
+### 3. One word for "needs you" (fix/needs-input-wording)
+
+- `Status::Waiting.label()` is "needs input" (was "waiting"), matching the
+  canvas and top bar; `ReasoningNode::status_label` says "in background"
+  while tasks it started still run (the canvas's "⧗ N in background").
+  Palette: "N need input"; loop status: "needs input", "check needs
+  approval". Saved boards store the enum name, not the label.
