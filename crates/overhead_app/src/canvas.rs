@@ -1684,6 +1684,7 @@ impl CanvasView {
         self.layout_config.axes = settings.flow.axes();
         self.layout_config.visible_turns = settings.visible_turns;
         self.layout_config.terminal_font = settings.terminal_font_size;
+        self.layout_config.max_entries_height = settings.branch_height;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
         // On-screen sessions (and a margin) are always laid out fresh;
@@ -5355,6 +5356,49 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .h(px(frame.entries_view * z))
         .overflow_hidden()
         .child(entries)
+        // Scrolled up on a branch that's still working: its new output is
+        // below; this takes you back to it (and following it again).
+        .when(
+            range > 0.0 && live && top < range - 0.5 && paint.scroll.contains_key(&target),
+            |d| {
+                let color = theme.status(Status::Running);
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6. * z))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("follow-{session}-{}", frame.id)))
+                                .px(px(8. * z))
+                                .py(px(2. * z))
+                                .rounded(px(10. * z))
+                                .bg(theme.surface_raised)
+                                .border(px(z.max(0.5)))
+                                .border_color(color.opacity(0.6))
+                                .text_size(px(11. * z))
+                                .text_color(color)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(color.opacity(0.15)))
+                                .on_click({
+                                    let target = target.clone();
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.dispatch_action(
+                                            Box::new(crate::commands::FollowLatest(target.clone())),
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .child("↓ new output"),
+                        ),
+                )
+            },
+        )
         .when(range > 0.0, |d| {
             let view = frame.entries_view;
             let thumb = (view * view / frame.entries_h).max(24.0);
@@ -6595,6 +6639,16 @@ fn cull_entries(
         out.push(spacer(hidden - config.entry_gap));
     }
     out
+}
+
+impl CanvasView {
+    /// Back to a branch's latest output, following it again ("↓ new
+    /// output").
+    pub fn follow_latest(&mut self, target: &Target, cx: &mut Context<Self>) {
+        if self.node_scroll.remove(target).is_some() {
+            cx.notify();
+        }
+    }
 }
 
 /// Remember a branch's scroll; at the bottom it follows new output again.

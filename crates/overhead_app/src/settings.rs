@@ -181,6 +181,7 @@ pub enum SettingChange {
     /// Seconds for layout animations to settle; 0 disables them.
     AnimationDuration(f32),
     VisibleTurns(usize),
+    BranchHeight(f32),
     TerminalFontSize(f32),
     AgentMode(AgentMode),
     AgentModel(&'static str),
@@ -234,6 +235,9 @@ pub struct Settings {
     pub notifications: bool,
     /// Turns a branch shows before folding older ones (0: all).
     pub visible_turns: usize,
+    /// How tall a branch's output grows (world px at 100%) before it
+    /// scrolls inside its box.
+    pub branch_height: f32,
     /// The FPS meter over the canvas.
     pub show_fps: bool,
     /// Zoomed out, names that don't fit hide and show on hover (instead of
@@ -311,6 +315,7 @@ impl Default for Settings {
             agent_command: None,
             notifications: true,
             visible_turns: 3,
+            branch_height: crate::layout::LayoutConfig::default().max_entries_height,
             show_fps: false,
             hover_titles: true,
             intro_animation: true,
@@ -434,6 +439,7 @@ impl Settings {
             }
             SettingChange::AnimationDuration(v) => self.animation_duration = v,
             SettingChange::VisibleTurns(n) => self.visible_turns = n,
+            SettingChange::BranchHeight(v) => self.branch_height = v,
             SettingChange::TerminalFontSize(v) => self.terminal_font_size = v,
             SettingChange::AgentMode(m) => self.agent_mode = m,
             SettingChange::AgentTools(t) => self.agent_tools = t,
@@ -463,6 +469,7 @@ impl Settings {
             SettingChange::MaxZoom(v) => eq(self.max_zoom, v),
             SettingChange::AnimationDuration(v) => eq(self.animation_duration, v),
             SettingChange::VisibleTurns(n) => self.visible_turns == n,
+            SettingChange::BranchHeight(v) => eq(self.branch_height, v),
             SettingChange::TerminalFontSize(v) => eq(self.terminal_font_size, v),
             SettingChange::AgentMode(m) => self.agent_mode == m,
             SettingChange::AgentTools(t) => self.agent_tools == t,
@@ -827,6 +834,23 @@ pub fn definitions() -> Vec<SettingDef> {
                     .into_iter()
                     .map(|(label, n)| (label.into(), SettingChange::VisibleTurns(n)))
                     .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Branch height",
+            description: "How tall a branch's output grows before it scrolls inside its box.",
+            details: "A taller box shows more of a long reply at once; a shorter one fits more branches on screen. Scrolled up on a working branch, \"↓ new output\" takes you back to the latest.",
+            control: Control::Choice(|| {
+                [
+                    ("Short", 280.0f32),
+                    ("Medium", 420.0),
+                    ("Tall", 640.0),
+                    ("Very tall", 960.0),
+                ]
+                .into_iter()
+                .map(|(label, v)| (label.into(), SettingChange::BranchHeight(v)))
+                .collect()
             }),
         },
     ]

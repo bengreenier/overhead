@@ -5490,6 +5490,12 @@ impl Render for Workspace {
                     this.retry_set_aside(cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::FollowLatest, _, cx| {
+                    let target = a.0.clone();
+                    this.with_canvas(cx, |c, cx| c.follow_latest(&target, cx));
+                }),
+            )
             .on_action(cx.listener(|_, a: &crate::commands::RevealFile, _, _| reveal_file(&a.0)))
             .on_action(
                 cx.listener(|this, _: &RejectSelected, _, cx| this.answer_selected(false, cx)),
