@@ -6,6 +6,10 @@
 //! session directly on the canvas. Adding a new way to slice sessions means
 //! adding a variant to `GroupKey` and a match arm in `ClusterKey::of`.
 
+/// What sessions outside any swarm are grouped under ("No swarm" read
+/// like an error).
+pub const UNSORTED: &str = "Unsorted";
+
 use crate::model::{Board, Session, SessionId, SessionKind, Status, SwarmId, WorktreeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,7 +44,7 @@ impl ClusterKey {
             ClusterKey::Swarm(Some(id)) => board
                 .swarm(id)
                 .map_or_else(|| id.to_string(), |s| s.name.clone()),
-            ClusterKey::Swarm(None) => "No swarm".into(),
+            ClusterKey::Swarm(None) => UNSORTED.into(),
             ClusterKey::Worktree(Some(id)) => board.worktree(id).map_or_else(
                 || id.to_string(),
                 |w| {

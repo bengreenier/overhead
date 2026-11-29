@@ -110,10 +110,18 @@ fn strip_links(text: &str) -> String {
     let mut rest = text;
     while let Some(open) = rest.find('[') {
         let Some(close) = rest[open..].find("](").map(|i| open + i) else {
+            // A link still streaming in ("See [RFC 67"): its text so far.
+            if !rest[open..].contains(']') {
+                out.push_str(&rest[..open]);
+                rest = &rest[open + 1..];
+            }
             break;
         };
+        // Its address still streaming in: the text, and none of the URL.
         let Some(end) = rest[close..].find(')').map(|i| close + i) else {
-            break;
+            out.push_str(&rest[..open]);
+            out.push_str(&rest[open + 1..close]);
+            return out;
         };
         out.push_str(&rest[..open]);
         out.push_str(&rest[open + 1..close]);
@@ -1882,6 +1890,15 @@ mod tests {
             "See [RFC 6749](https://www.ietf.org/doc/html/rfc6749).",
         )]);
         assert_eq!(preview_of(&n), "See RFC 6749.");
+        // Mid-stream, an unfinished link still reads as its text.
+        for partial in ["See [RFC 6749](https://data", "See [RFC 67"] {
+            let n = node(vec![Entry::new(EntryKind::Message, partial)]);
+            assert!(
+                matches!(preview_of(&n).as_str(), "See RFC 6749" | "See RFC 67"),
+                "{partial}: {}",
+                preview_of(&n)
+            );
+        }
         // A short last sentence brings the one before it.
         let n = node(vec![Entry::new(
             EntryKind::Message,

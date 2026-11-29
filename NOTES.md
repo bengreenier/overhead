@@ -2052,6 +2052,74 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+- 2026-11-28: landed #115 (loops phase 6 + rough-edge fixes) as 17f8f77; main verified (fmt, 289/290 tests, clippy both), validation dispatched.
+
+## Review fixes from the r/dev-style review (2026-11-28)
+
+### 1. Zoomed-out view (fix/lod-overview)
+
+- Captions: `strip_links` reads a link still streaming in ("See [RFC
+  6749](https://data…") as its text (was raw markdown, wrapped mid-URL).
+- Lines to child stars leave from under the parent's caption, or from its
+  side when the children sit too close below (`star_caption_box`,
+  `star_line_start`); they used to run through "done" and the preview.
+- Session titles centre over the card (over the stars, which are laid out
+  down the middle), cut by `shorten` with a little overflow room; a
+  terminal's "bench" no longer floats ~200px from its star.
+- Lineage (helper) arcs run straight star to star when zoomed out: the
+  upward bow cut through the now-centred titles and chips.
+- Checked by screenshot at 44% (demo). No unit test for the canvas parts
+  (they need a window); the caption fix has one.
+
+### 2. ⌘J lands on the card (fix/jump-shows-card)
+
+- A jump from the zoomed-out view framed the branch's rect before the
+  switch to full cards had finished (off-screen sessions catch up over
+  later frames and re-pack the board), so the camera settled between
+  cards with the target's header off screen. `Canvas.focus_hold` follows
+  a moved target for up to `FOCUS_HOLD` (1.5s) while the camera is still
+  headed where the jump sent it; any other camera move drops it.
+- Checked by screenshot: ⌘J from 44% lands Proposal C whole, ⌘J again
+  lands Profile cold start.
+
+### 3. One word for "needs you" (fix/needs-input-wording)
+
+- `Status::Waiting.label()` is "needs input" (was "waiting"), matching the
+  canvas and top bar; `ReasoningNode::status_label` says "in background"
+  while tasks it started still run (the canvas's "⧗ N in background").
+  Palette: "N need input"; loop status: "needs input", "check needs
+  approval". Saved boards store the enum name, not the label.
+
+### 4. Which repo is this? (fix/show-repo-name)
+
+- The top bar shows the repository's folder name (full path on hover)
+  instead of "overhead", and the window title is "<repo> — overhead" (the
+  Window menu, ⌘`, Mission Control). The demo still says "overhead".
+
+### 5. "No swarm" read like an error (fix/no-swarm-label)
+
+- Sessions outside any swarm group under "Unsorted" (`grouping::UNSORTED`;
+  top bar's per-swarm count "unsorted"). A placement outside a swarm is
+  just its worktree ("New agent in main"); the move-to-swarm palette list
+  offers "None". Agent-facing board-tool text keeps "no swarm".
+
+### 6. Planning clutter (fix/planning-clutter)
+
+- Limits on rounds show once, on the Goal card ("Rounds: ≤ 5 · $5 · 60 min
+  · stops if stuck ×2"); each edge back to the entry says "… ↺ new round"
+  (it used to repeat the whole limits string).
+- Template row: plain names; the field description says "Picking one
+  replaces the steps you have." (was "(replaces your steps)" on each).
+- An empty swarm's hint no longer repeats ▶ Start beside the rail's own
+  ("No sessions yet. ▶ Start runs the loop's first round here."); "Set
+  goal…" stays as a button when there's no goal.
+- The planning inspector's header has ▶ Start (when the loop can start):
+  the rail's button is ~6px tall while the canvas is zoomed out to fit the
+  plan, and flooring its size would push it into the plan cards.
+- Follow-up (found by the strict critique): with ▶ Start added, the
+  inspector header overflowed its 360px ("Done" hit the window edge). The
+  title row now holds the title (truncating) and Done; ▶ Start / ▶ Dry run
+  sit on a row of their own.
 
 ### 7. The palette opens on what needs you (fix/palette-urgent-first)
 
