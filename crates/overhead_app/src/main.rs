@@ -56,9 +56,6 @@ use settings::Settings;
 use theme::Theme;
 use workspace::Workspace;
 
-/// Where plain keys belong to the canvas: the workspace, but not a
-/// terminal or the Settings overlay.
-
 /// What the window shows.
 enum Launch {
     /// The scripted demo board with a mock backend (`--demo`).

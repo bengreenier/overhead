@@ -201,7 +201,8 @@ pub fn shortcuts() -> Vec<Shortcut> {
     ]
 }
 
-/// Where the canvas's own plain keys apply.
+/// Where plain keys belong to the canvas: the workspace, but not a
+/// terminal or the Settings overlay.
 const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
 
 /// Bindings nobody can change: plain keys that only mean something in one
