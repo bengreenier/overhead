@@ -3006,7 +3006,13 @@ fn caption_width(r: Rect, stars: &[(f32, f32)]) -> f32 {
     if nearest.is_finite() {
         (nearest - 12.).min(280.).max(own)
     } else {
-        own.max(200.).min(280.).max(own)
+        // Alone on its band: room for a full name (a wider column keeps
+        // its width: `clamp` would panic).
+        if own >= 280. {
+            own
+        } else {
+            own.clamp(200., 280.)
+        }
     }
 }
 
@@ -3070,7 +3076,11 @@ fn title_width(r: Rect, urgent: bool, titles: &[TitleSpot]) -> (f32, bool) {
         // its own width.
         (2. * half).min(360.).max(r.w.min(2. * half.max(0.)))
     } else {
-        (r.w + 24.).max(240.).min(360.).max(r.w)
+        if r.w >= 360. {
+            r.w
+        } else {
+            (r.w + 24.).clamp(240., 360.)
+        }
     };
     (width, with_chips)
 }
