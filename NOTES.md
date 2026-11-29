@@ -2127,3 +2127,33 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   the top, after the selected branch's own actions (which already came
   first). The edit only adds lines around the block so it merges cleanly
   with #118's wording change to the same block.
+## Strict critique, round 2 (2026-11-28)
+
+Critique (native, design review only) scored 25/40; the user chose: wording
+first, both planning behaviour changes, all five issues plus minors, and
+"no rough edges or half-done subparts". One PR each.
+
+### A. Plain wording (fix/plain-wording, stacked on #121)
+
+- Done card "The agent says it's done" (the marker lives in its own "Done
+  marker" field); the step's choice "When it says it's done". "Ralph"
+  gone from what users see. Agent setting: one line plus a "More ▸"
+  disclosure (lookup order, ACP); the overlay's `More` / `more_block` /
+  `SettingDef.details` are generic for the settings pass that follows.
+  Agent path shown with `~` (`repo::tilde`; `display_path` also shortens).
+- Prompts show variables by name (`loops::prompt_display`: $goal $round
+  $limit $feedback $marker $candidates $winner; `$` because gpui's line
+  wrapper treats it as a word character, so a name never breaks across
+  lines, while brackets like ‹› and even non-breaking spaces break) in the inspector
+  previews; editing still shows `{{…}}` ("placeholders:" in the hint).
+- Limits: `Guards::lines` ("Up to 5 rounds · $5 · 60 min", "Stops on 2
+  identical replies") on the Goal card; "round" replaces "iteration" in
+  every user-facing string and the default prompts (agent tool schemas
+  keep `max_iterations`; the demo backend reads both phrasings).
+- One name per outcome: `outcome_words` feeds edges, ports ("approved →
+  Done", "then → Split" for an agent that always goes on), the step
+  inspector's exit rows and the dry run's buttons. Ports can be long now:
+  layout measures chips (`port_text`, `port_chip_w`), widens the card up
+  to 440 and wraps the rest (`PlanStepFrame.port_rows`); the canvas draws
+  those rows (nothing clipped any more).
+- `excerpt` cuts at a word; agent cards quote 80 chars (two lines).

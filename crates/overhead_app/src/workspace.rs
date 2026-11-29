@@ -1669,9 +1669,9 @@ impl Workspace {
                                     .max_h(px(96.))
                                     .overflow_hidden()
                                     .child(if value.trim().is_empty() {
-                                        "Not set".to_string()
+                                        "Not set".into_any_element()
                                     } else {
-                                        preview
+                                        prompt_preview(&preview, theme.accent)
                                     }),
                             )
                             .child(div().flex().child(chip(
@@ -1794,7 +1794,7 @@ impl Workspace {
                             .rounded_md()
                             .bg(theme.status(crate::model::Status::Waiting).opacity(0.12))
                             .text_color(theme.status(crate::model::Status::Waiting))
-                            .child("Edits apply from the next iteration."),
+                            .child("Edits apply from the next round."),
                     )
                 })
                 .when(!problems.is_empty(), |d| {
@@ -1864,9 +1864,9 @@ impl Workspace {
                                     .max_h(px(96.))
                                     .overflow_hidden()
                                     .child(if value.trim().is_empty() {
-                                        "Not set".to_string()
+                                        "Not set".into_any_element()
                                     } else {
-                                        preview
+                                        prompt_preview(&preview, style.accent)
                                     }),
                             )
                             .child(div().flex().child(style.chip(
@@ -5472,6 +5472,23 @@ pub(crate) fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::p
         .and_then(|w| board.worktree(w))
         .map(|w| w.path.as_str());
     crate::acp::cwd_for(path)
+}
+
+/// A loop text field's first lines as people read them: `{{goal}}` shown
+/// as "$goal" in the accent colour (editing still shows the raw text).
+fn prompt_preview(text: &str, accent: gpui::Hsla) -> gpui::AnyElement {
+    let (shown, ranges) = crate::loops::prompt_display(text);
+    gpui::StyledText::new(shown)
+        .with_highlights(ranges.into_iter().map(|r| {
+            (
+                r,
+                gpui::HighlightStyle {
+                    color: Some(accent),
+                    ..Default::default()
+                },
+            )
+        }))
+        .into_any_element()
 }
 
 /// Colors for inspector chips, so helpers outside `render_inspector` can

@@ -18,17 +18,18 @@ use crate::model::{
     AgentUpdate, Board, EntryKind, Placement, SessionBody, SessionId, Status, SwarmId, Target,
 };
 
-/// Default prompt for the Ralph template. `{{…}}` are filled per iteration.
+/// Default prompt for the Repeat-until-done template. `{{…}}` are filled each
+/// round.
 pub const DEFAULT_PROMPT: &str = "{{goal}}\n\n\
-This is iteration {{iteration}} of at most {{max_iterations}} in a loop working toward that goal. \
-Work done in earlier iterations is in the repository.{{previous}}\n\n\
+This is round {{iteration}} of at most {{max_iterations}} in a loop working toward that goal. \
+Work done in earlier rounds is in the repository.{{previous}}\n\n\
 Make concrete progress now. When the goal is fully achieved and verified, end your reply with {{marker}}.";
 
 /// Default worker prompt for judged templates: the judge decides when the
 /// goal is met, so there's no done marker to ask for.
 pub const DEFAULT_WORKER_PROMPT: &str = "{{goal}}\n\n\
-This is iteration {{iteration}} of at most {{max_iterations}} in a loop working toward that goal. \
-Work done in earlier iterations is in the repository.{{previous}}\n\n\
+This is round {{iteration}} of at most {{max_iterations}} in a loop working toward that goal. \
+Work done in earlier rounds is in the repository.{{previous}}\n\n\
 Make concrete progress now, verify it, and summarize what you did; a reviewer will check the work.";
 
 pub const DEFAULT_MARKER: &str = "<promise>DONE</promise>";
@@ -67,9 +68,7 @@ impl LoopTemplate {
 
     pub fn description(self) -> &'static str {
         match self {
-            LoopTemplate::Ralph => {
-                "One agent, repeated until its reply says it's done (the \"Ralph\" loop)."
-            }
+            LoopTemplate::Ralph => "One agent, repeated until it says it's done.",
             LoopTemplate::BestOfN => {
                 "Parallel attempts in separate worktrees; a judge picks a winner."
             }
@@ -196,8 +195,8 @@ impl Recipe {
                  second reviews the diff and either approves or sends concrete feedback for \
                  the next pass. Good when \"done\" takes judgment."
                 .to_string(),
-            _ => "Ralph: one agent, restarted fresh each round with the repo as its memory, \
-                  until it's done. The simplest loop and the cheapest."
+            _ => "Repeat until done: one agent, restarted fresh each round with the repo \
+                  as its memory, until it says it's done. The simplest loop and the cheapest."
                 .to_string(),
         };
         let done = match self.done {
@@ -257,9 +256,9 @@ impl Carry {
 
     pub fn label(self) -> &'static str {
         match self {
-            Carry::Fresh => "Fresh session each iteration",
+            Carry::Fresh => "Fresh session each round",
             Carry::SameBranch => "Same conversation",
-            Carry::ForkPrevious => "Fork the previous iteration",
+            Carry::ForkPrevious => "Fork the previous round",
         }
     }
 }
@@ -1449,7 +1448,7 @@ impl LoopPlan {
                 // a new one, so a cap there would never be reached.
                 if exit.max.is_some() && exit.to == Next::Step(entry) {
                     out.push(format!(
-                        "“{}” starts a new round when it {}, so its limit never applies (Max iterations limits rounds).",
+                        "“{}” starts a new round when it {}, so its limit never applies (Max rounds limits rounds).",
                         step.title,
                         outcome.verb()
                     ));
@@ -1460,7 +1459,7 @@ impl LoopPlan {
                     // one round, but `within_round_guards` stops the run at
                     // `max_iterations` visits first.
                     out.push(format!(
-                        "“{}” can run only {} times a round under Max iterations, so its limit of {} when it {} is never reached: lower the limit or raise Max iterations to {}.",
+                        "“{}” can run only {} times a round under Max rounds, so its limit of {} when it {} is never reached: lower the limit or raise Max rounds to {}.",
                         step.title,
                         self.guards.max_iterations,
                         max,
@@ -1824,7 +1823,7 @@ impl LoopPlan {
         let mut steps = vec![Step::new(
             AGENT,
             match self.template {
-                LoopTemplate::Ralph | LoopTemplate::Custom => "Agent iteration".to_string(),
+                LoopTemplate::Ralph | LoopTemplate::Custom => "Agent".to_string(),
                 LoopTemplate::BestOfN => format!("{} candidates", self.workers),
                 LoopTemplate::ImplementReview => "Implement".into(),
             },
@@ -1907,12 +1906,7 @@ impl LoopPlan {
     ) -> String {
         let previous = previous
             .filter(|p| !p.trim().is_empty())
-            .map(|p| {
-                format!(
-                    "\n\nThe previous iteration ended with:\n> {}",
-                    excerpt(p, 400)
-                )
-            })
+            .map(|p| format!("\n\nThe previous round ended with:\n> {}", excerpt(p, 400)))
             .unwrap_or_default();
         prompt
             .replace("{{goal}}", goal.trim())
@@ -1942,7 +1936,7 @@ impl FinishReason {
     pub fn label(&self) -> String {
         match self {
             FinishReason::Completed => "done".into(),
-            FinishReason::MaxIterations => "hit max iterations".into(),
+            FinishReason::MaxIterations => "hit max rounds".into(),
             FinishReason::Budget => "hit budget".into(),
             FinishReason::TimeLimit => "hit time limit".into(),
             FinishReason::Stalled => "stalled".into(),
@@ -2468,8 +2462,14 @@ fn excerpt(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
+    // At a word when one ends near the limit ("…earlier rounds is in…",
+    // not "…is in t…").
     let cut: String = text.chars().take(max).collect();
-    format!("{cut}…")
+    let cut = match cut.rfind(' ') {
+        Some(i) if cut[..i].chars().count() * 10 >= max * 6 => &cut[..i],
+        _ => cut.as_str(),
+    };
+    format!("{}…", cut.trim_end_matches([',', ';', ':', '.', ' ']))
 }
 
 /// Total spend of every session the run touched.
@@ -2603,7 +2603,7 @@ pub fn control(
             if s.run.as_ref().is_some_and(|r| {
                 !r.active().is_empty() && !matches!(r.state, RunState::Finished(_))
             }) {
-                return Err("the loop is still running an iteration".into());
+                return Err("the loop is still running a round".into());
             }
             if let Some(problem) = s.plan.problems().into_iter().next() {
                 return Err(problem);
@@ -2812,7 +2812,7 @@ fn tick_token(
             finish(
                 board,
                 swarm,
-                FinishReason::Error("a branch of the running iteration was deleted".into()),
+                FinishReason::Error("a branch of the running round was deleted".into()),
             );
             return;
         };
@@ -5264,19 +5264,19 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Goal",
-            description: "What the swarm works toward; {{goal}} in the prompt.",
+            description: "What the swarm works toward. Prompts include it where they say $goal.",
             control: FieldControl::Text(TextField::Goal),
             applies: always,
         },
         LoopField {
             title: "Prompt",
-            description: "Sent each iteration.",
+            description: "Sent each round.",
             control: FieldControl::Text(TextField::Prompt),
             applies: |t| t != LoopTemplate::Custom,
         },
         LoopField {
-            title: "Each iteration",
-            description: "What an iteration starts from.",
+            title: "Each round",
+            description: "What a round starts from.",
             control: FieldControl::Choice(|s| {
                 Carry::ALL
                     .iter()
@@ -5338,8 +5338,8 @@ pub fn fields() -> Vec<LoopField> {
             applies: always,
         },
         LoopField {
-            title: "Done when the reply contains",
-            description: "Ralph: {{marker}} in the prompt.",
+            title: "Done marker",
+            description: "The agent ends its reply with this to say it's done; the prompt tells it to.",
             control: FieldControl::Text(TextField::Marker),
             applies: |t| matches!(t, LoopTemplate::Ralph | LoopTemplate::Custom),
         },
@@ -5406,12 +5406,12 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Judge prompt",
-            description: "Judged templates: {{goal}} {{iteration}} {{candidates}} {{winner}}.",
+            description: "What the judge is asked. It sees the goal, the round and each candidate's work.",
             control: FieldControl::Text(TextField::JudgePrompt),
             applies: LoopTemplate::judged,
         },
         LoopField {
-            title: "Max iterations",
+            title: "Max rounds",
             description: "Stop after this many.",
             control: FieldControl::Choice(|s| {
                 [3, 5, 10, 20, 50]
@@ -5429,7 +5429,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Budget",
-            description: "Total spend; checked between iterations.",
+            description: "Total spend; checked between rounds.",
             control: FieldControl::Choice(|s| {
                 [
                     Some(1.0),
@@ -5450,7 +5450,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Time limit",
-            description: "Interrupts a running iteration.",
+            description: "Interrupts a running round.",
             control: FieldControl::Choice(|s| {
                 [Some(15), Some(30), Some(60), Some(120), None]
                     .map(|m| {
@@ -5504,7 +5504,7 @@ pub fn fields() -> Vec<LoopField> {
         },
         LoopField {
             title: "Stop when stalled",
-            description: "Identical replies in a row.",
+            description: "Stop when this many rounds in a row end with the same reply.",
             control: FieldControl::Choice(|s| {
                 [0, 2, 3, 5]
                     .map(|n| {
@@ -5637,9 +5637,19 @@ fn exit_rows(plan: &LoopPlan, step: &Step) -> Vec<ExitRow> {
                 })
                 .collect();
             ExitRow {
+                // The words its port and edge use ("Approved", "Changes
+                // requested"), so the three places agree.
                 title: match (&step.work, &outcome) {
                     (StepWork::Split { .. }, Outcome::Named(lane)) => format!("Branch “{lane}”"),
-                    _ => format!("When it {}", outcome.verb()),
+                    (_, Outcome::Named(_)) => format!("When it {}", outcome.verb()),
+                    (work, outcome) => {
+                        let (pass, fail) = outcome_words(work, plan.fans_out());
+                        match (outcome, pass) {
+                            (Outcome::Pass, "") => "Then".to_string(),
+                            (Outcome::Pass, pass) => capitalize(pass),
+                            _ => capitalize(fail),
+                        }
+                    }
                 },
                 to: to_list,
                 limit,
@@ -5751,7 +5761,7 @@ pub fn step_fields() -> Vec<StepField> {
             }),
         },
         StepField {
-            title: "Each iteration",
+            title: "Each round",
             applies: |w| matches!(w, StepWork::Agent { workers: 1, .. }),
             control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Agent { carry, .. } => Carry::ALL
@@ -5770,7 +5780,7 @@ pub fn step_fields() -> Vec<StepField> {
         StepField {
             title: "Passes when",
             applies: agent,
-            control: StepControl::Choice(|plan, step| match step.work {
+            control: StepControl::Choice(|_, step| match step.work {
                 StepWork::Agent { decides, .. } => vec![
                     (
                         "Always".into(),
@@ -5778,7 +5788,8 @@ pub fn step_fields() -> Vec<StepField> {
                         !decides,
                     ),
                     (
-                        format!("Reply contains {}", plan.marker),
+                        // The marker itself is the loop's "Done marker" field.
+                        "When it says it's done".into(),
                         LoopChange::Step(step.id, StepChange::Decides(true)),
                         decides,
                     ),
@@ -5938,7 +5949,8 @@ pub struct PlanStep {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanPort {
     pub outcome: Outcome,
-    /// "pass", "fail", a named outcome or a branch.
+    /// The outcome as its edge names it ("approved", "fails", "then" for
+    /// an agent that always goes on), a named outcome or a branch.
     pub label: String,
     /// Where it leads now (`None`: nowhere yet).
     pub to: Option<Next>,
@@ -5966,18 +5978,29 @@ pub struct PlanGraph {
 }
 
 impl Guards {
-    pub fn summary(&self) -> String {
-        let mut parts = vec![format!("≤ {}", self.max_iterations)];
+    /// The limits in plain words, a short line each (the Goal card shows
+    /// them): "Up to 5 rounds · $5 · 60 min", "Stops on 2 identical replies".
+    pub fn lines(&self) -> Vec<String> {
+        let mut first = vec![format!(
+            "Up to {} {}",
+            self.max_iterations,
+            if self.max_iterations == 1 {
+                "round"
+            } else {
+                "rounds"
+            }
+        )];
         if let Some(b) = self.budget_usd {
-            parts.push(format!("${b:.0}"));
+            first.push(format!("${b:.0}"));
         }
         if let Some(m) = self.max_minutes {
-            parts.push(format!("{m} min"));
+            first.push(format!("{m} min"));
         }
+        let mut lines = vec![first.join(" · ")];
         if self.stall_after >= 2 {
-            parts.push(format!("stops if stuck ×{}", self.stall_after));
+            lines.push(format!("Stops on {} identical replies", self.stall_after));
         }
-        parts.join(" · ")
+        lines
     }
 }
 
@@ -6046,10 +6069,8 @@ impl LoopPlan {
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty() && *l != goal.trim())
-                .unwrap_or("")
-                .chars()
-                .take(100)
-                .collect()
+                // Two lines of an agent card, quotes and "…" included.
+                .map_or(String::new(), |l| excerpt(l, 80))
         };
         let fans_out = self.fans_out();
         let problems = self.step_problems();
@@ -6059,14 +6080,14 @@ impl LoopPlan {
             title: "Goal".into(),
             // The goal, and the limits on rounds once (each edge back to
             // the entry used to repeat them).
-            detail: vec![
-                if goal.trim().is_empty() {
-                    "Not set yet".into()
-                } else {
-                    goal.trim().into()
-                },
-                format!("Rounds: {}", self.guards.summary()),
-            ],
+            detail: vec![if goal.trim().is_empty() {
+                "Not set yet".into()
+            } else {
+                goal.trim().into()
+            }]
+            .into_iter()
+            .chain(self.guards.lines())
+            .collect(),
             ports: Vec::new(),
             problems: Vec::new(),
         }];
@@ -6088,7 +6109,7 @@ impl LoopPlan {
                     decides,
                 } => {
                     if *decides {
-                        done_detail.push(format!("Reply contains {}", self.marker));
+                        done_detail.push("The agent says it's done".into());
                     }
                     let detail = if *workers > 1 {
                         vec![
@@ -6185,14 +6206,20 @@ impl LoopPlan {
                 kind,
                 title: step.title.clone(),
                 detail,
+                // The same words the edges carry, so a port and the line
+                // leaving it say the same thing.
                 ports: step
                     .outcomes()
                     .into_iter()
                     .map(|outcome| PlanPort {
-                        label: match &outcome {
-                            Outcome::Pass => "pass".into(),
-                            Outcome::Fail => "fail".into(),
-                            Outcome::Named(n) => n.clone(),
+                        label: {
+                            let (pass, fail) = outcome_words(&step.work, fans_out);
+                            match &outcome {
+                                Outcome::Pass if pass.is_empty() => "then".into(),
+                                Outcome::Pass => pass.into(),
+                                Outcome::Fail => fail.into(),
+                                Outcome::Named(n) => n.clone(),
+                            }
                         },
                         to: step.next(&outcome),
                         outcome,
@@ -6238,17 +6265,7 @@ impl LoopPlan {
             });
         }
         for step in &self.steps {
-            let (pass, fail) = match &step.work {
-                StepWork::Agent { decides: true, .. } => ("done", "not done"),
-                StepWork::Agent { .. } => ("", ""),
-                StepWork::Check { .. } => ("passes", "fails"),
-                StepWork::Judge { .. } if fans_out => ("pass", "fail: feedback"),
-                StepWork::Judge { .. } => ("approved", "changes requested"),
-                StepWork::Human { .. } => ("you approve", "you send it back"),
-                StepWork::Merge => ("merged", "didn't merge"),
-                StepWork::Join { .. } => ("joined", "a branch failed"),
-                StepWork::Split { .. } => ("", ""),
-            };
+            let (pass, fail) = outcome_words(&step.work, fans_out);
             // One edge per destination; outcomes that share one share it.
             let mut drawn: Vec<(Next, Vec<String>)> = Vec::new();
             let mut add =
@@ -6322,8 +6339,63 @@ impl LoopPlan {
     }
 }
 
+/// A prompt as people read it: each `{{variable}}` shown by name
+/// ("$goal", "$round"), with the byte ranges of those names for
+/// highlighting. Unknown `{{…}}` stay as written.
+pub fn prompt_display(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    // One word each, after a `$` (a word character to gpui's wrapper, so
+    // "$limit" never breaks across lines; brackets like ‹› would).
+    let name = |var: &str| match var {
+        "goal" => Some("goal"),
+        "iteration" => Some("round"),
+        "max_iterations" => Some("limit"),
+        "marker" => Some("marker"),
+        "previous" => Some("feedback"),
+        "candidates" => Some("candidates"),
+        "winner" => Some("winner"),
+        _ => None,
+    };
+    let mut out = String::new();
+    let mut ranges = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("{{") {
+        let Some(close) = rest[open..].find("}}").map(|i| open + i) else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        match name(rest[open + 2..close].trim()) {
+            Some(label) => {
+                let start = out.len();
+                out.push_str(&format!("${label}"));
+                ranges.push(start..out.len());
+            }
+            None => out.push_str(&rest[open..close + 2]),
+        }
+        rest = &rest[close + 2..];
+    }
+    out.push_str(rest);
+    (out, ranges)
+}
+
+/// What a step's pass and fail are called on its edges and ports
+/// ("approved" / "changes requested"); empty where an outcome has no name of
+/// its own (an agent that always passes).
+pub(crate) fn outcome_words(work: &StepWork, fans_out: bool) -> (&'static str, &'static str) {
+    match work {
+        StepWork::Agent { decides: true, .. } => ("done", "not done"),
+        StepWork::Agent { .. } => ("", ""),
+        StepWork::Check { .. } => ("passes", "fails"),
+        StepWork::Judge { .. } if fans_out => ("pass", "fail: feedback"),
+        StepWork::Judge { .. } => ("approved", "changes requested"),
+        StepWork::Human { .. } => ("you approve", "you send it back"),
+        StepWork::Merge => ("merged", "didn't merge"),
+        StepWork::Join { .. } => ("joined", "a branch failed"),
+        StepWork::Split { .. } => ("", ""),
+    }
+}
+
 /// "fails" → "Fails" (labels as a line of their own).
-fn capitalize(text: &str) -> String {
+pub(crate) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -6512,6 +6584,64 @@ mod tests {
     use super::*;
     use crate::backend::{AgentBackend, MockBackend};
 
+    #[test]
+    fn excerpts_cut_at_a_word() {
+        let text = "This is round 1 of at most 5 in a loop working toward that goal. Work done in earlier rounds is in the repository.";
+        let cut = excerpt(text, 100);
+        assert!(cut.ends_with("is in…") || cut.ends_with("in the…"), "{cut}");
+        assert!(!cut.contains(" t…"), "{cut}");
+        // A single long word still gets cut (nowhere else to cut it).
+        assert_eq!(excerpt(&"x".repeat(20), 10), format!("{}…", "x".repeat(10)));
+    }
+
+    #[test]
+    fn prompts_show_their_variables_by_name() {
+        let (text, ranges) =
+            prompt_display("{{goal}}\n\nRound {{iteration}} of {{max_iterations}}. {{odd}}");
+        assert_eq!(text, "$goal\n\nRound $round of $limit. {{odd}}");
+        let named: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(named, ["$goal", "$round", "$limit"]);
+        // An unclosed one is left alone.
+        assert_eq!(prompt_display("a {{goal").0, "a {{goal");
+    }
+
+    #[test]
+    fn ports_and_edges_name_an_outcome_the_same_way() {
+        let mut plan = LoopPlan::default();
+        plan.apply(&LoopChange::Template(LoopTemplate::ImplementReview));
+        let g = plan.graph("goal");
+        for step in g.steps.iter().filter(|s| !s.ports.is_empty()) {
+            for port in &step.ports {
+                assert!(
+                    !["pass", "fail"].contains(&port.label.as_str())
+                        || step.kind == StepKind::Judge && plan.fans_out(),
+                    "{}: port still says {}",
+                    step.title,
+                    port.label
+                );
+                // Its edge (if any) starts with the same words.
+                if let Some(Next::Step(to)) = port.to
+                    && let Some(edge) = g.edges.iter().find(|e| e.from == step.id && e.to == to.0)
+                    && !edge.label.is_empty()
+                {
+                    assert!(
+                        edge.label.starts_with(&port.label),
+                        "{} vs {}",
+                        port.label,
+                        edge.label
+                    );
+                }
+            }
+        }
+        // The Done card says it plainly; the marker stays in its own field.
+        let done = g.steps.iter().find(|s| s.kind == StepKind::Done).unwrap();
+        assert!(
+            !done.detail.iter().any(|d| d.contains("<promise>")),
+            "{:?}",
+            done.detail
+        );
+    }
+
     /// The agent commands among the engine's effects.
     fn agent_cmds(effects: Vec<LoopEffect>) -> Vec<AgentCommand> {
         effects
@@ -6674,7 +6804,7 @@ mod tests {
 
         let cmds = agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         assert!(
-            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("iteration 1 of at most 5"))
+            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("round 1 of at most 5"))
         );
         let first = active(&board, swarm).unwrap();
         // Nothing happens while the agent works.
@@ -6686,7 +6816,7 @@ mod tests {
         assert_ne!(first.session, second.session, "fresh carry = new session");
         match &cmds[..] {
             [AgentCommand::Start { prompt, .. }] => {
-                assert!(prompt.contains("iteration 2"));
+                assert!(prompt.contains("round 2"));
                 assert!(
                     prompt.contains("Fixed two of three failures."),
                     "previous summary carried"
@@ -6862,7 +6992,7 @@ mod tests {
         assert_eq!(active(&board, swarm), None);
         let cmds = agent_cmds(control(&mut board, swarm, LoopControl::Resume, &e).unwrap());
         assert!(
-            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("iteration 2"))
+            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("round 2"))
         );
 
         let cmds = agent_cmds(control(&mut board, swarm, LoopControl::Stop, &e).unwrap());
@@ -6909,7 +7039,8 @@ mod tests {
         assert_eq!(g.steps[0].detail[0], "Ship it");
         // The limits on rounds show once, on the goal, not on every edge
         // back to the entry.
-        assert!(g.steps[0].detail[1].contains("≤ 10"));
+        assert_eq!(g.steps[0].detail[1], "Up to 10 rounds · $5 · 60 min");
+        assert_eq!(g.steps[0].detail[2], "Stops on 2 identical replies");
         assert!(g.steps[1].detail[0].contains("Fork"));
         let back = g.edges.iter().find(|e| e.back).unwrap();
         assert_eq!((back.from, back.to), (1, 1));
@@ -7703,7 +7834,7 @@ mod tests {
         );
         match &agent_cmds(effects)[..] {
             [AgentCommand::Start { prompt, .. }] => {
-                assert!(prompt.contains("iteration 2"));
+                assert!(prompt.contains("round 2"));
                 assert!(prompt.contains("2 tests failed"));
             }
             other => panic!("expected iteration 2, got {other:?}"),
@@ -8568,7 +8699,7 @@ mod tests {
         assert_eq!(
             plan.problems(),
             vec![
-                "“Check” can run only 2 times a round under Max iterations, so its limit of 2 when it fails is never reached: lower the limit or raise Max iterations to 3."
+                "“Check” can run only 2 times a round under Max rounds, so its limit of 2 when it fails is never reached: lower the limit or raise Max rounds to 3."
                     .to_string()
             ]
         );
@@ -8925,7 +9056,7 @@ mod tests {
         board.swarm_mut(swarm).unwrap().run = Some(run);
         let cmds = agent_cmds(control(&mut board, swarm, LoopControl::Resume, &e).unwrap());
         assert!(
-            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("iteration 1 of"))
+            matches!(&cmds[..], [AgentCommand::Start { prompt, .. }] if prompt.contains("round 1 of"))
         );
     }
 
@@ -10633,7 +10764,7 @@ mod tests {
                 .iter()
                 .map(|p| p.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["pass", "fail"]
+            vec!["joined", "a branch failed"]
         );
         // Wiring it again (as a drop does) clears the badge.
         plan.apply(&LoopChange::Step(

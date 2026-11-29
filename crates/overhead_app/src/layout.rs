@@ -828,9 +828,53 @@ pub struct PlanStepFrame {
     pub rect: Rect,
     pub title: SharedString,
     pub lines: Arc<[SharedString]>,
-    /// Outcome ports, drawn in a row at the bottom of the card.
+    /// Outcome ports, drawn in rows at the bottom of the card.
     pub ports: Arc<[crate::loops::PlanPort]>,
+    /// Which ports go on each row (indices into `ports`), packed to the
+    /// card's width so none is cut off.
+    pub port_rows: Arc<[Vec<usize>]>,
     pub problems: Arc<[String]>,
+}
+
+/// What a port chip says: "approved → Done", "fails → Fix", "then →
+/// nowhere". `title`: a step's title by id.
+pub fn port_text(port: &crate::loops::PlanPort, title: impl Fn(u8) -> Option<String>) -> String {
+    let to = match port.to {
+        None => "nowhere".to_string(),
+        Some(crate::loops::Next::Finish) => "Done".to_string(),
+        Some(crate::loops::Next::Step(id)) => title(id.0).unwrap_or_else(|| "?".into()),
+    };
+    format!("{} → {to}", port.label)
+}
+
+/// A port chip's width at 100% (10px text, estimated wide so a chip never
+/// overflows its row): padding, border, and the unwire × when it's wired.
+fn port_chip_w(text: &str, wired: bool) -> f32 {
+    text.chars().count() as f32 * 10.0 * 0.6 + 14.0 + if wired { 14.0 } else { 0.0 }
+}
+
+/// Gap between port chips (the canvas uses the same).
+pub const PLAN_PORT_GAP: f32 = 4.0;
+/// A step card grows to fit its ports up to this wide; past it they wrap.
+const PLAN_STEP_MAX_W: f32 = 440.0;
+
+/// Pack chips of `widths` into rows no wider than `room`.
+fn pack_rows(widths: &[f32], room: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        match rows.last_mut() {
+            Some(row) if used + PLAN_PORT_GAP + w <= room => {
+                row.push(i);
+                used += PLAN_PORT_GAP + w;
+            }
+            _ => {
+                rows.push(vec![i]);
+                used = *w;
+            }
+        }
+    }
+    rows
 }
 
 /// Plan diagram metrics.
@@ -1005,25 +1049,40 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
     let s = cx.board.swarm(swarm)?;
     let graph = s.plan.graph(&s.goal);
     let line = cx.config.line_height;
+    let title_of = |id: u8| {
+        graph
+            .steps
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.title.clone())
+    };
     let mut steps: Vec<PlanStepFrame> = graph
         .steps
         .iter()
         .map(|step| {
-            let w = match step.kind {
+            let base = match step.kind {
                 crate::loops::StepKind::Agent => 300.0,
                 _ => 220.0,
             };
-            let text_w = w - 2.0 * PLAN_STEP_PAD - 2.0 * BORDER_ALLOWANCE;
+            // Ports: the card widens to fit them on one row, up to a
+            // limit; past it they wrap onto more rows.
+            let chips: Vec<f32> = step
+                .ports
+                .iter()
+                .map(|p| port_chip_w(&port_text(p, title_of), p.to.is_some()))
+                .collect();
+            let inset = 2.0 * PLAN_STEP_PAD + 2.0 * BORDER_ALLOWANCE;
+            let one_row: f32 =
+                chips.iter().sum::<f32>() + PLAN_PORT_GAP * chips.len().saturating_sub(1) as f32;
+            let w = (one_row + inset).clamp(base, PLAN_STEP_MAX_W.max(base));
+            let port_rows = pack_rows(&chips, w - inset);
+            let text_w = w - inset;
             let lines: Vec<SharedString> = step
                 .detail
                 .iter()
                 .flat_map(|d| cx.measure.wrap(d, TextStyle::Body, text_w).to_vec())
                 .collect();
-            let ports = if step.ports.is_empty() {
-                0.0
-            } else {
-                PLAN_PORT_ROW
-            };
+            let ports = port_rows.len() as f32 * PLAN_PORT_ROW;
             let h = PLAN_STEP_HEADER + lines.len() as f32 * line + 2.0 * PLAN_STEP_PAD + ports;
             PlanStepFrame {
                 id: step.id,
@@ -1032,6 +1091,7 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
                 title: step.title.clone().into(),
                 lines: lines.into(),
                 ports: step.ports.clone().into(),
+                port_rows: port_rows.into(),
                 problems: step.problems.clone().into(),
             }
         })
