@@ -252,7 +252,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 
 | | |
 |---|---|
-| `OVERHEAD_AGENT` | ACP agent binary (default: Settings → Agents, then `claude-agent-acp` on PATH or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, pnpm's global folder) |
+| `OVERHEAD_AGENT` | ACP agent binary (default: Settings → Agents, then `claude-agent-acp` on PATH or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
 | `CLAUDE_CODE_EXECUTABLE` | the `claude` the adapter runs (default: the one on PATH) |
 | `OVERHEAD_DATA_DIR` | where settings and boards are saved |
 

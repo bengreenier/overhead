@@ -95,11 +95,6 @@ pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource)
         return Err("No agent yet: choose any ACP agent in Settings → Agents".to_string());
     };
     let mut env = Vec::new();
-    // Opened from the Dock: the agent (often a script needing its
-    // interpreter) and `claude` see the user's shell PATH, as in a terminal.
-    if let Some(path) = search_path().filter(|_| shell_path().is_some()) {
-        env.push(("PATH".into(), path.to_string_lossy().into_owned()));
-    }
     let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
         .ok()
         .or_else(|| which("claude").map(|p| p.display().to_string()));
@@ -153,11 +148,6 @@ fn installed(name: &str) -> Option<PathBuf> {
         Some(PathBuf::from("/opt/homebrew/bin")),
         Some(PathBuf::from("/usr/local/bin")),
         home.as_ref().map(|h| h.join(".local/bin")),
-        // `pnpm add -g` (macOS, then Linux), unless PNPM_HOME moved it.
-        std::env::var_os("PNPM_HOME").map(PathBuf::from),
-        home.as_ref().map(|h| h.join("Library/pnpm/bin")),
-        home.as_ref().map(|h| h.join("Library/pnpm")),
-        home.as_ref().map(|h| h.join(".local/share/pnpm")),
     ]
     .into_iter()
     .flatten()
@@ -165,71 +155,8 @@ fn installed(name: &str) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// The user's login-shell PATH when overhead wasn't started from a
-/// terminal (no `TERM`: opened from the Dock or Finder, whose PATH is the
-/// short system default and misses Homebrew, pnpm, nvm…). Asked once, with a
-/// time limit; `None` from a terminal or if the shell doesn't answer.
-fn shell_path() -> Option<&'static std::ffi::OsString> {
-    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        if std::env::var_os("TERM").is_some() {
-            return None;
-        }
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        const MARK: &str = "__overhead_path__";
-        let mut child = std::process::Command::new(shell)
-            .args([
-                "-l",
-                "-i",
-                "-c",
-                &format!("printf '\\n{MARK}%s\\n' \"$PATH\""),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let started = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if started.elapsed() < std::time::Duration::from_secs(3) => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    return None;
-                }
-            }
-        }
-        let mut out = String::new();
-        std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
-        out.lines()
-            .find_map(|l| l.strip_prefix(MARK))
-            .filter(|p| !p.is_empty())
-            .map(Into::into)
-    })
-    .as_ref()
-}
-
-/// Where to look for programs: the login shell's PATH first (see
-/// `shell_path`), then this process's.
-fn search_path() -> Option<std::ffi::OsString> {
-    let own = std::env::var_os("PATH");
-    match (shell_path(), own) {
-        (Some(shell), Some(own)) => {
-            let mut all = shell.clone();
-            all.push(":");
-            all.push(own);
-            Some(all)
-        }
-        (Some(shell), None) => Some(shell.clone()),
-        (None, own) => own,
-    }
-}
-
 fn which(name: &str) -> Option<PathBuf> {
-    let paths = search_path()?;
+    let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
         .map(|p| p.join(name))
         .find(|p| p.is_file())

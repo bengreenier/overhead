@@ -2724,9 +2724,6 @@ Landing notes:
   connection doesn't notice the exit). Fixes: (1) a start deadline
   (`START_DEADLINE`, 15 s) turns it into "The agent didn't start: <its last
   stderr line>" (`keep_stderr` via the crate's `with_debug`); test
-  `an_agent_that_dies_at_launch_says_why`. (2) Started without a terminal
-  (no TERM), overhead asks the login shell for its PATH once (`shell_path`,
-  3 s limit, as editors do) and uses it to find the agent and `claude`, and
-  passes it to the agent. Verified: `env -i HOME=… PATH=/usr/bin:/bin`
-  launch found the pnpm adapter and showed "Agent: Claude Agent 0.113.0".
-  pnpm's global folders are also in the fallback list.
+  `an_agent_that_dies_at_launch_says_why`. The app doesn't fix up PATH
+  itself (tried a login-shell PATH lookup; the user preferred setting the
+  PATH GUI apps get: `launchctl config user path …`, then log out and in).
