@@ -2526,3 +2526,15 @@ Landing notes:
   margin must stay small (8pt above the box reached the star's own row, so
   every neighbour counted as "under" it).
 - Verified at 5%, 7.8% and 12% in the demo.
+## "Standalone …" instead of "Unsorted" (fix/no-unsorted-heading, 2026-11-28)
+
+- The group of sessions outside any swarm is headed by what's in it:
+  "Standalone agents", "Standalone terminals", or "Standalone sessions"
+  when it has both (`grouping::standalone_title`, set in layout where the
+  cluster's sessions are known). "Unsorted" looked bad (the user) and "No
+  swarm" read like an error; the user suggested "Standalone agents", and a
+  terminal-only group (the demo's "scratch") isn't agents, hence the three.
+  Superseded tries on this branch: no heading at all (then no header band).
+- Lists: the top bar's busy-swarm pills say "standalone"
+  (`grouping::OUTSIDE_SWARMS`), a placement with neither swarm nor worktree
+  is "Standalone".

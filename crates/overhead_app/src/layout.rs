@@ -1520,7 +1520,12 @@ fn layout_cluster(
             ClusterFrame {
                 path: path.clone(),
                 key,
-                title: key.title(cx.board).into(),
+                title: match key {
+                    ClusterKey::Swarm(None) => {
+                        crate::grouping::standalone_title(cx.board, cluster).into()
+                    }
+                    key => key.title(cx.board).into(),
+                },
                 subtitle: key.subtitle(cx.board).map(Into::into),
                 rect: scene.bounds,
                 session_count: cluster.session_count(),

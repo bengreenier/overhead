@@ -3398,63 +3398,68 @@ fn render_cluster(
     // short of the group's right edge so it never leaves its group.
     let r = cam.to_screen(a.rect);
     let stick = (-r.x).clamp(0., (r.w - 240. * z).max(0.));
+    // An untitled group (sessions outside any swarm) has no header row:
+    // a bare "1 session" said nothing.
+    let titled = !frame.title.is_empty();
     placed(a, cam)
         .rounded(px(14. * z))
         // Not clipped: the nebula fades out past the cluster's edge.
         .font_family(UI_FONT)
         .children(nebula(frame, a, cam, theme).filter(|_| glow))
-        .child(
-            div()
-                .flex()
-                .items_baseline()
-                .gap(px(8. * z))
-                .pl(px(16. * z + stick))
-                .pr(px(16. * z))
-                .pt(px(10. * z))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(16. * z))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(frame.title.clone()),
-                )
-                // A swarm's labels (and a mark if it has a note).
-                .children(
-                    match frame.path.as_slice() {
-                        [ClusterKey::Swarm(Some(id))] => annotations
-                            .iter()
-                            .find(|a| a.subject == crate::model::Subject::Swarm(*id)),
-                        _ => None,
-                    }
-                    .map(|a| annotation_marks(a, z, theme)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11. * z))
-                        .text_color(theme.text_faint)
-                        .child(crate::model::plural(frame.session_count, "session")),
-                )
-                // The goal; while its plan is open the Goal card shows it.
-                .when_some(
-                    frame
-                        .subtitle
-                        .clone()
-                        .filter(|_| !rail.is_some_and(|r| r.planning)),
-                    |d, sub| {
-                        d.child(
-                            div()
-                                .min_w_0()
-                                .flex_shrink()
-                                .text_size(px(12. * z))
-                                .text_color(theme.text_muted)
-                                .truncate()
-                                .child(sub),
-                        )
-                    },
-                ),
-        )
+        .when(titled, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8. * z))
+                    .pl(px(16. * z + stick))
+                    .pr(px(16. * z))
+                    .pt(px(10. * z))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(16. * z))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(frame.title.clone()),
+                    )
+                    // A swarm's labels (and a mark if it has a note).
+                    .children(
+                        match frame.path.as_slice() {
+                            [ClusterKey::Swarm(Some(id))] => annotations
+                                .iter()
+                                .find(|a| a.subject == crate::model::Subject::Swarm(*id)),
+                            _ => None,
+                        }
+                        .map(|a| annotation_marks(a, z, theme)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11. * z))
+                            .text_color(theme.text_faint)
+                            .child(crate::model::plural(frame.session_count, "session")),
+                    )
+                    // The goal; while its plan is open the Goal card shows it.
+                    .when_some(
+                        frame
+                            .subtitle
+                            .clone()
+                            .filter(|_| !rail.is_some_and(|r| r.planning)),
+                        |d, sub| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink()
+                                    .text_size(px(12. * z))
+                                    .text_color(theme.text_muted)
+                                    .truncate()
+                                    .child(sub),
+                            )
+                        },
+                    ),
+            )
+        })
         // Swarms get a row for their loop (layout reserves `rail_row`).
         .when_some(rail.filter(|_| frame.session_count == 0), |d, rail| {
             // An empty swarm: say what happens next.

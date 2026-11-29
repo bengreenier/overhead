@@ -639,7 +639,7 @@ pub fn placements(board: &Board) -> Vec<(String, Placement)> {
             (Some(swarm), Some(w)) => format!("{swarm} › {}", w.branch),
             (None, Some(w)) => w.branch.clone(),
             (Some(swarm), None) => swarm.to_string(),
-            (None, None) => crate::grouping::UNSORTED.to_string(),
+            (None, None) => "Standalone".to_string(),
         };
         out.push((label, p));
     };
