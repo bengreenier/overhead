@@ -794,6 +794,10 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         items.push(PaletteItem::page("Agent", "Go to branch…", branches));
     }
 
+    // What needs you, moved to the top below (after the selected branch's
+    // own actions): ⌘K with "2 need input" in the top bar shouldn't open
+    // on "Open settings".
+    let urgent_start = items.len();
     let waiting = cx.board.waiting_targets();
     if !waiting.is_empty() {
         items.push(
@@ -812,6 +816,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 .collect(),
         ));
     }
+    let urgent: Vec<PaletteItem> = items.drain(urgent_start..).collect();
 
     // The selected branch's own actions, moved to the top below: with a
     // branch selected, ⌘K opens on what you can do to it, not on "Zoom in".
@@ -1188,7 +1193,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     }
 
     items.push(PaletteItem::run("App", "Quit", Quit));
-    items.splice(0..0, branch);
+    items.splice(0..0, branch.into_iter().chain(urgent));
     items
 }
 
@@ -1519,7 +1524,13 @@ mod tests {
             .map(|i| i.title.to_string())
             .collect::<Vec<_>>()
         };
-        assert_eq!(titles(None)[0], "Open settings");
+        // Nothing selected: what needs you comes first (the demo board has
+        // branches waiting), ahead of "Open settings".
+        assert!(!board.waiting_targets().is_empty());
+        let none = titles(None);
+        assert_eq!(none[0], "Next branch needing input", "{none:?}");
+        assert_eq!(none[1], "Needs input…");
+        assert!(none.iter().position(|t| t == "Open settings").unwrap() > 1);
         let target = board.active_target(board.sessions[0].id).unwrap();
         let with = titles(Some(&target));
         let reply = with
@@ -1528,6 +1539,12 @@ mod tests {
             .unwrap();
         let settings_at = with.iter().position(|t| t == "Open settings").unwrap();
         assert!(reply < settings_at, "{with:?}");
+        // The branch's own actions, then what needs you, then the rest.
+        let next = with
+            .iter()
+            .position(|t| t == "Next branch needing input")
+            .unwrap();
+        assert!(reply < next && next < settings_at, "{with:?}");
         assert!(
             with[0] == "Reply to selected branch" || with[0].starts_with("Answer"),
             "{with:?}"

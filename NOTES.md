@@ -2120,3 +2120,10 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   inspector header overflowed its 360px ("Done" hit the window edge). The
   title row now holds the title (truncating) and Done; ▶ Start / ▶ Dry run
   sit on a row of their own.
+
+### 7. The palette opens on what needs you (fix/palette-urgent-first)
+
+- `palette_items` moves "Next branch needing input" and "Needs input…" to
+  the top, after the selected branch's own actions (which already came
+  first). The edit only adds lines around the block so it merges cleanly
+  with #118's wording change to the same block.
