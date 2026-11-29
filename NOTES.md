@@ -2089,3 +2089,9 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   while tasks it started still run (the canvas's "⧗ N in background").
   Palette: "N need input"; loop status: "needs input", "check needs
   approval". Saved boards store the enum name, not the label.
+
+### 4. Which repo is this? (fix/show-repo-name)
+
+- The top bar shows the repository's folder name (full path on hover)
+  instead of "overhead", and the window title is "<repo> — overhead" (the
+  Window menu, ⌘`, Mission Control). The demo still says "overhead".
