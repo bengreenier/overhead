@@ -1429,7 +1429,13 @@ fn layout_cluster(
             Some(ClusterKey::Swarm(Some(_))) => config.rail_row,
             _ => 0.0,
         };
-        (config.cluster_padding, config.cluster_header + rail)
+        // Sessions outside any swarm: an untitled group, so no header band
+        // (an empty one left a gap above them).
+        let header = match cluster.key {
+            Some(ClusterKey::Swarm(None)) => config.cluster_padding,
+            _ => config.cluster_header,
+        };
+        (config.cluster_padding, header + rail)
     } else {
         (0.0, 0.0)
     };

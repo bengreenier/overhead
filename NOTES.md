@@ -2514,6 +2514,8 @@ Landing notes:
   (`ClusterKey::Swarm(None)` titles ""), and an untitled group draws no
   header row at all, so at reading zoom they're headed by their worktree
   ("main · 1 session · ~/src/overhead") and far out they're just stars.
+  Layout gives that group no header band either (only its padding): an
+  empty band left a gap above it at 25–38%.
   Supersedes the #120 "Unsorted" entry above. Where a word is still needed:
   the top bar's busy-swarm pills say "outside swarms"
   (`grouping::OUTSIDE_SWARMS`), and a placement with neither swarm nor
