@@ -63,6 +63,9 @@ actions!(
         AllowSelected,
         /// Allow every branch's waiting permission request at once.
         AllowAllRequests,
+        /// Read the files loading set aside again; sessions that read now
+        /// come back on the board.
+        RetrySetAside,
         /// Reject the selected branch's pending request.
         RejectSelected,
         /// Open the palette on the guided loop setup.
@@ -227,6 +230,11 @@ pub struct MergeWinner(pub SwarmId);
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
 pub struct SelectPlanStep(pub SwarmId, pub Option<crate::loops::StepId>);
+
+/// Show a file in Finder (or its folder, elsewhere).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RevealFile(pub std::path::PathBuf);
 
 /// Enter (or leave) planning mode for swarm `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -619,6 +627,8 @@ pub struct CommandContext<'a> {
     pub loops: &'a [crate::loop_library::Entry],
     /// The demo board (demo-only settings are offered).
     pub demo: bool,
+    /// Files loading set aside because they couldn't be read.
+    pub set_aside: &'a [std::path::PathBuf],
     /// The open plan and its selected step, if any: steps can be selected
     /// and their exits wired from here (the keyboard's way to do what
     /// clicking a card and dragging a port do).
@@ -934,6 +944,31 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     // branch selected, ⌘K opens on what you can do to it, not on "Zoom in".
     let branch_start = items.len();
     items.extend(plan_step_items(cx));
+    // Files that couldn't be read when the board loaded: try them again, or
+    // look at them (the top bar said so, then went away).
+    if !cx.set_aside.is_empty() {
+        let mut rows = vec![PaletteItem::run(
+            "File",
+            "Try reading them again",
+            RetrySetAside,
+        )];
+        rows.extend(cx.set_aside.iter().map(|path| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            PaletteItem::run(
+                "File",
+                format!("Show {name} in Finder"),
+                RevealFile(path.clone()),
+            )
+        }));
+        items.push(
+            PaletteItem::page("File", "Files that couldn't be read…", rows)
+                .asks("Fix one by hand (it's TOML), then try reading them again")
+                .detail(crate::model::plural(cx.set_aside.len(), "file")),
+        );
+    }
     if let Some(target) = cx.selected
         && let Some(SessionBody::Agent(_)) = cx.board.session(target.session).map(|s| &s.body)
     {
@@ -1636,6 +1671,7 @@ mod tests {
                 label_filter: None,
                 loops: &[],
                 demo: false,
+                set_aside: &[],
                 plan_step: None,
             })
             .into_iter()
@@ -1680,6 +1716,7 @@ mod tests {
             label_filter: None,
             loops: &[],
             demo: false,
+            set_aside: &[],
             plan_step: None,
         });
         let settings_items = items
@@ -1718,6 +1755,7 @@ mod tests {
                 label_filter: None,
                 loops: &[],
                 demo: false,
+                set_aside: &[],
                 plan_step: Some((swarm, step)),
             })
         };
@@ -1783,6 +1821,7 @@ mod tests {
                 label_filter: None,
                 loops: &[],
                 demo: false,
+                set_aside: &[],
                 plan_step: None,
             })
             .into_iter()
@@ -1823,6 +1862,7 @@ mod tests {
             label_filter: None,
             loops: &loops,
             demo: false,
+            set_aside: &[],
             plan_step: None,
         });
         let page = |items: &[PaletteItem], title: &str| -> Vec<String> {
@@ -1872,6 +1912,7 @@ mod tests {
             label_filter: None,
             loops: &[],
             demo: false,
+            set_aside: &[],
             plan_step: None,
         });
         let hits: Vec<_> = items

@@ -1240,6 +1240,29 @@ pub struct SlashCommand {
     pub hint: Option<String>,
 }
 
+/// A session as loading leaves it: nothing is running or asking any more
+/// (its agent process is gone), so live branches wait for the human.
+fn settle_session(session: &mut Session) {
+    match &mut session.body {
+        SessionBody::Agent(agent) => {
+            fn settle(node: &mut ReasoningNode) {
+                node.permission = None;
+                node.question = None;
+                if matches!(node.status, Status::Running | Status::Blocked) {
+                    node.status = Status::Waiting;
+                }
+                node.forks.iter_mut().for_each(settle);
+            }
+            settle(&mut agent.root);
+        }
+        SessionBody::Terminal(_) => {
+            if session.status.is_live() {
+                session.status = Status::Idle;
+            }
+        }
+    }
+}
+
 impl Board {
     pub fn new(swarms: Vec<Swarm>, worktrees: Vec<Worktree>, sessions: Vec<Session>) -> Self {
         let mut board = Self {
@@ -1710,24 +1733,7 @@ impl Board {
         }
         for session in &mut self.sessions {
             self.revs.insert(session.id, next_revision());
-            match &mut session.body {
-                SessionBody::Agent(agent) => {
-                    fn settle(node: &mut ReasoningNode) {
-                        node.permission = None;
-                        node.question = None;
-                        if matches!(node.status, Status::Running | Status::Blocked) {
-                            node.status = Status::Waiting;
-                        }
-                        node.forks.iter_mut().for_each(settle);
-                    }
-                    settle(&mut agent.root);
-                }
-                SessionBody::Terminal(_) => {
-                    if session.status.is_live() {
-                        session.status = Status::Idle;
-                    }
-                }
-            }
+            settle_session(session);
         }
         // A loop's cut-off turns: it starts new sessions on Resume.
         for target in dropped {
@@ -2083,6 +2089,49 @@ impl Board {
             .then(|| self.node(target).map(|n| n.label.clone()))
             .flatten();
         Some((session.title.clone(), branch))
+    }
+
+    /// Sessions read back from files that couldn't be read when the board
+    /// loaded (fixed since): added as they were saved, with a fresh id where
+    /// theirs is taken, every branch renumbered (branch ids are board-wide),
+    /// out of any swarm or worktree this board doesn't have, and settled as
+    /// a load settles them. Returns their ids.
+    pub fn restore_sessions(&mut self, sessions: Vec<Session>) -> Vec<SessionId> {
+        fn renumber(node: &mut ReasoningNode, next: &mut u64) {
+            node.id = NodeId(*next);
+            *next += 1;
+            for fork in &mut node.forks {
+                renumber(fork, next);
+            }
+        }
+        if self.next_node == 0 {
+            self.assign_ids();
+        }
+        let mut ids = Vec::new();
+        for mut session in sessions {
+            if self.session(session.id).is_some() {
+                session.id = self.next_session_id();
+            }
+            if session.swarm.is_some_and(|id| self.swarm(id).is_none()) {
+                session.swarm = None;
+            }
+            if session
+                .worktree
+                .is_some_and(|id| self.worktree(id).is_none())
+            {
+                session.worktree = None;
+            }
+            if let SessionBody::Agent(agent) = &mut session.body {
+                let mut next = self.next_node;
+                renumber(&mut agent.root, &mut next);
+                self.next_node = next;
+            }
+            settle_session(&mut session);
+            self.revs.insert(session.id, next_revision());
+            ids.push(session.id);
+            self.sessions.push(session);
+        }
+        ids
     }
 
     fn next_session_id(&self) -> SessionId {
@@ -4140,5 +4189,24 @@ mod tests {
         let long =
             title_from("Investigate why the release build takes forty minutes on CI runners");
         assert!(long.ends_with('…') && long.chars().count() <= 41);
+    }
+
+    #[test]
+    fn restored_sessions_never_collide_with_what_is_there() {
+        let mut board = crate::mock::board();
+        let copy = board.sessions[0].clone();
+        let before = board.sessions.len();
+        let ids = board.restore_sessions(vec![copy.clone()]);
+        assert_eq!(board.sessions.len(), before + 1);
+        assert_ne!(ids[0], copy.id, "a taken id is replaced");
+        // Branch ids are board-wide: the copy's are all new.
+        let mut seen = std::collections::HashSet::new();
+        for session in &board.sessions {
+            if let SessionBody::Agent(agent) = &session.body {
+                agent.root.walk(&mut Vec::new(), &mut |_, n| {
+                    assert!(seen.insert(n.id), "branch id {:?} twice", n.id);
+                });
+            }
+        }
     }
 }
