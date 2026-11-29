@@ -21,6 +21,8 @@ actions!(
     overhead,
     [
         ToggleSettings,
+        /// Open the sheet of shortcuts and terms.
+        ToggleHelp,
         // The planning inspector's "How it runs" fields (model, limits).
         ToggleHowItRuns,
         ToggleCommandPalette,
@@ -671,6 +673,7 @@ pub fn target_label(board: &Board, target: &Target) -> String {
 pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     let mut items = vec![
         PaletteItem::run("View", "Open settings", ToggleSettings),
+        PaletteItem::run("Help", "Shortcuts and terms", ToggleHelp),
         PaletteItem::run("View", "Zoom in", ZoomIn),
         PaletteItem::run("View", "Zoom out", ZoomOut),
         PaletteItem::run("View", "Zoom to fit", ZoomToFit),

@@ -5303,7 +5303,7 @@ pub fn fields() -> Vec<LoopField> {
         LoopField {
             title: "Prompt",
             group: FieldGroup::Does,
-            description: "Sent each round.",
+            description: "Sent each round. $goal becomes the goal, $round this round's number, $limit the most rounds.",
             control: FieldControl::Text(TextField::Prompt),
             applies: |t| t != LoopTemplate::Custom,
         },

@@ -3959,12 +3959,20 @@ fn drawn_bounds(scene: &Scene) -> Rect {
 /// The Git logo, `size` square: marks a branch named for its worktree.
 /// Muted, not Git's orange: on a canvas where colour means state, an
 /// orange-red mark read as "failed".
-fn git_icon(size: f32, theme: &Theme) -> gpui::Svg {
-    gpui::svg()
-        .path(crate::assets::GIT_ICON)
+/// Hover says what it means (the help sheet's "Worktree").
+fn git_icon(id: crate::model::NodeId, size: f32, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("git-icon-{}", id.0)))
         .flex_none()
-        .size(px(size))
-        .text_color(theme.text_muted)
+        .tooltip(crate::tooltip::tip(
+            "Worktree: its own checkout of the repository, so agents don't collide",
+        ))
+        .child(
+            gpui::svg()
+                .path(crate::assets::GIT_ICON)
+                .size(px(size))
+                .text_color(theme.text_muted),
+        )
 }
 
 /// Distance between two rects' centres.
@@ -4182,7 +4190,7 @@ fn render_star(
                         .justify_center()
                         .items_center()
                         .gap(px(4.))
-                        .child(git_icon(LOD_TEXT, theme))
+                        .child(git_icon(frame.id, LOD_TEXT, theme))
                         .child(
                             div()
                                 .whitespace_nowrap()
@@ -4370,7 +4378,7 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .child(format!("subagent: {kind}"))
         }))
         .when(frame.worktree && paint.branch_name(frame).is_some(), |d| {
-            d.child(git_icon(12. * z, theme))
+            d.child(git_icon(frame.id, 12. * z, theme))
         })
         .child(
             div()
