@@ -906,7 +906,7 @@ pub struct More {
 }
 
 const AGENT_TITLE: &str = "Agent";
-const AGENT_DETAILS: &str = "overhead looks for it in this order: $OVERHEAD_AGENT if it's set, your choice here, claude-agent-acp on your PATH, then the copy bundled with overhead. It talks to it over ACP (Agent Client Protocol).";
+const AGENT_DETAILS: &str = "Any ACP (Agent Client Protocol) agent works; overhead doesn't ship one. It looks in this order: $OVERHEAD_AGENT if it's set, your choice here, then claude-agent-acp on your PATH (or in /opt/homebrew/bin, /usr/local/bin or ~/.local/bin).";
 
 impl SettingsOverlay {
     /// The "More" disclosure for setting `title`.

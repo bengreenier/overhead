@@ -152,8 +152,10 @@ card each match is in, and ↵ flies to the next.
   Settings → Keybindings (menus and on-screen hints follow).
 - **Help in the app.** ⌘/ (or Help → Shortcuts and Terms) lists every
   shortcut as you've set it, beside a short glossary of the canvas's words.
-- **Pick your agent** in Settings → Agents (or `$OVERHEAD_AGENT`); it
-  shows which binary runs, from where, and its status.
+- **Bring any ACP agent.** overhead ships none: it runs whatever you
+  choose in Settings → Agents (or `$OVERHEAD_AGENT`), else
+  `claude-agent-acp` from your PATH. Settings shows which binary runs, from
+  where, and its status.
 - **Persistent.** Boards (including which Claude session backs each branch)
   survive restarts and resume where you left off. A file that can't be read
   is kept aside as a `.bad` copy and the top bar says so, instead of
@@ -183,16 +185,18 @@ need you when zoomed far out).
 ## Quick start
 
 Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,
-and for real agents an installed, logged-in [Claude Code](https://claude.com/claude-code)
-(`claude`).
+and for real agents any [ACP](https://agentclientprotocol.com) agent. For
+Claude: an installed, logged-in [Claude Code](https://claude.com/claude-code)
+(`claude`) and the standalone `claude-agent-acp` adapter from its
+[releases](https://github.com/agentclientprotocol/claude-agent-acp/releases)
+on your PATH.
 
 ```sh
 # Try the UI with a scripted demo board (no agent, nothing saved):
 cargo run -p overhead_app -- --demo
 
-# Real agents: fetch the pinned, checksummed Claude ACP adapter once…
-./scripts/fetch-claude-acp.sh
-# …then open a repository (defaults to the current directory):
+# Real agents (claude-agent-acp on your PATH, or OVERHEAD_AGENT=/path/to/agent):
+# open a repository (defaults to the current directory).
 cargo run -p overhead_app -- /path/to/repo
 
 # Opt into ACP protocol v2 (preview): branch from any earlier message,
@@ -208,7 +212,7 @@ overhead ~/src/your-repo
 ```
 
 The installed app (release build, its own bundle id and process name
-`Overhead`, adapter inside) is separate from dev builds you run with
+`Overhead`; no agent inside, it uses yours) is separate from dev builds you run with
 `cargo run`: dev builds keep their data in `overhead-dev`, so working on
 overhead *in* overhead never touches the app you're working in. Re-run the
 script to update. Only one overhead edits a board at a time; a second one on
@@ -248,7 +252,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 
 | | |
 |---|---|
-| `OVERHEAD_AGENT` | ACP agent binary (default: `claude-agent-acp` on PATH, then `target/agents/…`) |
+| `OVERHEAD_AGENT` | ACP agent binary (default: Settings → Agents, then `claude-agent-acp` on PATH or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
 | `CLAUDE_CODE_EXECUTABLE` | the `claude` the adapter runs (default: the one on PATH) |
 | `OVERHEAD_DATA_DIR` | where settings and boards are saved |
 
@@ -286,7 +290,7 @@ crates/
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo
     examples/acp_probe.rs  print everything an ACP agent sends
   overhead/            template library crate (placeholder)
-scripts/fetch-claude-acp.sh   pinned standalone Claude ACP adapter
+scripts/fetch-claude-acp.sh   pinned Claude ACP adapter for CI and test runs (not shipped)
 scripts/install.sh            install Overhead.app + the `overhead` command
 NOTES.md               decisions, findings and follow-ups (the project log)
 .claude/skills/        guides for agents working on this repo (see below)

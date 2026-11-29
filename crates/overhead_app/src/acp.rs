@@ -55,7 +55,6 @@ pub enum AgentSource {
     Env,
     Setting,
     Path,
-    Bundled,
 }
 
 impl AgentSource {
@@ -65,14 +64,14 @@ impl AgentSource {
             AgentSource::Env => "$OVERHEAD_AGENT",
             AgentSource::Setting => "your choice here",
             AgentSource::Path => "claude-agent-acp on your PATH",
-            AgentSource::Bundled => "the copy bundled with overhead",
         }
     }
 }
 
 /// Find the agent to run: `$OVERHEAD_AGENT`, then the Settings choice
-/// (`setting`), then `claude-agent-acp` on `PATH`, then the copy
-/// `scripts/fetch-claude-acp.sh` puts under `target/`. A Settings choice
+/// (`setting`), then `claude-agent-acp` on `PATH` (or where installers put
+/// it: an app opened from the Dock doesn't get the shell's PATH). Nothing
+/// is bundled: any ACP agent will do. A Settings choice
 /// that doesn't exist is an error, not a silent fallback. Points the adapter
 /// at the installed `claude` when there is one.
 pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource), String> {
@@ -88,15 +87,12 @@ pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource)
             ));
         }
         (path, AgentSource::Setting)
-    } else if let Some(path) = which("claude-agent-acp") {
+    } else if let Some(path) = which("claude-agent-acp").or_else(|| installed("claude-agent-acp")) {
         (path, AgentSource::Path)
-    } else if let Some(path) = dev_adapter() {
-        (path, AgentSource::Bundled)
     } else {
-        return Err(
-            "No ACP agent found. Choose one in Settings → Agents, run scripts/fetch-claude-acp.sh, or set OVERHEAD_AGENT."
-                .to_string(),
-        );
+        // Short: it's shown in the top bar. Settings → Agents explains
+        // where overhead looks (PATH, $OVERHEAD_AGENT).
+        return Err("No agent yet: choose any ACP agent in Settings → Agents".to_string());
     };
     let mut env = Vec::new();
     let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
@@ -144,37 +140,26 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// `name` where installers usually put it, for when PATH is the GUI's
+/// short default (an app opened from the Dock or Finder).
+fn installed(name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [
+        Some(PathBuf::from("/opt/homebrew/bin")),
+        Some(PathBuf::from("/usr/local/bin")),
+        home.map(|h| h.join(".local/bin")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join(name))
+    .find(|p| p.is_file())
+}
+
 fn which(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
         .map(|p| p.join(name))
         .find(|p| p.is_file())
-}
-
-/// The adapter shipped next to us: `target/agents/claude-agent-acp/<newest
-/// version>/claude-agent-acp` for a dev build (`target/<profile>/overhead_app`),
-/// or `Contents/Resources/agents/…` inside the installed `Overhead.app`
-/// (`scripts/install.sh`).
-fn dev_adapter() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let up = exe.parent()?.parent()?;
-    [
-        up.join("agents/claude-agent-acp"),
-        up.join("Resources/agents/claude-agent-acp"),
-    ]
-    .into_iter()
-    .find_map(|root| {
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
-            .ok()?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        versions.sort();
-        versions
-            .into_iter()
-            .rev()
-            .map(|v| v.join("claude-agent-acp"))
-            .find(|p| p.is_file())
-    })
 }
 
 /// Callback that answers one pending form with response JSON (the shape of
@@ -2551,6 +2536,39 @@ mod v2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CI (and anyone with an agent) can check the real handshake: set
+    /// `OVERHEAD_TEST_AGENT` to an ACP agent (CI fetches the pinned Claude
+    /// adapter). It must start and answer `initialize`; no model is called.
+    #[test]
+    fn a_real_agent_starts_and_introduces_itself() {
+        use crate::backend::AgentBackend;
+        let Some(agent) = std::env::var_os("OVERHEAD_TEST_AGENT") else {
+            return;
+        };
+        let backend = AcpBackend::spawn(Ok(AgentConfig {
+            command: PathBuf::from(agent),
+            env: Vec::new(),
+        }));
+        let started = std::time::Instant::now();
+        loop {
+            match backend.status() {
+                BackendStatus::Ready { name } => {
+                    assert!(!name.is_empty());
+                    eprintln!("agent ready: {name}");
+                    break;
+                }
+                BackendStatus::Failed(e) => panic!("agent failed to start: {e}"),
+                BackendStatus::Starting => {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(60),
+                        "agent didn't answer initialize within 60 s"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_settings_choice_must_exist_and_is_reported_as_the_source() {
