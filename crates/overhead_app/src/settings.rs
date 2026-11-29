@@ -725,6 +725,35 @@ pub fn definitions() -> Vec<SettingDef> {
         },
         SettingDef {
             section: Section::Canvas,
+            title: "Turns shown per branch",
+            description: "How many turns a branch shows before older ones fold.",
+            details: "Older turns fold into one \"▸ N earlier turns\" row (click to show them). A turn is a message you sent and what followed.",
+            control: Control::Choice(|| {
+                [("2", 2usize), ("3", 3), ("5", 5), ("10", 10), ("All", 0)]
+                    .into_iter()
+                    .map(|(label, n)| (label.into(), SettingChange::VisibleTurns(n)))
+                    .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
+            title: "Branch height",
+            description: "How tall a branch's output grows before it scrolls inside its box.",
+            details: "A taller box shows more of a long reply at once; a shorter one fits more branches on screen. Scrolled up on a working branch, \"↓ new output\" takes you back to the latest.",
+            control: Control::Choice(|| {
+                [
+                    ("Short", 280.0f32),
+                    ("Medium", 420.0),
+                    ("Tall", 640.0),
+                    ("Very tall", 960.0),
+                ]
+                .into_iter()
+                .map(|(label, v)| (label.into(), SettingChange::BranchHeight(v)))
+                .collect()
+            }),
+        },
+        SettingDef {
+            section: Section::Canvas,
             title: "Background stars",
             description: "Faint stars behind the canvas.",
             details: "They drift slower than the board as you pan. Turn this and Swarm glow off for a plain background.",
@@ -760,13 +789,6 @@ pub fn definitions() -> Vec<SettingDef> {
         },
         SettingDef {
             section: Section::Canvas,
-            title: "Intro animation",
-            description: "An opening animation when a board loads.",
-            details: "A black hole holds while the agent starts, then releases your galaxy (a quick quarter-turn when there's no wait). Any key or click skips it.",
-            control: Control::Toggle(BoolSetting::IntroAnimation),
-        },
-        SettingDef {
-            section: Section::Canvas,
             title: "Zoom sensitivity",
             description: "How fast scrolling zooms.",
             details: "",
@@ -797,6 +819,13 @@ pub fn definitions() -> Vec<SettingDef> {
         },
         SettingDef {
             section: Section::Canvas,
+            title: "Intro animation",
+            description: "An opening animation when a board loads.",
+            details: "A black hole holds while the agent starts, then releases your galaxy (a quick quarter-turn when there's no wait). Any key or click skips it.",
+            control: Control::Toggle(BoolSetting::IntroAnimation),
+        },
+        SettingDef {
+            section: Section::Canvas,
             title: "Animations",
             description: "Speed of layout, creation and removal animations.",
             details: "",
@@ -824,36 +853,18 @@ pub fn definitions() -> Vec<SettingDef> {
                     .collect()
             }),
         },
-        SettingDef {
-            section: Section::Canvas,
-            title: "Turns shown per branch",
-            description: "How many turns a branch shows before older ones fold.",
-            details: "Older turns fold into one \"▸ N earlier turns\" row (click to show them). A turn is a message you sent and what followed.",
-            control: Control::Choice(|| {
-                [("2", 2usize), ("3", 3), ("5", 5), ("10", 10), ("All", 0)]
-                    .into_iter()
-                    .map(|(label, n)| (label.into(), SettingChange::VisibleTurns(n)))
-                    .collect()
-            }),
-        },
-        SettingDef {
-            section: Section::Canvas,
-            title: "Branch height",
-            description: "How tall a branch's output grows before it scrolls inside its box.",
-            details: "A taller box shows more of a long reply at once; a shorter one fits more branches on screen. Scrolled up on a working branch, \"↓ new output\" takes you back to the latest.",
-            control: Control::Choice(|| {
-                [
-                    ("Short", 280.0f32),
-                    ("Medium", 420.0),
-                    ("Tall", 640.0),
-                    ("Very tall", 960.0),
-                ]
-                .into_iter()
-                .map(|(label, v)| (label.into(), SettingChange::BranchHeight(v)))
-                .collect()
-            }),
-        },
     ]
+}
+
+/// Settings → Canvas groups: the setting each one starts with.
+fn group_start(title: &str) -> Option<&'static str> {
+    match title {
+        "Turns shown per branch" => Some("Branches"),
+        "Background stars" => Some("Look"),
+        "Zoom sensitivity" => Some("Zoom"),
+        "Intro animation" => Some("Motion"),
+        _ => None,
+    }
 }
 
 pub struct SettingsOverlay {
@@ -1008,10 +1019,23 @@ impl SettingsOverlay {
                         .filter(|d| d.section == section)
                         .filter(|d| demo || !d.demo_only())
                         .enumerate()
-                        .map(|(i, def)| {
+                        .flat_map(|(i, def)| {
+                            // A subheading where a group starts (Canvas has
+                            // a dozen settings; one list was a wall).
+                            let heading = group_start(def.title).map(|name| {
+                                div()
+                                    .pt(px(if i == 0 { 0. } else { 8. }))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(name)
+                                    .into_any_element()
+                            });
                             let more = (!def.details.is_empty())
                                 .then(|| self.more(def.title, def.details, cx));
-                            render_setting(i, &def, settings, theme, more)
+                            heading.into_iter().chain(std::iter::once(
+                                render_setting(i, &def, settings, theme, more).into_any_element(),
+                            ))
                         }),
                 )
                 .into_any_element(),

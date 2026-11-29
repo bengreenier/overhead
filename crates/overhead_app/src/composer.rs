@@ -1023,7 +1023,12 @@ impl Render for Composer {
                     (true, true, _) => "↵ apply · ⇧↵ newline · esc canvas".to_string(),
                     (true, false, _) => "↵ send · ⇧↵ newline · esc canvas".to_string(),
                     (false, _, None) => String::new(),
-                    (false, true, Some(k)) => format!("{k} to edit"),
+                    // A plan open: the keyboard way round it, which nothing
+                    // else in planning mode says.
+                    (false, true, Some(k)) => match keys(cx, &commands::ToggleCommandPalette) {
+                        Some(p) => format!("← → steps · {p} to wire · {k} to edit"),
+                        None => format!("← → steps · {k} to edit"),
+                    },
                     (false, false, Some(k)) if terminal_selected => format!("{k} to type"),
                     (false, false, Some(k)) => format!("{k} to reply"),
                 }

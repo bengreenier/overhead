@@ -909,8 +909,20 @@ project.
       font setting are done (see "Terminal niceties" / "Terminal mouse").
       Real
       terminals untested on Linux beyond CI's PTY test.
-- [ ] [P2] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
-      deliberately; v0.110.1 shipped without binaries.
+- [x] [P2] Bump the pinned adapter deliberately (2026-11-29,
+      `chore/adapter-0.113`): v0.110.0 → v0.113.0 (v0.110.1 and v0.111.0
+      shipped without binaries; v0.112.0 and v0.113.0 have them). Checksums
+      from the release's own asset digests. Changelog, what touches us:
+      MCP-over-ACP requests now name their session and tool call
+      (additive), refused MCP servers no longer block session start, error
+      text is plain, a background-task tool call fix. Verified: acp_probe on
+      Ollama (new session, prompt, cursor, fork at it remembers prompt 1
+      not 2); the app on Ollama in a scratch repo with Ask first and sleep
+      after 1 min: "needs approval" on Write, ⌘Y wrote hello.txt, the
+      session's `claude` exited after a quiet minute, a reply resumed it
+      and was answered. Not exercised: closing a session (unchanged path).
+      Note: acp_probe sets no mode, so there the session used the machine's
+      default (auto) and Write didn't ask; the app sets the mode itself.
 - [ ] [P2] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
@@ -2667,6 +2679,21 @@ Landing notes:
   (`Path::push_triangle`) instead of the stroke tessellator: ~10% of the
   layer, not worth losing the stroke's anti-aliasing.
 
+## Design critique (2026-11-29, main after #138–#155): 35/40
+- Same score as the last run, new findings: keyboard planning invisible
+  in planning mode (P2), recovery warning fades after 15 s with no lasting
+  way back (P2), Settings → Canvas is 13 ungrouped rows with branch
+  settings last (P2), the trail is unexplained (P3), ⌘1 lands between
+  swarms (P3). Snapshot .impeccable/critique/2026-11-29T17-00-11Z.
+- Fixed (fix/critique-discoverability): with a plan open the status bar
+  says "← → steps · ⌘K to wire · ⌘L to edit" (keys from the live keymap);
+  Settings → Canvas in four groups with subheadings (Branches first:
+  Turns shown, Branch height; then Look, Zoom, Motion; `group_start`); a
+  "Trail" term in the help sheet. Recovery left as is (user's call). The
+  ⌘1 finding was wrong: `actual_size` already lands on the selected
+  branch, else the one nearest the middle (the demo shot had none
+  selected and cards wider than the window). The page has 12 settings,
+  not 13.
 ## ⌘1 frames the branch's session (fix/actual-size-frames-session, 2026-11-29)
 - Follow-up to the critique's (withdrawn) ⌘1 finding: ⌘1 still lands on
   the selected branch (else the nearest), then `actual_size_spot` nudges
