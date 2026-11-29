@@ -83,7 +83,9 @@ impl Status {
         match self {
             Status::Idle => "idle",
             Status::Running => "running",
-            Status::Waiting => "waiting",
+            // The canvas, the top bar ("2 need input") and the reply bar
+            // all say it the same way.
+            Status::Waiting => "needs input",
             Status::Blocked => "needs approval",
             Status::Done => "done",
             Status::Failed => "failed",
@@ -551,6 +553,8 @@ impl ReasoningNode {
             Status::Blocked if self.question.is_some() && self.permission.is_none() => {
                 "needs answer"
             }
+            // Its turn ended, but tasks it started still run: not yours yet.
+            Status::Waiting if !self.background.is_empty() => "in background",
             status => status.label(),
         }
     }
@@ -2994,6 +2998,16 @@ impl gpui::EventEmitter<BoardEvent> for Board {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_waiting_on_you_reads_needs_input_everywhere() {
+        let mut node = ReasoningNode::new("x", Status::Waiting);
+        assert_eq!(node.status_label(), "needs input");
+        assert_eq!(Status::Waiting.label(), "needs input");
+        // Tasks it started still run: not yours yet.
+        node.background.push("cargo test".into());
+        assert_eq!(node.status_label(), "in background");
+    }
 
     #[test]
     fn settling_helpers_leaves_quiet_sessions_alone() {
