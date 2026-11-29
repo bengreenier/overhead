@@ -1979,11 +1979,25 @@ impl Render for CanvasView {
         // Zoomed out: where every star is, so a caption can use the room up
         // to its neighbours instead of only its own narrow column.
         let stars: Vec<(f32, f32)> = if lod_now {
+            let header = self.layout_config.card_header() * z;
             self.scene
                 .sessions
                 .iter()
-                .flat_map(|s| s.nodes.iter())
-                .map(|n| star_point(cam.to_screen(n.rect)))
+                .flat_map(|s| {
+                    // A terminal is one star where `render_card` puts it.
+                    let terminal = s.nodes.is_empty().then(|| {
+                        let r = cam.to_screen(s.rect);
+                        if z >= FAR_ZOOM {
+                            (r.x + r.w / 2., r.y + header + 10f32.min(r.h / 2.))
+                        } else {
+                            (r.x + r.w / 2., r.y + r.h / 2.)
+                        }
+                    });
+                    s.nodes
+                        .iter()
+                        .map(|n| star_point(cam.to_screen(n.rect)))
+                        .chain(terminal)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -2995,6 +3009,37 @@ fn branch_name_hidden(label: &str, width: f32, z: f32) -> bool {
         && chars_fitting(LOD_TEXT, width.max(60.)) < MEANINGFUL_CHARS
 }
 
+/// Where a far-out star's status word goes (its top-left): below the star,
+/// else above or to its right, whichever first covers no other star. None
+/// when each does (the ring still marks it, and the top bar counts it).
+/// Never to its left: far out, group names sit there.
+fn far_word_spot(
+    (sx, sy): (f32, f32),
+    core: f32,
+    (w, h): (f32, f32),
+    stars: &[(f32, f32)],
+) -> Option<(f32, f32)> {
+    let spots = [
+        (sx - w / 2., sy + core + 3.),
+        (sx - w / 2., sy - core - 3. - h),
+        (sx + core + 4., sy - h / 2.),
+    ];
+    let clear = |(x, y): (f32, f32)| {
+        !stars.iter().any(|&(px_, py_)| {
+            // Itself (the list is where layout puts stars; this one may be
+            // a few pixels along its animation).
+            (px_ - sx).abs() + (py_ - sy).abs() > core + 4.
+                // A star (about 3pt across) touching the box, with a little
+                // room; more than that caught the star's own row.
+                && px_ > x - 5.
+                && px_ < x + w + 5.
+                && py_ > y - 4.
+                && py_ < y + h + 4.
+        })
+    };
+    spots.into_iter().find(|s| clear(*s))
+}
+
 /// How wide a star's caption may be: its own column, or the gap to the
 /// nearest star beside it on the same band (captions are centred, so each
 /// reaches halfway: two neighbours' never meet), at most 280px.
@@ -3259,16 +3304,38 @@ fn render_cluster(
         let pad = (16. * z).max(6.);
         // A name cut down to "Pr…" says nothing: when it won't fit across
         // the cluster, hide it and show it whole on hover instead.
-        let hidden = hover_titles && cluster_title_hidden(frame, r_w(a, cam), z);
+        // Stars only (no captions) and the name can't fit its band: beside
+        // the group, to its left and whole (over the band it sat on the
+        // group's first stars). With captions, centred over the group still
+        // has room, and keeps its labels.
+        let beside = outermost && !fits && z < FAR_ZOOM;
+        let hidden = !beside && hover_titles && cluster_title_hidden(frame, r_w(a, cam), z);
+        let name_w = frame.title.chars().count() as f32 * size * 0.55 + 4.;
         return placed(a, cam)
             .rounded(px(14. * z))
             // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
             .children(nebula(frame, a, cam, theme).filter(|_| glow))
+            .when(beside, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(-(name_w + 10.)))
+                        .top(px(0.))
+                        .w(px(name_w))
+                        .text_right()
+                        .text_size(px(size))
+                        .line_height(px(size * 1.15))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .whitespace_nowrap()
+                        .child(frame.title.clone()),
+                )
+            })
             // Name and labels centred over the group, like the names of
             // the dots under it (left-aligned, the header sat apart from a
             // lone centred dot).
-            .when((fits || outermost) && !hidden, |d| {
+            .when((fits || outermost) && !hidden && !beside, |d| {
                 let labels: Vec<SharedString> = match frame.path.as_slice() {
                     [ClusterKey::Swarm(Some(id))] => annotations
                         .iter()
@@ -4448,18 +4515,29 @@ fn render_star(
             }
         })
         .flatten()
-        .map(|word| {
-            div()
-                .absolute()
-                .left(px(sx - 40.))
-                .top(px(sy + core + 3.))
-                .w(px(80.))
-                .text_center()
-                .whitespace_nowrap()
-                .font_family(UI_FONT)
-                .text_size(px(LOD_TEXT - 1.))
-                .text_color(color)
-                .child(word)
+        .and_then(|word| {
+            // Under the star, unless another star is there (far out,
+            // groups sit close): then above, right or left of it.
+            let size = LOD_TEXT - 1.;
+            // Its box as drawn (the line is taller than the letters).
+            let (w, h) = (
+                word.chars().count() as f32 * size * 0.55 + 4.,
+                size * 1.4 + 2.,
+            );
+            let (x, y) = far_word_spot((sx, sy), core, (w, h), paint.stars)?;
+            Some(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .text_center()
+                    .whitespace_nowrap()
+                    .font_family(UI_FONT)
+                    .text_size(px(size))
+                    .text_color(color)
+                    .child(word),
+            )
         });
     let far_ring = (far && waiting).then(|| {
         div()
@@ -6523,6 +6601,24 @@ mod tests {
         let beside = title_width(card(200.), false, &tight);
         assert!(beside < 200., "{beside}");
         assert!((urgent / 2.).min(100.) + (beside / 2.).min(100.) <= 200.);
+    }
+
+    #[test]
+    fn far_status_words_step_off_other_stars() {
+        let (w, h) = (60., 13.);
+        // Nothing near: under the star.
+        let below = super::far_word_spot((100., 100.), 3., (w, h), &[(100., 100.)]);
+        assert_eq!(below, Some((70., 106.)));
+        // Itself a few pixels off (animating): still under it.
+        let near = super::far_word_spot((100., 100.), 3., (w, h), &[(102., 101.)]);
+        assert_eq!(near, Some((70., 106.)));
+        // A star under it: above instead.
+        let stars = [(100., 100.), (110., 112.)];
+        let (_, y) = super::far_word_spot((100., 100.), 3., (w, h), &stars).unwrap();
+        assert!(y < 100., "{y}");
+        // Stars on every side: no word (the ring still marks it).
+        let boxed = [(110., 112.), (110., 88.), (120., 100.)];
+        assert_eq!(super::far_word_spot((100., 100.), 3., (w, h), &boxed), None);
     }
 
     #[test]
