@@ -68,7 +68,7 @@ already aimed at it. Answer, ⌘J again.
 loop's flow diagram. Wire steps on it, edit the selected one from the bottom
 bar, undo with ⌘Z, and dry-run before spending anything.
 
-<img src="docs/media/plan.png" alt="Planning mode: Goal, Agent and Done steps wired on a diagram, with the plan's settings in a side panel">
+<img src="docs/media/plan.png" alt="Planning mode: Goal, Agent and Done steps wired on a diagram, with the plan's template and prompt ($goal, $round, $limit) in a side panel">
 
 </td>
 <td width="50%" valign="top">
@@ -98,6 +98,24 @@ press the new keys. Menus and hints follow.
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="top">
+
+**Help where you are.** ⌘/ shows every shortcut beside what the canvas's
+words mean: session, branch, swarm, worktree, loop, round.
+
+<img src="docs/media/help.png" alt="The Shortcuts and terms sheet: a glossary of the canvas's words beside every shortcut">
+
+</td>
+<td width="50%" valign="top">
+
+**Find anything.** ⌘F searches every conversation; the bar says which
+card each match is in, and ↵ flies to the next.
+
+<img src="docs/media/find.png" alt="Find for 'token': 1 of 3 in Design token refresh, the match highlighted in its card">
+
+</td>
+</tr>
 </table>
 
 ## Features
@@ -112,11 +130,13 @@ press the new keys. Menus and hints follow.
   **Planning mode** (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow
   diagram: click a step to edit it (the bottom bar edits what's selected),
   add steps, drag pass/fail wires between them, undo/redo with ⌘Z / ⌘⇧Z,
-  and dry-run the plan first. Save a loop to reuse it, or to the repo to
-  share it.
+  and dry-run the plan first. Prompts say `$goal`, `$round`, `$limit` and
+  `$feedback`, and `$step.reply` for an earlier step's result. Save a loop
+  to reuse it, or to the repo to share it.
 - **Talk to agents.** A docked composer aimed at a branch; permission
   requests and agent questions (AskUserQuestion, MCP forms) as inline cards;
-  hook output shown inline; a "needs input" queue (⌘J).
+  hook output shown inline; a "needs input" queue (⌘J), and "Allow all
+  waiting requests" in ⌘K when several approvals wait (it asks first).
 - **Branching conversations.** Each agent session is a tree. Fork with a
   prompt, let the agent explore alternatives in parallel, branch from any
   earlier message, choose a winner and fold the rest.
@@ -130,6 +150,8 @@ press the new keys. Menus and hints follow.
 - **Keyboard first, your keys.** Arrow keys move between branches, ⌘J
   goes to the next one that needs you, and every shortcut can be changed in
   Settings → Keybindings (menus and on-screen hints follow).
+- **Help in the app.** ⌘/ (or Help → Shortcuts and Terms) lists every
+  shortcut as you've set it, beside a short glossary of the canvas's words.
 - **Pick your agent** in Settings → Agents (or `$OVERHEAD_AGENT`); it
   shows which binary runs, from where, and its status.
 - **Persistent.** Boards (including which Claude session backs each branch)
@@ -218,6 +240,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 | ⌘F / ⌘G / ⌘⇧G | find on the board / next / previous |
 | ← ↑ → ↓ | move between branches on the canvas |
 | ⌘, | settings |
+| ⌘/ | shortcuts and terms |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
 | ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |
 
@@ -257,7 +280,7 @@ crates/
       terminal.rs      terminal sessions: PTY + alacritty_terminal emulation
       loops.rs         swarm loops: plan/run model + pure loop engine
       loop_library.rs  saved loops (yours and the repo's); jev.rs judges
-      find.rs          find on the board (⌘F)
+      find.rs          find on the board (⌘F); help.rs ⌘/ shortcuts and terms
       forms.rs         agent questions (ACP elicitation) <-> QuestionForm
       acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo

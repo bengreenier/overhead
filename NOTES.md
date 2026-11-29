@@ -2498,3 +2498,11 @@ Landing notes:
   step, and one glyph meaning both was the real problem.
 - The panel's "Add after" row is gone (the canvas has the same bar under
   the selected card); "Delete step" stays, labelled.
+
+## README after the 35/40 fixes (docs/readme-help-vars)
+
+- README: `$goal`-style prompt variables, "Allow all waiting requests",
+  the ⌘/ help sheet (feature bullet, keys table, layout), and a fourth
+  "See it" row: the help sheet and find (both new shots); plan.png re-shot
+  (panel without Edit… buttons, `$` variables). Same scratch-home demo
+  capture as before.
