@@ -2666,3 +2666,11 @@ Landing notes:
 - Tried and dropped: straight connectors built as triangles
   (`Path::push_triangle`) instead of the stroke tessellator: ~10% of the
   layer, not worth losing the stroke's anti-aliasing.
+
+## ⌘1 frames the branch's session (fix/actual-size-frames-session, 2026-11-29)
+- Follow-up to the critique's (withdrawn) ⌘1 finding: ⌘1 still lands on
+  the selected branch (else the nearest), then `actual_size_spot` nudges
+  the view so the whole session fits across when it's narrower than the
+  view, and its title shows at the top while the branch's header still
+  does. Demo, nothing selected: "Migrate stored sessions" now whole, with
+  its title and worktree header, where "Force re-login" was cut off.
