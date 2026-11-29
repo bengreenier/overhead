@@ -759,6 +759,11 @@ impl CanvasView {
     /// (from the middle of the view when nothing is), and pan to it if it's
     /// off screen, keeping the zoom.
     pub fn select_neighbor(&mut self, dir: crate::commands::Direction, cx: &mut Context<Self>) {
+        // A plan is open: the arrows move between its steps (what clicking a
+        // card does), not between branches behind it.
+        if let Some(swarm) = self.layout_config.planning {
+            return self.select_plan_neighbor(swarm, dir, cx);
+        }
         let board = self.board.read(cx);
         let mut places: Vec<(Target, Rect)> = self.hit_nodes.clone();
         places.extend(self.hit_cards.iter().filter_map(|(id, r)| {
@@ -800,6 +805,50 @@ impl CanvasView {
             }
         }
         cx.notify();
+    }
+
+    /// Arrow keys on an open plan: the step beside the selected one (or, with
+    /// none selected, the first), editable steps only (not Goal or Done).
+    fn select_plan_neighbor(
+        &mut self,
+        swarm: SwarmId,
+        dir: crate::commands::Direction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::loops::{StepId, StepKind};
+        let places: Vec<(StepId, Rect)> = self
+            .scene
+            .plans
+            .iter()
+            .filter(|p| p.swarm == swarm)
+            .flat_map(|p| p.steps.iter())
+            .filter(|s| !matches!(s.kind, StepKind::Start | StepKind::Done))
+            .map(|s| (StepId(s.id), s.rect))
+            .collect();
+        let from = self
+            .plan_step
+            .and_then(|id| places.iter().find(|(s, _)| *s == id).map(|(_, r)| *r));
+        let next = match from {
+            Some(from) => neighbor(from, &places, dir),
+            // The first step (leftmost, then topmost).
+            None => places
+                .iter()
+                .min_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)))
+                .map(|(s, _)| *s),
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let rect = places.iter().find(|(s, _)| *s == next).map(|(_, r)| *r);
+        self.select_plan_step(Some(next), cx);
+        if let Some(r) = rect {
+            let (w, h) = self.viewport_size();
+            let view = self.current_camera().visible(w, h);
+            let (cx_, cy_) = (r.x + r.w / 2., r.y + r.h / 2.);
+            if !view.contains_point(cx_, cy_) {
+                self.rig.animate_to(cx_, cy_, self.rig.zoom_target());
+            }
+        }
     }
 
     /// Select a branch and animate the camera to it once it's laid out.
@@ -4285,11 +4334,11 @@ fn distance(a: Rect, b: Rect) -> f32 {
 /// edge that way (a taller card beside it isn't "below" it), and straying
 /// sideways costs double, so ↓ prefers what's straight below over what's
 /// below and far across.
-fn neighbor(
+fn neighbor<T: Clone>(
     from: Rect,
-    places: &[(Target, Rect)],
+    places: &[(T, Rect)],
     dir: crate::commands::Direction,
-) -> Option<Target> {
+) -> Option<T> {
     use crate::commands::Direction;
     // How far apart two spans are (0 when they overlap).
     let apart = |a0: f32, a1: f32, b0: f32, b1: f32| (b0 - a1).max(a0 - b1).max(0.);

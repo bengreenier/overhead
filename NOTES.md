@@ -2559,4 +2559,9 @@ Landing notes:
   plan and its selected step; `plan_step_items` builds the rows.
 - Verified live: ⌘K "select step" → Agent; ⌘K → Send “not done” to… →
   Nowhere turned the port red ("not done → nowhere", 1 problem).
-- Not done: arrow keys in planning still move between branches, not steps.
+- Arrow keys on an open plan move between its steps (editable ones: not
+  Goal or Done), the first press picking the leftmost; the camera follows
+  if the step is off screen (`select_plan_neighbor`, the same `neighbor`
+  search branches use, now generic). Help and Keybindings say "Move between
+  branches (plan steps, in a plan)". Verified live on Implement ↔ Review:
+  → Implement, → Review, ← Implement.

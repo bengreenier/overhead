@@ -1186,7 +1186,11 @@ impl SettingsOverlay {
                     .flex()
                     .justify_between()
                     .text_sm()
-                    .child(div().text_color(theme.text).child("Move between branches"))
+                    .child(
+                        div()
+                            .text_color(theme.text)
+                            .child("Move between branches (plan steps, in a plan)"),
+                    )
                     .child(div().text_color(theme.text_muted).child("← ↑ → ↓")),
             )
             .into_any_element()
