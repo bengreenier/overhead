@@ -2070,3 +2070,14 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   upward bow cut through the now-centred titles and chips.
 - Checked by screenshot at 44% (demo). No unit test for the canvas parts
   (they need a window); the caption fix has one.
+
+### 2. ⌘J lands on the card (fix/jump-shows-card)
+
+- A jump from the zoomed-out view framed the branch's rect before the
+  switch to full cards had finished (off-screen sessions catch up over
+  later frames and re-pack the board), so the camera settled between
+  cards with the target's header off screen. `Canvas.focus_hold` follows
+  a moved target for up to `FOCUS_HOLD` (1.5s) while the camera is still
+  headed where the jump sent it; any other camera move drops it.
+- Checked by screenshot: ⌘J from 44% lands Proposal C whole, ⌘J again
+  lands Profile cold start.
