@@ -4565,6 +4565,7 @@ fn star_line_start(frame: &NodeFrame, r: Rect, paint: &Paint, (tx, ty): (f32, f3
 /// produced and whose colour is its state, with (in the middle band) its
 /// name, state and latest line beneath it. No box.
 fn render_star(
+    session: SessionId,
     frame: &NodeFrame,
     a: Animated,
     selected: bool,
@@ -4583,12 +4584,24 @@ fn render_star(
 
     // Middle band: name, state and the latest line, centred under the star.
     let label = star_caption(frame, r, paint).map(|(whole, room)| {
-        let word = if waiting {
-            "needs input"
+        // A working branch says for how long, as its header does.
+        let running_for = paint
+            .changed
+            .get(&Target {
+                session,
+                node: frame.id,
+            })
+            .and_then(|m| m.running)
+            .map(|t| t.elapsed())
+            .filter(|d| frame.status.is_live() && d.as_secs() >= 60);
+        let word: SharedString = if waiting {
+            "needs input".into()
         } else if frame.in_background() {
-            "background"
+            "background".into()
+        } else if let Some(d) = running_for {
+            format!("{} · {}", frame.status.label(), duration_short(d)).into()
         } else {
-            frame.status.label()
+            frame.status.label().into()
         };
         let line_h = LOD_TEXT + 4.;
         let width = caption_width(r, paint.stars);
@@ -4856,7 +4869,7 @@ fn render_node(
     .font_family(UI_FONT);
 
     if paint.lod {
-        return render_star(frame, a, selected, waiting, status_color, paint);
+        return render_star(session, frame, a, selected, waiting, status_color, paint);
     }
 
     let header = div()

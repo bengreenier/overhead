@@ -405,7 +405,7 @@ project.
         its connection grows 20% → 100% over 5 min (`trail_fraction`).
         Verified live on a streaming board (trail ~20% → ~55% → ~75%
         across 3 min; header "running · 1m"). Middle-band star captions
-        still say just "running".
+        say it too ("running · 1m", `feat/caption-running-time`).
 - [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
       very developer designed"). Installed two design skills with
       `npx skills add … -a claude-code` (project-level, pinned in
