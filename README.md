@@ -27,8 +27,8 @@ whichever one needs you.
 - 🔁 **Loops, not babysitting.** Give a swarm a goal and a loop:
   **Best-of-N** runs parallel attempts in their own git worktrees and a judge
   picks the winner; **Implement ↔ Review** goes until a reviewer approves;
-  **Ralph** repeats one agent until it says it's done. Bounded by iterations,
-  budget, time and stalls.
+  **Repeat until done** (the "Ralph" loop) runs one agent until it says it
+  is. Bounded by rounds, budget, time and stalls.
 - ⌘J **Next agent that needs you.** A permission, a question: one key takes
   you there, wherever it is on the board.
 - 🌳 **Every session is a tree.** Fork, explore alternatives in parallel,
@@ -64,19 +64,37 @@ already aimed at it. Answer, ⌘J again.
 <tr>
 <td width="50%" valign="top">
 
-**Plan the loop, then press Start.** ⌘⇧L turns a swarm into its loop's flow
-diagram, with every guard (iterations, dollars, minutes, stalls) one click
-away.
+**Plan the loop, then press Start.** ✎ Plan (⌘⇧L) turns a swarm into its
+loop's flow diagram. Wire steps on it, edit the selected one from the bottom
+bar, undo with ⌘Z, and dry-run before spending anything.
 
-<img src="docs/media/plan.png" alt="Planning mode: Goal, Agent iteration and Done steps with the loop's guards, and an inspector panel">
+<img src="docs/media/plan.png" alt="Planning mode: Goal, Agent and Done steps wired on a diagram, with the plan's settings in a side panel">
 
 </td>
 <td width="50%" valign="top">
 
-**Everything is a command.** ⌘K reaches every action and setting; menus,
-keys, buttons and the composer all dispatch the same actions.
+**Everything is a command.** ⌘K reaches every action and setting, and opens
+on what needs you first.
 
-<img src="docs/media/palette.png" alt="The ⌘K command palette over the canvas">
+<img src="docs/media/palette.png" alt="The ⌘K command palette over the canvas, its first row the next branch needing input">
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**The whole board at a glance.** Zoomed out, each session is a star with
+its status in words, so a failed or waiting branch stands out.
+
+<img src="docs/media/overview.png" alt="The board zoomed out to 25%: swarms as small trees of status dots labelled done, needs input, running and failed">
+
+</td>
+<td width="50%" valign="top">
+
+**Your keys.** Change any shortcut in Settings → Keybindings: click it,
+press the new keys. Menus and hints follow.
+
+<img src="docs/media/keybindings.png" alt="Settings → Keybindings after moving ⌘K to Zoom in: a note says ⌘K moved from Command palette">
 
 </td>
 </tr>
@@ -85,15 +103,17 @@ keys, buttons and the composer all dispatch the same actions.
 ## Features
 
 - **Swarm loops.** Every swarm has a goal and a loop that works toward it,
-  from three templates: Ralph (one agent repeated until it says it's done),
-  Best-of-N (parallel candidates in their own git worktrees, a judge picks a
-  winner) and Implement ↔ Review (until the reviewer approves), plus an
-  optional check command (e.g. `cargo test`, run only once you approve it).
-  Bounded by iteration, budget, time and stall guards.
-  ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop". **Planning mode**
-  (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow diagram with an
-  inspector for every parameter; click a step to edit it, add steps after it
-  or rewire where it goes on pass/fail (a custom loop).
+  from three templates: Repeat until done (one agent repeated until it says
+  it's done; the "Ralph" loop), Best-of-N (parallel candidates in their own
+  git worktrees, a judge picks a winner) and Implement ↔ Review (until the
+  reviewer approves), plus an optional check command (e.g. `cargo test`, run
+  only once you approve it). Bounded by round, budget, time and stall
+  guards. ⌘K → "New swarm…", then "Loop · <swarm>… → Start loop".
+  **Planning mode** (⌘⇧L or "✎ Plan") turns a swarm into its loop's flow
+  diagram: click a step to edit it (the bottom bar edits what's selected),
+  add steps, drag pass/fail wires between them, undo/redo with ⌘Z / ⌘⇧Z,
+  and dry-run the plan first. Save a loop to reuse it, or to the repo to
+  share it.
 - **Talk to agents.** A docked composer aimed at a branch; permission
   requests and agent questions (AskUserQuestion, MCP forms) as inline cards;
   hook output shown inline; a "needs input" queue (⌘J).
@@ -107,10 +127,15 @@ keys, buttons and the composer all dispatch the same actions.
 - **Command palette.** Everything is a command: ⌘K reaches every action and
   setting; menus, keybindings, buttons and the composer all dispatch the same
   actions.
+- **Keyboard first, your keys.** Arrow keys move between branches, ⌘J
+  goes to the next one that needs you, and every shortcut can be changed in
+  Settings → Keybindings (menus and on-screen hints follow).
 - **Pick your agent** in Settings → Agents (or `$OVERHEAD_AGENT`); it
   shows which binary runs, from where, and its status.
 - **Persistent.** Boards (including which Claude session backs each branch)
-  survive restarts and resume where you left off.
+  survive restarts and resume where you left off. A file that can't be read
+  is kept aside as a `.bad` copy and the top bar says so, instead of
+  silently starting empty.
 - **Infinite canvas.** Sessions cluster by swarm and git worktree (or any
   grouping you pick); pan, scroll-to-zoom, level-of-detail, everything
   animated with springs.
@@ -173,6 +198,9 @@ model, regardless of your global Claude Code settings.
 
 ### Keys
 
+Every ⌘ shortcut here can be changed in Settings → Keybindings (click one,
+press the new keys); arrows, scroll and the text-editing keys stay fixed.
+
 | | |
 |---|---|
 | ⌘K | command palette (everything is in here) |
@@ -186,6 +214,9 @@ model, regardless of your global Claude Code settings.
 | ⌘E / ⌘V | in a terminal: back to the canvas / paste |
 | ⌘C | copy: the selected branch's latest reply, or a terminal's selection (drag; double/triple-click for words/lines). Hover an entry for "⧉ copy" |
 | ⌘⇧L | plan the selected swarm's loop (toggle) |
+| ⌘Z / ⌘⇧Z | undo a delete or plan edit / redo a plan edit |
+| ⌘F / ⌘G / ⌘⇧G | find on the board / next / previous |
+| ← ↑ → ↓ | move between branches on the canvas |
 | ⌘, | settings |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
 | ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |
@@ -200,7 +231,8 @@ model, regardless of your global Claude Code settings.
 
 Data lives in `~/Library/Application Support/overhead/` on macOS
 (`$XDG_DATA_HOME/overhead` on Linux), or `overhead-dev/` for debug builds:
-`settings.toml` and per repository `boards/<repo>-<hash>.toml` (an index),
+`settings.toml` (changed shortcuts sit under `[keybindings]`, e.g.
+`zoom_in = ["cmd-k"]`) and per repository `boards/<repo>-<hash>.toml` (an index),
 `boards/<repo>-<hash>.sessions/` (one file per session) and a `.lock` held
 by the overhead that has it open. Never inside your repo.
 
@@ -210,7 +242,8 @@ by the overhead that has it open. Never inside your repo.
 crates/
   overhead_app/        the gpui app (this is where the work happens)
     src/
-      main.rs          app setup, keybindings, menus, launch mode
+      main.rs          app setup, menus, launch mode
+      keymap.rs        every shortcut: defaults, your changes, the rules
       workspace.rs     root view; the single home of action handlers
       canvas.rs        infinite canvas (camera, animation, hit testing)
       layout.rs        pure layout with exact text measurement (text.rs)
@@ -223,6 +256,8 @@ crates/
       backend.rs       AgentBackend trait, AgentCommand, MockBackend
       terminal.rs      terminal sessions: PTY + alacritty_terminal emulation
       loops.rs         swarm loops: plan/run model + pure loop engine
+      loop_library.rs  saved loops (yours and the repo's); jev.rs judges
+      find.rs          find on the board (⌘F)
       forms.rs         agent questions (ACP elicitation) <-> QuestionForm
       acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo

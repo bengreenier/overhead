@@ -2338,3 +2338,25 @@ Landing notes:
   hints, `render_card`'s params (#128 adds `card_header`) and settings.rs.
   Keep both sides; any new "⌘X" text those PRs add should become
   `keymap::keys`.
+
+## Landed #116–#130, README refreshed (2026-11-28)
+
+- Landed #116–#122 clean, then the stack: #123 (retargeted to main; its own
+  rewrite of #121's goal detail won in loops.rs), #126 (retargeted; all its
+  hunks won: they rewrite #123's lines, and #119/#120 never touched them),
+  #124, #125, #127 (combined composer hint + both `on_action`s, as in
+  resolve.py), #128 (Settings fields: both), #129, #130. #130's merge moved
+  #127's arrow-key bindings into `keymap::fixed()` (with `CANVAS_KEYS`),
+  made the combined composer hint (apply / edit / type / reply) read the
+  live reply key, and made two more hard-coded keys live (the edge tab's
+  "⌘J goes through them all", the "Replace your steps?" prompt's ⌘Z).
+- Main verified: CHECKS-OK, 305 / 306 tests; arrow keys, Keybindings page
+  and hints checked in the release demo. CI dispatched on main
+  (run 46219850771).
+- README: re-shot hero, plan, palette, zoom GIF and ⌘J GIF from the demo
+  (scratch HOME/ZDOTDIR, so the terminals show a neutral prompt) and added
+  two shots: the board zoomed out to stars (overview.png, now used) and
+  Settings → Keybindings. Copy updated for "Repeat until done", the
+  planning diagram (wiring, bottom bar edits the selection, undo, dry run,
+  saved loops), changeable shortcuts, `.bad` files, the new keys (⌘Z/⌘⇧Z,
+  ⌘F/⌘G, arrows) and keymap.rs / loop_library.rs / find.rs in the layout.
