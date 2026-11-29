@@ -335,15 +335,19 @@ fn parse_porcelain(text: &str) -> Vec<Worktree> {
     out
 }
 
-/// Show `$HOME` as `~` for display.
+/// Show `$HOME` as `~` for display, and a long path cut short.
 pub fn display_path(path: &str) -> String {
-    let shown = match std::env::var("HOME") {
+    shorten_path(&tilde(path))
+}
+
+/// `path` with `$HOME` shown as `~` (the whole path otherwise).
+pub fn tilde(path: &str) -> String {
+    match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && path.starts_with(&home) => {
             format!("~{}", &path[home.len()..])
         }
         _ => path.to_string(),
-    };
-    shorten_path(&shown)
+    }
 }
 
 /// A long path cut to its last two parts ("…/scratchpad/repo"): the end of

@@ -71,6 +71,13 @@ pub struct Composer {
         std::time::Instant,
         std::sync::Arc<Vec<String>>,
     )>,
+    /// While a swarm's plan is open, the bar edits it (the selected step's
+    /// main text, else the goal) instead of replying to some branch that
+    /// happens to be selected: (swarm, selected step).
+    following: Option<(crate::model::SwarmId, Option<crate::loops::StepId>)>,
+    /// A reply set aside while the bar edits the plan: (mode, text,
+    /// attachments), back when planning ends.
+    parked: Option<(ComposerMode, String, Vec<Attachment>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -215,8 +222,16 @@ impl Composer {
                     InputEvent::BackspaceAtStart => {}
                 }
             }),
-            // Re-render when the target (selection) or its label changes.
-            cx.observe(&canvas, |_, _, cx| cx.notify()),
+            // Re-render when the target (selection) or its label changes,
+            // and follow the plan while one is open.
+            cx.observe(&canvas, |this, canvas, cx| {
+                let plan = {
+                    let c = canvas.read(cx);
+                    c.planning().map(|swarm| (swarm, c.plan_step()))
+                };
+                this.follow_plan(plan, cx);
+                cx.notify()
+            }),
             cx.observe(&board, |_, _, cx| cx.notify()),
         ];
         Self {
@@ -229,6 +244,8 @@ impl Composer {
             suggestions: Vec::new(),
             suggested: 0,
             files: None,
+            following: None,
+            parked: None,
             _subscriptions: subscriptions,
         }
     }
@@ -384,7 +401,119 @@ impl Composer {
         self.then = next;
     }
 
+    /// The plan field the bar edits for `step` (`None`: the goal).
+    fn plan_field(
+        &self,
+        swarm: crate::model::SwarmId,
+        step: Option<crate::loops::StepId>,
+        cx: &App,
+    ) -> crate::loops::TextField {
+        let board = self.board.read(cx);
+        let step = step.and_then(|id| board.swarm(swarm)?.plan.step(id));
+        crate::loops::main_text_field(step)
+    }
+
+    /// Editing the open plan (rather than something asked for by hand).
+    fn on_plan(&self) -> bool {
+        matches!((&self.mode, self.following), (ComposerMode::LoopText(id, _), Some((swarm, _))) if *id == swarm)
+    }
+
+    /// Typed but not applied: the text differs from the field's value.
+    fn unsaved(&self, cx: &App) -> bool {
+        let ComposerMode::LoopText(id, field) = self.mode else {
+            return !self.input.read(cx).text().trim().is_empty();
+        };
+        let stored = self
+            .board
+            .read(cx)
+            .swarm(id)
+            .map(|s| field.value(s))
+            .unwrap_or_default();
+        self.input.read(cx).text().trim() != stored.trim()
+    }
+
+    /// Point the bar at a plan field, without taking the keyboard (the
+    /// canvas keeps it for the diagram).
+    fn edit_plan(
+        &mut self,
+        swarm: crate::model::SwarmId,
+        field: crate::loops::TextField,
+        cx: &mut Context<Self>,
+    ) {
+        let value = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .map(|s| field.value(s))
+            .unwrap_or_default();
+        self.input.update(cx, |input, cx| input.set_text(value, cx));
+        self.mode = ComposerMode::LoopText(swarm, field);
+        self.then = None;
+        self.refresh_suggestions(cx);
+    }
+
+    /// The canvas opened, changed or closed a plan: follow it. A reply in
+    /// progress is set aside and comes back after; edits not yet applied
+    /// are never thrown away (the bar stays on their field).
+    fn follow_plan(
+        &mut self,
+        next: Option<(crate::model::SwarmId, Option<crate::loops::StepId>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if next == self.following {
+            return;
+        }
+        let was_on_plan = self.on_plan();
+        self.following = next;
+        match next {
+            Some((swarm, step)) => {
+                let field = self.plan_field(swarm, step, cx);
+                match &self.mode {
+                    ComposerMode::Reply | ComposerMode::Fork | ComposerMode::BranchAt(..) => {
+                        let text = self.input.read(cx).text().to_string();
+                        if !text.trim().is_empty() || !self.attachments.is_empty() {
+                            self.parked = Some((
+                                self.mode.clone(),
+                                text,
+                                std::mem::take(&mut self.attachments),
+                            ));
+                        }
+                        self.edit_plan(swarm, field, cx);
+                    }
+                    ComposerMode::LoopText(..) if !self.unsaved(cx) => {
+                        self.edit_plan(swarm, field, cx)
+                    }
+                    // Something asked for by hand (naming, a note), or
+                    // edits not applied yet: leave it.
+                    _ => {}
+                }
+            }
+            None if was_on_plan && !self.unsaved(cx) => self.unpark(cx),
+            None => {}
+        }
+    }
+
+    /// Back to replying, with the reply set aside while planning.
+    fn unpark(&mut self, cx: &mut Context<Self>) {
+        let (mode, text, attachments) =
+            self.parked
+                .take()
+                .unwrap_or((ComposerMode::Reply, String::new(), Vec::new()));
+        self.input.update(cx, |input, cx| input.set_text(text, cx));
+        self.mode = mode;
+        self.attachments = attachments;
+        self.refresh_suggestions(cx);
+    }
+
     pub fn set_mode(&mut self, mode: ComposerMode, window: &mut Window, cx: &mut Context<Self>) {
+        // While a plan is open, replying means editing the plan (⌘L lands
+        // on its text, not on some branch that happens to be selected).
+        let mode = match (mode, self.following) {
+            (ComposerMode::Reply | ComposerMode::Fork, Some((swarm, step))) => {
+                ComposerMode::LoopText(swarm, self.plan_field(swarm, step, cx))
+            }
+            (mode, _) => mode,
+        };
         // Editing a loop starts from what's there now.
         let prefill = match &mode {
             ComposerMode::LoopText(id, field) => {
@@ -520,12 +649,22 @@ impl Composer {
         {
             self.attachments.clear();
         }
-        // After starting or forking, the natural next step is replying.
+        // After starting or forking, the natural next step is replying; on
+        // an open plan, the same field again (showing what was just set:
+        // the change applies after this returns).
+        let on_plan = self.on_plan();
+        let edited = self.mode.clone();
+        let kept = self.input.read(cx).text().to_string();
         self.mode = ComposerMode::Reply;
         let next = self.then.take();
         window.dispatch_action(action, cx);
         if let Some(next) = next {
             self.set_mode(next, window, cx);
+        } else if on_plan {
+            self.mode = edited;
+            self.input.update(cx, |input, cx| input.set_text(kept, cx));
+        } else if self.following.is_none() && self.parked.is_some() {
+            self.unpark(cx);
         }
         self.refresh_suggestions(cx);
     }
@@ -537,6 +676,7 @@ impl Render for Composer {
         let board = self.board.read(cx);
         let target = self.target(cx);
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
+        let terminal_selected = self.selected_terminal(cx).is_some();
 
         // What the composer is aimed at.
         let (aim, ready) = match (self.mode.clone(), &target) {
@@ -607,7 +747,7 @@ impl Render for Composer {
                 let aim = match field {
                     crate::loops::TextField::Goal => format!("Goal for {name}"),
                     crate::loops::TextField::Prompt => format!(
-                        "Loop prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}"
+                        "Loop prompt for {name} · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}"
                     ),
                     crate::loops::TextField::Marker => {
                         format!("{name}: the loop is done when a reply contains…")
@@ -636,7 +776,7 @@ impl Render for Composer {
                             format!(" · results: {}", names.join(" "))
                         };
                         format!(
-                            "{name}: step prompt · {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}{results}"
+                            "{name}: step prompt · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}{results}"
                         )
                     }
                     crate::loops::TextField::StepCommand(_) => {
@@ -652,7 +792,7 @@ impl Render for Composer {
                         format!("{name}: check command (exit 0 passes; empty for none)")
                     }
                     crate::loops::TextField::JudgePrompt => format!(
-                        "Judge prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
+                        "Judge prompt for {name} · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
                     ),
                 };
                 (aim, true)
@@ -661,8 +801,11 @@ impl Render for Composer {
                 let label = placements(board)
                     .into_iter()
                     .find(|(_, q)| *q == p)
-                    .map_or_else(|| "No swarm".to_string(), |(l, _)| l);
-                (format!("New agent in {label}"), true)
+                    .map(|(l, _)| l);
+                match label {
+                    Some(label) => (format!("New agent in {label}"), true),
+                    None => ("New agent".to_string(), true),
+                }
             }
             (_, Some(t)) => {
                 let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
@@ -709,7 +852,7 @@ impl Render for Composer {
                 "What should this swarm achieve?"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Prompt) => {
-                "The prompt each iteration sends…"
+                "The prompt each round sends…"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Marker) => "<promise>DONE</promise>",
             ComposerMode::LoopText(_, crate::loops::TextField::Check)
@@ -773,25 +916,40 @@ impl Render for Composer {
                 .child(label)
         };
 
+        // On an open plan the bar edits it: Plan stands in for Reply and
+        // Fork (which would talk to an agent from inside the plan).
+        let on_plan = self.on_plan();
         let header = div()
             .flex()
             .items_center()
             .gap_2()
             .text_xs()
-            .child(mode_chip(
-                "mode-reply",
-                "Reply",
-                "Reply on the selected branch",
-                self.mode == ComposerMode::Reply,
-                Box::new(ComposeReply),
-            ))
-            .child(mode_chip(
-                "mode-fork",
-                "Fork",
-                "Start a new branch from the selected one with this message",
-                self.mode == ComposerMode::Fork,
-                Box::new(ComposeFork),
-            ))
+            .when(on_plan, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .rounded_sm()
+                        .bg(theme.surface_raised)
+                        .text_color(theme.text)
+                        .child("Plan"),
+                )
+            })
+            .when(!on_plan, |d| {
+                d.child(mode_chip(
+                    "mode-reply",
+                    "Reply",
+                    "Reply on the selected branch",
+                    self.mode == ComposerMode::Reply,
+                    Box::new(ComposeReply),
+                ))
+                .child(mode_chip(
+                    "mode-fork",
+                    "Fork",
+                    "Start a new branch from the selected one with this message",
+                    self.mode == ComposerMode::Fork,
+                    Box::new(ComposeFork),
+                ))
+            })
             .child(mode_chip(
                 "mode-new",
                 "New session",
@@ -826,11 +984,19 @@ impl Render for Composer {
                     })
                     .child(aim),
             )
-            .child(div().text_color(theme.text_faint).child(if focused {
-                "↵ send · ⇧↵ newline · esc canvas"
-            } else {
-                "⌘L to reply"
-            }));
+            .child(
+                div()
+                    .text_color(theme.text_faint)
+                    .child(match (focused, on_plan) {
+                        (true, true) => "↵ apply · ⇧↵ newline · esc canvas",
+                        (true, false) => "↵ send · ⇧↵ newline · esc canvas",
+                        // ⌘L lands here (set_mode turns replying into editing).
+                        (false, true) => "⌘L to edit",
+                        // ⌘L goes into the terminal, not a reply.
+                        (false, false) if terminal_selected => "⌘L to type",
+                        (false, false) => "⌘L to reply",
+                    }),
+            );
 
         div()
             .flex()

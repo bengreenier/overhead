@@ -55,6 +55,10 @@ use settings::{CloseSettings, Settings};
 use theme::Theme;
 use workspace::Workspace;
 
+/// Where plain keys belong to the canvas: the workspace, but not a
+/// terminal or the Settings overlay.
+const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
+
 /// What the window shows.
 enum Launch {
     /// The scripted demo board with a mock backend (`--demo`).
@@ -177,6 +181,29 @@ fn main() {
                 KeyBinding::new("cmd-z", commands::UndoDelete, Some("Workspace")),
                 KeyBinding::new("cmd-shift-z", commands::RedoPlan, Some("Workspace")),
                 KeyBinding::new("backspace", commands::DeletePlanStep, Some("Workspace")),
+                // Arrow keys move between branches on the canvas; not while
+                // typing (inputs bind their own), in a terminal (it gets
+                // every key) or in Settings.
+                KeyBinding::new(
+                    "left",
+                    commands::SelectNeighbor(commands::Direction::Left),
+                    Some(CANVAS_KEYS),
+                ),
+                KeyBinding::new(
+                    "right",
+                    commands::SelectNeighbor(commands::Direction::Right),
+                    Some(CANVAS_KEYS),
+                ),
+                KeyBinding::new(
+                    "up",
+                    commands::SelectNeighbor(commands::Direction::Up),
+                    Some(CANVAS_KEYS),
+                ),
+                KeyBinding::new(
+                    "down",
+                    commands::SelectNeighbor(commands::Direction::Down),
+                    Some(CANVAS_KEYS),
+                ),
                 KeyBinding::new("delete", commands::DeletePlanStep, Some("Workspace")),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
