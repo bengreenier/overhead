@@ -2117,3 +2117,8 @@ first, both planning behaviour changes, all five issues plus minors, and
   options (Check approval with no check command) are left out.
 - Plainer field descriptions: Check command, Judge with, Parallel
   candidates.
+- One word for "whatever Settings says": the Model / Permissions chips,
+  the step cards and the "How it runs" summary all say "Default" /
+  "default model · default permissions" (they said "App setting" on the
+  chips and "app model · app permissions" on cards); each field's
+  description says "Default follows Settings."

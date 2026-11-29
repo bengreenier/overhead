@@ -1705,8 +1705,12 @@ impl Workspace {
         // and limits rarely change, and a long scroll of equal headings
         // said nothing about what to set first).
         let runs_summary = {
-            let model = s.plan.model.clone().unwrap_or_else(|| "app model".into());
-            let mode = s.plan.mode.map_or("app permissions", |m| m.label());
+            let model = s
+                .plan
+                .model
+                .clone()
+                .unwrap_or_else(|| "default model".into());
+            let mode = s.plan.mode.map_or("default permissions", |m| m.label());
             let limits = s.plan.guards.lines().join(" · ");
             format!("{model} · {mode} · {limits}")
         };
@@ -5532,7 +5536,7 @@ pub(crate) fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::p
     crate::acp::cwd_for(path)
 }
 
-/// "How it runs ▸ app model · app permissions · Up to 5 rounds · …": the
+/// "How it runs ▸ default model · default permissions · Up to 5 rounds · …": the
 /// folded part of the planning inspector, and what's in it at a glance.
 fn how_it_runs_row(
     id: &'static str,

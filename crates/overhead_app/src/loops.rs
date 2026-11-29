@@ -5310,14 +5310,14 @@ pub fn fields() -> Vec<LoopField> {
         LoopField {
             title: "Model",
             group: FieldGroup::Runs,
-            description: "For this loop's agents.",
+            description: "For this loop's agents. Default follows Settings.",
             control: FieldControl::Choice(|s| {
                 std::iter::once((
-                    "App setting".to_string(),
+                    "Default".to_string(),
                     LoopChange::Model(None),
                     s.plan.model.is_none(),
                 ))
-                // "default" is the agent's own pick; "App setting" covers it.
+                // The agent's own "default" is what "Default" (Settings) already means.
                 .chain(
                     AGENT_MODELS
                         .iter()
@@ -5337,10 +5337,10 @@ pub fn fields() -> Vec<LoopField> {
         LoopField {
             title: "Permissions",
             group: FieldGroup::Runs,
-            description: "What agents may do without asking.",
+            description: "What agents may do without asking. Default follows Settings.",
             control: FieldControl::Choice(|s| {
                 std::iter::once((
-                    "App setting".to_string(),
+                    "Default".to_string(),
                     LoopChange::Mode(None),
                     s.plan.mode.is_none(),
                 ))
@@ -6104,11 +6104,11 @@ impl LoopPlan {
                 .model
                 .as_deref()
                 .or(self.model.as_deref())
-                .unwrap_or("app model");
+                .unwrap_or("default model");
             let mode = step
                 .mode
                 .or(self.mode)
-                .map_or("app permissions", |m| m.label());
+                .map_or("default permissions", |m| m.label());
             format!("{model} · {mode}")
         };
         let first_line = |prompt: &str| -> String {
@@ -9919,7 +9919,7 @@ mod tests {
                 .join(" | ")
         };
         assert!(
-            card(implement).contains("sonnet · app permissions"),
+            card(implement).contains("sonnet · default permissions"),
             "{}",
             card(implement)
         );
