@@ -2678,3 +2678,19 @@ Landing notes:
 - Tried and dropped: straight connectors built as triangles
   (`Path::push_triangle`) instead of the stroke tessellator: ~10% of the
   layer, not worth losing the stroke's anti-aliasing.
+
+## Design critique (2026-11-29, main after #138–#155): 35/40
+- Same score as the last run, new findings: keyboard planning invisible
+  in planning mode (P2), recovery warning fades after 15 s with no lasting
+  way back (P2), Settings → Canvas is 13 ungrouped rows with branch
+  settings last (P2), the trail is unexplained (P3), ⌘1 lands between
+  swarms (P3). Snapshot .impeccable/critique/2026-11-29T17-00-11Z.
+- Fixed (fix/critique-discoverability): with a plan open the status bar
+  says "← → steps · ⌘K to wire · ⌘L to edit" (keys from the live keymap);
+  Settings → Canvas in four groups with subheadings (Branches first:
+  Turns shown, Branch height; then Look, Zoom, Motion; `group_start`); a
+  "Trail" term in the help sheet. Recovery left as is (user's call). The
+  ⌘1 finding was wrong: `actual_size` already lands on the selected
+  branch, else the one nearest the middle (the demo shot had none
+  selected and cards wider than the window). The page has 12 settings,
+  not 13.
