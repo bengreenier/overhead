@@ -1712,6 +1712,9 @@ impl Workspace {
         let fields = crate::loops::fields()
             .into_iter()
             .filter(|f| (f.applies)(s.plan.template))
+            // The goal is on the Goal card and the bottom bar edits it
+            // (with no step selected): a third copy here said nothing new.
+            .filter(|f| f.title != "Goal")
             // A choice with nothing to choose (Check approval with no check
             // command) says nothing: leave it out.
             .filter(|f| match f.control {
@@ -1939,7 +1942,7 @@ impl Workspace {
                         .border_1()
                         .border_color(theme.border)
                         .text_color(theme.text_muted)
-                        .child("Select a step in the diagram to edit it, add steps after it, or change where it leads.")
+                        .child("Select a step in the diagram to edit it, add steps after it, or change where it leads. With nothing selected, the bar below edits the goal.")
                         .into_any_element(),
                 })
                 .children(fields),

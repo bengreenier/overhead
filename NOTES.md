@@ -2369,3 +2369,33 @@ Landing notes:
   everywhere (gpui parses "cmd", "super" and "win" alike), so a settings
   file means the same keys on every machine. Test
   `spelling_is_the_same_on_every_platform`.
+
+## Design critique after #116–#132 (2026-11-28): 33/40
+
+- Native method (no detector). Scores: visibility 4, match 3, control 4,
+  consistency 3, error prevention 4, recognition 3, flexibility 4 (shortcuts
+  now changeable), aesthetic 3, error recovery 3, help 2. Saved to
+  `.impeccable/critique/2026-11-29T04-32-52Z__crates-overhead-app.md`.
+- Priority issues: planning mode repeats itself (goal ×4, edges labelled by
+  port chips and edge pills, Start ×2, Agent card accent with nothing
+  selected); no in-app help/glossary (Trunk, swarm, worktree, $goal); the
+  "↓ ●" edge tab covers card text; 25% view truncates names to
+  indistinguishable ("auth/tok…" ×2); Settings "More ▸" noise and the
+  fragmentary agent status box.
+- Minor: root cards titled "Trunk"; step type tag repeats title; ⌘F
+  re-aims the reply target; no "approve all waiting"; "Animate the demo" in
+  General; find bar doesn't name the matched card.
+
+## Critique fixes 1/6: planning says it once (fix/plan-says-it-once)
+
+- Planning mode no longer repeats itself: the swarm header drops its goal
+  subtitle, ✎ Plan and ▶ Start/Resume while its plan is open (the side
+  panel has them; Pause/Stop/Approve stay); the side panel drops its Goal
+  field (the Goal card shows it, the bottom bar edits it with nothing
+  selected, and the hint now says so); unselected steps get a neutral
+  border (the kind is the dot's color; Agent steps' accent border read as
+  selected); the kind tag is left out when the title says it ("Agent");
+  line pills only when they add to the port ("↺ new round", "≤3",
+  "stop", "again"; `edge_label_adds`).
+- Stack for the critique fixes: this branch, then help sheet, edge tab,
+  far names, wording/minors, each based on the previous.
