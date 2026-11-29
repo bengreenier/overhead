@@ -778,6 +778,13 @@ pub fn definitions() -> Vec<SettingDef> {
 pub struct SettingsOverlay {
     focus_handle: FocusHandle,
     section: Section,
+    /// The page's scroll, to show when there's more below.
+    scroll: gpui::ScrollHandle,
+    /// What the last frame showed: more below the fold.
+    more_below: bool,
+    /// The page last measured for that (a new page measures after its
+    /// first frame).
+    measured: Option<Section>,
 }
 
 impl EventEmitter<DismissEvent> for SettingsOverlay {}
@@ -793,6 +800,9 @@ impl SettingsOverlay {
         Self {
             focus_handle: cx.focus_handle(),
             section: Section::General,
+            scroll: gpui::ScrollHandle::new(),
+            more_below: false,
+            measured: None,
         }
     }
 
@@ -1079,12 +1089,29 @@ impl Render for SettingsOverlay {
                     .when(active, |d| d.bg(theme.surface_raised))
                     .hover(|d| d.bg(theme.surface_raised))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        // Each page opens at its top (the last page's scroll
+                        // used to carry over).
+                        if this.section != section {
+                            this.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        }
                         this.section = section;
                         cx.notify();
                     }))
                     .child(section.label())
             }));
 
+        // Whether the page goes on below what shows (from the last layout;
+        // when that changes, look again next frame, after this one lays out).
+        let more_below = {
+            let max = f32::from(self.scroll.max_offset().height);
+            let at = -f32::from(self.scroll.offset().y);
+            max > 1. && at < max - 1.
+        };
+        if more_below != self.more_below || self.measured != Some(self.section) {
+            self.more_below = more_below;
+            self.measured = Some(self.section);
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let panel = div()
             .id("settings-panel")
             .w(px(760.))
@@ -1102,6 +1129,7 @@ impl Render for SettingsOverlay {
             .child(
                 div()
                     .id("settings-content")
+                    .relative()
                     .flex_1()
                     // Bounded width, so long descriptions wrap.
                     .min_w_0()
@@ -1126,10 +1154,30 @@ impl Render for SettingsOverlay {
                             .flex_1()
                             .min_w_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            // Scrolling to the end takes the fade away.
+                            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
                             .px_6()
                             .pb_6()
                             .child(self.render_section(&theme, &settings, window, cx)),
-                    ),
+                    )
+                    // More below the fold: the page fades out at the bottom
+                    // (a cut-off row alone didn't say the page scrolls).
+                    .when(more_below, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(40.))
+                                .bg(gpui::linear_gradient(
+                                    180.,
+                                    gpui::linear_color_stop(theme.background.opacity(0.), 0.),
+                                    gpui::linear_color_stop(theme.background, 1.),
+                                )),
+                        )
+                    }),
             );
 
         div()

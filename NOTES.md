@@ -2053,12 +2053,21 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
 
-### F. Minor polish (fix/minor-polish), partial
+### F. Minor polish (fix/minor-polish)
 
 - Top-bar controls (needs input, grouping, zoom, commands) get a hairline
   border at rest, so "Grouped by …" reads as a control, not a label.
 - A Jev dry-run step notes why it offers two picks and where the line is
   ("…passes at 0.80 or more"); test covers it.
-- Still to do: a scroll cue in Settings; two overlaps at ~23% zoom (the
-  "No swarm" header over "scratch", a caption into a neighbour's label);
-  then polish and a fresh critique.
+- Settings: the page fades out at the bottom while there's more below
+  (`SettingsOverlay.scroll` / `more_below`, re-measured a frame after a
+  page opens and on scroll), and each page opens at its top (the last
+  page's scroll used to carry over).
+- Zoomed-out overlaps at 22–30%: the compact layout gives every branch
+  and terminal exactly `COMPACT_HEIGHT` (short ones used to get less, so
+  a star's name and state ran into the row below), and a taller title
+  band (`COMPACT_CARD_HEADER` 92, via `LayoutConfig::card_header()`, which
+  the canvas now reads instead of the default) so session titles stop
+  rising into the swarm's title ("No swarm" over "scratch"). Compact
+  boards with short branches are a little taller; the test now states
+  "every row a star's room".
