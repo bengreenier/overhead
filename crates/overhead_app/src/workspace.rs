@@ -59,6 +59,13 @@ struct PlanHistory {
 /// Plan edits kept to undo, per swarm.
 const PLAN_UNDO_DEPTH: usize = 100;
 
+/// A repository's name as people say it: its folder's name.
+fn repo_name(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+}
+
 /// Where this workspace's board is saved.
 pub struct Persistence {
     pub path: std::path::PathBuf,
@@ -410,6 +417,11 @@ impl Workspace {
         // Pick up worktrees made or removed while we run (by you in a shell,
         // or by an agent), on a background thread every few seconds.
         let repo = persistence.as_ref().map(|p| p.repo.clone());
+        // Which repository this window is: in the title (the Window menu,
+        // ⌘`, Mission Control) as well as the top bar.
+        if let Some(name) = repo.as_deref().and_then(repo_name) {
+            window.set_window_title(&format!("{name} — overhead"));
+        }
         let rescan = cx.spawn(async move |this, cx| {
             let Some(repo) = repo else { return };
             loop {
@@ -4827,7 +4839,19 @@ impl Workspace {
             .border_color(theme.border)
             .bg(theme.surface)
             .text_xs()
-            .child(div().text_color(theme.text).child("overhead"))
+            .child(match self.persistence.as_ref() {
+                // The repository's name (its folder), the full path on hover.
+                Some(p) => div()
+                    .id("repo-name")
+                    .text_color(theme.text)
+                    .tooltip(crate::tooltip::tip(p.repo.display().to_string()))
+                    .child(repo_name(&p.repo).unwrap_or_else(|| "overhead".into()))
+                    .into_any_element(),
+                None => div()
+                    .text_color(theme.text)
+                    .child("overhead")
+                    .into_any_element(),
+            })
             .child(div().text_color(theme.text_faint).child(format!(
                 "{} · {live} live",
                 crate::model::plural(board.sessions.len(), "session")
@@ -4849,7 +4873,7 @@ impl Workspace {
             .children(by_swarm.iter().take(3).enumerate().map(|(i, (swarm, n))| {
                 let name = swarm
                     .and_then(|id| board.swarm(id))
-                    .map_or("no swarm".to_string(), |s| s.name.clone());
+                    .map_or(crate::grouping::UNSORTED.to_lowercase(), |s| s.name.clone());
                 let short: String = if name.chars().count() > 18 {
                     format!("{}…", name.chars().take(17).collect::<String>())
                 } else {
@@ -5671,6 +5695,16 @@ fn store_images_in(dir: &std::path::Path, attachments: &[Attachment]) -> Vec<std
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_repository_goes_by_its_folder_name() {
+        use std::path::Path;
+        assert_eq!(
+            super::repo_name(Path::new("/Users/me/src/overhead")).as_deref(),
+            Some("overhead")
+        );
+        assert_eq!(super::repo_name(Path::new("/")), None);
+    }
+
     #[test]
     fn sent_images_are_stored_once_by_content() {
         let dir = std::env::temp_dir().join(format!("overhead-images-{}", std::process::id()));
