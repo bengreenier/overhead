@@ -2399,3 +2399,16 @@ Landing notes:
   "stop", "again"; `edge_label_adds`).
 - Stack for the critique fixes: this branch, then help sheet, edge tab,
   far names, wording/minors, each based on the previous.
+
+## Critique fixes 2/6: help sheet (feat/help-sheet)
+
+- `help.rs`: ⌘/ (changeable: keymap "help"), the palette's "Help ·
+  Shortcuts and terms" and a Help menu open "Shortcuts and terms": 8 terms
+  (session, branch, needs input, swarm, worktree with its Git mark, loop,
+  round, $goal/$round/$limit) beside every shortcut from the live keymap,
+  with a link to Settings → Keybindings. Esc closes (fixed binding in the
+  "HelpOverlay" context). Scrolls with the Settings-style bottom fade.
+  gpui gotcha: a row flex inside a scroll box needs `items_start()`, or the
+  columns stretch to the box and it never overflows (so never scrolls).
+- Git (worktree) icons on the canvas have a tooltip; the Prompt field's
+  description says what $goal/$round/$limit become.

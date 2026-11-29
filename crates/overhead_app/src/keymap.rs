@@ -52,6 +52,7 @@ pub fn shortcuts() -> Vec<Shortcut> {
             ToggleCommandPalette
         ),
         shortcut!("settings", "Open settings", ["cmd-,"], None, ToggleSettings),
+        shortcut!("help", "Shortcuts and terms", ["cmd-/"], None, ToggleHelp),
         shortcut!("find", "Find", ["cmd-f"], None, commands::Find),
         shortcut!(
             "find_next",
@@ -210,6 +211,7 @@ const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
 fn fixed() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
+        KeyBinding::new("escape", crate::help::CloseHelp, Some("HelpOverlay")),
         KeyBinding::new("backspace", DeletePlanStep, Some("Workspace")),
         KeyBinding::new("delete", DeletePlanStep, Some("Workspace")),
         // Arrow keys move between branches on the canvas; not while typing

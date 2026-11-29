@@ -47,6 +47,10 @@ const ZOOM_STEP: f32 = 1.25;
 enum Overlay {
     Settings(Entity<SettingsOverlay>, #[allow(dead_code)] Subscription),
     Palette(Entity<CommandPalette>, #[allow(dead_code)] Subscription),
+    Help(
+        Entity<crate::help::HelpOverlay>,
+        #[allow(dead_code)] Subscription,
+    ),
 }
 
 /// A swarm's plan before each edit (undo) and after each undo (redo).
@@ -2654,6 +2658,24 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_help(
+        &mut self,
+        _: &crate::commands::ToggleHelp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some(Overlay::Help(..))) {
+            return self.close_overlay(window, cx);
+        }
+        let overlay = cx.new(crate::help::HelpOverlay::new);
+        let sub = cx.subscribe_in(&overlay, window, |this, _, _: &DismissEvent, window, cx| {
+            this.close_overlay(window, cx);
+        });
+        overlay.focus_handle(cx).focus(window);
+        self.overlay = Some(Overlay::Help(overlay, sub));
+        cx.notify();
+    }
+
     fn toggle_palette(
         &mut self,
         _: &ToggleCommandPalette,
@@ -5174,6 +5196,7 @@ impl Render for Workspace {
         let overlay = match &self.overlay {
             Some(Overlay::Settings(view, _)) => Some(view.clone().into_any_element()),
             Some(Overlay::Palette(view, _)) => Some(view.clone().into_any_element()),
+            Some(Overlay::Help(view, _)) => Some(view.clone().into_any_element()),
             None => None,
         };
 
@@ -5181,6 +5204,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(Self::toggle_help))
             // Any key skips the opening animation.
             .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
                 this.canvas.update(cx, |c, cx| c.skip_intro(cx));

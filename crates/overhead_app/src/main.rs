@@ -16,6 +16,7 @@ mod find;
 mod forms;
 mod fps;
 mod grouping;
+mod help;
 mod input;
 mod jev;
 mod keymap;
@@ -155,6 +156,13 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Zoom to Fit", ZoomToFit),
                 MenuItem::action("Actual Size", ActualSize),
             ],
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![MenuItem::action(
+                "Shortcuts and Terms",
+                commands::ToggleHelp,
+            )],
         },
     ]
 }
