@@ -31,7 +31,7 @@ pub struct Waiting {
     /// What can happen next: (label, outcome). Empty: nothing to pick (it
     /// waits for the other branches, or for room under the agent cap).
     pub choices: Vec<(String, Outcome)>,
-    /// Why there's nothing to pick, when there isn't.
+    /// Why there's nothing to pick, or what the picks mean (Jev).
     pub note: Option<String>,
 }
 
@@ -194,6 +194,16 @@ impl DryRun {
         if matches!(run.state, RunState::Finished(_)) {
             return Vec::new();
         }
+        // The words the diagram's ports and edges use ("Approved",
+        // "Changes requested"), so a pick reads like the line it takes.
+        let fans_out = plan.fans_out();
+        let both = |work: &StepWork| {
+            let (pass, fail) = loops::outcome_words(work, fans_out);
+            vec![
+                (loops::capitalize(pass), Outcome::Pass),
+                (loops::capitalize(fail), Outcome::Fail),
+            ]
+        };
         let named = |options: &[String]| {
             options
                 .iter()
@@ -217,21 +227,21 @@ impl DryRun {
                 } else if t.merging {
                     vec![
                         ("Merged".into(), Outcome::Pass),
-                        ("Conflict".into(), Outcome::Fail),
+                        ("Didn't merge".into(), Outcome::Fail),
                     ]
                 } else if t.asking.is_some() {
                     let StepWork::Human { options, .. } = &step.work else {
                         return None;
                     };
-                    let mut c = vec![
-                        ("Approve".into(), Outcome::Pass),
-                        ("Send back".into(), Outcome::Fail),
-                    ];
+                    let mut c = both(&step.work);
                     c.extend(named(options));
                     c
                 } else if jev.contains(&t.id) {
                     // Jev passes at its threshold; the labels say which side
-                    // of it each pick is.
+                    // of it each pick is, and the note why there are two.
+                    note = Some(format!(
+                        "Jev answers how likely the goal is met; the loop passes at {pass_at:.2} or more."
+                    ));
                     vec![
                         (format!("Jev: achieved (p ≥ {pass_at:.2})"), Outcome::Pass),
                         (format!("Jev: not yet (p < {pass_at:.2})"), Outcome::Fail),
@@ -240,10 +250,7 @@ impl DryRun {
                     let StepWork::Check { codes, .. } = &step.work else {
                         return None;
                     };
-                    let mut c = vec![
-                        ("Passes".into(), Outcome::Pass),
-                        ("Fails".into(), Outcome::Fail),
-                    ];
+                    let mut c = both(&step.work);
                     let mut seen = Vec::new();
                     for code in codes {
                         if !seen.contains(&code.outcome) {
@@ -258,17 +265,14 @@ impl DryRun {
                 } else if !t.active.is_empty() {
                     match &step.work {
                         StepWork::Agent { decides: true, .. } => vec![
-                            ("Says it's done".into(), Outcome::Pass),
-                            ("Not done yet".into(), Outcome::Fail),
+                            ("Done".into(), Outcome::Pass),
+                            ("Not done".into(), Outcome::Fail),
                         ],
                         StepWork::Agent { .. } => {
                             vec![("Finishes its turn".into(), Outcome::Pass)]
                         }
                         StepWork::Judge { options, .. } => {
-                            let mut c = vec![
-                                ("Pass".into(), Outcome::Pass),
-                                ("Fail".into(), Outcome::Fail),
-                            ];
+                            let mut c = both(&step.work);
                             c.extend(named(options));
                             c
                         }
@@ -530,7 +534,7 @@ mod tests {
         pick(&mut run, "Finishes its turn");
         pick(&mut run, "Fails");
         assert_eq!(run.waiting()[0].title, "decide");
-        pick(&mut run, "Approve");
+        pick(&mut run, "You approve");
         pick(&mut run, "Merged");
         assert_eq!(run.finished().as_deref(), Some("done"));
         assert!(run.log.iter().any(|l| l == "check: Fails"), "{:?}", run.log);
@@ -559,6 +563,11 @@ mod tests {
         let w = run.waiting();
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].title, "review");
+        // It says why there are two choices and where the line is.
+        assert!(
+            w[0].note.as_deref().is_some_and(|n| n.contains("0.80")),
+            "{w:#?}"
+        );
         pick(&mut run, "Jev: not yet (p < 0.80)");
         assert_eq!(run.round(), 2, "fail goes back to work");
         pick(&mut run, "Finishes its turn");
@@ -581,11 +590,11 @@ mod tests {
         plan.apply(&LoopChange::MaxIterations(3));
         let (board, swarm) = board_with(plan);
         let mut run = DryRun::start(&board, swarm).unwrap();
-        pick(&mut run, "Says it's done");
+        pick(&mut run, "Done");
         pick(&mut run, "needs tests");
         assert_eq!(run.round(), 2, "back to the entry: a new round");
-        pick(&mut run, "Says it's done");
-        pick(&mut run, "Pass");
+        pick(&mut run, "Done");
+        pick(&mut run, "Approved");
         assert_eq!(run.finished().as_deref(), Some("done"));
         // A plan with problems doesn't start.
         let mut broken = LoopPlan::default();

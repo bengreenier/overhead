@@ -2052,6 +2052,258 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+- 2026-11-28: landed #115 (loops phase 6 + rough-edge fixes) as 17f8f77; main verified (fmt, 289/290 tests, clippy both), validation dispatched.
+
+## Review fixes from the r/dev-style review (2026-11-28)
+
+### 1. Zoomed-out view (fix/lod-overview)
+
+- Captions: `strip_links` reads a link still streaming in ("See [RFC
+  6749](https://data…") as its text (was raw markdown, wrapped mid-URL).
+- Lines to child stars leave from under the parent's caption, or from its
+  side when the children sit too close below (`star_caption_box`,
+  `star_line_start`); they used to run through "done" and the preview.
+- Session titles centre over the card (over the stars, which are laid out
+  down the middle), cut by `shorten` with a little overflow room; a
+  terminal's "bench" no longer floats ~200px from its star.
+- Lineage (helper) arcs run straight star to star when zoomed out: the
+  upward bow cut through the now-centred titles and chips.
+- Checked by screenshot at 44% (demo). No unit test for the canvas parts
+  (they need a window); the caption fix has one.
+
+### 2. ⌘J lands on the card (fix/jump-shows-card)
+
+- A jump from the zoomed-out view framed the branch's rect before the
+  switch to full cards had finished (off-screen sessions catch up over
+  later frames and re-pack the board), so the camera settled between
+  cards with the target's header off screen. `Canvas.focus_hold` follows
+  a moved target for up to `FOCUS_HOLD` (1.5s) while the camera is still
+  headed where the jump sent it; any other camera move drops it.
+- Checked by screenshot: ⌘J from 44% lands Proposal C whole, ⌘J again
+  lands Profile cold start.
+
+### 3. One word for "needs you" (fix/needs-input-wording)
+
+- `Status::Waiting.label()` is "needs input" (was "waiting"), matching the
+  canvas and top bar; `ReasoningNode::status_label` says "in background"
+  while tasks it started still run (the canvas's "⧗ N in background").
+  Palette: "N need input"; loop status: "needs input", "check needs
+  approval". Saved boards store the enum name, not the label.
+
+### 4. Which repo is this? (fix/show-repo-name)
+
+- The top bar shows the repository's folder name (full path on hover)
+  instead of "overhead", and the window title is "<repo> — overhead" (the
+  Window menu, ⌘`, Mission Control). The demo still says "overhead".
+
+### 5. "No swarm" read like an error (fix/no-swarm-label)
+
+- Sessions outside any swarm group under "Unsorted" (`grouping::UNSORTED`;
+  top bar's per-swarm count "unsorted"). A placement outside a swarm is
+  just its worktree ("New agent in main"); the move-to-swarm palette list
+  offers "None". Agent-facing board-tool text keeps "no swarm".
+
+### 6. Planning clutter (fix/planning-clutter)
+
+- Limits on rounds show once, on the Goal card ("Rounds: ≤ 5 · $5 · 60 min
+  · stops if stuck ×2"); each edge back to the entry says "… ↺ new round"
+  (it used to repeat the whole limits string).
+- Template row: plain names; the field description says "Picking one
+  replaces the steps you have." (was "(replaces your steps)" on each).
+- An empty swarm's hint no longer repeats ▶ Start beside the rail's own
+  ("No sessions yet. ▶ Start runs the loop's first round here."); "Set
+  goal…" stays as a button when there's no goal.
+- The planning inspector's header has ▶ Start (when the loop can start):
+  the rail's button is ~6px tall while the canvas is zoomed out to fit the
+  plan, and flooring its size would push it into the plan cards.
+- Follow-up (found by the strict critique): with ▶ Start added, the
+  inspector header overflowed its 360px ("Done" hit the window edge). The
+  title row now holds the title (truncating) and Done; ▶ Start / ▶ Dry run
+  sit on a row of their own.
+
+### 7. The palette opens on what needs you (fix/palette-urgent-first)
+
+- `palette_items` moves "Next branch needing input" and "Needs input…" to
+  the top, after the selected branch's own actions (which already came
+  first). The edit only adds lines around the block so it merges cleanly
+  with #118's wording change to the same block.
+## Strict critique, round 2 (2026-11-28)
+
+Critique (native, design review only) scored 25/40; the user chose: wording
+first, both planning behaviour changes, all five issues plus minors, and
+"no rough edges or half-done subparts". One PR each.
+
+### A. Plain wording (fix/plain-wording, stacked on #121)
+
+- Done card "The agent says it's done" (the marker lives in its own "Done
+  marker" field); the step's choice "When it says it's done". "Ralph"
+  gone from what users see. Agent setting: one line plus a "More ▸"
+  disclosure (lookup order, ACP); the overlay's `More` / `more_block` /
+  `SettingDef.details` are generic for the settings pass that follows.
+  Agent path shown with `~` (`repo::tilde`; `display_path` also shortens).
+- Prompts show variables by name (`loops::prompt_display`: $goal $round
+  $limit $feedback $marker $candidates $winner; `$` because gpui's line
+  wrapper treats it as a word character, so a name never breaks across
+  lines, while brackets like ‹› and even non-breaking spaces break) in the inspector
+  previews; editing still shows `{{…}}` ("placeholders:" in the hint).
+- Limits: `Guards::lines` ("Up to 5 rounds · $5 · 60 min", "Stops on 2
+  identical replies") on the Goal card; "round" replaces "iteration" in
+  every user-facing string and the default prompts (agent tool schemas
+  keep `max_iterations`; the demo backend reads both phrasings).
+- One name per outcome: `outcome_words` feeds edges, ports ("approved →
+  Done", "then → Split" for an agent that always goes on), the step
+  inspector's exit rows and the dry run's buttons. Ports can be long now:
+  layout measures chips (`port_text`, `port_chip_w`), widens the card up
+  to 440 and wraps the rest (`PlanStepFrame.port_rows`); the canvas draws
+  those rows (nothing clipped any more).
+- `excerpt` cuts at a word; agent cards quote 80 chars (two lines).
+
+### D. Less text (fix/distill-text, stacked on #123)
+
+- Every setting is one line; how it works, settings.toml keys and caveats
+  sit behind "More ▸" (`SettingDef.details`, from #123's disclosure).
+- The Terminals page showed a "will live here" placeholder that hid its
+  real setting (Font size, reachable only from the palette); it shows the
+  setting now, and `placeholder` is gone.
+- Planning inspector: `FieldGroup::{Does, Runs}` on loop and step fields.
+  What the loop (step) does shows; how it runs (model, permissions,
+  approvals, limits; a step's model, permissions, carry, timeout) folds
+  under "How it runs ▸" with a one-line summary
+  (`Workspace.how_it_runs`, `ToggleHowItRuns`). Choice fields with no
+  options (Check approval with no check command) are left out.
+- Plainer field descriptions: Check command, Judge with, Parallel
+  candidates.
+- One word for "whatever Settings says": the Model / Permissions chips,
+  the step cards and the "How it runs" summary all say "Default" /
+  "default model · default permissions" (they said "App setting" on the
+  chips and "app model · app permissions" on cards); each field's
+  description says "Default follows Settings."
+
+### B. Layout: off-screen tab, trunk name (fix/layout-pill-trunk)
+
+- The off-screen "needs you" marker was a pill with the title (up to
+  320px) laid over the cards at the edge. Now a 22px tab flush to the edge
+  ("↓ ●", or "↓ 3"); the title is its tooltip ("Profile cold start needs
+  you · click to go there"); the top bar still names the count and ⌘J.
+- The first branch's header was blank when grouped by worktree (its name
+  is the worktree's, which the group header shows): it says "Trunk".
+- The Goal card's limits wrapping is fixed in #123 (two short lines).
+
+### C. Planning behaviour (fix/planning-behaviour)
+
+- While a plan is open the bottom bar edits it (`Composer.following`,
+  `follow_plan`, driven by the composer's existing canvas observer): the
+  selected step's main text (`loops::main_text_field`: prompt / command /
+  branches / title), else the Goal; a "Plan" chip replaces Reply / Fork,
+  the hint says "↵ apply" / "⌘L to edit", and ⌘L / Reply map to it. A
+  reply being written is parked and comes back when the plan closes; text
+  typed but not applied is never replaced (the bar stays on its field).
+  After applying, the bar stays on that field.
+- Replacing a loop whose steps were edited by hand (template Custom) asks
+  first, with a native alert ("Replace your steps?" · Replace / Cancel):
+  template buttons, a saved loop, paste and import all go through
+  `Workspace::confirm_replace`. ⌘Z in the plan still brings them back.
+- Verified: park → Goal → step prompt → ⌘⇧L restores "half a reply";
+  alert shows, Esc cancels, Return replaces, ⌘Z undoes ("Undone").
+- Test-harness note: synthetic clicks at the window's top-right (the
+  inspector's Done) land on macOS Notification Center's banner area when
+  banners are up; use ⌘⇧L there.
+
+### E. Accessibility floor (fix/accessibility)
+
+- Contrast, measured (WCAG relative luminance): theme text colours pass AA
+  on every surface (faint 5.66:1 at worst). Two places didn't: the swarm
+  glow's doubled core took faint captions and the failed red to 2.8–4.1:1
+  (glow now at its colour's own alpha: worst 4.85:1), and auto-applied
+  labels at 0.6 opacity fell to 3.58:1 (0.75: worst 4.99:1).
+- State never by colour alone: far out (< FAR_ZOOM, no captions) stars
+  that need you get a ring and "needs input", failed ones "failed";
+  done / running / idle already differ in brightness and glow.
+- Arrow keys move between branches and terminals (`SelectNeighbor`,
+  `canvas::neighbor`: a candidate must lie wholly past the current one's
+  edge that way; straying sideways costs double), panning if off screen,
+  zoom kept. Bound under "Workspace && !Terminal && !SettingsOverlay" so
+  terminals and inputs keep their arrows. Listed on the Keybindings page.
+- README: screen readers can't read gpui apps yet; what overhead does
+  instead. The bar's hint says "⌘L to type" when a terminal is selected.
+
+### F. Minor polish (fix/minor-polish)
+
+- Top-bar controls (needs input, grouping, zoom, commands) get a hairline
+  border at rest, so "Grouped by …" reads as a control, not a label.
+- A Jev dry-run step notes why it offers two picks and where the line is
+  ("…passes at 0.80 or more"); test covers it.
+- Settings: the page fades out at the bottom while there's more below
+  (`SettingsOverlay.scroll` / `more_below`: after every frame it looks
+  again and redraws only if the answer changed, so a page opening, a
+  "More" unfolding or a scroll all update it and it settles when idle), and each page opens at its top (the last
+  page's scroll used to carry over).
+- Zoomed-out overlaps at 22–30%: the compact layout gives every branch
+  and terminal exactly `COMPACT_HEIGHT` (short ones used to get less, so
+  a star's name and state ran into the row below), and a taller title
+  band (`COMPACT_CARD_HEADER` 92, via `LayoutConfig::card_header()`, which
+  the canvas now reads instead of the default) so session titles stop
+  rising into the swarm's title ("No swarm" over "scratch"). Compact
+  boards with short branches are a little taller; the test now states
+  "every row a star's room".
+- Landing order notes: #127 (accessibility) overlaps #125 (planning
+  behaviour) in two places. The composer hint needs both: `match (focused,
+  on_plan)` with a `(false, false) if terminal_selected => "⌘L to type"`
+  arm. Both `on_action`s (ToggleHowItRuns, SelectNeighbor) stay. Resolved
+  and checked together on a scratch merge of all thirteen branches.
+
+## Problems you can see (fix/visible-errors, 2026-11-28)
+
+The strict critique scored Error Recovery 2/4: three failures went only to
+stderr, which nobody running the app sees.
+
+- `workspace::AppWarnings` (a gpui Global): main pushes problems found
+  outside a window; each workspace takes them (on creation and when the
+  global changes) and shows them in the top bar for 15 s (`WARN_FOR`;
+  `flash_for` lets a flash last longer than the usual 5 s). It looks
+  before taking, because taking changes the global, which notifies its
+  observers again. Long lines cut short; the whole line is on hover.
+- A board that can't be read: "Couldn't read the saved board, so this one
+  starts empty; the old file is kept as <name>.toml.bad-<time>". Before,
+  the board just looked empty, as if the work was gone.
+- Session files that can't be read: "N saved sessions couldn't be read
+  and were left out (kept as .bad files next to the board)". They're
+  moved aside now (`persist::take_skipped` counts them). Before, the next
+  save deleted them as stale files, so they were lost for good.
+- Settings that can't be saved: "Couldn't save settings (…); the change
+  lasts until you quit".
+- Checked live against a scratch repo: a corrupt session file, a corrupt
+  board, and `settings.toml` replaced with a directory. Test:
+  `unreadable_sessions_are_left_out_and_counted`.
+
+## Fresh strict critique (2026-11-28): 32/40, up from 25
+
+Scored on a local merge of all open PRs (#116–#129).
+- Changes from 25: Visibility 3→4, Match 2→3, Control 3→4,
+  Consistency 2→3, Error prevention 3→4, Aesthetic 2→3, Error recovery
+  2→3.
+- Unchanged: Recognition 3, Flexibility 3, Help 2.
+
+Left for a next round:
+- No in-app help: nothing explains swarm, worktree or loop, and there's
+  no shortcut sheet reachable from the canvas.
+- Keybindings can't be changed ("Current defaults.").
+- The planning inspector still stacks equal-weight sections (Goal,
+  Prompt, Done marker, Check command), each with an "Edit…" button that
+  duplicates the bottom bar.
+- Settings is an in-window overlay of fixed size, not a macOS Settings
+  window.
+- Smaller:
+  - the off-screen "↓ ●" tab can sit on a card's last visible line;
+  - zoomed out, swarm headers are left-aligned while star titles are
+    centred;
+  - far out in planning, a swarm's label chip touches its tiny plan
+    diagram.
+- No screen-reader tree (gpui); the README says so.
+
+Landing notes:
+- #121 → #123 → #126 is a stack.
+- #127 conflicts with #125 in two places (see section F).
 
 ## Configurable keybindings (feat/configurable-keys, 2026-11-28)
 
