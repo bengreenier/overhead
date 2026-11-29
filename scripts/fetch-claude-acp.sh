@@ -5,14 +5,14 @@
 # the plan to replace it with our own Rust adapter.
 set -euo pipefail
 
-VERSION="v0.110.0"
+VERSION="v0.113.0"
 REPO="agentclientprotocol/claude-agent-acp"
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64)  ASSET="claude-agent-acp-darwin-arm64.zip";  SHA="9b6e176ea52947442b0f995c7cd8a1718fd806fc8563bf92d81fb9dfd7010877" ;;
-  Darwin-x86_64) ASSET="claude-agent-acp-darwin-x64.zip";    SHA="bde50c8616718a0a2657486fc2c635e21d58744a6bfbb847ff374145f4649c67" ;;
-  Linux-aarch64) ASSET="claude-agent-acp-linux-arm64.tar.gz"; SHA="835aa9118559aa41ef689e0be0616f6b73df64ca09f4d61336353d7dcc343917" ;;
-  Linux-x86_64)  ASSET="claude-agent-acp-linux-x64.tar.gz";   SHA="f1e507f7bae512d3d7162e65f3c3e7a4a90b88fca17a81007ecac92d2028b9c7" ;;
+  Darwin-arm64)  ASSET="claude-agent-acp-darwin-arm64.zip";  SHA="68064a101b35cb4b671861270909435c083fdcd35701043394d6e376b192b482" ;;
+  Darwin-x86_64) ASSET="claude-agent-acp-darwin-x64.zip";    SHA="3ecfe12daa3171bc9a2dbdb07b616ac053e360aa548f69c61f051b8450d9078b" ;;
+  Linux-aarch64) ASSET="claude-agent-acp-linux-arm64.tar.gz"; SHA="b695145e2ef07bb8ff9ce8aa9277e5538ff834a6c625fc4b5710116ded228abf" ;;
+  Linux-x86_64)  ASSET="claude-agent-acp-linux-x64.tar.gz";   SHA="493595c4caef6dfb5d20f187ae96f887188262a281b0db95bb794d1977ddaf02" ;;
   *) echo "unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
