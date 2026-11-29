@@ -55,7 +55,6 @@ pub enum AgentSource {
     Env,
     Setting,
     Path,
-    Bundled,
 }
 
 impl AgentSource {
@@ -65,14 +64,14 @@ impl AgentSource {
             AgentSource::Env => "$OVERHEAD_AGENT",
             AgentSource::Setting => "your choice here",
             AgentSource::Path => "claude-agent-acp on your PATH",
-            AgentSource::Bundled => "the copy bundled with overhead",
         }
     }
 }
 
 /// Find the agent to run: `$OVERHEAD_AGENT`, then the Settings choice
-/// (`setting`), then `claude-agent-acp` on `PATH`, then the copy
-/// `scripts/fetch-claude-acp.sh` puts under `target/`. A Settings choice
+/// (`setting`), then `claude-agent-acp` on `PATH` (or where installers put
+/// it: an app opened from the Dock doesn't get the shell's PATH). Nothing
+/// is bundled: any ACP agent will do. A Settings choice
 /// that doesn't exist is an error, not a silent fallback. Points the adapter
 /// at the installed `claude` when there is one.
 pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource), String> {
@@ -88,15 +87,12 @@ pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource)
             ));
         }
         (path, AgentSource::Setting)
-    } else if let Some(path) = which("claude-agent-acp") {
+    } else if let Some(path) = which("claude-agent-acp").or_else(|| installed("claude-agent-acp")) {
         (path, AgentSource::Path)
-    } else if let Some(path) = dev_adapter() {
-        (path, AgentSource::Bundled)
     } else {
-        return Err(
-            "No ACP agent found. Choose one in Settings → Agents, run scripts/fetch-claude-acp.sh, or set OVERHEAD_AGENT."
-                .to_string(),
-        );
+        // Short: it's shown in the top bar. Settings → Agents explains
+        // where overhead looks (PATH, $OVERHEAD_AGENT).
+        return Err("No agent yet: choose any ACP agent in Settings → Agents".to_string());
     };
     let mut env = Vec::new();
     let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
@@ -144,37 +140,26 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// `name` where installers usually put it, for when PATH is the GUI's
+/// short default (an app opened from the Dock or Finder).
+fn installed(name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [
+        Some(PathBuf::from("/opt/homebrew/bin")),
+        Some(PathBuf::from("/usr/local/bin")),
+        home.as_ref().map(|h| h.join(".local/bin")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join(name))
+    .find(|p| p.is_file())
+}
+
 fn which(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
         .map(|p| p.join(name))
         .find(|p| p.is_file())
-}
-
-/// The adapter shipped next to us: `target/agents/claude-agent-acp/<newest
-/// version>/claude-agent-acp` for a dev build (`target/<profile>/overhead_app`),
-/// or `Contents/Resources/agents/…` inside the installed `Overhead.app`
-/// (`scripts/install.sh`).
-fn dev_adapter() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let up = exe.parent()?.parent()?;
-    [
-        up.join("agents/claude-agent-acp"),
-        up.join("Resources/agents/claude-agent-acp"),
-    ]
-    .into_iter()
-    .find_map(|root| {
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
-            .ok()?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        versions.sort();
-        versions
-            .into_iter()
-            .rev()
-            .map(|v| v.join("claude-agent-acp"))
-            .find(|p| p.is_file())
-    })
 }
 
 /// Callback that answers one pending form with response JSON (the shape of
@@ -240,6 +225,9 @@ struct Shared {
     /// answer the agent (the transport's responder, wrapped).
     board_replies: Mutex<HashMap<u64, Respond>>,
     next_board: AtomicU64,
+    /// The agent's last few stderr lines: why it died, if it does before
+    /// answering (`AcpBackend::spawn`'s start deadline quotes them).
+    stderr_tail: Mutex<std::collections::VecDeque<String>>,
 }
 
 /// How to answer one inner MCP request (wraps the transport's responder).
@@ -495,6 +483,7 @@ impl Shared {
             next_server: AtomicU64::new(0),
             board_replies: Mutex::default(),
             next_board: AtomicU64::new(1),
+            stderr_tail: Mutex::default(),
             pending_children: Mutex::default(),
             children: Mutex::default(),
             prompting: Mutex::default(),
@@ -1208,14 +1197,69 @@ pub struct AcpBackend {
     status: Arc<Mutex<BackendStatus>>,
 }
 
+/// A `with_debug` hook that keeps the agent's last few stderr lines.
+fn keep_stderr(
+    shared: &Arc<Shared>,
+) -> impl Fn(&str, agent_client_protocol::LineDirection) + Send + Sync + 'static {
+    let shared = shared.clone();
+    move |line, direction| {
+        if matches!(direction, agent_client_protocol::LineDirection::Stderr)
+            && !line.trim().is_empty()
+        {
+            let mut tail = shared.stderr_tail.lock().unwrap();
+            if tail.len() == 5 {
+                tail.pop_front();
+            }
+            tail.push_back(line.trim().to_string());
+        }
+    }
+}
+
+/// How long an agent may take to answer `initialize` before overhead says
+/// it didn't start. An agent that dies at launch (e.g. a script whose
+/// interpreter isn't on the app's PATH) otherwise left it "starting…"
+/// forever: the connection doesn't notice.
+const START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl AcpBackend {
     /// Start the agent on a background thread. With `Err`, every command is
     /// answered with that error so the UI can say what's wrong.
     pub fn spawn(config: Result<AgentConfig, String>) -> Self {
+        Self::spawn_with_deadline(config, START_DEADLINE)
+    }
+
+    fn spawn_with_deadline(
+        config: Result<AgentConfig, String>,
+        deadline: std::time::Duration,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = fmpsc::unbounded();
         let (upd_tx, upd_rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(BackendStatus::Starting));
         let shared = Arc::new(Shared::new(upd_tx));
+        if let Ok(config) = &config {
+            let (status, shared) = (status.clone(), shared.clone());
+            let program = config.command.display().to_string();
+            std::thread::Builder::new()
+                .name("acp-start-deadline".into())
+                .spawn(move || {
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        if !matches!(*status.lock().unwrap(), BackendStatus::Starting) {
+                            return;
+                        }
+                    }
+                    let why = shared.stderr_tail.lock().unwrap().back().cloned();
+                    let mut status = status.lock().unwrap();
+                    if matches!(*status, BackendStatus::Starting) {
+                        *status = BackendStatus::Failed(match why {
+                            Some(line) => format!("The agent didn't start: {line}"),
+                            None => format!("The agent didn't start ({program} didn't answer)"),
+                        });
+                    }
+                })
+                .ok();
+        }
 
         let thread_status = status.clone();
         std::thread::Builder::new()
@@ -1293,7 +1337,7 @@ fn run(
     for (k, v) in &config.env {
         agent_config = agent_config.env(k.clone(), v.clone());
     }
-    let agent = AcpAgent::new(agent_config);
+    let agent = AcpAgent::new(agent_config).with_debug(keep_stderr(&shared));
 
     // The receiver moves into the connection; if connecting fails before it's
     // taken, hand it back so failures can still be reported.
@@ -2095,7 +2139,7 @@ mod v2 {
         for (k, v) in &config.env {
             agent_config = agent_config.env(k.clone(), v.clone());
         }
-        let agent = AcpAgent::new(agent_config);
+        let agent = AcpAgent::new(agent_config).with_debug(super::keep_stderr(&shared));
         let commands = Arc::new(Mutex::new(Some(commands)));
         let commands_for_run = commands.clone();
         let not_v2 = Arc::new(AtomicBool::new(false));
@@ -2551,6 +2595,79 @@ mod v2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CI (and anyone with an agent) can check the real handshake: set
+    /// `OVERHEAD_TEST_AGENT` to an ACP agent (CI fetches the pinned Claude
+    /// adapter). It must start and answer `initialize`; no model is called.
+    #[test]
+    fn a_real_agent_starts_and_introduces_itself() {
+        use crate::backend::AgentBackend;
+        let Some(agent) = std::env::var_os("OVERHEAD_TEST_AGENT") else {
+            return;
+        };
+        let backend = AcpBackend::spawn(Ok(AgentConfig {
+            command: PathBuf::from(agent),
+            env: Vec::new(),
+        }));
+        let started = std::time::Instant::now();
+        loop {
+            match backend.status() {
+                BackendStatus::Ready { name } => {
+                    assert!(!name.is_empty());
+                    eprintln!("agent ready: {name}");
+                    break;
+                }
+                BackendStatus::Failed(e) => panic!("agent failed to start: {e}"),
+                BackendStatus::Starting => {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(60),
+                        "agent didn't answer initialize within 60 s"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_that_dies_at_launch_says_why() {
+        use crate::backend::AgentBackend;
+        // As a script-launched agent does when its interpreter isn't on
+        // the app's PATH.
+        let dir = std::env::temp_dir().join(format!("overhead-dead-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agent");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'exec: interpreter: not found' >&2\nexit 127\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let backend = AcpBackend::spawn_with_deadline(
+            Ok(AgentConfig {
+                command: script,
+                env: Vec::new(),
+            }),
+            std::time::Duration::from_secs(1),
+        );
+        let started = std::time::Instant::now();
+        let why = loop {
+            match backend.status() {
+                BackendStatus::Failed(e) => break e,
+                BackendStatus::Ready { .. } => panic!("a dead agent can't be ready"),
+                BackendStatus::Starting => {
+                    assert!(started.elapsed().as_secs() < 10, "still starting");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        };
+        assert!(why.contains("interpreter: not found"), "{why}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_settings_choice_must_exist_and_is_reported_as_the_source() {

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Install overhead as an app you work in, kept apart from the dev builds you
 # work on: a release build in its own bundle (process name "Overhead", not
-# "overhead_app"), with the pinned Claude ACP adapter inside, plus an
-# `overhead` command that opens a repo in it. Dev builds (`cargo run`,
+# "overhead_app"), plus an `overhead` command that opens a repo in it. No
+# agent is bundled: bring any ACP agent (claude-agent-acp on your PATH, a
+# choice in Settings → Agents, or $OVERHEAD_AGENT). Dev builds (`cargo run`,
 # target/debug/overhead_app) use a separate data dir, so the two never share
 # boards or settings.
 #
@@ -25,9 +26,6 @@ BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 
 cd "$ROOT"
 cargo build --release -p overhead_app
-ADAPTER="$("$ROOT/scripts/fetch-claude-acp.sh")"
-ADAPTER_DIR="$(dirname "$ADAPTER")"
-VERSION="$(basename "$ADAPTER_DIR")"
 APP_VERSION="$(cargo metadata --no-deps --format-version 1 \
   | sed -n 's/.*"name":"overhead_app","version":"\([^"]*\)".*/\1/p')"
 
@@ -35,9 +33,8 @@ case "$(uname -s)" in
 Darwin)
   APP="$APP_DIR/Overhead.app"
   STAGE="$(mktemp -d)/Overhead.app"
-  mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources/agents/claude-agent-acp"
+  mkdir -p "$STAGE/Contents/MacOS"
   cp "$ROOT/target/release/overhead_app" "$STAGE/Contents/MacOS/Overhead"
-  cp -R "$ADAPTER_DIR" "$STAGE/Contents/Resources/agents/claude-agent-acp/$VERSION"
   cat > "$STAGE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -78,10 +75,8 @@ PLIST
 Linux)
   SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/overhead/install"
   rm -rf "$SHARE"
-  mkdir -p "$SHARE/bin" "$SHARE/agents/claude-agent-acp"
-  # bin/../agents mirrors target/<profile>/../agents, which the app searches.
+  mkdir -p "$SHARE/bin"
   cp "$ROOT/target/release/overhead_app" "$SHARE/bin/Overhead"
-  cp -R "$ADAPTER_DIR" "$SHARE/agents/claude-agent-acp/$VERSION"
   EXE="$SHARE/bin/Overhead"
   ;;
 *)
@@ -101,4 +96,9 @@ chmod +x "$BIN_DIR/overhead"
 
 echo "Installed $EXE"
 echo "Run: overhead [repo-dir]   (make sure $BIN_DIR is on your PATH)"
+if [ -z "${OVERHEAD_AGENT:-}" ] && ! command -v claude-agent-acp >/dev/null; then
+  echo "Agent: overhead runs any ACP agent and ships none. For Claude, install claude-agent-acp"
+  echo "  (https://github.com/agentclientprotocol/claude-agent-acp/releases) on your PATH,"
+  echo "  or choose an agent in Settings → Agents."
+fi
 echo "Outside agents: turn on Settings → Agents → \"Let outside agents use the board\", then: claude mcp add overhead -- overhead mcp"

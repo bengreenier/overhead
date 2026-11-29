@@ -34,8 +34,11 @@ in (each becomes `cx.spawn` task so many branches stream at once),
 `AgentUpdate` out (workspace polls every 90ms and applies to the board).
 `BackendStatus` (Starting / Ready{name} / Failed) shows in the status bar.
 
-Agent discovery (`acp::resolve_agent`): `$OVERHEAD_AGENT` → `claude-agent-acp`
-on PATH → `target/agents/claude-agent-acp/<newest>/` relative to the exe. Sets
+Agent discovery (`acp::resolve_agent`): `$OVERHEAD_AGENT` → the Settings choice
+→ `claude-agent-acp` on PATH (or /opt/homebrew/bin, /usr/local/bin,
+~/.local/bin). Nothing is bundled (2026-11-29): CI sets `OVERHEAD_TEST_AGENT`
+from the fetch script, and `scripts/with-ollama.sh` sets `OVERHEAD_AGENT` to
+it when no agent is chosen. Sets
 `CLAUDE_CODE_EXECUTABLE` to the installed `claude` when found.
 
 ## How the canvas maps to ACP

@@ -34,7 +34,7 @@ one hosting you and your sibling agents; a dev build
 cargo build -p overhead_app [--features acp-v2]
 ./target/debug/overhead_app --demo & PID=$!         # scripted board, mock agent, never saved
 OVERHEAD_DATA_DIR=$SCRATCH/data ./target/debug/overhead_app <repo-dir> & PID=$!   # real worktrees + ACP agent
-./scripts/fetch-claude-acp.sh                       # once, for real agents (pinned + checksummed)
+./scripts/fetch-claude-acp.sh                       # pinned adapter for test runs (with-ollama.sh uses it if no agent is set)
 kill $PID                                           # when done (board saved on ⌘Q only)
 scripts/install.sh                                  # (the user) install/update the app you work in
 ```
@@ -44,7 +44,7 @@ Environment:
 | Var | Effect |
 |---|---|
 | `OVERHEAD_DATA_DIR` | where settings/boards are saved (default: `…/overhead-dev` for debug builds, `…/overhead` for release; use a scratch dir when testing!) |
-| `OVERHEAD_AGENT` | ACP agent binary (else `claude-agent-acp` on PATH, else `target/agents/...`) |
+| `OVERHEAD_AGENT` | ACP agent binary (else the Settings choice, else `claude-agent-acp` on PATH or in the usual bin dirs; nothing bundled) |
 | `CLAUDE_CODE_EXECUTABLE` | which `claude` the adapter runs (defaults to the one on PATH) |
 | `OVERHEAD_DEMO_TURNS=N` | `--demo` adds an N-turn "Long-running branch" session |
 | `OVERHEAD_STRESS="swarms=16,worktrees=3,sessions=3,branches=3,turns=3[,live=0.1]"` | `--demo` builds a synthetic board that size (`live`: fraction of branches streaming) |

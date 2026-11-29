@@ -70,5 +70,11 @@ export ANTHROPIC_SMALL_FAST_MODEL="$LOCAL"
 export CLAUDE_CODE_SUBAGENT_MODEL="$LOCAL"
 # No telemetry/update calls to Anthropic from a test run.
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+# overhead ships no agent: unless one is chosen, test runs use the pinned,
+# checksummed Claude adapter (fetched once into target/).
+if [[ -z ${OVERHEAD_AGENT:-} ]] && ! command -v claude-agent-acp >/dev/null; then
+  OVERHEAD_AGENT=$("$(dirname "$0")/fetch-claude-acp.sh")
+  export OVERHEAD_AGENT
+fi
 echo "with-ollama: $LOCAL at $HOST" >&2
 exec "$@"

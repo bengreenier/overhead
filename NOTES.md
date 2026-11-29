@@ -2701,3 +2701,29 @@ Landing notes:
   view, and its title shows at the top while the branch's header still
   does. Demo, nothing selected: "Migrate stored sessions" now whole, with
   its title and worktree header, where "Force re-login" was cut off.
+
+## Bring your own agent (feat/bring-your-own-agent, 2026-11-29)
+- After a mock r/dev review ("ships an 88 MB blob"), the user chose not to
+  bundle the Claude ACP adapter at all. overhead runs any ACP agent:
+  `$OVERHEAD_AGENT` → Settings → Agents → `claude-agent-acp` on PATH or in
+  /opt/homebrew/bin, /usr/local/bin, ~/.local/bin (an app opened from the
+  Dock has a short PATH). `dev_adapter` / `AgentSource::Bundled` removed;
+  install.sh no longer copies it in and says how to get one.
+- Tests: CI fetches the pinned adapter and sets `OVERHEAD_TEST_AGENT`;
+  `a_real_agent_starts_and_introduces_itself` checks the real handshake
+  (initialize only, no model or key) on both feature sets (verified locally:
+  "Claude Agent 0.113.0", "… · ACP v2"). `scripts/with-ollama.sh` fetches it
+  and sets `OVERHEAD_AGENT` when no agent is chosen.
+- Note for existing installs: an Overhead.app installed before this still
+  has the bundled copy; re-installing removes it, so put claude-agent-acp
+  on PATH (or ~/.local/bin) or choose it in Settings first.
+- Same PR, after installing the adapter with `pnpm add -g` (user's
+  choice): a pnpm global command is a script that needs its interpreter,
+  and an app opened from the Dock gets the short system PATH, so the agent
+  died at launch and overhead sat on "agent starting…" forever (the ACP
+  connection doesn't notice the exit). Fixes: (1) a start deadline
+  (`START_DEADLINE`, 15 s) turns it into "The agent didn't start: <its last
+  stderr line>" (`keep_stderr` via the crate's `with_debug`); test
+  `an_agent_that_dies_at_launch_says_why`. The app doesn't fix up PATH
+  itself (tried a login-shell PATH lookup; the user preferred setting the
+  PATH GUI apps get: `launchctl config user path …`, then log out and in).
