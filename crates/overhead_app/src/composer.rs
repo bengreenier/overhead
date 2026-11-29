@@ -661,8 +661,11 @@ impl Render for Composer {
                 let label = placements(board)
                     .into_iter()
                     .find(|(_, q)| *q == p)
-                    .map_or_else(|| "No swarm".to_string(), |(l, _)| l);
-                (format!("New agent in {label}"), true)
+                    .map(|(l, _)| l);
+                match label {
+                    Some(label) => (format!("New agent in {label}"), true),
+                    None => ("New agent".to_string(), true),
+                }
             }
             (_, Some(t)) => {
                 let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
