@@ -429,7 +429,7 @@ impl Composer {
             .board
             .read(cx)
             .swarm(id)
-            .map(|s| field.value(s))
+            .map(|s| field.editable(s))
             .unwrap_or_default();
         self.input.read(cx).text().trim() != stored.trim()
     }
@@ -446,7 +446,7 @@ impl Composer {
             .board
             .read(cx)
             .swarm(swarm)
-            .map(|s| field.value(s))
+            .map(|s| field.editable(s))
             .unwrap_or_default();
         self.input.update(cx, |input, cx| input.set_text(value, cx));
         self.mode = ComposerMode::LoopText(swarm, field);
@@ -519,7 +519,7 @@ impl Composer {
         // Editing a loop starts from what's there now.
         let prefill = match &mode {
             ComposerMode::LoopText(id, field) => {
-                self.board.read(cx).swarm(*id).map(|s| field.value(s))
+                self.board.read(cx).swarm(*id).map(|s| field.editable(s))
             }
             ComposerMode::Note(subject) => Some(self.board.read(cx).note(*subject).to_string()),
             ComposerMode::Rename(subject) => Some(current_name(self.board.read(cx), *subject)),
@@ -749,7 +749,7 @@ impl Render for Composer {
                 let aim = match field {
                     crate::loops::TextField::Goal => format!("Goal for {name}"),
                     crate::loops::TextField::Prompt => format!(
-                        "Loop prompt for {name} · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}"
+                        "Loop prompt for {name} · use $goal $round $limit $feedback $marker"
                     ),
                     crate::loops::TextField::Marker => {
                         format!("{name}: the loop is done when a reply contains…")
@@ -759,7 +759,7 @@ impl Render for Composer {
                         format!("{name}: branch names, comma-separated (at least two)")
                     }
                     crate::loops::TextField::StepPrompt(step) => {
-                        // Earlier steps' results: {{name.reply}} and friends.
+                        // Earlier steps' results: $name.reply and friends.
                         let names: Vec<String> = board
                             .swarm(id)
                             .map(|s| s.plan.result_variables(step))
@@ -769,7 +769,7 @@ impl Render for Composer {
                                 vars.first()?
                                     .split('.')
                                     .next()
-                                    .map(|n| format!("{n}.…}}}}"))
+                                    .map(|n| format!("${}.…", n.trim_start_matches('{')))
                             })
                             .collect();
                         let results = if names.is_empty() {
@@ -778,7 +778,7 @@ impl Render for Composer {
                             format!(" · results: {}", names.join(" "))
                         };
                         format!(
-                            "{name}: step prompt · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}{results}"
+                            "{name}: step prompt · use $goal $round $feedback $candidates $winner{results}"
                         )
                     }
                     crate::loops::TextField::StepCommand(_) => {
@@ -793,9 +793,9 @@ impl Render for Composer {
                     crate::loops::TextField::Check => {
                         format!("{name}: check command (exit 0 passes; empty for none)")
                     }
-                    crate::loops::TextField::JudgePrompt => format!(
-                        "Judge prompt for {name} · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
-                    ),
+                    crate::loops::TextField::JudgePrompt => {
+                        format!("Judge prompt for {name} · use $goal $round $candidates $winner")
+                    }
                 };
                 (aim, true)
             }
