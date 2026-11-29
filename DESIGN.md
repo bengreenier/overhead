@@ -46,8 +46,9 @@ user's "galaxy of thoughts / neurons" brief (see PRODUCT.md). Tokens live in
   hole's look was chosen by the user ("omniscient circle") over a
   realistic edge-on accretion disk — keep it a circle.
 
-## Not yet
-
-- Trail length as elapsed running time (a working branch's line is lit, but
-  not measured).
-- Ages ("4m ago") are known only since the app started.
+- **Long exposure.** A working branch lights its connection from itself
+  back toward its parent: a fifth at once, all of it after five minutes of
+  running, so how long it has worked shows as trail length. Its header
+  says so too ("running · 4m", from a minute in).
+- **Ages.** "done · 4m ago" comes from when the agent last wrote on that
+  branch, saved with the board, so ages outlast a restart.
