@@ -223,6 +223,14 @@ impl Camera {
     }
 }
 
+/// A jump being held on its target: (target, the rect framed, the camera
+/// target it set, when).
+type FocusHold = (Target, Rect, (f32, f32, f32), std::time::Instant);
+
+/// How long after a jump a target that moves (the layout settling) is
+/// followed.
+const FOCUS_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Layout time one frame may spend on off-screen sessions that changed
 /// (on-screen ones are always laid out); the rest waits for the next frame.
 const RELAYOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
@@ -506,6 +514,12 @@ pub struct CanvasView {
     node_scroll: HashMap<Target, f32>,
     selected: Option<Target>,
     pending_focus: Option<Target>,
+    /// A jump just landed: (target, the rect it framed, where the camera
+    /// was sent, when). Switching layout modes re-packs the board over a
+    /// few frames (off-screen sessions catch up later), which can move the
+    /// target after it was framed; while the camera is still on its way
+    /// there, a moved target is framed again.
+    focus_hold: Option<FocusHold>,
     /// Frame this entry of the focused branch, not the whole branch.
     pending_entry: Option<usize>,
     /// An entry drawn highlighted (the current find match).
@@ -660,6 +674,7 @@ impl CanvasView {
             node_scroll: HashMap::new(),
             selected: None,
             pending_focus: None,
+            focus_hold: None,
             pending_entry: None,
             highlight: None,
             frame_log: None,
@@ -1820,11 +1835,44 @@ impl Render for CanvasView {
                     set_scroll(&mut self.node_scroll, target.clone(), n, top);
                     entry_rect(config, n, top, i)
                 });
+                let framed_entry = entry.is_some();
                 let rect = entry.or(node.map(|n| n.rect)).unwrap_or(frame.rect);
                 // At least 100%, the size text is set for (closer if
                 // already closer), so a jump lands somewhere readable.
                 let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(1.0));
                 self.rig.animate_to(x, y, z);
+                self.focus_hold = (!framed_entry)
+                    .then(|| (target, rect, self.rig.target(), std::time::Instant::now()));
+            }
+            // The jump's target moved while the layout settled: frame it
+            // again (unless the camera was sent somewhere else since).
+            if let Some((target, rect, aim, since)) = self.focus_hold.clone() {
+                let now = self
+                    .scene
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == target.session)
+                    .map(|f| {
+                        f.nodes
+                            .iter()
+                            .find(|n| n.id == target.node)
+                            .map_or(f.rect, |n| n.rect)
+                    });
+                // (Loosely: clamping the zoom round-trips it through logs.)
+                let (tx, ty, tz) = self.rig.target();
+                let moved = (tx - aim.0).abs() > 0.5
+                    || (ty - aim.1).abs() > 0.5
+                    || (tz - aim.2).abs() > 1e-3;
+                if since.elapsed() > FOCUS_HOLD || moved {
+                    self.focus_hold = None;
+                } else if let Some(now) = now
+                    && now != rect
+                {
+                    let (x, y, z) =
+                        self.frame_rect(now, &settings, self.rig.zoom_target().max(1.0));
+                    self.rig.animate_to(x, y, z);
+                    self.focus_hold = Some((target, now, self.rig.target(), since));
+                }
             }
             if let Some(id) = self.pending_swarm.take()
                 && let Some(frame) = self
@@ -2539,7 +2587,14 @@ impl Render for CanvasView {
                 let _timed = crate::perf::Timed::start(crate::perf::Work::Paths);
                 paint_connectors(&connectors, edge_alpha, straight, bounds, z, window);
                 for (from, to, color) in lineage {
-                    paint_lineage(bounds.origin + from, bounds.origin + to, color, z, window);
+                    paint_lineage(
+                        bounds.origin + from,
+                        bounds.origin + to,
+                        color,
+                        z,
+                        !straight,
+                        window,
+                    );
                 }
                 for (cx_, cy_, r, ang, len, color) in arcs {
                     paint_lensed_arc(bounds.origin, cx_, cy_, r, ang, len, color, window);
@@ -2624,7 +2679,7 @@ fn push_session(
 
     for (a, frame) in nodes {
         if let Some(parent) = frame.parent
-            && let Some((pa, _)) = nodes.get(parent)
+            && let Some((pa, pa_frame)) = nodes.get(parent)
         {
             let from = paint.cam.to_screen(pa.rect);
             let to = paint.cam.to_screen(a.rect);
@@ -2636,9 +2691,10 @@ fn push_session(
                 paint.theme.text_muted.opacity(0.35)
             };
             let (start, end) = if paint.lod {
-                // Zoomed out: constellation lines, star to star.
-                let (fx, fy) = star_point(from);
+                // Zoomed out: constellation lines, star to star, leaving
+                // from under the parent's caption so they never cross it.
                 let (tx, ty) = star_point(to);
+                let (fx, fy) = star_line_start(pa_frame, from, paint, (tx, ty));
                 (point(px(fx), px(fy)), point(px(tx), px(ty)))
             } else {
                 (
@@ -2684,6 +2740,13 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .sum();
     let show_chips = whole && !labels.is_empty() && r.w >= chips_w + text_left + 60.;
     let hovered = paint.hovered == Some(&HoverTitle::Session(session.id));
+    // Centred over the card, so it sits right above the session's stars
+    // (laid out down the middle) rather than off at the card's left edge.
+    // gpui's own "…" misplaces centred text, so the title arrives cut.
+    // `shorten` errs short (0.55em a character); centred, the title may
+    // also run a little past the card's edges into the gap beside it.
+    let room = r.w + 24. - text_left - if show_chips { chips_w + 8. } else { 0. };
+    let title = shorten(&session.title, size * 0.92, room.max(0.));
     div()
         .absolute()
         .left(px(r.x))
@@ -2697,43 +2760,26 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .text_size(px(size))
         .line_height(px(band.min(r.h)))
         .text_color(theme.text)
-        // Not a flex row: gpui only ellipsizes text laid out in a block.
-        .child(
-            div()
-                .absolute()
-                .left(px(8.))
-                .top(px((band.min(r.h) - 7.) / 2.))
-                .child(star_dot(session.status, 7., theme)),
-        )
-        .when(whole, |d| {
-            d.child(
-                div()
-                    .ml(px(text_left))
-                    .mr(px(if show_chips { chips_w + 12. } else { 8. }))
-                    .whitespace_nowrap()
-                    .truncate()
-                    .child(session.title.clone()),
-            )
-        })
+        .flex()
+        .justify_center()
+        .items_center()
+        .gap(px(6.))
+        .child(star_dot(session.status, 7., theme))
+        .when(whole, |d| d.child(div().whitespace_nowrap().child(title)))
         .when(show_chips, |d| {
-            // Right after the title (estimated), else as far as fits.
-            let title_w = session.title.chars().count() as f32 * size * 0.45;
-            let left = (text_left + title_w + 8.).min(r.w - 8. - chips_w);
             d.child(
                 div()
-                    .absolute()
-                    .left(px(left))
-                    .top(px((band.min(r.h) - 18.) / 2.))
                     .flex()
                     .gap(px(4.))
                     .children(labels.into_iter().map(|l| label_chip(l, 1.))),
             )
         })
         .when(!whole && hovered, |d| {
+            let est = session.title.chars().count() as f32 * size * 0.55 + 16.;
             d.child(hover_label(
                 session.title.clone().into(),
                 size,
-                text_left - 6.,
+                r.w / 2. - est / 2.,
                 theme,
             ))
         })
@@ -3098,16 +3144,14 @@ fn render_cluster(
                     Box::new(ComposeLoopText(rail.swarm, crate::loops::TextField::Goal)),
                 )
             } else {
+                // The rail right above has ▶ Start: no second button.
                 (
-                    "No sessions yet. Starting the loop runs its first iteration here.",
+                    "No sessions yet. ▶ Start runs the loop's first round here.",
                     Box::new(ControlLoop(rail.swarm, LoopControl::Start)),
                 )
             };
-            let label = if rail.goal_missing {
-                "Set goal…"
-            } else {
-                "▶ Start loop"
-            };
+            let button = rail.goal_missing;
+            let label = "Set goal…";
             d.child(
                 div()
                     .absolute()
@@ -3122,22 +3166,24 @@ fn render_cluster(
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(div().min_w_0().truncate().child(hint))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("empty-{}", rail.swarm)))
-                            .flex_none()
-                            .px(px(8. * z))
-                            .rounded(px(4. * z))
-                            .border(px(z.max(0.5)))
-                            .border_color(theme.accent)
-                            .text_color(theme.accent)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.accent.opacity(0.15)))
-                            .on_click(move |_, window, cx| {
-                                window.dispatch_action(action.boxed_clone(), cx)
-                            })
-                            .child(label),
-                    ),
+                    .when(button, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("empty-{}", rail.swarm)))
+                                .flex_none()
+                                .px(px(8. * z))
+                                .rounded(px(4. * z))
+                                .border(px(z.max(0.5)))
+                                .border_color(theme.accent)
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme.accent.opacity(0.15)))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(action.boxed_clone(), cx)
+                                })
+                                .child(label),
+                        )
+                    }),
             )
         })
         .when_some(rail, |d, rail| {
@@ -3909,6 +3955,82 @@ fn star_point(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2., r.y + 10f32.min(r.h / 2.))
 }
 
+/// A star's core radius: 2.2px for an empty branch, up to ~5px for a long
+/// one.
+fn star_core(frame: &NodeFrame) -> f32 {
+    let lines: usize = frame.entries.iter().map(|e| e.lines.len()).sum();
+    2.2 + (lines as f32).sqrt().min(12.) * 0.24
+}
+
+/// The middle band's caption under a star (`r`: the branch on screen):
+/// whether its name shows, and how many lines of its latest words may.
+/// `None`: no caption at this zoom.
+fn star_caption(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<(bool, usize)> {
+    if paint.cam.zoom < FAR_ZOOM || r.w < 48. {
+        return None;
+    }
+    let line_h = LOD_TEXT + 4.;
+    let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
+    let whole = paint.branch_name(frame).is_some()
+        && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
+    Some((whole, room))
+}
+
+/// The box a star's caption takes on screen (estimated, a little
+/// generous), so lines to its children can keep out of the words.
+fn star_caption_box(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<Rect> {
+    let (whole, room) = star_caption(frame, r, paint)?;
+    let line_h = LOD_TEXT + 4.;
+    let width = r.w.max(60.);
+    // Text runs about 0.52em a character (as `fit_words` estimates).
+    let em = LOD_TEXT * 0.55;
+    let mut text_w = frame.status.label().chars().count().max(11) as f32 * em;
+    if whole {
+        text_w = text_w.max(frame.label.chars().count() as f32 * em);
+    }
+    let preview = if room > 0 && !frame.preview.is_empty() {
+        let text = fit_words(&frame.preview, width, room);
+        let chars = text.chars().count() as f32;
+        text_w = text_w.max(chars * em);
+        let per_line = (width / (LOD_TEXT * 0.52)).max(8.);
+        ((chars / per_line).ceil() as usize).clamp(1, room)
+    } else {
+        0
+    };
+    let text_w = text_w.min(width);
+    let (sx, sy) = star_point(r);
+    let top = sy + star_core(frame) + 4.;
+    let lines = usize::from(whole) + 1 + preview;
+    Some(Rect::new(
+        sx - text_w / 2. - 4.,
+        top,
+        text_w + 8.,
+        lines as f32 * line_h + 6.,
+    ))
+}
+
+/// Where a zoomed-out line to a child star at `(tx, ty)` leaves its parent
+/// star (`r`, on screen): under the parent's caption when there's room,
+/// else from the caption's side nearest the child, so it never crosses the
+/// words.
+fn star_line_start(frame: &NodeFrame, r: Rect, paint: &Paint, (tx, ty): (f32, f32)) -> (f32, f32) {
+    let (sx, sy) = star_point(r);
+    let Some(cap) = star_caption_box(frame, r, paint) else {
+        return (sx, sy);
+    };
+    if cap.bottom() < ty - 8. {
+        return (sx, cap.bottom());
+    }
+    let y = cap.y + cap.h / 2.;
+    if tx < cap.x {
+        (cap.x, y)
+    } else if tx > cap.right() {
+        (cap.right(), y)
+    } else {
+        (sx, sy)
+    }
+}
+
 /// A branch seen from far away: a star whose size is how much it has
 /// produced and whose colour is its state, with (in the middle band) its
 /// name, state and latest line beneath it. No box.
@@ -3923,9 +4045,7 @@ fn render_star(
     let theme = paint.theme;
     let r = paint.cam.to_screen(a.rect);
     let (sx, sy) = star_point(r);
-    let lines: usize = frame.entries.iter().map(|e| e.lines.len()).sum();
-    // 2.2px for an empty branch, up to ~5px for a long one.
-    let core = 2.2 + (lines as f32).sqrt().min(12.) * 0.24;
+    let core = star_core(frame);
     let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
     let mut halo = color;
     halo.a = 0.8;
@@ -3961,7 +4081,7 @@ fn render_star(
     });
 
     // Middle band: name, state and the latest line, centred under the star.
-    let label = (paint.cam.zoom >= FAR_ZOOM && r.w >= 48.).then(|| {
+    let label = star_caption(frame, r, paint).map(|(whole, room)| {
         let word = if waiting {
             "needs input"
         } else if frame.in_background() {
@@ -3970,11 +4090,7 @@ fn render_star(
             frame.status.label()
         };
         let line_h = LOD_TEXT + 4.;
-        let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
         let width = r.w.max(60.);
-        let name = paint.branch_name(frame);
-        let whole = name.is_some()
-            && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -4205,7 +4321,13 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 })
                 .truncate()
                 .when(frame.collapsed, |d| d.line_through())
-                .children(paint.branch_name(frame).cloned()),
+                .map(|d| match paint.branch_name(frame) {
+                    Some(name) => d.child(name.clone()),
+                    // The first branch, named for the worktree the group
+                    // header above already names: call it what it is
+                    // rather than leave the header blank.
+                    None => d.text_color(theme.text_muted).child("Trunk"),
+                }),
         )
         .children(
             paint
@@ -5075,69 +5197,86 @@ fn render_plan_step(
     let action = SelectPlanStep(swarm, editable.then_some(crate::loops::StepId(step.id)));
     let target = drop_target(step.kind, step.id);
     let failed = theme.status(Status::Failed);
-    let ports = step.ports.iter().enumerate().map(|(i, port)| {
-        let drag = PortDrag {
-            swarm,
-            step: crate::loops::StepId(step.id),
-            outcome: port.outcome.clone(),
-            label: port.label.clone(),
-        };
-        let unwire = crate::commands::UpdateLoop(
-            swarm,
-            LoopChange::Step(
-                crate::loops::StepId(step.id),
-                StepChange::Unwire(port.outcome.clone()),
-            ),
-        );
-        let to = match port.to {
-            None => "nowhere".into(),
-            Some(crate::loops::Next::Finish) => SharedString::from("done"),
-            Some(crate::loops::Next::Step(id)) => {
-                titles.get(&id.0).cloned().unwrap_or_else(|| "?".into())
-            }
-        };
-        let wired = port.to.is_some();
-        let color = if wired { theme.text_muted } else { failed };
-        div()
-            .id(SharedString::from(format!(
-                "plan-port-{swarm}-{}-{i}",
-                step.id
-            )))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4. * z))
-            .px(px(6. * z))
-            .h(px(20. * z))
-            .rounded(px(10. * z))
-            .border(px(z.max(0.5)))
-            .border_color(color.opacity(0.7))
-            .bg(theme.surface_raised)
-            .text_size(px(10. * z))
-            .text_color(color)
-            .whitespace_nowrap()
-            .cursor_grab()
-            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .child(format!("{} → {to}", port.label))
-            .when(wired, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "plan-port-x-{swarm}-{}-{i}",
-                            step.id
-                        )))
-                        .px(px(2. * z))
-                        .cursor_pointer()
-                        .text_color(theme.text_faint)
-                        .hover(|d| d.text_color(failed))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.dispatch_action(unwire.boxed_clone(), cx)
-                        })
-                        .child("×"),
+    let mut ports: Vec<Option<gpui::Stateful<gpui::Div>>> = step
+        .ports
+        .iter()
+        .enumerate()
+        .map(|(i, port)| {
+            let drag = PortDrag {
+                swarm,
+                step: crate::loops::StepId(step.id),
+                outcome: port.outcome.clone(),
+                label: port.label.clone(),
+            };
+            let unwire = crate::commands::UpdateLoop(
+                swarm,
+                LoopChange::Step(
+                    crate::loops::StepId(step.id),
+                    StepChange::Unwire(port.outcome.clone()),
+                ),
+            );
+            let text = crate::layout::port_text(port, |id| titles.get(&id).map(|t| t.to_string()));
+            let wired = port.to.is_some();
+            let color = if wired { theme.text_muted } else { failed };
+            div()
+                .id(SharedString::from(format!(
+                    "plan-port-{swarm}-{}-{i}",
+                    step.id
+                )))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4. * z))
+                .px(px(6. * z))
+                .h(px(20. * z))
+                .rounded(px(10. * z))
+                .border(px(z.max(0.5)))
+                .border_color(color.opacity(0.7))
+                .bg(theme.surface_raised)
+                .text_size(px(10. * z))
+                .text_color(color)
+                .whitespace_nowrap()
+                .cursor_grab()
+                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .child(text)
+                .when(wired, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "plan-port-x-{swarm}-{}-{i}",
+                                step.id
+                            )))
+                            .px(px(2. * z))
+                            .cursor_pointer()
+                            .text_color(theme.text_faint)
+                            .hover(|d| d.text_color(failed))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.dispatch_action(unwire.boxed_clone(), cx)
+                            })
+                            .child("×"),
+                    )
+                })
+        })
+        .map(Some)
+        .collect();
+    // In the rows layout packed them into (so none is cut off).
+    let port_rows: Vec<gpui::Div> = step
+        .port_rows
+        .iter()
+        .map(|row| {
+            div()
+                .h(px(PLAN_PORT_ROW * z))
+                .px(px(PLAN_STEP_PAD * z))
+                .flex()
+                .items_center()
+                .gap(px(crate::layout::PLAN_PORT_GAP * z))
+                .children(
+                    row.iter()
+                        .filter_map(|i| ports.get_mut(*i).and_then(Option::take)),
                 )
-            })
-    });
+        })
+        .collect();
     let problems = step.problems.len();
     let remove =
         crate::commands::UpdateLoop(swarm, LoopChange::RemoveStep(crate::loops::StepId(step.id)));
@@ -5260,18 +5399,7 @@ fn render_plan_step(
                         .child(line.clone())
                 })),
         )
-        .when(!step.ports.is_empty(), |d| {
-            d.child(
-                div()
-                    .h(px(PLAN_PORT_ROW * z))
-                    .px(px(PLAN_STEP_PAD * z))
-                    .flex()
-                    .items_center()
-                    .gap(px(4. * z))
-                    .overflow_hidden()
-                    .children(ports),
-            )
-        })
+        .children(port_rows)
         .into_any_element()
 }
 
@@ -5553,10 +5681,13 @@ fn render_beacons(
     if w <= 0. || h <= 0. || beacons.is_empty() {
         return Vec::new();
     }
-    // One pill per edge, hugging it, at the average place its branches
-    // lie: "↓ Profile cold start needs you", or "↓ 3 need you". Solid, with
-    // a shadow: an overlay at the edge, not words dropped onto a card.
-    const EDGE: f32 = 8.;
+    // One small tab per edge, flush against it, at the average place its
+    // branches lie: an arrow and a warm dot ("↓ ●"), or how many ("↓ 3").
+    // Small, so it covers next to nothing of the cards under it (a pill
+    // with the title covered whole lines); the name is in its tooltip, and
+    // the top bar's "2 need input ⌘J" names them too.
+    const EDGE: f32 = 4.;
+    const TAB: f32 = 22.;
     let (cx, cy) = (w / 2., h / 2.);
     #[derive(Clone, Copy, PartialEq)]
     enum Side {
@@ -5605,10 +5736,10 @@ fn render_beacons(
                 Side::Left => "←",
                 Side::Right => "→",
             };
-            let text = if n == 1 {
-                format!("{arrow}  {} needs you", items[0].1)
+            let tip = if n == 1 {
+                format!("{} needs you · click to go there", items[0].1)
             } else {
-                format!("{arrow}  {n} need you")
+                format!("{n} branches need you this way · click for the nearest; ⌘J goes through them all")
             };
             let mx = items.iter().map(|i| i.2).sum::<f32>() / n as f32;
             let my = items.iter().map(|i| i.3).sum::<f32>() / n as f32;
@@ -5617,10 +5748,12 @@ fn render_beacons(
                 .absolute()
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .max_w(px(320.))
-                .rounded(px(12.))
+                .justify_center()
+                .gap(px(4.))
+                .h(px(TAB))
+                .min_w(px(TAB))
+                .px(px(6.))
+                .rounded(px(TAB / 2.))
                 .bg(theme.surface_raised)
                 .border_1()
                 .border_color(color.opacity(0.5))
@@ -5634,22 +5767,23 @@ fn render_beacons(
                 .text_color(color)
                 .font_family(UI_FONT)
                 .whitespace_nowrap()
-                .overflow_hidden()
                 .cursor_pointer()
-                .tooltip(crate::tooltip::tip(if n == 1 {
-                    "Go to the branch that needs you"
-                } else {
-                    "Go to the nearest; ⌘J goes through them all"
-                }))
+                .tooltip(crate::tooltip::tip(tip))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(
                         Box::new(crate::commands::FocusTarget(nearest.clone())),
                         cx,
                     )
                 })
-                .child(text);
-            // Estimated width, to keep it on screen when centred on (mx, my).
-            let est = 260f32.min(w - 2. * EDGE);
+                .child(arrow)
+                .child(if n == 1 {
+                    div().size(px(7.)).rounded_full().bg(color).into_any_element()
+                } else {
+                    div().child(n.to_string()).into_any_element()
+                });
+            // Its width (arrow, gap, dot or count, padding), to keep it on
+            // screen when centred on (mx, my).
+            let est = 12. + 4. + if n == 1 { 7. } else { 8. * n.to_string().len() as f32 } + 12.;
             match side {
                 Side::Top => pill
                     .top(px(EDGE))
@@ -5659,10 +5793,10 @@ fn render_beacons(
                     .left(px((mx - est / 2.).clamp(EDGE, w - est - EDGE))),
                 Side::Left => pill
                     .left(px(EDGE))
-                    .top(px((my - 12.).clamp(EDGE + 30., h - 36.))),
+                    .top(px((my - TAB / 2.).clamp(EDGE + TAB + 8., h - 2. * TAB - 8.))),
                 Side::Right => pill
                     .right(px(EDGE))
-                    .top(px((my - 12.).clamp(EDGE + 30., h - 36.))),
+                    .top(px((my - TAB / 2.).clamp(EDGE + TAB + 8., h - 2. * TAB - 8.))),
             }
             .into_any_element()
         })
@@ -5811,14 +5945,21 @@ fn paint_lineage(
     to: Point<Pixels>,
     color: Hsla,
     zoom: f32,
+    // Bowed upward, so it reads as a link rather than a rule. Zoomed out
+    // it runs straight, star to star: the stars sit between the names
+    // above them and the captions below, and a bow would cut the names.
+    bowed: bool,
     window: &mut Window,
 ) {
     let (x0, y0) = (f32::from(from.x), f32::from(from.y));
     let (x3, y3) = (f32::from(to.x), f32::from(to.y));
     let dir = if x3 >= x0 { 1. } else { -1. };
     let pull = ((x3 - x0).abs() * 0.5).max(40. * zoom);
-    // Bowed upward, so it reads as a link rather than a rule.
-    let bow = ((x3 - x0).abs() * 0.18).min(90. * zoom.max(0.3));
+    let bow = if bowed {
+        ((x3 - x0).abs() * 0.18).min(90. * zoom.max(0.3))
+    } else {
+        0.
+    };
     let (x1, y1, x2, y2) = (x0 + pull * dir, y0 - bow, x3 - pull * dir, y3 - bow);
     let at = |t: f32| {
         let u = 1. - t;

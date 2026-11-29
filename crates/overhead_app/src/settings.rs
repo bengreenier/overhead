@@ -499,7 +499,11 @@ pub enum Control {
 pub struct SettingDef {
     pub section: Section,
     pub title: &'static str,
+    /// One short line: what it does.
     pub description: &'static str,
+    /// How it works, for whoever wants to know (behind "More"); empty when
+    /// the line says it all.
+    pub details: &'static str,
     pub control: Control,
 }
 
@@ -520,6 +524,7 @@ pub fn definitions() -> Vec<SettingDef> {
             section: Section::General,
             title: "Grouping",
             description: "How sessions cluster on the canvas.",
+            details: "",
             control: Control::Choice(|| {
                 GROUPING_PRESETS
                     .iter()
@@ -531,7 +536,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::General,
             title: "Cluster flow",
-            description: "Direction clusters and their contents are laid out.",
+            description: "Which way groups and their contents are laid out.",
+            details: "",
             control: Control::Choice(|| {
                 ClusterFlow::ALL
                     .into_iter()
@@ -542,31 +548,36 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::General,
             title: "Animate the demo",
-            description: "Demo board only: stream the scripted agent's reasoning and terminal output. Real agents always stream.",
+            description: "Stream the demo's scripted agents and terminals.",
+            details: "Demo board only; real agents always stream.",
             control: Control::Toggle(BoolSetting::SimulateActivity),
         },
         SettingDef {
             section: Section::Agents,
             title: "Notifications",
-            description: "While overhead isn't the active window, notify when a branch needs input (its turn ended, an approval, a question) or a loop finishes. Click one to land on the branch. The dock badge counts branches needing input either way.",
+            description: "Tell you when a branch needs you or a loop finishes.",
+            details: "Only while overhead isn't the active window. Click one to land on the branch. The dock badge counts branches needing input either way.",
             control: Control::Toggle(BoolSetting::Notifications),
         },
         SettingDef {
             section: Section::Agents,
             title: "Merge the winner",
-            description: "When a Best-of-N run completes, merge the winning branch into the branch the run started from (a merge commit). Skipped if that checkout has uncommitted changes; conflicts are aborted.",
+            description: "Merge a Best-of-N run's winning branch when it completes.",
+            details: "Into the branch the run started from, as a merge commit. Skipped if that checkout has uncommitted changes; conflicts are aborted.",
             control: Control::Toggle(BoolSetting::MergeWinner),
         },
         SettingDef {
             section: Section::Agents,
             title: "Clean up loop worktrees",
-            description: "When a Best-of-N run finishes, remove its candidate worktrees and losing branches. The winner's branch stays; worktrees with uncommitted changes are never removed.",
+            description: "Remove a finished Best-of-N run's losing worktrees.",
+            details: "Removes its candidate worktrees and losing branches; the winner's branch stays. Worktrees with uncommitted changes are never removed.",
             control: Control::Toggle(BoolSetting::CleanupWorktrees),
         },
         SettingDef {
             section: Section::Agents,
             title: "Permissions",
-            description: "What agents may do without asking you. Applies to running sessions too; a loop with its own setting keeps it.",
+            description: "What agents may do without asking you.",
+            details: "Applies to running sessions too; a loop with its own setting keeps it.",
             control: Control::Choice(|| {
                 AgentMode::ALL
                     .into_iter()
@@ -577,7 +588,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Model",
-            description: "Model for agent sessions. Applies to running sessions too; a loop with its own setting keeps it.",
+            description: "The model agent sessions use.",
+            details: "Applies to running sessions too; a loop with its own setting keeps it.",
             control: Control::Choice(|| {
                 AGENT_MODELS
                     .iter()
@@ -588,7 +600,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Agent board tools",
-            description: "What agents may do to the board: see it, start helper agents (real sessions you can steer), fork themselves, message and wait for their helpers. Own swarm keeps them inside the swarm they work in. Caps: 4 helpers per agent, 2 levels deep, 12 agents working at once (agent_max_* in settings.toml).",
+            description: "What agents may do to the board.",
+            details: "See it, start helper agents (real sessions you can steer), fork themselves, and message and wait for their helpers. Own swarm keeps them inside the swarm they work in. Caps: 4 helpers per agent, 2 levels deep, 12 agents working at once (agent_max_* in settings.toml).",
             control: Control::Choice(|| {
                 AgentTools::ALL
                     .into_iter()
@@ -599,19 +612,22 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Ask before risky agent actions",
-            description: "Agents ask you (an approval card on their branch) before deleting, merging, removing worktrees or starting loops past budget with the board tools. Off: they just do it — headless, for when you know what you're doing. Caps still apply.",
+            description: "Agents ask you before risky board actions.",
+            details: "An approval card on their branch, before deleting, merging, removing worktrees or starting loops past budget. Off: they just do it, headless, for when you know what you're doing. Caps still apply.",
             control: Control::Toggle(BoolSetting::AgentToolApprovals),
         },
         SettingDef {
             section: Section::Agents,
             title: "Let outside agents use the board",
-            description: "Agents outside overhead (Claude Code in a terminal, any MCP client) get the board tools: add them with `claude mcp add overhead -- overhead mcp`. They see and act on the whole board (Read only stays read only); actions that would ask you first are refused unless approvals are off. Off by default.",
+            description: "Let agents outside overhead use the board tools.",
+            details: "Claude Code in a terminal or any MCP client: add it with `claude mcp add overhead -- overhead mcp`. They see and act on the whole board (Read only stays read only); actions that would ask you first are refused unless approvals are off.",
             control: Control::Toggle(BoolSetting::AgentBridge),
         },
         SettingDef {
             section: Section::Agents,
             title: "Names and labels by",
-            description: "Who keeps session titles, branch and swarm names, status labels and summary notes up to date. A metadata model runs at turn ends (so the agents can be Claude while a local model does the naming); anything you name, label or write yourself is left alone. Model/endpoint: meta_model / meta_endpoint in settings.toml (Ollama: gemma4:latest; Anthropic: claude-haiku-5-5); key: OVERHEAD_META_API_KEY (or ANTHROPIC_API_KEY).",
+            description: "Who keeps names, labels and notes up to date.",
+            details: "A metadata model runs at turn ends, so the agents can be Claude while a local model does the naming; anything you name, label or write yourself is left alone. Model and endpoint: meta_model / meta_endpoint in settings.toml (Ollama: gemma4:latest; Anthropic: claude-haiku-5-5); key: OVERHEAD_META_API_KEY (or ANTHROPIC_API_KEY).",
             control: Control::Choice(|| {
                 crate::meta::Provider::ALL
                     .into_iter()
@@ -622,19 +638,22 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Keep names up to date",
-            description: "With a metadata model: session titles (after the first reply, then as the conversation grows), names for forks, and names for swarms still called swarm-N.",
+            description: "Name sessions, forks and swarms as they go.",
+            details: "Session titles after the first reply and as the conversation grows, names for forks, and names for swarms still called swarm-N. Needs a metadata model.",
             control: Control::Toggle(BoolSetting::MetaNames),
         },
         SettingDef {
             section: Section::Agents,
             title: "Keep status labels up to date",
-            description: "At each turn end, apply the status labels that fit, chosen only from label_vocabulary in settings.toml (default: blocked, needs review, done, risky). Shown fainter than yours; yours are never touched.",
+            description: "Put fitting status labels on at each turn end.",
+            details: "Chosen only from label_vocabulary in settings.toml (default: blocked, needs review, done, risky). Shown fainter than yours; yours are never touched.",
             control: Control::Toggle(BoolSetting::MetaLabels),
         },
         SettingDef {
             section: Section::Agents,
             title: "Status labels picked by",
-            description: "Jev answers yes/no per label with a probability, so only confident labels go on (asked through the Jev judge below). Or the metadata model itself.",
+            description: "Who decides which status labels fit.",
+            details: "Jev answers yes or no per label with a probability, so only confident labels go on (asked through the Jev judge). Or the metadata model itself.",
             control: Control::Choice(|| {
                 crate::meta::LabelPicker::ALL
                     .into_iter()
@@ -645,7 +664,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Jev judge",
-            description: "Who answers when a loop judges with Jev, and for Jev status labels. TypeSafe's hosted Jev needs TYPESAFE_API_KEY (or JEV_API_KEY) in overhead's environment. Ollama runs an open decision model on this machine with no key: Kev by default (ollama pull kev; Ollama 0.35 or later). Custom: any Jev-compatible endpoint (jev_endpoint in settings.toml; a key is sent if set). jev_endpoint / jev_model in settings.toml change a provider's endpoint or model (e.g. kev:4b).",
+            description: "Who answers when a loop judges with Jev.",
+            details: "Also used for Jev status labels. TypeSafe's hosted Jev needs TYPESAFE_API_KEY (or JEV_API_KEY) in overhead's environment. Ollama runs an open decision model on this machine with no key: Kev by default (ollama pull kev; Ollama 0.35 or later). Custom: any Jev-compatible endpoint (jev_endpoint in settings.toml; a key is sent if set). jev_endpoint / jev_model in settings.toml change a provider's endpoint or model (e.g. kev:4b).",
             control: Control::Choice(|| {
                 crate::jev::JevProvider::ALL
                     .into_iter()
@@ -656,61 +676,71 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Keep a summary note",
-            description: "A short \"where this stands\" note on each session, updated at turn ends. Only on sessions without a note of yours.",
+            description: "A short \"where this stands\" note on each session.",
+            details: "Updated at turn ends, only on sessions without a note of yours.",
             control: Control::Toggle(BoolSetting::MetaSummary),
         },
         SettingDef {
             section: Section::Agents,
             title: "Claude's own subagents",
-            description: "Claude Code's own Agent tool (subagents run inside one conversation, shown as branches you can't reply to). Off (default): agents start helpers with the board tools instead (spawn_agent, branch_self), as branches you can see, reply to and fork, and don't confuse the two. Applies to sessions started after the change.",
+            description: "Let Claude use its own Agent tool for subagents.",
+            details: "Its subagents run inside one conversation and show as branches you can't reply to. Off (default): agents start helpers with the board tools instead (spawn_agent, branch_self), as branches you can see, reply to and fork. Applies to sessions started after the change.",
             control: Control::Toggle(BoolSetting::ClaudeSubagents),
         },
         SettingDef {
             section: Section::General,
             title: "FPS meter",
-            description: "A small frames-per-second counter and graph at the top right of the canvas. Counts frames the canvas draws: 0 while nothing moves.",
+            description: "A frame counter at the top right of the canvas.",
+            details: "It counts frames the canvas draws, so it reads 0 while nothing moves.",
             control: Control::Toggle(BoolSetting::ShowFps),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Background stars",
-            description: "A field of faint stars behind the canvas that drifts slower than the board as you pan. Turn this and Swarm glow off for a plain background.",
+            description: "Faint stars behind the canvas.",
+            details: "They drift slower than the board as you pan. Turn this and Swarm glow off for a plain background.",
             control: Control::Toggle(BoolSetting::ShowGrid),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Swarm glow",
-            description: "A soft coloured glow behind each swarm, so groups read at a glance. Turn this and Background stars off for a plain background.",
+            description: "A soft glow behind each swarm.",
+            details: "So groups read at a glance. Turn this and Background stars off for a plain background.",
             control: Control::Toggle(BoolSetting::SwarmGlow),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Level of detail",
-            description: "Zoomed out, branches become stars (with their name, state and latest line in the middle range) instead of shrinking cards.",
+            description: "Zoomed out, branches become stars instead of tiny cards.",
+            details: "In the middle range each star shows its name, state and latest line.",
             control: Control::Toggle(BoolSetting::LevelOfDetail),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Compact when zoomed out",
-            description: "Once branches become stars, sessions pack into the room a star needs instead of keeping their full cards' room, so there are no wide empty bands between swarms. The board re-packs as you cross that zoom, keeping what's under the pointer in place.",
+            description: "Pack the board tighter once branches are stars.",
+            details: "Sessions take the room a star needs instead of their full cards' room, so there are no wide empty bands between swarms. The board re-packs as you cross that zoom, keeping what's under the pointer in place.",
             control: Control::Toggle(BoolSetting::CompactFar),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Titles on hover",
-            description: "Zoomed out, a swarm, session or branch name that doesn't fit is hidden and shown whole when you hover it. Off: names are cut short with \"…\".",
+            description: "Zoomed out, names that don't fit show on hover.",
+            details: "Off: they're cut short with \"…\".",
             control: Control::Toggle(BoolSetting::HoverTitles),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Intro animation",
-            description: "Opening a board: a black hole holds while the agent starts, then releases your galaxy (a quick quarter-turn when there's no wait). Any key or click skips it.",
+            description: "An opening animation when a board loads.",
+            details: "A black hole holds while the agent starts, then releases your galaxy (a quick quarter-turn when there's no wait). Any key or click skips it.",
             control: Control::Toggle(BoolSetting::IntroAnimation),
         },
         SettingDef {
             section: Section::Canvas,
             title: "Zoom sensitivity",
             description: "How fast scrolling zooms.",
+            details: "",
             control: Control::Choice(|| {
                 [0.5f32, 1.0, 2.0]
                     .into_iter()
@@ -722,6 +752,7 @@ pub fn definitions() -> Vec<SettingDef> {
             section: Section::Canvas,
             title: "Minimum zoom",
             description: "Furthest you can zoom out.",
+            details: "",
             control: Control::Choice(|| {
                 percent_options(&[0.03, 0.04, 0.1, 0.25, 0.5], SettingChange::MinZoom)
             }),
@@ -730,6 +761,7 @@ pub fn definitions() -> Vec<SettingDef> {
             section: Section::Canvas,
             title: "Maximum zoom",
             description: "Closest you can zoom in.",
+            details: "",
             control: Control::Choice(|| {
                 percent_options(&[1.0, 1.5, 2.0, 3.0, 4.0], SettingChange::MaxZoom)
             }),
@@ -738,6 +770,7 @@ pub fn definitions() -> Vec<SettingDef> {
             section: Section::Canvas,
             title: "Animations",
             description: "Speed of layout, creation and removal animations.",
+            details: "",
             control: Control::Choice(|| {
                 [
                     ("Off", 0.0f32),
@@ -753,7 +786,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Terminals,
             title: "Font size",
-            description: "Terminal text size at 100% zoom. Cards keep their columns and rows, so they grow or shrink with the text.",
+            description: "Terminal text size at 100% zoom.",
+            details: "Cards keep their columns and rows, so they grow or shrink with the text.",
             control: Control::Choice(|| {
                 [11.0f32, 12.0, 13.0, 14.0, 16.0]
                     .into_iter()
@@ -764,7 +798,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Canvas,
             title: "Turns shown per branch",
-            description: "Older turns fold into one \"▸ N earlier turns\" row (click to show them), so long branches stay readable. A turn is a message you sent and what followed.",
+            description: "How many turns a branch shows before older ones fold.",
+            details: "Older turns fold into one \"▸ N earlier turns\" row (click to show them). A turn is a message you sent and what followed.",
             control: Control::Choice(|| {
                 [("2", 2usize), ("3", 3), ("5", 5), ("10", 10), ("All", 0)]
                     .into_iter()
@@ -778,6 +813,8 @@ pub fn definitions() -> Vec<SettingDef> {
 pub struct SettingsOverlay {
     focus_handle: FocusHandle,
     section: Section,
+    /// Settings whose "More" is open (by title).
+    open_details: std::collections::HashSet<&'static str>,
 }
 
 impl EventEmitter<DismissEvent> for SettingsOverlay {}
@@ -788,11 +825,45 @@ impl Focusable for SettingsOverlay {
     }
 }
 
+type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>;
+
+/// A "More" disclosure under a setting's one line: its details, and
+/// whether they're showing.
+pub struct More {
+    title: &'static str,
+    text: &'static str,
+    open: bool,
+    on_toggle: ClickHandler,
+}
+
+const AGENT_TITLE: &str = "Agent";
+const AGENT_DETAILS: &str = "overhead looks for it in this order: $OVERHEAD_AGENT if it's set, your choice here, claude-agent-acp on your PATH, then the copy bundled with overhead. It talks to it over ACP (Agent Client Protocol).";
+
 impl SettingsOverlay {
+    /// The "More" disclosure for setting `title`.
+    fn more(&self, title: &'static str, text: &'static str, cx: &Context<Self>) -> More {
+        More {
+            title,
+            text,
+            open: self.open_details.contains(title),
+            on_toggle: Box::new(cx.listener(
+                move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                    // The row under it toggles the setting itself.
+                    cx.stop_propagation();
+                    if !this.open_details.remove(title) {
+                        this.open_details.insert(title);
+                    }
+                    cx.notify();
+                },
+            )),
+        }
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             section: Section::General,
+            open_details: Default::default(),
         }
     }
 
@@ -805,14 +876,9 @@ impl SettingsOverlay {
         theme: &Theme,
         settings: &Settings,
         window: &Window,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> gpui::AnyElement {
         match self.section {
-            Section::Terminals => placeholder(
-                "Terminals",
-                "Shell, font and scrollback settings will live here.",
-                theme,
-            ),
             Section::Keybindings => div()
                 .flex()
                 .flex_col()
@@ -861,14 +927,19 @@ impl SettingsOverlay {
                 .flex_col()
                 .gap_5()
                 .when(section == Section::Agents, |d| {
-                    d.child(render_agent_choice(settings, theme, cx))
+                    let more = self.more(AGENT_TITLE, AGENT_DETAILS, cx);
+                    d.child(render_agent_choice(settings, theme, more, cx))
                 })
                 .children(
                     definitions()
                         .into_iter()
                         .filter(|d| d.section == section)
                         .enumerate()
-                        .map(|(i, def)| render_setting(i, &def, settings, theme)),
+                        .map(|(i, def)| {
+                            let more = (!def.details.is_empty())
+                                .then(|| self.more(def.title, def.details, cx));
+                            render_setting(i, &def, settings, theme, more)
+                        }),
                 )
                 .into_any_element(),
         }
@@ -877,7 +948,12 @@ impl SettingsOverlay {
 
 /// Settings → Agents: which agent runs, where it came from, its status,
 /// and a way to choose another binary.
-fn render_agent_choice(settings: &Settings, theme: &Theme, cx: &App) -> gpui::AnyElement {
+fn render_agent_choice(
+    settings: &Settings,
+    theme: &Theme,
+    more: More,
+    cx: &App,
+) -> gpui::AnyElement {
     let info = cx.try_global::<AgentInfo>().cloned().unwrap_or_default();
     let button = |id: &'static str, label: &'static str| {
         div()
@@ -906,11 +982,17 @@ fn render_agent_choice(settings: &Settings, theme: &Theme, cx: &App) -> gpui::An
         .flex()
         .flex_col()
         .gap_2()
-        .child(label_block(
-            "Agent",
-            "The ACP agent overhead runs. $OVERHEAD_AGENT wins, then your choice here, then claude-agent-acp on PATH, then the bundled copy. Switching restarts it; saved branches resume.",
-            theme,
-        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(label_block(
+                    AGENT_TITLE,
+                    "The coding agent overhead runs. Switching restarts it; saved branches pick up where they were.",
+                    theme,
+                ))
+                .child(more_block(more, theme)),
+        )
         .child(
             div()
                 .flex()
@@ -919,7 +1001,9 @@ fn render_agent_choice(settings: &Settings, theme: &Theme, cx: &App) -> gpui::An
                 .p_2()
                 .rounded_md()
                 .bg(theme.surface_raised)
-                .when_some(info.path.clone(), |d, path| d.child(mono(path, theme.text)))
+                .when_some(info.path.clone(), |d, path| {
+                    d.child(mono(crate::repo::tilde(&path), theme.text))
+                })
                 .when(!info.source.is_empty(), |d| {
                     d.child(
                         div()
@@ -985,7 +1069,13 @@ fn render_setting(
     def: &SettingDef,
     settings: &Settings,
     theme: &Theme,
+    more: Option<More>,
 ) -> gpui::AnyElement {
+    let label = div()
+        .flex()
+        .flex_col()
+        .child(label_block(def.title, def.description, theme))
+        .children(more.map(|m| more_block(m, theme)));
     match def.control {
         Control::Toggle(field) => {
             let value = settings.get_bool(field);
@@ -1003,11 +1093,7 @@ fn render_setting(
                 .gap_4()
                 .on_click(dispatch(UpdateSetting(SettingChange::Toggle(field))))
                 // Long descriptions wrap; the switch keeps its size.
-                .child(div().flex_1().min_w_0().child(label_block(
-                    def.title,
-                    def.description,
-                    theme,
-                )))
+                .child(div().flex_1().min_w_0().child(label))
                 .child(
                     div()
                         .flex_none()
@@ -1027,7 +1113,7 @@ fn render_setting(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(label_block(def.title, def.description, theme))
+                .child(label)
                 .child(
                     div().flex().flex_wrap().gap_2().children(
                         options()
@@ -1179,6 +1265,33 @@ fn heading(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
         )
 }
 
+/// "More ▸" under a setting's line; open, its details below it.
+fn more_block(more: More, theme: &Theme) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .id(SharedString::from(format!("more-{}", more.title)))
+                .text_xs()
+                .text_color(theme.text_faint)
+                .cursor_pointer()
+                .hover(|d| d.text_color(theme.accent))
+                .on_click(move |e, window, cx| (more.on_toggle)(e, window, cx))
+                .child(if more.open { "Less ▾" } else { "More ▸" }),
+        )
+        .when(more.open, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(more.text),
+            )
+        })
+        .into_any_element()
+}
+
 fn label_block(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
     div()
         .flex()
@@ -1195,29 +1308,6 @@ fn label_block(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
                 .text_color(theme.text_muted)
                 .child(subtitle.to_string()),
         )
-}
-
-fn placeholder(title: &str, body: &str, theme: &Theme) -> gpui::AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(heading(title, body, theme))
-        .child(
-            div()
-                .h(px(120.))
-                .rounded_md()
-                .border_1()
-                .border_dashed()
-                .border_color(theme.border_strong)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.text_faint)
-                .child("Coming soon"),
-        )
-        .into_any_element()
 }
 
 fn chip(
