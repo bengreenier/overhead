@@ -352,11 +352,26 @@ pub fn check(keys: &str) -> Result<Keystroke, &'static str> {
     Ok(k)
 }
 
-/// A keystroke in settings' spelling ("cmd-shift-k").
+/// A keystroke in settings' spelling ("cmd-shift-k"). Always "cmd" for
+/// the platform key (gpui's own spelling is "super" on Linux), so a
+/// settings file means the same keys on every machine; gpui parses "cmd"
+/// everywhere.
 pub fn spell(k: &Keystroke) -> String {
-    let mut k = k.clone();
-    k.key_char = None;
-    k.unparse()
+    let m = k.modifiers;
+    let mut out = String::new();
+    for (on, name) in [
+        (m.function, "fn-"),
+        (m.control, "ctrl-"),
+        (m.alt, "alt-"),
+        (m.platform, "cmd-"),
+        (m.shift, "shift-"),
+    ] {
+        if on {
+            out.push_str(name);
+        }
+    }
+    out.push_str(&k.key);
+    out
 }
 
 /// A keystroke as the UI shows it ("⇧⌘K"); unparseable text as is.
@@ -458,6 +473,14 @@ mod tests {
         assert!(o.is_empty(), "{o:?}");
         change(&mut o, "quit", &KeyChange::Remove);
         assert_eq!(o.get("quit"), Some(&Vec::new()));
+    }
+
+    #[test]
+    fn spelling_is_the_same_on_every_platform() {
+        for keys in ["cmd-k", "ctrl-alt-cmd-shift-k", "fn-ctrl-f1", "cmd--"] {
+            assert_eq!(spell(&Keystroke::parse(keys).unwrap()), keys);
+        }
+        assert_eq!(spell(&Keystroke::parse("super-k").unwrap()), "cmd-k");
     }
 
     #[test]

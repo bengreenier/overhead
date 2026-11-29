@@ -2360,3 +2360,12 @@ Landing notes:
   planning diagram (wiring, bottom bar edits the selection, undo, dry run,
   saved loops), changeable shortcuts, `.bad` files, the new keys (⌘Z/⌘⇧Z,
   ⌘F/⌘G, arrows) and keymap.rs / loop_library.rs / find.rs in the layout.
+
+## Linux CI: one spelling for ⌘ (fix/keymap-spelling, 2026-11-28)
+
+- CI on main (run 46219850771) failed 3 keymap tests on Linux: gpui's
+  `Keystroke::unparse` writes the platform key as "super" there, so a
+  recorded ⌘K was saved as "super-k". `keymap::spell` now writes "cmd"
+  everywhere (gpui parses "cmd", "super" and "win" alike), so a settings
+  file means the same keys on every machine. Test
+  `spelling_is_the_same_on_every_platform`.
