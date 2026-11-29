@@ -376,9 +376,18 @@ project.
         ~1s after the canvas exists (start the clock at the first frame).
         Setting "Intro animation" (default on). Quick has no other trigger
         yet (no in-app board switching).
-  - [ ] Trail length as elapsed running time (not built: needs a
-        running-since timestamp).
-  - [ ] Ages are known only since app start (no per-entry timestamps).
+  - [x] Trail length as elapsed running time, and ages that outlast a
+        restart (2026-11-29, `feat/entry-timestamps`). Ages: per branch,
+        not per entry: `ReasoningNode::output_at` (Unix s, saved; set in
+        `Board::apply` for updates that are output, `output_target`) →
+        `NodeFrame::output_at` → "done · 4m ago" (old boards fall back to
+        the runtime mark). Running time is runtime only
+        (`OutputMark::running`; loading settles every branch out of
+        running): "running · 4m" from a minute in, and the lit part of
+        its connection grows 20% → 100% over 5 min (`trail_fraction`).
+        Verified live on a streaming board (trail ~20% → ~55% → ~75%
+        across 3 min; header "running · 1m"). Middle-band star captions
+        still say just "running".
 - [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
       very developer designed"). Installed two design skills with
       `npx skills add … -a claude-code` (project-level, pinned in

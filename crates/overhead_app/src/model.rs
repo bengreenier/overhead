@@ -213,6 +213,10 @@ pub struct ReasoningNode {
     /// the default: open in the latest turn, folded before it). Runtime.
     #[serde(skip)]
     pub tools_toggled: std::collections::HashSet<usize>,
+    /// When the agent last produced output here (Unix seconds), so "4m ago"
+    /// survives a restart. Older boards have none until the next output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_at: Option<u64>,
 }
 
 impl ReasoningNode {
@@ -233,6 +237,7 @@ impl ReasoningNode {
             background: Vec::new(),
             history_open: false,
             tools_toggled: Default::default(),
+            output_at: None,
         }
     }
 
@@ -1077,6 +1082,33 @@ pub enum AgentUpdate {
         target: Target,
         status: Status,
     },
+}
+
+impl AgentUpdate {
+    /// The branch this update gives new output to (text, tool calls, a
+    /// request for the human), for its "4m ago".
+    fn output_target(&self) -> Option<&Target> {
+        match self {
+            AgentUpdate::BeginEntry { target, .. }
+            | AgentUpdate::AppendText { target, .. }
+            | AgentUpdate::Replace { target, .. }
+            | AgentUpdate::Chunk { target, .. }
+            | AgentUpdate::ToolCall { target, .. }
+            | AgentUpdate::Notice { target, .. }
+            | AgentUpdate::EntryDetail { target, .. }
+            | AgentUpdate::PermissionRequested { target, .. }
+            | AgentUpdate::QuestionAsked { target, .. }
+            | AgentUpdate::Error { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// Seconds since the epoch (0 if the clock is before it).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Everything on the canvas.
@@ -2388,6 +2420,7 @@ impl Board {
             history_open: node.history_open,
             // Indexes are per node; the split's tail starts over.
             tools_toggled: Default::default(),
+            output_at: None,
         };
         let mut fork = ReasoningNode::new(title_from(prompt), Status::Running)
             .with_entries([Entry::new(EntryKind::User, prompt)]);
@@ -2502,6 +2535,18 @@ impl Board {
 
     /// Apply backend output. Returns true if anything changed.
     pub fn apply(&mut self, update: AgentUpdate) -> bool {
+        let output = update.output_target().cloned();
+        let changed = self.apply_update(update);
+        if changed
+            && let Some(target) = output
+            && let Some(node) = self.node_mut(&target)
+        {
+            node.output_at = Some(unix_now());
+        }
+        changed
+    }
+
+    fn apply_update(&mut self, update: AgentUpdate) -> bool {
         match update {
             AgentUpdate::BeginEntry { target, kind } => {
                 let Some(node) = self.node_mut(&target) else {
@@ -4208,5 +4253,32 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn output_is_dated_and_the_date_is_saved() {
+        let mut board = crate::mock::board();
+        let target = board
+            .target_at(board.sessions[0].id, &[])
+            .expect("a branch");
+        board.node_mut(&target).unwrap().output_at = None;
+        board.apply(AgentUpdate::AppendText {
+            target: target.clone(),
+            text: "more".into(),
+        });
+        let at = board.node(&target).unwrap().output_at.expect("dated");
+        assert!(unix_now() - at < 5);
+        // Not output: usage doesn't date it.
+        board.node_mut(&target).unwrap().output_at = Some(1);
+        board.apply(AgentUpdate::Usage {
+            target: target.clone(),
+            usage: Default::default(),
+        });
+        assert_eq!(board.node(&target).unwrap().output_at, Some(1));
+        // Saved and read back.
+        let node = board.node(&target).unwrap().clone();
+        let text = toml::to_string(&node).unwrap();
+        let back: ReasoningNode = toml::from_str(&text).unwrap();
+        assert_eq!(back.output_at, Some(1));
     }
 }

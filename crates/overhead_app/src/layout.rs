@@ -373,6 +373,8 @@ pub struct NodeFrame {
     pub entries_view: f32,
     /// Its latest words for the zoomed-out caption (see [`preview_of`]).
     pub preview: SharedString,
+    /// When the agent last produced output here (Unix seconds; saved).
+    pub output_at: Option<u64>,
 }
 
 impl NodeFrame {
@@ -1922,6 +1924,7 @@ fn layout_node(
         subagent: node.subagent.clone().map(Into::into),
         background: node.background.len(),
         context: node.usage.and_then(|u| u.context_fraction()),
+        output_at: node.output_at,
         entries_h,
         entries_view: entries_h.min(config.max_entries_height),
     });

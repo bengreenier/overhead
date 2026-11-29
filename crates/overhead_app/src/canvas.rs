@@ -170,6 +170,10 @@ struct OutputMark {
     changed: Option<Instant>,
     /// When the spark now running down its connection set off.
     spark: Option<Instant>,
+    /// When it started working, while it is ("running · 4m", and how much
+    /// of its connection is lit). Runtime only: loading settles every
+    /// branch out of running.
+    running: Option<Instant>,
 }
 /// Longest frame step fed to the springs, so a stall doesn't teleport.
 const MAX_DT: f32 = 1.0 / 30.0;
@@ -2328,7 +2332,13 @@ impl Render for CanvasView {
                         print,
                         changed: None,
                         spark: None,
+                        running: None,
                     });
+                match (n.status.is_live(), mark.running) {
+                    (true, None) => mark.running = Some(now),
+                    (false, Some(_)) => mark.running = None,
+                    _ => {}
+                }
                 if mark.print != print {
                     mark.print = print;
                     mark.changed = Some(now);
@@ -2877,7 +2887,32 @@ fn push_session(
                     point(px(to.x + to.w / 2.0), px(to.y)),
                 )
             };
-            connectors.push((start, end, color.opacity(fade * a.opacity)));
+            // A long exposure: a working branch lights its line from itself
+            // back toward its parent, longer the longer it has run (all of
+            // it after `TRAIL_FULL_SECS`).
+            let lit = frame
+                .status
+                .is_live()
+                .then(|| {
+                    paint
+                        .changed
+                        .get(&Target {
+                            session: session.id,
+                            node: frame.id,
+                        })
+                        .and_then(|m| m.running)
+                })
+                .flatten()
+                .map(|t| trail_fraction(t.elapsed()));
+            match lit {
+                Some(f) if f < 1.0 => {
+                    let mid = point(end.x + (start.x - end.x) * f, end.y + (start.y - end.y) * f);
+                    let faint = paint.theme.text_muted.opacity(0.35);
+                    connectors.push((start, mid, faint.opacity(fade * a.opacity)));
+                    connectors.push((mid, end, color.opacity(fade * a.opacity)));
+                }
+                _ => connectors.push((start, end, color.opacity(fade * a.opacity))),
+            }
         }
         out.push(render_node(session.id, frame, *a, paint));
     }
@@ -4834,14 +4869,21 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .child({
                     // Settled branches say how long ago they last spoke; one
                     // waiting on you says how long it has been waiting.
-                    let since = paint
-                        .changed
-                        .get(&Target {
-                            session,
-                            node: frame.id,
-                        })
-                        .and_then(|m| m.changed)
+                    let mark = paint.changed.get(&Target {
+                        session,
+                        node: frame.id,
+                    });
+                    // Saved with the board, so it outlasts a restart; this
+                    // run's own mark for boards from before it was saved.
+                    let since = frame
+                        .output_at
+                        .map(since_unix)
+                        .or_else(|| mark.and_then(|m| m.changed).map(|t| t.elapsed()))
                         .filter(|_| !live && !frame.collapsed);
+                    let running_for = mark
+                        .and_then(|m| m.running)
+                        .map(|t| t.elapsed())
+                        .filter(|d| live && !frame.collapsed && d.as_secs() >= 60);
                     let word: String = if frame.collapsed {
                         "folded".into()
                     } else if frame.in_background() {
@@ -4856,9 +4898,10 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                     } else {
                         status.label().to_string()
                     };
-                    match since {
-                        Some(at) => format!("{word} · {}", ago(at.elapsed())),
-                        None => word,
+                    match (since, running_for) {
+                        (Some(d), _) => format!("{word} · {}", ago(d)),
+                        (None, Some(d)) => format!("{word} · {}", duration_short(d)),
+                        (None, None) => word,
                     }
                 }),
         );
@@ -6019,6 +6062,33 @@ fn paint_plan_edge(
     }
 }
 
+/// Running this long lights a branch's whole connection.
+const TRAIL_FULL_SECS: f32 = 300.;
+
+/// How much of a working branch's connection is lit after running for `d`:
+/// a fifth at once (so it reads as working), all of it at
+/// `TRAIL_FULL_SECS`.
+fn trail_fraction(d: std::time::Duration) -> f32 {
+    (0.2 + 0.8 * d.as_secs_f32() / TRAIL_FULL_SECS).min(1.0)
+}
+
+/// How long ago Unix time `at` was (0 if it's in the future: a clock
+/// change).
+fn since_unix(at: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(crate::model::unix_now().saturating_sub(at))
+}
+
+/// "4m", "1h 5m", "3d": how long, at a glance.
+fn duration_short(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=3599 => format!("{}m", (s / 60).max(1)),
+        3600..=86_399 if s % 3600 >= 60 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        3600..=86_399 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
 /// "just now", "4m", "2h", "3d": how long ago, at a glance.
 fn ago(d: std::time::Duration) -> String {
     let s = d.as_secs();
@@ -6824,6 +6894,23 @@ mod tests {
         assert_eq!(frame(false, IntroKind::Lensing, 900.).edges(), 0.);
         // The quick unwind never shows the hole.
         assert_eq!(frame(false, IntroKind::Quick, 100.).hole(), 0.);
+    }
+
+    #[test]
+    fn running_time_and_trails() {
+        use std::time::Duration;
+        assert_eq!(duration_short(Duration::from_secs(30)), "1m");
+        assert_eq!(duration_short(Duration::from_secs(4 * 60 + 10)), "4m");
+        assert_eq!(duration_short(Duration::from_secs(3600 + 5 * 60)), "1h 5m");
+        assert_eq!(duration_short(Duration::from_secs(2 * 3600)), "2h");
+        assert_eq!(duration_short(Duration::from_secs(3 * 86_400)), "3d");
+        // A fifth lit at once, growing to all of it.
+        assert!((trail_fraction(Duration::ZERO) - 0.2).abs() < 1e-6);
+        let half = trail_fraction(Duration::from_secs(150));
+        assert!(half > 0.2 && half < 1.0, "{half}");
+        assert_eq!(trail_fraction(Duration::from_secs(3600)), 1.0);
+        // A saved time in the future (clock moved) reads as now.
+        assert_eq!(since_unix(crate::model::unix_now() + 100), Duration::ZERO);
     }
 
     #[test]
