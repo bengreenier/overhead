@@ -2538,3 +2538,9 @@ Landing notes:
 - Lists: the top bar's busy-swarm pills say "standalone"
   (`grouping::OUTSIDE_SWARMS`), a placement with neither swarm nor worktree
   is "Standalone".
+## A session's title before its tags (fix/title-before-tags, 2026-11-28)
+
+- A card's header drew its label chips at full width and let the title
+  shrink, so with the card half off the left edge it read "D [needs
+  review] [auth]". The chips are now left out unless the whole title fits
+  beside them (`marks_width` estimates them); with room they show as before.
