@@ -6529,6 +6529,83 @@ mod tests {
     use super::*;
     use crate::backend::{AgentBackend, MockBackend};
 
+    /// The agent commands among the engine's effects.
+    fn agent_cmds(effects: Vec<LoopEffect>) -> Vec<AgentCommand> {
+        effects
+            .into_iter()
+            .filter_map(|e| match e {
+                LoopEffect::Agent(c) => Some(c),
+                LoopEffect::RunCheck { .. } | LoopEffect::Jev { .. } | LoopEffect::Merge { .. } => {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn env(now: u64) -> (AgentDefaults, impl Fn(&Board, SessionId) -> PathBuf) {
+        let _ = now;
+        (
+            AgentDefaults {
+                mode: "default".into(),
+                model: "default".into(),
+                verdict_tool: false,
+                verdict_outcomes: Vec::new(),
+                board_tools: false,
+                hide_agent_tool: false,
+                costs_are_estimates: false,
+            },
+            |_: &Board, _: SessionId| PathBuf::from("/tmp"),
+        )
+    }
+
+    fn fake_worktree(name: &str, _base: Option<&str>) -> Result<(String, String), String> {
+        Ok((format!("/tmp/wt/{name}"), format!("overhead/{name}")))
+    }
+
+    fn board_with_swarm() -> (Board, SwarmId) {
+        let mut board = Board::default();
+        let swarm = board.create_swarm("loop");
+        board.swarm_mut(swarm).unwrap().goal = "Make the tests pass".into();
+        (board, swarm)
+    }
+
+    /// Finish the active iteration with a reply.
+    fn reply(board: &mut Board, target: &Target, text: &str) {
+        board.apply(AgentUpdate::BeginEntry {
+            target: target.clone(),
+            kind: EntryKind::Message,
+        });
+        board.apply(AgentUpdate::AppendText {
+            target: target.clone(),
+            text: text.into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: target.clone(),
+            status: Status::Waiting,
+        });
+    }
+
+    fn active(board: &Board, swarm: SwarmId) -> Option<Target> {
+        board
+            .swarm(swarm)?
+            .run
+            .as_ref()?
+            .active()
+            .first()
+            .map(|a| a.target.clone())
+    }
+
+    fn state(board: &Board, swarm: SwarmId) -> RunState {
+        board
+            .swarm(swarm)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .state
+            .clone()
+    }
+
     #[test]
     fn a_recipe_sets_up_the_plan_it_describes() {
         let (mut board, swarm) = board_with_swarm();
@@ -11078,82 +11155,5 @@ mod tests {
         assert_eq!(field(1), TextField::StepLanes(id(1)));
         assert_eq!(field(2), TextField::StepTitle(id(2)));
         assert_eq!(field(3), TextField::StepCommand(id(3)));
-    }
-
-    /// The agent commands among the engine's effects.
-    fn agent_cmds(effects: Vec<LoopEffect>) -> Vec<AgentCommand> {
-        effects
-            .into_iter()
-            .filter_map(|e| match e {
-                LoopEffect::Agent(c) => Some(c),
-                LoopEffect::RunCheck { .. } | LoopEffect::Jev { .. } | LoopEffect::Merge { .. } => {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    fn env(now: u64) -> (AgentDefaults, impl Fn(&Board, SessionId) -> PathBuf) {
-        let _ = now;
-        (
-            AgentDefaults {
-                mode: "default".into(),
-                model: "default".into(),
-                verdict_tool: false,
-                verdict_outcomes: Vec::new(),
-                board_tools: false,
-                hide_agent_tool: false,
-                costs_are_estimates: false,
-            },
-            |_: &Board, _: SessionId| PathBuf::from("/tmp"),
-        )
-    }
-
-    fn fake_worktree(name: &str, _base: Option<&str>) -> Result<(String, String), String> {
-        Ok((format!("/tmp/wt/{name}"), format!("overhead/{name}")))
-    }
-
-    fn board_with_swarm() -> (Board, SwarmId) {
-        let mut board = Board::default();
-        let swarm = board.create_swarm("loop");
-        board.swarm_mut(swarm).unwrap().goal = "Make the tests pass".into();
-        (board, swarm)
-    }
-
-    /// Finish the active iteration with a reply.
-    fn reply(board: &mut Board, target: &Target, text: &str) {
-        board.apply(AgentUpdate::BeginEntry {
-            target: target.clone(),
-            kind: EntryKind::Message,
-        });
-        board.apply(AgentUpdate::AppendText {
-            target: target.clone(),
-            text: text.into(),
-        });
-        board.apply(AgentUpdate::SetStatus {
-            target: target.clone(),
-            status: Status::Waiting,
-        });
-    }
-
-    fn active(board: &Board, swarm: SwarmId) -> Option<Target> {
-        board
-            .swarm(swarm)?
-            .run
-            .as_ref()?
-            .active()
-            .first()
-            .map(|a| a.target.clone())
-    }
-
-    fn state(board: &Board, swarm: SwarmId) -> RunState {
-        board
-            .swarm(swarm)
-            .unwrap()
-            .run
-            .as_ref()
-            .unwrap()
-            .state
-            .clone()
     }
 }
