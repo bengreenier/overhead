@@ -6,7 +6,7 @@
 //! ```sh
 //! ./scripts/fetch-claude-acp.sh
 //! cargo run -p overhead_app --example acp_probe -- \
-//!     target/agents/claude-agent-acp/v0.110.0/claude-agent-acp
+//!     target/agents/claude-agent-acp/v0.113.0/claude-agent-acp
 //! ```
 //!
 //! Set `CLAUDE_CODE_EXECUTABLE` to choose the `claude` the adapter runs
