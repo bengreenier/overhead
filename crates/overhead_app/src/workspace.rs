@@ -24,14 +24,14 @@ use crate::commands::{
     NewTerminalSession, NextNeedsInput, PickAnswer, RejectSelected, ResizeTerminal,
     ResolvePermission, RespondToForm, RestartSelectedTerminal, SelectPlanStep, SendMessage,
     SetUpLoop, SetUpLoopGuided, StartSession, TerminalPaste, ToggleCommandPalette, TogglePlanning,
-    TogglePlanningSelected, ToggleSettings, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
+    TogglePlanningSelected, UpdateLoop, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerMode};
 use crate::model::{
     Board, BoardEvent, FormResponse, NodeId, Placement, SessionBody, SessionId, SwarmId, Target,
 };
 use crate::palette::{CommandPalette, PaletteEvent};
-use crate::settings::{Settings, SettingsOverlay};
+use crate::settings::Settings;
 use crate::terminal::{GridSize, KeyMode, TerminalEvent, Terminals};
 use crate::theme::Theme;
 
@@ -45,7 +45,6 @@ const ZOOM_STEP: f32 = 1.25;
 
 /// An open overlay. The subscription lives as long as the overlay.
 enum Overlay {
-    Settings(Entity<SettingsOverlay>, #[allow(dead_code)] Subscription),
     Palette(Entity<CommandPalette>, #[allow(dead_code)] Subscription),
     Help(
         Entity<crate::help::HelpOverlay>,
@@ -2630,19 +2629,6 @@ impl Workspace {
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
         self.focus_handle.focus(window);
-        cx.notify();
-    }
-
-    fn toggle_settings(&mut self, _: &ToggleSettings, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.overlay, Some(Overlay::Settings(..))) {
-            return self.close_overlay(window, cx);
-        }
-        let overlay = cx.new(SettingsOverlay::new);
-        let sub = cx.subscribe_in(&overlay, window, |this, _, _: &DismissEvent, window, cx| {
-            this.close_overlay(window, cx);
-        });
-        overlay.focus_handle(cx).focus(window);
-        self.overlay = Some(Overlay::Settings(overlay, sub));
         cx.notify();
     }
 
@@ -5276,7 +5262,6 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
         let overlay = match &self.overlay {
-            Some(Overlay::Settings(view, _)) => Some(view.clone().into_any_element()),
             Some(Overlay::Palette(view, _)) => Some(view.clone().into_any_element()),
             Some(Overlay::Help(view, _)) => Some(view.clone().into_any_element()),
             None => None,
@@ -5285,7 +5270,6 @@ impl Render for Workspace {
         div()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::toggle_settings))
             .on_action(cx.listener(Self::toggle_help))
             // Any key skips the opening animation.
             .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
