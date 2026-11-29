@@ -2506,3 +2506,16 @@ Landing notes:
   "See it" row: the help sheet and find (both new shots); plan.png re-shot
   (panel without Edit… buttons, `$` variables). Same scratch-home demo
   capture as before.
+
+## No "Unsorted" heading (fix/no-unsorted-heading, 2026-11-28)
+
+- Sessions outside any swarm no longer sit under an "Unsorted" heading
+  (the user: "looks horrible"). Their group is untitled
+  (`ClusterKey::Swarm(None)` titles ""), and an untitled group draws no
+  header row at all, so at reading zoom they're headed by their worktree
+  ("main · 1 session · ~/src/overhead") and far out they're just stars.
+  Supersedes the #120 "Unsorted" entry above. Where a word is still needed:
+  the top bar's busy-swarm pills say "outside swarms"
+  (`grouping::OUTSIDE_SWARMS`), and a placement with neither swarm nor
+  worktree is "On its own".
+- README overview.png, zoom.gif and needs-input.gif re-shot without it.

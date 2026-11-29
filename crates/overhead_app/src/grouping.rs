@@ -6,9 +6,10 @@
 //! session directly on the canvas. Adding a new way to slice sessions means
 //! adding a variant to `GroupKey` and a match arm in `ClusterKey::of`.
 
-/// What sessions outside any swarm are grouped under ("No swarm" read
-/// like an error).
-pub const UNSORTED: &str = "Unsorted";
+/// Where sessions outside any swarm are named in lists ("No swarm" read
+/// like an error, "Unsorted" like a chore). On the canvas their group has
+/// no heading at all: it isn't a swarm, so there's nothing to name.
+pub const OUTSIDE_SWARMS: &str = "outside swarms";
 
 use crate::model::{Board, Session, SessionId, SessionKind, Status, SwarmId, WorktreeId};
 
@@ -44,7 +45,8 @@ impl ClusterKey {
             ClusterKey::Swarm(Some(id)) => board
                 .swarm(id)
                 .map_or_else(|| id.to_string(), |s| s.name.clone()),
-            ClusterKey::Swarm(None) => UNSORTED.into(),
+            // Untitled: no heading drawn over sessions that aren't in a swarm.
+            ClusterKey::Swarm(None) => String::new(),
             ClusterKey::Worktree(Some(id)) => board.worktree(id).map_or_else(
                 || id.to_string(),
                 |w| {
