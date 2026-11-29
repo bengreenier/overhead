@@ -81,8 +81,9 @@ project.
       each chip jumps to its next one (`NextNeedsInputIn`). Startup: loading
       1,024 sessions × 20 turns took 480 ms parsing one TOML file at a time;
       now on up to 8 threads, 95 ms (`perf_smoke_startup_load`).
-- [ ] At 4% the outermost swarm name overlaps its first star (the header
+- [x] At 4% the outermost swarm name overlaps its first star (the header
       band is thinner than the text); place it beside the cluster instead.
+      Done in fix/far-out-overlaps (2026-11-28).
 - [x] Animations (2026-11-26, plan item 8, `perf/animations`):
       8.2 connectors are batched into one path per color, skipped when
       entirely off screen, and straight when zoomed out; lineage arcs use
@@ -2507,6 +2508,36 @@ Landing notes:
   (panel without Edit… buttons, `$` variables). Same scratch-home demo
   capture as before.
 
+## Far-out overlaps (fix/far-out-overlaps, 2026-11-28)
+
+- When a group's header band is too thin for its name and only stars are
+  drawn (below FAR_ZOOM, 22%), the name sits beside the group, to its left
+  and whole, instead of over its first stars (it was the Follow-up "at 4%
+  the outermost swarm name overlaps"). From 22% up it stays centred over
+  the group with its labels: the first version moved it at 25–38% too,
+  where centred had room, and lost the "q3" chip.
+- Far-out status words ("needs input", "failed") go below their star, else
+  above or right, whichever covers no other star (`far_word_spot`; never
+  left, where the names now are). If every side is taken the word is left
+  out: the needs-you ring still marks it and the top bar counts it.
+  Terminals count as stars here (where `render_card` puts their dot).
+- Two things that looked like layout bugs while tuning: the word's box must
+  use the drawn line height (size × 1.4, not the letter size), and the
+  margin must stay small (8pt above the box reached the star's own row, so
+  every neighbour counted as "under" it).
+- Verified at 5%, 7.8% and 12% in the demo.
+## "Standalone …" instead of "Unsorted" (fix/no-unsorted-heading, 2026-11-28)
+
+- The group of sessions outside any swarm is headed by what's in it:
+  "Standalone agents", "Standalone terminals", or "Standalone sessions"
+  when it has both (`grouping::standalone_title`, set in layout where the
+  cluster's sessions are known). "Unsorted" looked bad (the user) and "No
+  swarm" read like an error; the user suggested "Standalone agents", and a
+  terminal-only group (the demo's "scratch") isn't agents, hence the three.
+  Superseded tries on this branch: no heading at all (then no header band).
+- Lists: the top bar's busy-swarm pills say "standalone"
+  (`grouping::OUTSIDE_SWARMS`), a placement with neither swarm nor worktree
+  is "Standalone".
 ## A session's title before its tags (fix/title-before-tags, 2026-11-28)
 
 - A card's header drew its label chips at full width and let the title
