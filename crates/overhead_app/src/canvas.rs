@@ -4481,7 +4481,12 @@ fn render_star(
         // Only a star that wants attention glows. A dim star's halo peaked
         // near 4% alpha, nearly invisible, yet with thousands of them at
         // zoom-to-fit their blurred shadows were most of the GPU's work.
-        .when(bright, |d| {
+        // Far out (dots only) not even those: there the halo spreads under
+        // a few pixels' worth of dot and can't be seen (checked magnified),
+        // yet a board of waiting stars at fit spent half its GPU time on
+        // them (p95 7.5 → 3.4 ms a frame without). Colour and the waiting
+        // ring still mark them.
+        .when(bright && paint.cam.zoom >= FAR_ZOOM, |d| {
             d.shadow(vec![gpui::BoxShadow {
                 color: halo,
                 offset: point(px(0.), px(0.)),
