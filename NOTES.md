@@ -224,7 +224,8 @@ project.
         killed then, and on relaunch the second request went out at once
         and the loop finished. The pass threshold is per loop ("Jev passes
         at" 50–90%, `configure_loop { jev_pass_at }`).
-- [ ] Labels and notes on the work (requested 2026-11-26), in progress:
+- [x] Labels and notes on the work (requested 2026-11-26; built, see
+      "Labels and notes (2026-11-26)" below):
       labels are custom tags shown as chips; notes are long-form text a
       dev records alongside the work.
 - [x] Agent board tools, phase 1 (2026-11-25, `feat/agent-board-tools`):
@@ -335,7 +336,8 @@ project.
       s; ornith-1.5:9b erratic. Cards show Claude Code's $ estimate (not
       billed). Gotchas: macOS grep has no `\s`; `grep -q` + pipefail fails
       on a match; `ollama create -f -` doesn't read stdin.
-- [ ] [P1] **Stress/perf test** (2026-11-25): report in
+- [x] [P1] **Stress/perf test** (2026-11-25; every fix below done, the
+      last in #149 and #152, 2026-11-29): report in
       docs/perf/stress-2026-11-25.md, harness `scripts/perf/run.sh` with dev
       hooks `OVERHEAD_STRESS` (mock.rs) and `OVERHEAD_PERF` (perf.rs).
       Rendering holds ~98–120 fps up to 1,024 sessions idle; the limits are
@@ -353,7 +355,8 @@ project.
         sessions). Also made the ghost bookkeeping after relayout linear.
         Left: ~22 ms relayouts when ~400 sessions change per poll
         (per-branch layout / staggering if it ever matters).
-  - [ ] Min zoom 3–5% or a galaxy band; abbreviated swarm names far out.
+  - [x] Min zoom 3–5% or a galaxy band; abbreviated swarm names far out.
+        (Done in perf/big-boards: 4% minimum, names truncate far out.)
   - [x] Collapse edge beacons per edge with a count; group needs-you.
         (Already done: one tab per edge, "↓ 3"; top-bar swarm chips.)
   - [x] Reap idle `claude` processes, resume on demand. (Already done:
@@ -407,6 +410,9 @@ project.
         across 3 min; header "running · 1m"). Middle-band star captions
         say it too ("running · 1m", `feat/caption-running-time`).
 - [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
+        still say just "running".
+- [x] [P1] **Visual design pass** (every item below done; later
+      critiques are logged as their own entries) (2026-11-25, dogfooding: "still feeling
       very developer designed"). Installed two design skills with
       `npx skills add … -a claude-code` (project-level, pinned in
       `skills-lock.json`; `npx skills install` restores them):
