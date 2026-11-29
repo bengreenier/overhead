@@ -2677,6 +2677,14 @@ impl Render for CanvasView {
             .children(popovers)
             .children(render_beacons(
                 beacons,
+                // What's on screen, so the tabs land in the gaps.
+                &self
+                    .hit_cards
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .chain(self.hit_nodes.iter().map(|(_, r)| *r))
+                    .map(|r| cam.to_screen(r))
+                    .collect::<Vec<_>>(),
                 self.viewport.get(),
                 &theme,
                 hint_keys.next_needs_input.as_deref(),
@@ -3072,55 +3080,64 @@ fn render_cluster(
             // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
             .children(nebula(frame, a, cam, theme).filter(|_| glow))
+            // Name and labels centred over the group, like the names of
+            // the dots under it (left-aligned, the header sat apart from a
+            // lone centred dot).
             .when((fits || outermost) && !hidden, |d| {
+                let labels: Vec<SharedString> = match frame.path.as_slice() {
+                    [ClusterKey::Swarm(Some(id))] => annotations
+                        .iter()
+                        .find(|a| a.subject == crate::model::Subject::Swarm(*id))
+                        .map(|an| an.labels.iter().take(2).cloned().map(Into::into).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                // Labels only when they fit beside the name.
+                let need: f32 = labels
+                    .iter()
+                    .map(|l| l.chars().count() as f32 * 10.5 * 0.55 + 16.)
+                    .sum::<f32>()
+                    + frame.title.chars().count() as f32 * size * 0.55
+                    + 3. * pad;
+                let labels = if r_w(a, cam) >= need {
+                    labels
+                } else {
+                    Vec::new()
+                };
                 d.child(
                     div()
+                        .w_full()
                         .px(px(pad))
                         .pt(px(((band - size * 1.15) / 2.).max(2.)))
-                        .text_size(px(size))
-                        .line_height(px(size * 1.15))
-                        .when(outermost, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                        .text_color(theme.text)
-                        .whitespace_nowrap()
-                        .truncate()
-                        .child(frame.title.clone()),
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(size))
+                                .line_height(px(size * 1.15))
+                                .when(outermost, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                                .text_color(theme.text)
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(frame.title.clone()),
+                        )
+                        .when(!labels.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .children(labels.iter().map(|l| label_chip(l, 1.))),
+                            )
+                        }),
                 )
             })
             .when(hidden && hovered, |d| {
                 d.child(hover_label(frame.title.clone(), size, pad, theme))
             })
-            // A swarm's labels at reading size after its name (two at
-            // most), when there's room beside it.
-            .children(
-                match frame.path.as_slice() {
-                    [ClusterKey::Swarm(Some(id))] if !hidden => annotations
-                        .iter()
-                        .find(|a| a.subject == crate::model::Subject::Swarm(*id)),
-                    _ => None,
-                }
-                .filter(|an| {
-                    let need: f32 = an
-                        .labels
-                        .iter()
-                        .take(2)
-                        .map(|l| l.chars().count() as f32 * 10.5 * 0.55 + 16.)
-                        .sum::<f32>()
-                        + frame.title.chars().count() as f32 * size * 0.55
-                        + 3. * pad;
-                    !an.labels.is_empty() && r_w(a, cam) >= need
-                })
-                .map(|an| {
-                    // Right after the name (estimated).
-                    let name_w = frame.title.chars().count() as f32 * size * 0.45;
-                    div()
-                        .absolute()
-                        .left(px(pad + name_w + 10.))
-                        .top(px(((band - 18.) / 2.).max(2.)))
-                        .flex()
-                        .gap(px(4.))
-                        .children(an.labels.iter().take(2).map(|l| label_chip(l, 1.)))
-                }),
-            )
             .into_any_element();
     }
 
@@ -5754,6 +5771,7 @@ fn paint_spark(
 /// there (the same as ⌘J, but to that one).
 fn render_beacons(
     beacons: Vec<(Target, SharedString, f32, f32, Hsla)>,
+    obstacles: &[Rect],
     viewport: Bounds<Pixels>,
     theme: &Theme,
     next_keys: Option<&str>,
@@ -5871,23 +5889,67 @@ fn render_beacons(
             // Its width (arrow, gap, dot or count, padding), to keep it on
             // screen when centred on (mx, my).
             let est = 12. + 4. + if n == 1 { 7. } else { 8. * n.to_string().len() as f32 } + 12.;
+            // Along its edge, the nearest spot that covers no card (a tab
+            // over a card hid the end of its text); where it would be if
+            // the whole edge is covered.
             match side {
-                Side::Top => pill
-                    .top(px(EDGE))
-                    .left(px((mx - est / 2.).clamp(EDGE, w - est - EDGE))),
-                Side::Bottom => pill
-                    .bottom(px(EDGE))
-                    .left(px((mx - est / 2.).clamp(EDGE, w - est - EDGE))),
-                Side::Left => pill
-                    .left(px(EDGE))
-                    .top(px((my - TAB / 2.).clamp(EDGE + TAB + 8., h - 2. * TAB - 8.))),
-                Side::Right => pill
-                    .right(px(EDGE))
-                    .top(px((my - TAB / 2.).clamp(EDGE + TAB + 8., h - 2. * TAB - 8.))),
+                Side::Top | Side::Bottom => {
+                    let y = if side == Side::Top { EDGE } else { h - EDGE - TAB };
+                    let x = clear_spot(
+                        (mx - est / 2.).clamp(EDGE, w - est - EDGE),
+                        (EDGE, w - est - EDGE),
+                        |x| Rect::new(x, y, est, TAB),
+                        obstacles,
+                    );
+                    let pill = pill.left(px(x));
+                    if side == Side::Top {
+                        pill.top(px(EDGE))
+                    } else {
+                        pill.bottom(px(EDGE))
+                    }
+                }
+                Side::Left | Side::Right => {
+                    let x = if side == Side::Left { EDGE } else { w - EDGE - est };
+                    let range = (EDGE + TAB + 8., h - 2. * TAB - 8.);
+                    let y = clear_spot(
+                        (my - TAB / 2.).clamp(range.0, range.1),
+                        range,
+                        |y| Rect::new(x, y, est, TAB),
+                        obstacles,
+                    );
+                    let pill = pill.top(px(y));
+                    if side == Side::Left {
+                        pill.left(px(EDGE))
+                    } else {
+                        pill.right(px(EDGE))
+                    }
+                }
             }
             .into_any_element()
         })
         .collect()
+}
+
+/// The position in `range` nearest `want` where `rect(pos)` (with a little
+/// room around it) touches none of `obstacles`; `want` when there's none.
+fn clear_spot(want: f32, range: (f32, f32), rect: impl Fn(f32) -> Rect, obstacles: &[Rect]) -> f32 {
+    const ROOM: f32 = 4.;
+    let clear = |pos: f32| {
+        let r = rect(pos);
+        let r = Rect::new(r.x - ROOM, r.y - ROOM, r.w + 2. * ROOM, r.h + 2. * ROOM);
+        !obstacles.iter().any(|o| o.intersects(&r))
+    };
+    let (lo, hi) = (range.0.min(range.1), range.1.max(range.0));
+    let mut step = 0.;
+    while want - step >= lo || want + step <= hi {
+        for pos in [want - step, want + step] {
+            if (lo..=hi).contains(&pos) && clear(pos) {
+                return pos;
+            }
+        }
+        step += 4.;
+    }
+    want
 }
 
 /// The intro's motion for one star (a branch's rect): it unwinds from the
@@ -6222,6 +6284,23 @@ fn entry_rect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edge_tabs_slide_into_the_nearest_gap() {
+        use crate::layout::Rect;
+        let tab = |x: f32| Rect::new(x, 680., 40., 22.);
+        // A card under where it wants to be (x 100..400): the nearest clear
+        // spot is past its nearer edge.
+        let cards = [Rect::new(100., 500., 300., 200.)];
+        let x = super::clear_spot(150., (4., 1000.), tab, &cards);
+        assert!(x + 40. + 4. <= 100. || x - 4. >= 400., "{x}");
+        assert!(x < 100., "nearer to the left edge: {x}");
+        // Nothing in the way: where it wanted.
+        assert_eq!(super::clear_spot(600., (4., 1000.), tab, &cards), 600.);
+        // The whole edge covered: where it wanted.
+        let wall = [Rect::new(0., 500., 2000., 400.)];
+        assert_eq!(super::clear_spot(600., (4., 1000.), tab, &wall), 600.);
+    }
+
     #[test]
     fn edge_pills_only_say_what_the_port_doesnt() {
         assert!(!super::edge_label_adds("done"));
