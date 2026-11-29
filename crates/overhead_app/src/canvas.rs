@@ -1935,6 +1935,7 @@ impl Render for CanvasView {
                             .map(Into::into),
                         status: crate::commands::loop_status(board, s).into(),
                         state: s.run.as_ref().map(|r| r.state.clone()),
+                        planning: self.layout_config.planning == Some(s.id),
                     },
                 )
             })
@@ -2369,7 +2370,10 @@ impl Render for CanvasView {
                     }
                 };
                 plan_edges.push((screen_shape.clone(), color));
-                if edge.label.is_empty() {
+                // The step's port already says "done → Done"; a pill on
+                // the line only when it adds something (a cap, a new round,
+                // a stop).
+                if !edge_label_adds(&edge.label) {
                     continue;
                 }
                 if edge.back {
@@ -2937,6 +2941,9 @@ struct Rail {
     approval: Option<SharedString>,
     status: SharedString,
     state: Option<RunState>,
+    /// Its plan is open: the side panel has Plan/Start and the Goal card
+    /// shows the goal, so the header doesn't repeat them.
+    planning: bool,
 }
 
 fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
@@ -2975,23 +2982,25 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
         .gap(px(6. * z))
         .text_size(px(11. * z))
         .child(div().text_color(color).child(format!("↺ {}", rail.status)))
-        .child({
-            let action = TogglePlanning(rail.swarm);
-            div()
-                .id(SharedString::from(format!("plan-{}", rail.swarm)))
-                .flex_none()
-                .px(px(7. * z))
-                .rounded(px(4. * z))
-                .border(px(z.max(0.5)))
-                .border_color(muted)
-                .text_color(muted)
-                .cursor_pointer()
-                .hover(|d| d.bg(muted.opacity(0.15)))
-                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                .tooltip(crate::tooltip::tip(
-                    "Edit the loop's plan: steps, check command, limits",
-                ))
-                .child("✎ Plan")
+        .when(!rail.planning, |d| {
+            d.child({
+                let action = TogglePlanning(rail.swarm);
+                div()
+                    .id(SharedString::from(format!("plan-{}", rail.swarm)))
+                    .flex_none()
+                    .px(px(7. * z))
+                    .rounded(px(4. * z))
+                    .border(px(z.max(0.5)))
+                    .border_color(muted)
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(muted.opacity(0.15)))
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                    .tooltip(crate::tooltip::tip(
+                        "Edit the loop's plan: steps, check command, limits",
+                    ))
+                    .child("✎ Plan")
+            })
         })
         .when_some(rail.approval.clone(), |d, command| {
             d.child(
@@ -3006,6 +3015,7 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
             ))
         })
         .map(|d| match &rail.state {
+            None | Some(RunState::Finished(_)) if rail.planning => d,
             None | Some(RunState::Finished(_)) => {
                 d.child(button("▶ Start", LoopControl::Start, accent))
             }
@@ -3157,17 +3167,24 @@ fn render_cluster(
                         .text_color(theme.text_faint)
                         .child(crate::model::plural(frame.session_count, "session")),
                 )
-                .when_some(frame.subtitle.clone(), |d, sub| {
-                    d.child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink()
-                            .text_size(px(12. * z))
-                            .text_color(theme.text_muted)
-                            .truncate()
-                            .child(sub),
-                    )
-                }),
+                // The goal; while its plan is open the Goal card shows it.
+                .when_some(
+                    frame
+                        .subtitle
+                        .clone()
+                        .filter(|_| !rail.is_some_and(|r| r.planning)),
+                    |d, sub| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .flex_shrink()
+                                .text_size(px(12. * z))
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(sub),
+                        )
+                    },
+                ),
         )
         // Swarms get a row for their loop (layout reserves `rail_row`).
         .when_some(rail.filter(|_| frame.session_count == 0), |d, rail| {
@@ -5346,20 +5363,16 @@ fn render_plan_step(
             })
         })
         .rounded(px(8. * z))
-        .border(px((if selected || running {
-            2.5
-        } else if step.kind == StepKind::Agent {
-            1.5
-        } else {
-            1.
-        }) * z.max(0.5)))
-        // Where a run (or a dry run) is: the running color.
+        .border(px((if selected || running { 2.5 } else { 1. }) * z.max(0.5)))
+        // Only the selected step (or where a run is) gets a colored border;
+        // the step's kind is the dot's color. An accent border on every
+        // Agent step read as "selected" with nothing selected.
         .border_color(if selected {
             theme.accent
         } else if running {
             theme.status(Status::Running)
         } else {
-            accent
+            theme.border_strong
         })
         .bg(theme.surface)
         .shadow_md()
@@ -5405,10 +5418,17 @@ fn render_plan_step(
                         .when(running, |d| d.text_color(theme.status(Status::Running)))
                         .when(!running, |d| d.text_color(theme.text_faint))
                         // Where the run is now (several steps with branches).
-                        .child(match activity {
-                            StepActivity::Running => format!("running · {label}"),
-                            StepActivity::DryRun => format!("dry run · {label}"),
-                            StepActivity::Idle => label.to_string(),
+                        // The kind is left out when the title already says
+                        // it (an "Agent" step).
+                        .child({
+                            let kind = (!step.title.eq_ignore_ascii_case(label)).then_some(label);
+                            match (activity, kind) {
+                                (StepActivity::Running, Some(k)) => format!("running · {k}"),
+                                (StepActivity::Running, None) => "running".into(),
+                                (StepActivity::DryRun, Some(k)) => format!("dry run · {k}"),
+                                (StepActivity::DryRun, None) => "dry run".into(),
+                                (StepActivity::Idle, k) => k.unwrap_or_default().to_string(),
+                            }
                         }),
                 )
                 .when(selected && editable, |d| {
@@ -5505,6 +5525,13 @@ fn render_add_toolbar(
 }
 
 /// A small chip centered at (x, y) in screen coordinates.
+/// Whether a plan edge's label says more than its port does ("pass ≤3,
+/// then stop", "fail ↺ new round", "fail again"), so it's worth a pill on
+/// the line. A bare outcome name ("done") is already on the card.
+fn edge_label_adds(label: &str) -> bool {
+    label.contains(['≤', '↺', ':']) || label.ends_with(" again")
+}
+
 fn render_edge_label(text: &str, x: f32, y: f32, z: f32, theme: &Theme, color: Hsla) -> AnyElement {
     // Centered by a wide, centered flex box around the chip.
     let w = 600.0 * z;
@@ -6187,6 +6214,16 @@ fn entry_rect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edge_pills_only_say_what_the_port_doesnt() {
+        assert!(!super::edge_label_adds("done"));
+        assert!(!super::edge_label_adds("approved"));
+        assert!(super::edge_label_adds("not done ↺ new round"));
+        assert!(super::edge_label_adds("pass ≤3, then done"));
+        assert!(super::edge_label_adds("fail: stop"));
+        assert!(super::edge_label_adds("fail again"));
+    }
+
     use super::*;
 
     #[test]
