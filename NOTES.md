@@ -2052,3 +2052,27 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   Fix → Check ran through Decide).
 - Live: Implement's pass unwired → Review → Implement routes along the lane;
   rewired, the plan draws exactly as before. 289 / 290 tests, clippy clean.
+
+## Problems you can see (fix/visible-errors, 2026-11-28)
+
+The strict critique scored Error Recovery 2/4: three failures went only to
+stderr, which nobody running the app sees.
+
+- `workspace::AppWarnings` (a gpui Global): main pushes problems found
+  outside a window; each workspace takes them (on creation and when the
+  global changes) and shows them in the top bar for 15 s (`WARN_FOR`;
+  `flash_for` lets a flash last longer than the usual 5 s). It looks
+  before taking, because taking changes the global, which notifies its
+  observers again. Long lines cut short; the whole line is on hover.
+- A board that can't be read: "Couldn't read the saved board, so this one
+  starts empty; the old file is kept as <name>.toml.bad-<time>". Before,
+  the board just looked empty, as if the work was gone.
+- Session files that can't be read: "N saved sessions couldn't be read
+  and were left out (kept as .bad files next to the board)". They're
+  moved aside now (`persist::take_skipped` counts them). Before, the next
+  save deleted them as stale files, so they were lost for good.
+- Settings that can't be saved: "Couldn't save settings (…); the change
+  lasts until you quit".
+- Checked live against a scratch repo: a corrupt session file, a corrupt
+  board, and `settings.toml` replaced with a directory. Test:
+  `unreadable_sessions_are_left_out_and_counted`.
