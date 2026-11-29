@@ -12,9 +12,11 @@ use gpui::{
     prelude::*, px,
 };
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{self, UpdateSetting};
+use crate::commands::UpdateSetting;
 use crate::grouping::GroupKey;
 use crate::layout::Axis;
 use crate::theme::Theme;
@@ -189,6 +191,10 @@ pub enum SettingChange {
     JevProvider(crate::jev::JevProvider),
     /// The ACP agent to run (`None`: find it automatically).
     AgentCommand(Option<String>),
+    /// Change one shortcut (by its `keymap::Shortcut::id`).
+    Shortcut(&'static str, crate::keymap::KeyChange),
+    /// Every shortcut back to its default.
+    ResetShortcuts,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -278,6 +284,10 @@ pub struct Settings {
     pub agent_sleep_after_min: u32,
     /// Terminal text size (points at 100% zoom).
     pub terminal_font_size: f32,
+    /// Shortcuts changed from their defaults: shortcut id → keys (empty:
+    /// none). See `keymap.rs`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -327,6 +337,7 @@ impl Default for Settings {
             agent_max_live: 12,
             agent_sleep_after_min: 10,
             terminal_font_size: crate::terminal::FONT_SIZE,
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -434,6 +445,10 @@ impl Settings {
             SettingChange::AgentCommand(c) => {
                 self.agent_command = c.filter(|c| !c.trim().is_empty());
             }
+            SettingChange::Shortcut(id, change) => {
+                crate::keymap::change(&mut self.keybindings, id, &change);
+            }
+            SettingChange::ResetShortcuts => self.keybindings.clear(),
         }
     }
 
@@ -457,6 +472,7 @@ impl Settings {
             SettingChange::JevProvider(p) => self.jev_provider == p,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
+            SettingChange::Shortcut(..) | SettingChange::ResetShortcuts => false,
         }
     }
 }
@@ -778,6 +794,14 @@ pub fn definitions() -> Vec<SettingDef> {
 pub struct SettingsOverlay {
     focus_handle: FocusHandle,
     section: Section,
+    /// The shortcut waiting for its new keys (Settings → Keybindings).
+    recording: Option<&'static str>,
+    /// What the last shortcut change did ("⌘K moved from Command palette")
+    /// or why a key was refused.
+    key_notice: Option<SharedString>,
+    /// Catches keys before bindings run while `recording`, so pressing a
+    /// key that's already a shortcut records it instead of running it.
+    _intercept: gpui::Subscription,
 }
 
 impl EventEmitter<DismissEvent> for SettingsOverlay {}
@@ -790,10 +814,64 @@ impl Focusable for SettingsOverlay {
 
 impl SettingsOverlay {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let this = cx.entity().downgrade();
+        let intercept = cx.intercept_keystrokes(move |event, window, cx| {
+            let keystroke = event.keystroke.clone();
+            let took = this
+                .update(cx, |this, cx| this.record(keystroke, window, cx))
+                .unwrap_or(false);
+            if took {
+                cx.stop_propagation();
+            }
+        });
         Self {
             focus_handle: cx.focus_handle(),
             section: Section::General,
+            recording: None,
+            key_notice: None,
+            _intercept: intercept,
         }
+    }
+
+    /// A key pressed while a shortcut is recording; false when nothing is.
+    fn record(
+        &mut self,
+        keystroke: gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.recording else {
+            return false;
+        };
+        let m = keystroke.modifiers;
+        let plain = !(m.platform || m.control || m.alt || m.shift || m.function);
+        if plain && keystroke.key == "escape" {
+            self.recording = None;
+            self.key_notice = None;
+            cx.notify();
+            return true;
+        }
+        let keys = crate::keymap::spell(&keystroke);
+        match crate::keymap::check(&keys) {
+            Err(why) => self.key_notice = Some(why.into()),
+            Ok(_) => {
+                let settings = cx.global::<Settings>();
+                self.key_notice =
+                    crate::keymap::conflict(id, &keys, &settings.keybindings).map(|other| {
+                        format!("{} moved from {other}", crate::keymap::display(&keys)).into()
+                    });
+                self.recording = None;
+                window.dispatch_action(
+                    Box::new(UpdateSetting(SettingChange::Shortcut(
+                        id,
+                        crate::keymap::KeyChange::Set(keys),
+                    ))),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn dismiss(&mut self, _: &CloseSettings, _window: &mut Window, cx: &mut Context<Self>) {
@@ -804,8 +882,7 @@ impl SettingsOverlay {
         &self,
         theme: &Theme,
         settings: &Settings,
-        window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         match self.section {
             Section::Terminals => placeholder(
@@ -813,41 +890,7 @@ impl SettingsOverlay {
                 "Shell, font and scrollback settings will live here.",
                 theme,
             ),
-            Section::Keybindings => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(heading("Keybindings", "Current defaults.", theme))
-                .children(commands::keybound_commands().into_iter().filter_map(
-                    |(label, action)| {
-                        window.highest_precedence_binding_for_action(&*action)?;
-                        let keys = window.keystroke_text_for(&*action);
-                        Some(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .text_sm()
-                                .child(div().text_color(theme.text).child(label))
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .rounded_sm()
-                                        .bg(theme.surface_raised)
-                                        .text_color(theme.text_muted)
-                                        .child(keys),
-                                ),
-                        )
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_sm()
-                        .child(div().text_color(theme.text).child("Zoom at cursor / pan"))
-                        .child(div().text_color(theme.text_muted).child("scroll / drag")),
-                )
-                .into_any_element(),
+            Section::Keybindings => self.render_keys(theme, settings, cx),
             section => div()
                 .flex()
                 .flex_col()
@@ -864,6 +907,195 @@ impl SettingsOverlay {
                 )
                 .into_any_element(),
         }
+    }
+}
+
+impl SettingsOverlay {
+    /// Settings → Keybindings: every changeable shortcut. Click one, press
+    /// the new keys; a key another shortcut had moves to this one.
+    fn render_keys(
+        &self,
+        theme: &Theme,
+        settings: &Settings,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::keymap::{self, KeyChange};
+        let changed = !settings.keybindings.is_empty();
+        let link = |id: ElementId, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(|d| d.text_color(theme.text))
+                .child(label)
+        };
+        let rows = keymap::shortcuts().into_iter().map(|s| {
+            let id = s.id;
+            let keys = keymap::effective(&s, &settings.keybindings);
+            let recording = self.recording == Some(id);
+            let overridden = settings.keybindings.contains_key(id);
+            let shown: SharedString = if recording {
+                "Press keys…".into()
+            } else if keys.is_empty() {
+                "None".into()
+            } else {
+                keys.iter()
+                    .map(|k| keymap::display(k))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+                    .into()
+            };
+            let chip = div()
+                .id(SharedString::from(format!("key-{id}")))
+                .flex_none()
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(if recording {
+                    theme.accent
+                } else {
+                    theme.surface_raised
+                })
+                .bg(theme.surface_raised)
+                .text_color(if keys.is_empty() && !recording {
+                    theme.text_faint
+                } else {
+                    theme.text_muted
+                })
+                .cursor_pointer()
+                .hover(|d| d.border_color(theme.accent))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.recording = if this.recording == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                    this.key_notice = None;
+                    cx.notify();
+                }))
+                .child(shown);
+            let label = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap_2()
+                .items_baseline()
+                .child(div().text_color(theme.text).child(s.label))
+                .when(s.context == Some("Terminal"), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_faint)
+                            .child("in a terminal"),
+                    )
+                });
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_sm()
+                        .child(label)
+                        .when(overridden && !recording, |d| {
+                            d.child(
+                                link(SharedString::from(format!("reset-{id}")).into(), "Reset")
+                                    .on_click(dispatch(UpdateSetting(SettingChange::Shortcut(
+                                        id,
+                                        KeyChange::Reset,
+                                    )))),
+                            )
+                        })
+                        .child(chip),
+                )
+                .when(recording, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child("Press the new shortcut · esc cancels")
+                            .when(!keys.is_empty(), |d| {
+                                d.child(
+                                    link(
+                                        SharedString::from(format!("remove-{id}")).into(),
+                                        "Remove it",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.recording = None;
+                                            window.dispatch_action(
+                                                Box::new(UpdateSetting(SettingChange::Shortcut(
+                                                    id,
+                                                    KeyChange::Remove,
+                                                ))),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_4()
+                    .child(div().flex_1().min_w_0().child(heading(
+                        "Keybindings",
+                        "Click a shortcut, then press the new keys. Shortcuts need ⌘ or ⌃. While you type, text keys like ⌘A, ⌘C and ⌘V edit the text.",
+                        theme,
+                    )))
+                    .when(changed, |d| {
+                        d.child(
+                            link("reset-all-keys".into(), "Reset all").on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.recording = None;
+                                    this.key_notice = None;
+                                    window.dispatch_action(
+                                        Box::new(UpdateSetting(SettingChange::ResetShortcuts)),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .when_some(self.key_notice.clone(), |d, notice| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface)
+                        .text_sm()
+                        .text_color(theme.text)
+                        .child(notice),
+                )
+            })
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_sm()
+                    .child(div().text_color(theme.text).child("Zoom at cursor / pan"))
+                    .child(div().text_color(theme.text_muted).child("scroll / drag")),
+            )
+            .into_any_element()
     }
 }
 
@@ -1043,7 +1275,7 @@ fn render_setting(
 }
 
 impl Render for SettingsOverlay {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
         let settings = cx.global::<Settings>().clone();
 
@@ -1080,6 +1312,8 @@ impl Render for SettingsOverlay {
                     .hover(|d| d.bg(theme.surface_raised))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = section;
+                        this.recording = None;
+                        this.key_notice = None;
                         cx.notify();
                     }))
                     .child(section.label())
@@ -1128,7 +1362,7 @@ impl Render for SettingsOverlay {
                             .overflow_y_scroll()
                             .px_6()
                             .pb_6()
-                            .child(self.render_section(&theme, &settings, window, cx)),
+                            .child(self.render_section(&theme, &settings, cx)),
                     ),
             );
 

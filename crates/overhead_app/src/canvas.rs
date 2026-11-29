@@ -314,6 +314,26 @@ struct GhostSession {
 }
 
 /// Per-frame drawing state shared by the render helpers.
+/// Shortcuts named in canvas hints, read from the live keymap each render
+/// (they can be changed in Settings; None: no shortcut).
+#[derive(Clone, Default)]
+struct HintKeys {
+    reply: Option<String>,
+    palette: Option<String>,
+    next_needs_input: Option<String>,
+}
+
+impl HintKeys {
+    fn read(cx: &gpui::App) -> Self {
+        use crate::keymap::keys;
+        Self {
+            reply: keys(cx, &crate::commands::ComposeReply),
+            palette: keys(cx, &crate::commands::ToggleCommandPalette),
+            next_needs_input: keys(cx, &crate::commands::NextNeedsInput),
+        }
+    }
+}
+
 struct Paint<'a> {
     cam: Camera,
     theme: &'a Theme,
@@ -340,6 +360,8 @@ struct Paint<'a> {
     /// Sessions are grouped by worktree, so a group header already names
     /// each one's worktree.
     worktree_grouped: bool,
+    /// Shortcuts the canvas's hints name, from the live keymap.
+    keys: &'a HintKeys,
 }
 
 /// `text` cut (at a word, with "…") to about what fits in `lines` lines
@@ -1891,7 +1913,9 @@ impl Render for CanvasView {
             .cloned();
         let annotations = self.board.read(cx).annotations.clone();
         let find_query = self.find_query.clone();
+        let hint_keys = HintKeys::read(cx);
         let paint = Paint {
+            keys: &hint_keys,
             find_query: find_query.as_deref(),
             annotations: &annotations,
             cam,
@@ -2542,7 +2566,12 @@ impl Render for CanvasView {
             .child(connector_layer)
             .child(plan_edge_layer)
             .children(popovers)
-            .children(render_beacons(beacons, self.viewport.get(), &theme))
+            .children(render_beacons(
+                beacons,
+                self.viewport.get(),
+                &theme,
+                hint_keys.next_needs_input.as_deref(),
+            ))
             // Last painted: when the whole frame is done (OVERHEAD_PERF).
             .child(
                 canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted())
@@ -2573,6 +2602,7 @@ fn push_session(
         paint.theme,
         paint.terms.get(&session.id),
         annotation,
+        paint.keys.palette.as_deref(),
     ));
 
     for (a, frame) in nodes {
@@ -3190,6 +3220,7 @@ fn render_card(
     theme: &Theme,
     term_view: Option<&TermView>,
     annotation: Option<&crate::model::Annotation>,
+    palette_keys: Option<&str>,
 ) -> AnyElement {
     let z = cam.zoom;
     let (detail, cost) = match &session.body {
@@ -3411,7 +3442,13 @@ fn render_card(
     let card = card.flex().flex_col().child(header);
     match &session.body {
         SessionBody::Terminal(_) => card
-            .child(render_terminal(session.id, term_view, cam, theme))
+            .child(render_terminal(
+                session.id,
+                term_view,
+                cam,
+                theme,
+                palette_keys,
+            ))
             .into_any_element(),
         // Agent nodes are positioned separately (see `render_node`).
         SessionBody::Agent(_) => card.into_any_element(),
@@ -3596,6 +3633,7 @@ fn render_terminal(
     view: Option<&TermView>,
     cam: &Camera,
     theme: &Theme,
+    palette_keys: Option<&str>,
 ) -> impl IntoElement {
     let z = cam.zoom;
     let pad = LayoutConfig::default().terminal_padding;
@@ -3618,7 +3656,10 @@ fn render_terminal(
             .font_family(MONO_FONT)
             .text_size(px(view.font_size * z))
             .text_color(theme.text_muted)
-            .child("No shell running. ⌘K → Restart terminal")
+            .child(match palette_keys {
+                Some(k) => format!("No shell running. Restart it from the command palette ({k})"),
+                None => "No shell running. Restart it from the command palette".to_string(),
+            })
             .into_any_element();
     };
     let cell = view.cell_width * z;
@@ -4560,10 +4601,10 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                                     .truncate()
                                     .italic()
                                     .text_color(theme.text_muted)
-                                    .child(if *focused {
-                                        "type in the composer (⌘L)"
-                                    } else {
-                                        "click to answer"
+                                    .child(match (*focused, &paint.keys.reply) {
+                                        (true, Some(k)) => format!("type in the composer ({k})"),
+                                        (true, None) => "type in the composer".to_string(),
+                                        (false, _) => "click to answer".to_string(),
                                     }),
                             })
                             .when(*number, |d| {
@@ -5407,6 +5448,7 @@ fn render_beacons(
     beacons: Vec<(Target, SharedString, f32, f32, Hsla)>,
     viewport: Bounds<Pixels>,
     theme: &Theme,
+    next_keys: Option<&str>,
 ) -> Vec<AnyElement> {
     let w = f32::from(viewport.size.width);
     let h = f32::from(viewport.size.height);
@@ -5496,10 +5538,10 @@ fn render_beacons(
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .cursor_pointer()
-                .tooltip(crate::tooltip::tip(if n == 1 {
-                    "Go to the branch that needs you"
-                } else {
-                    "Go to the nearest; ⌘J goes through them all"
+                .tooltip(crate::tooltip::tip(match (n, next_keys) {
+                    (1, _) => "Go to the branch that needs you".to_string(),
+                    (_, Some(k)) => format!("Go to the nearest; {k} goes through them all"),
+                    (_, None) => "Go to the nearest".to_string(),
                 }))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(

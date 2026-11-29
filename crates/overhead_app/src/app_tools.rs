@@ -249,7 +249,7 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "save_loop",
-            "description": "Save a swarm's loop (its steps and settings, not its goal or check approvals) as a named loop, so new swarms can start from it (list_loop_templates, configure_loop template, the human's ⌘K). `to`: mine (the human's saved loops, every board; default) or repo (.overhead/loops/ in the repo, shared with it). Saving to the repo, or over a saved loop with the same name, waits for the human's approval.",
+            "description": "Save a swarm's loop (its steps and settings, not its goal or check approvals) as a named loop, so new swarms can start from it (list_loop_templates, configure_loop template, the human's command palette). `to`: mine (the human's saved loops, every board; default) or repo (.overhead/loops/ in the repo, shared with it). Saving to the repo, or over a saved loop with the same name, waits for the human's approval.",
             "inputSchema": {"type": "object", "properties": {
                 "swarm": swarm.clone(),
                 "name": {"type": "string"},

@@ -43,9 +43,11 @@ Read `overhead-architecture` first for the why. This is the how.
    like settings and Quit). Keep the handler thin: board method → backend
    command → canvas/composer focus.
 3. Surface it: palette item in `commands::palette_items` (context-sensitive
-   items check `cx.selected`/board state), optional `KeyBinding` and
-   `MenuItem` in `main.rs`, optional entry in `keybound_commands()` (that list
-   feeds the Keybindings settings page).
+   items check `cx.selected`/board state), optional `MenuItem` in
+   `main.rs`, and a shortcut as a row in `keymap::shortcuts()` (never a bare
+   `KeyBinding`: that table is what Settings → Keybindings edits). Hints
+   that name a key ask `keymap::keys(cx, &Action)` rather than spelling
+   "⌘X" out, so changed shortcuts show everywhere.
 4. Buttons dispatch, never mutate: `.on_click(move |_, window, cx|
    window.dispatch_action(action.boxed_clone(), cx))`.
 
