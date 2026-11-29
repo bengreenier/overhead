@@ -5228,18 +5228,15 @@ pub fn fields() -> Vec<LoopField> {
     vec![
         LoopField {
             title: "Template",
-            description: "The loop's shape.",
+            description: "The loop's shape. Picking one replaces the steps you have.",
             control: FieldControl::Choice(|s| {
                 let custom = s.plan.template == LoopTemplate::Custom;
                 let mut options: Vec<(String, LoopChange, bool)> = LoopTemplate::ALL
                     .iter()
                     .map(|t| {
-                        // Picking a template regenerates the steps.
-                        let label = if custom {
-                            format!("{} (replaces your steps)", t.label())
-                        } else {
-                            t.label().to_string()
-                        };
+                        // Picking a template regenerates the steps (the
+                        // field's description says so, once).
+                        let label = t.label().to_string();
                         (label, LoopChange::Template(*t), s.plan.template == *t)
                     })
                     .collect();
@@ -6060,11 +6057,16 @@ impl LoopPlan {
             id: START,
             kind: StepKind::Start,
             title: "Goal".into(),
-            detail: vec![if goal.trim().is_empty() {
-                "Not set yet".into()
-            } else {
-                goal.trim().into()
-            }],
+            // The goal, and the limits on rounds once (each edge back to
+            // the entry used to repeat them).
+            detail: vec![
+                if goal.trim().is_empty() {
+                    "Not set yet".into()
+                } else {
+                    goal.trim().into()
+                },
+                format!("Rounds: {}", self.guards.summary()),
+            ],
             ports: Vec::new(),
             problems: Vec::new(),
         }];
@@ -6219,7 +6221,6 @@ impl LoopPlan {
             problems: Vec::new(),
         });
 
-        let guards = self.guards.summary();
         let target = |next: Next| match next {
             Next::Step(id) => id.0,
             Next::Finish => DONE,
@@ -6288,7 +6289,7 @@ impl LoopPlan {
                     let new_round = matches!(next, Next::Step(id) if self.entry() == Some(id));
                     match next {
                         Next::Finish if failing => format!("{name}: stop"),
-                        _ if new_round && failing => format!("{name} ↺ {guards}"),
+                        _ if new_round && failing => format!("{name} ↺ new round"),
                         _ => name.clone(),
                     }
                 };
@@ -6905,11 +6906,14 @@ mod tests {
         plan.apply(&LoopChange::MaxIterations(10));
         let g = plan.graph("Ship it");
         assert_eq!(g.steps.len(), 3);
-        assert_eq!(g.steps[0].detail, vec!["Ship it".to_string()]);
+        assert_eq!(g.steps[0].detail[0], "Ship it");
+        // The limits on rounds show once, on the goal, not on every edge
+        // back to the entry.
+        assert!(g.steps[0].detail[1].contains("≤ 10"));
         assert!(g.steps[1].detail[0].contains("Fork"));
         let back = g.edges.iter().find(|e| e.back).unwrap();
         assert_eq!((back.from, back.to), (1, 1));
-        assert!(back.label.contains("≤ 10"));
+        assert!(back.label.ends_with("↺ new round"), "{}", back.label);
     }
 
     #[test]

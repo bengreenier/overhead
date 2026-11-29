@@ -2102,3 +2102,21 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   top bar's per-swarm count "unsorted"). A placement outside a swarm is
   just its worktree ("New agent in main"); the move-to-swarm palette list
   offers "None". Agent-facing board-tool text keeps "no swarm".
+
+### 6. Planning clutter (fix/planning-clutter)
+
+- Limits on rounds show once, on the Goal card ("Rounds: ≤ 5 · $5 · 60 min
+  · stops if stuck ×2"); each edge back to the entry says "… ↺ new round"
+  (it used to repeat the whole limits string).
+- Template row: plain names; the field description says "Picking one
+  replaces the steps you have." (was "(replaces your steps)" on each).
+- An empty swarm's hint no longer repeats ▶ Start beside the rail's own
+  ("No sessions yet. ▶ Start runs the loop's first round here."); "Set
+  goal…" stays as a button when there's no goal.
+- The planning inspector's header has ▶ Start (when the loop can start):
+  the rail's button is ~6px tall while the canvas is zoomed out to fit the
+  plan, and flooring its size would push it into the plan cards.
+- Follow-up (found by the strict critique): with ▶ Start added, the
+  inspector header overflowed its 360px ("Done" hit the window edge). The
+  title row now holds the title (truncating) and Done; ▶ Start / ▶ Dry run
+  sit on a row of their own.
