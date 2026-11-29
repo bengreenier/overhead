@@ -110,10 +110,18 @@ fn strip_links(text: &str) -> String {
     let mut rest = text;
     while let Some(open) = rest.find('[') {
         let Some(close) = rest[open..].find("](").map(|i| open + i) else {
+            // A link still streaming in ("See [RFC 67"): its text so far.
+            if !rest[open..].contains(']') {
+                out.push_str(&rest[..open]);
+                rest = &rest[open + 1..];
+            }
             break;
         };
+        // Its address still streaming in: the text, and none of the URL.
         let Some(end) = rest[close..].find(')').map(|i| close + i) else {
-            break;
+            out.push_str(&rest[..open]);
+            out.push_str(&rest[open + 1..close]);
+            return out;
         };
         out.push_str(&rest[..open]);
         out.push_str(&rest[open + 1..close]);
@@ -249,8 +257,17 @@ pub struct LayoutConfig {
 }
 
 /// A branch's (or terminal grid's) height in the compact zoomed-out layout:
-/// room for its star and a caption of a few lines below it.
+/// room for its star and a caption of a few lines below it. Every branch
+/// gets all of it (a short one too): its star's name and state need about
+/// 50px under the star, which at the middle band's least zoom (22%) is 200
+/// canvas units with the gap to the next row; less and captions ran into
+/// the row below.
 pub const COMPACT_HEIGHT: f32 = 200.0;
+
+/// A card's title band in the compact layout. The zoomed-out title is about
+/// 20px tall; at 22% that's 92 canvas units. With the full-size band (44)
+/// it rose out of the card into the swarm's own title above it.
+pub const COMPACT_CARD_HEADER: f32 = 92.0;
 
 impl Default for LayoutConfig {
     fn default() -> Self {
@@ -285,6 +302,16 @@ impl Default for LayoutConfig {
 }
 
 impl LayoutConfig {
+    /// The card's title band, taller in the compact layout (see
+    /// [`COMPACT_CARD_HEADER`]).
+    pub fn card_header(&self) -> f32 {
+        if self.compact.is_some() {
+            self.card_header.max(COMPACT_CARD_HEADER)
+        } else {
+            self.card_header
+        }
+    }
+
     fn axis(&self, depth: usize) -> Axis {
         self.axes
             .get(depth)
@@ -820,9 +847,53 @@ pub struct PlanStepFrame {
     pub rect: Rect,
     pub title: SharedString,
     pub lines: Arc<[SharedString]>,
-    /// Outcome ports, drawn in a row at the bottom of the card.
+    /// Outcome ports, drawn in rows at the bottom of the card.
     pub ports: Arc<[crate::loops::PlanPort]>,
+    /// Which ports go on each row (indices into `ports`), packed to the
+    /// card's width so none is cut off.
+    pub port_rows: Arc<[Vec<usize>]>,
     pub problems: Arc<[String]>,
+}
+
+/// What a port chip says: "approved → Done", "fails → Fix", "then →
+/// nowhere". `title`: a step's title by id.
+pub fn port_text(port: &crate::loops::PlanPort, title: impl Fn(u8) -> Option<String>) -> String {
+    let to = match port.to {
+        None => "nowhere".to_string(),
+        Some(crate::loops::Next::Finish) => "Done".to_string(),
+        Some(crate::loops::Next::Step(id)) => title(id.0).unwrap_or_else(|| "?".into()),
+    };
+    format!("{} → {to}", port.label)
+}
+
+/// A port chip's width at 100% (10px text, estimated wide so a chip never
+/// overflows its row): padding, border, and the unwire × when it's wired.
+fn port_chip_w(text: &str, wired: bool) -> f32 {
+    text.chars().count() as f32 * 10.0 * 0.6 + 14.0 + if wired { 14.0 } else { 0.0 }
+}
+
+/// Gap between port chips (the canvas uses the same).
+pub const PLAN_PORT_GAP: f32 = 4.0;
+/// A step card grows to fit its ports up to this wide; past it they wrap.
+const PLAN_STEP_MAX_W: f32 = 440.0;
+
+/// Pack chips of `widths` into rows no wider than `room`.
+fn pack_rows(widths: &[f32], room: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        match rows.last_mut() {
+            Some(row) if used + PLAN_PORT_GAP + w <= room => {
+                row.push(i);
+                used += PLAN_PORT_GAP + w;
+            }
+            _ => {
+                rows.push(vec![i]);
+                used = *w;
+            }
+        }
+    }
+    rows
 }
 
 /// Plan diagram metrics.
@@ -997,25 +1068,40 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
     let s = cx.board.swarm(swarm)?;
     let graph = s.plan.graph(&s.goal);
     let line = cx.config.line_height;
+    let title_of = |id: u8| {
+        graph
+            .steps
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.title.clone())
+    };
     let mut steps: Vec<PlanStepFrame> = graph
         .steps
         .iter()
         .map(|step| {
-            let w = match step.kind {
+            let base = match step.kind {
                 crate::loops::StepKind::Agent => 300.0,
                 _ => 220.0,
             };
-            let text_w = w - 2.0 * PLAN_STEP_PAD - 2.0 * BORDER_ALLOWANCE;
+            // Ports: the card widens to fit them on one row, up to a
+            // limit; past it they wrap onto more rows.
+            let chips: Vec<f32> = step
+                .ports
+                .iter()
+                .map(|p| port_chip_w(&port_text(p, title_of), p.to.is_some()))
+                .collect();
+            let inset = 2.0 * PLAN_STEP_PAD + 2.0 * BORDER_ALLOWANCE;
+            let one_row: f32 =
+                chips.iter().sum::<f32>() + PLAN_PORT_GAP * chips.len().saturating_sub(1) as f32;
+            let w = (one_row + inset).clamp(base, PLAN_STEP_MAX_W.max(base));
+            let port_rows = pack_rows(&chips, w - inset);
+            let text_w = w - inset;
             let lines: Vec<SharedString> = step
                 .detail
                 .iter()
                 .flat_map(|d| cx.measure.wrap(d, TextStyle::Body, text_w).to_vec())
                 .collect();
-            let ports = if step.ports.is_empty() {
-                0.0
-            } else {
-                PLAN_PORT_ROW
-            };
+            let ports = port_rows.len() as f32 * PLAN_PORT_ROW;
             let h = PLAN_STEP_HEADER + lines.len() as f32 * line + 2.0 * PLAN_STEP_PAD + ports;
             PlanStepFrame {
                 id: step.id,
@@ -1024,6 +1110,7 @@ fn layout_plan(cx: &mut LayoutCx, swarm: crate::model::SwarmId) -> Option<PlanFr
                 title: step.title.clone().into(),
                 lines: lines.into(),
                 ports: step.ports.clone().into(),
+                port_rows: port_rows.into(),
                 problems: step.problems.clone().into(),
             }
         })
@@ -1486,7 +1573,7 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
     let frame = match &session.body {
         SessionBody::Agent(agent) => {
             let mut nodes = Vec::new();
-            let (w, h) = layout_node(cx, &agent.root, pad, config.card_header, None, &mut nodes);
+            let (w, h) = layout_node(cx, &agent.root, pad, config.card_header(), None, &mut nodes);
             // The first branch is named for the worktree it works in (the
             // Git logo, then "auth/tokens"), not a generic "main line" (kept
             // when it has none). Long names truncate where they're drawn.
@@ -1499,7 +1586,7 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             }
             SessionFrame {
                 id,
-                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header + h + pad),
+                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header() + h + pad),
                 nodes,
                 cell_width: 0.0,
             }
@@ -1512,10 +1599,11 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             let w = f32::from(term.cols) * cell_width + inset;
             let h =
                 f32::from(term.rows) * crate::terminal::line_height(config.terminal_font) + inset;
-            let h = config.compact.map_or(h, |c| h.min(c));
+            // Compact: every grid takes the same room (see COMPACT_HEIGHT).
+            let h = config.compact.unwrap_or(h);
             SessionFrame {
                 id,
-                rect: Rect::new(0.0, 0.0, w, config.card_header + h),
+                rect: Rect::new(0.0, 0.0, w, config.card_header() + h),
                 nodes: Vec::new(),
                 cell_width,
             }
@@ -1801,7 +1889,8 @@ fn layout_node(
         &entries,
         &card_heights(config, permission.as_ref(), question.as_ref()),
     );
-    let node_h = config.compact.map_or(node_h, |c| node_h.min(c));
+    // Compact: every branch takes the same room (see COMPACT_HEIGHT).
+    let node_h = config.compact.unwrap_or(node_h);
 
     // The node first (its x is set once its children's width is known),
     // then its children left to right from 0, shifted under it after: each
@@ -1882,6 +1971,15 @@ mod tests {
             "See [RFC 6749](https://www.ietf.org/doc/html/rfc6749).",
         )]);
         assert_eq!(preview_of(&n), "See RFC 6749.");
+        // Mid-stream, an unfinished link still reads as its text.
+        for partial in ["See [RFC 6749](https://data", "See [RFC 67"] {
+            let n = node(vec![Entry::new(EntryKind::Message, partial)]);
+            assert!(
+                matches!(preview_of(&n).as_str(), "See RFC 6749" | "See RFC 67"),
+                "{partial}: {}",
+                preview_of(&n)
+            );
+        }
         // A short last sentence brings the one before it.
         let n = node(vec![Entry::new(
             EntryKind::Message,
@@ -1908,7 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_layout_packs_branches_into_a_stars_room() {
+    fn compact_layout_gives_every_branch_a_stars_room() {
         let board = mock::board();
         let clusters = build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]);
         let mut measure = FixedTextMeasure { advance: 7.0 };
@@ -1924,27 +2022,30 @@ mod tests {
             ..LayoutConfig::default()
         };
         let compact = layout_with(&board, &clusters, &config, &mut measure, None);
-        // No branch or terminal takes more than a star's room...
+        // Every branch and terminal takes exactly a star's room: tall
+        // ones shrink to it, short ones grow to it (their caption needs it
+        // at the middle band's least zoom, or it runs into the next row).
         for s in &compact.sessions {
             for n in &s.nodes {
-                assert!(n.rect.h <= COMPACT_HEIGHT, "{:?}", n.rect);
+                assert_eq!(n.rect.h, COMPACT_HEIGHT, "{:?}", n.rect);
             }
             if s.nodes.is_empty() {
-                assert!(
-                    s.rect.h <= config.card_header + COMPACT_HEIGHT,
+                assert_eq!(
+                    s.rect.h,
+                    config.card_header() + COMPACT_HEIGHT,
                     "{:?}",
                     s.rect
                 );
             }
         }
-        // ...so the board is shorter, and nothing else changes: same
-        // sessions, same branches, same widths.
-        assert!(
-            compact.bounds.h + 150.0 < full.bounds.h,
-            "{:?} vs {:?}",
-            compact.bounds,
-            full.bounds
-        );
+        let tall = full
+            .sessions
+            .iter()
+            .flat_map(|s| &s.nodes)
+            .filter(|n| n.rect.h > COMPACT_HEIGHT)
+            .count();
+        assert!(tall > 0, "the board has tall branches to shrink");
+        // Nothing else changes: same sessions, same branches, same widths.
         assert_eq!(compact.sessions.len(), full.sessions.len());
         for (c, f) in compact.sessions.iter().zip(&full.sessions) {
             assert_eq!(c.id, f.id);

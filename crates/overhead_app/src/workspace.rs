@@ -59,6 +59,13 @@ struct PlanHistory {
 /// Plan edits kept to undo, per swarm.
 const PLAN_UNDO_DEPTH: usize = 100;
 
+/// A repository's name as people say it: its folder's name.
+fn repo_name(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+}
+
 /// Where this workspace's board is saved.
 pub struct Persistence {
     pub path: std::path::PathBuf,
@@ -283,6 +290,8 @@ pub struct Workspace {
     saved_loops: Vec<crate::loop_library::Entry>,
     /// Each swarm's plan edits to undo and redo (planning mode, ⌘Z / ⇧⌘Z).
     plan_history: std::collections::HashMap<SwarmId, PlanHistory>,
+    /// The planning inspector's "How it runs" fields are showing.
+    how_it_runs: bool,
     /// A dry run of the planned swarm's loop (planning mode).
     dry_run: Option<crate::dry_run::DryRun>,
     /// Board tool `wait` calls not yet answered.
@@ -430,6 +439,11 @@ impl Workspace {
         // Pick up worktrees made or removed while we run (by you in a shell,
         // or by an agent), on a background thread every few seconds.
         let repo = persistence.as_ref().map(|p| p.repo.clone());
+        // Which repository this window is: in the title (the Window menu,
+        // ⌘`, Mission Control) as well as the top bar.
+        if let Some(name) = repo.as_deref().and_then(repo_name) {
+            window.set_window_title(&format!("{name} — overhead"));
+        }
         let rescan = cx.spawn(async move |this, cx| {
             let Some(repo) = repo else { return };
             loop {
@@ -635,6 +649,7 @@ impl Workspace {
             jev_in_flight: Default::default(),
             saved_loops: Vec::new(),
             plan_history: std::collections::HashMap::new(),
+            how_it_runs: false,
             dry_run: None,
             notifier: crate::notify::system(),
             notices: Default::default(),
@@ -1252,7 +1267,52 @@ impl Workspace {
         outcome
     }
 
-    fn update_loop(&mut self, a: &UpdateLoop, _: &mut Window, cx: &mut Context<Self>) {
+    fn update_loop(&mut self, a: &UpdateLoop, window: &mut Window, cx: &mut Context<Self>) {
+        // A template regenerates the steps: hand-edited ones get asked about.
+        if matches!(&a.1, crate::loops::LoopChange::Template(t) if *t != crate::loops::LoopTemplate::Custom)
+        {
+            let a = a.clone();
+            return self.confirm_replace(a.0, window, cx, move |this, cx| {
+                this.apply_loop_update(&a, cx)
+            });
+        }
+        self.apply_loop_update(a, cx);
+    }
+
+    /// Before something replaces a loop's steps: if they were edited by
+    /// hand (a Custom loop), ask first (a native alert; ⌘Z in the plan
+    /// still brings them back after). Otherwise go ahead.
+    fn confirm_replace(
+        &mut self,
+        swarm: SwarmId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let custom = self
+            .board
+            .read(cx)
+            .swarm(swarm)
+            .is_some_and(|s| s.plan.template == crate::loops::LoopTemplate::Custom);
+        if !custom {
+            return apply(self, cx);
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Replace your steps?",
+            Some("This loop has steps you edited; they'll be replaced. ⌘Z in the plan brings them back."),
+            &["Replace", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| apply(this, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn apply_loop_update(&mut self, a: &UpdateLoop, cx: &mut Context<Self>) {
         self.change_plan(a.0, &a.1, cx);
         // Follow structural edits in planning mode: select what was added,
         // clear what was removed.
@@ -1641,8 +1701,15 @@ impl Workspace {
         let fields = crate::loops::fields()
             .into_iter()
             .filter(|f| (f.applies)(s.plan.template))
+            // A choice with nothing to choose (Check approval with no check
+            // command) says nothing: leave it out.
+            .filter(|f| match f.control {
+                FieldControl::Choice(options) => !options(s).is_empty(),
+                _ => true,
+            })
             .enumerate()
             .map(|(i, field)| {
+                let group = field.group;
                 let body = match field.control {
                     FieldControl::Choice(options) => div()
                         .flex()
@@ -1681,9 +1748,9 @@ impl Workspace {
                                     .max_h(px(96.))
                                     .overflow_hidden()
                                     .child(if value.trim().is_empty() {
-                                        "Not set".to_string()
+                                        "Not set".into_any_element()
                                     } else {
-                                        preview
+                                        prompt_preview(&preview, theme.accent)
                                     }),
                             )
                             .child(div().flex().child(chip(
@@ -1699,7 +1766,7 @@ impl Workspace {
                 // importing and exporting this one.
                 let saved = (field.title == "Template")
                     .then(|| self.render_saved_loops(swarm, s, &chip, theme.text_faint));
-                div()
+                let element = div()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1711,8 +1778,45 @@ impl Workspace {
                             .child(field.description),
                     )
                     .child(body)
-                    .children(saved)
-            });
+                    .children(saved);
+                (group, element)
+            })
+            .collect::<Vec<_>>();
+        // What the loop does, then how it runs (folded: model, permissions
+        // and limits rarely change, and a long scroll of equal headings
+        // said nothing about what to set first).
+        let runs_summary = {
+            let model = s
+                .plan
+                .model
+                .clone()
+                .unwrap_or_else(|| "default model".into());
+            let mode = s.plan.mode.map_or("default permissions", |m| m.label());
+            let limits = s.plan.guards.lines().join(" · ");
+            format!("{model} · {mode} · {limits}")
+        };
+        let (does, runs): (Vec<_>, Vec<_>) = fields
+            .into_iter()
+            .partition(|(g, _)| *g == crate::loops::FieldGroup::Does);
+        let fields = does
+            .into_iter()
+            .map(|(_, e)| e.into_any_element())
+            .chain(std::iter::once(
+                how_it_runs_row("loop-runs", self.how_it_runs, runs_summary, &theme)
+                    .into_any_element(),
+            ))
+            .chain(
+                runs.into_iter()
+                    .filter(|_| self.how_it_runs)
+                    .map(|(_, e)| e.into_any_element()),
+            )
+            .collect::<Vec<_>>();
+        let can_start = dry.is_none()
+            && problems.is_empty()
+            && !s.goal.trim().is_empty()
+            && s.run
+                .as_ref()
+                .is_none_or(|r| matches!(r.state, crate::loops::RunState::Finished(_)));
         Some(
             div()
                 .id("inspector")
@@ -1728,6 +1832,9 @@ impl Workspace {
                 .border_color(theme.border)
                 .overflow_y_scroll()
                 .text_xs()
+                // The title with Done (the way out) beside it; what you can
+                // run from here on a row of its own, so nothing crowds the
+                // panel's edge.
                 .child(
                     div()
                         .flex()
@@ -1736,18 +1843,12 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_color(theme.text)
                                 .text_base()
                                 .child(format!("Plan · {}", s.name)),
                         )
-                        .when(dry.is_none(), |d| {
-                            d.child(chip(
-                                "plan-dry-run".into(),
-                                "▶ Dry run".into(),
-                                false,
-                                Box::new(crate::commands::StartDryRun(swarm)),
-                            ))
-                        })
                         .child(chip(
                             "plan-done".into(),
                             "Done".into(),
@@ -1755,6 +1856,34 @@ impl Workspace {
                             Box::new(TogglePlanning(swarm)),
                         )),
                 )
+                .when(dry.is_none(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            // Start from here too: the swarm's own ▶ Start is
+                            // tiny while the canvas is zoomed out to fit the
+                            // plan.
+                            .when(can_start, |d| {
+                                d.child(chip(
+                                    "plan-start".into(),
+                                    "▶ Start".into(),
+                                    false,
+                                    Box::new(crate::commands::ControlLoop(
+                                        swarm,
+                                        crate::loops::LoopControl::Start,
+                                    )),
+                                ))
+                            })
+                            .child(chip(
+                                "plan-dry-run".into(),
+                                "▶ Dry run".into(),
+                                false,
+                                Box::new(crate::commands::StartDryRun(swarm)),
+                            )),
+                    )
+                })
                 .children(dry.map(|run| self.render_dry_run(swarm, run, &chip, &theme)))
                 // The loop's name and state ("Repeat until done · not
                 // started"); loop_status leads with the name already.
@@ -1775,7 +1904,7 @@ impl Workspace {
                             .rounded_md()
                             .bg(theme.status(crate::model::Status::Waiting).opacity(0.12))
                             .text_color(theme.status(crate::model::Status::Waiting))
-                            .child("Edits apply from the next iteration."),
+                            .child("Edits apply from the next round."),
                     )
                 })
                 .when(!problems.is_empty(), |d| {
@@ -1813,14 +1942,21 @@ impl Workspace {
         s: &crate::model::Swarm,
         step: &crate::loops::Step,
         style: &ChipStyle,
-        _cx: &App,
+        cx: &App,
     ) -> impl IntoElement {
         use crate::loops::{LoopChange, NewStep, StepControl};
+        let theme = cx.global::<Theme>();
         let fields = crate::loops::step_fields()
             .into_iter()
             .filter(|f| (f.applies)(&step.work))
+            // As for the loop's fields: no options, no field.
+            .filter(|f| match f.control {
+                StepControl::Choice(options) => !options(&s.plan, step).is_empty(),
+                _ => true,
+            })
             .enumerate()
             .map(|(i, field)| {
+                let group = field.group;
                 let body = match field.control {
                     StepControl::Text(make) => {
                         let text = make(step.id);
@@ -1845,9 +1981,9 @@ impl Workspace {
                                     .max_h(px(96.))
                                     .overflow_hidden()
                                     .child(if value.trim().is_empty() {
-                                        "Not set".to_string()
+                                        "Not set".into_any_element()
                                     } else {
-                                        preview
+                                        prompt_preview(&preview, style.accent)
                                     }),
                             )
                             .child(div().flex().child(style.chip(
@@ -1965,13 +2101,45 @@ impl Workspace {
                             .into_any_element()
                     }
                 };
-                div()
+                let element = div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(div().text_sm().text_color(style.text).child(field.title))
-                    .child(body)
+                    .child(body);
+                (group, element)
+            })
+            .collect::<Vec<_>>();
+        // What the step does first; how it runs (model, permissions, its
+        // timeout) folded, as for the loop.
+        let (does, runs): (Vec<_>, Vec<_>) = fields
+            .into_iter()
+            .partition(|(g, _)| *g == crate::loops::FieldGroup::Does);
+        let runs_row = (!runs.is_empty()).then(|| {
+            let model = step
+                .model
+                .clone()
+                .unwrap_or_else(|| "the loop's model".into());
+            let mode = step.mode.map_or("the loop's permissions".to_string(), |m| {
+                m.label().to_string()
             });
+            how_it_runs_row(
+                "step-runs",
+                self.how_it_runs,
+                format!("{model} · {mode}"),
+                theme,
+            )
+        });
+        let fields = does
+            .into_iter()
+            .map(|(_, e)| e.into_any_element())
+            .chain(runs_row.map(|r| r.into_any_element()))
+            .chain(
+                runs.into_iter()
+                    .filter(|_| self.how_it_runs)
+                    .map(|(_, e)| e.into_any_element()),
+            )
+            .collect::<Vec<_>>();
         div()
             .flex()
             .flex_col()
@@ -4360,14 +4528,14 @@ impl Workspace {
     }
 
     /// Replace a swarm's loop with a TOML file the person picks.
-    fn import_loop_file(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+    fn import_loop_file(&mut self, swarm: SwarmId, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Use this loop".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
@@ -4381,11 +4549,12 @@ impl Workspace {
             let loaded = std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| crate::loop_library::from_toml(&text, &stem));
-            let _ = this.update(cx, |this, cx| match loaded {
+            let _ = this.update_in(cx, |this, window, cx| match loaded {
                 Ok(saved) => this.replace_loop(
                     swarm,
                     &saved.name,
                     crate::loops::LoopChange::Plan(Box::new(saved.plan)),
+                    window,
                     cx,
                 ),
                 Err(e) => this.flash(format!("{} isn't a loop: {e}", path.display()), cx),
@@ -4477,6 +4646,7 @@ impl Workspace {
         swarm: SwarmId,
         name: &str,
         change: crate::loops::LoopChange,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let running = self
@@ -4488,6 +4658,20 @@ impl Workspace {
         if running {
             return self.flash("Stop the loop before replacing it.", cx);
         }
+        let name = name.to_string();
+        self.confirm_replace(swarm, window, cx, move |this, cx| {
+            this.install_loop(swarm, &name, change, cx)
+        });
+    }
+
+    /// Put `change` (a whole plan) in place, and say how it went.
+    fn install_loop(
+        &mut self,
+        swarm: SwarmId,
+        name: &str,
+        change: crate::loops::LoopChange,
+        cx: &mut Context<Self>,
+    ) {
         self.change_plan(swarm, &change, cx);
         let problems = self
             .board
@@ -4504,9 +4688,14 @@ impl Workspace {
         );
     }
 
-    fn use_loop(&mut self, a: &crate::commands::UseLoop, cx: &mut Context<Self>) {
+    fn use_loop(
+        &mut self,
+        a: &crate::commands::UseLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.saved_loop_change(a.1, &a.2) {
-            Ok((name, change)) => self.replace_loop(a.0, &name, change, cx),
+            Ok((name, change)) => self.replace_loop(a.0, &name, change, window, cx),
             Err(e) => self.flash(e, cx),
         }
     }
@@ -4524,7 +4713,12 @@ impl Workspace {
         }
     }
 
-    fn paste_loop(&mut self, a: &crate::commands::PasteLoop, cx: &mut Context<Self>) {
+    fn paste_loop(
+        &mut self,
+        a: &crate::commands::PasteLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return self.flash("The clipboard has no text.", cx);
         };
@@ -4533,6 +4727,7 @@ impl Workspace {
                 a.0,
                 &saved.name,
                 crate::loops::LoopChange::Plan(Box::new(saved.plan)),
+                window,
                 cx,
             ),
             Err(e) => self.flash(format!("The clipboard isn't a loop: {e}"), cx),
@@ -4744,9 +4939,17 @@ impl Workspace {
                 .px_2()
                 .py(px(2.))
                 .rounded_md()
+                // A hairline at rest: these are controls, unlike the counts
+                // and labels beside them ("Grouped by …" read as plain text).
+                .border_1()
+                .border_color(theme.border)
                 .text_color(theme.text_muted)
                 .cursor_pointer()
-                .hover(|d| d.bg(theme.surface_raised).text_color(theme.text))
+                .hover(|d| {
+                    d.bg(theme.surface_raised)
+                        .border_color(theme.border_strong)
+                        .text_color(theme.text)
+                })
                 .tooltip(crate::tooltip::tip_with_keys(tip, action.boxed_clone()))
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                 .child(label)
@@ -4763,7 +4966,19 @@ impl Workspace {
             .border_color(theme.border)
             .bg(theme.surface)
             .text_xs()
-            .child(div().text_color(theme.text).child("overhead"))
+            .child(match self.persistence.as_ref() {
+                // The repository's name (its folder), the full path on hover.
+                Some(p) => div()
+                    .id("repo-name")
+                    .text_color(theme.text)
+                    .tooltip(crate::tooltip::tip(p.repo.display().to_string()))
+                    .child(repo_name(&p.repo).unwrap_or_else(|| "overhead".into()))
+                    .into_any_element(),
+                None => div()
+                    .text_color(theme.text)
+                    .child("overhead")
+                    .into_any_element(),
+            })
             .child(div().text_color(theme.text_faint).child(format!(
                 "{} · {live} live",
                 crate::model::plural(board.sessions.len(), "session")
@@ -4785,7 +5000,7 @@ impl Workspace {
             .children(by_swarm.iter().take(3).enumerate().map(|(i, (swarm, n))| {
                 let name = swarm
                     .and_then(|id| board.swarm(id))
-                    .map_or("no swarm".to_string(), |s| s.name.clone());
+                    .map_or(crate::grouping::UNSORTED.to_lowercase(), |s| s.name.clone());
                 let short: String = if name.chars().count() > 18 {
                     format!("{}…", name.chars().take(17).collect::<String>())
                 } else {
@@ -5077,6 +5292,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &ComposeLoopText, window, cx| {
                 this.compose(ComposerMode::LoopText(a.0, a.1), window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::ToggleHowItRuns, _, cx| {
+                    this.how_it_runs = !this.how_it_runs;
+                    cx.notify();
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::SelectNeighbor, _, cx| {
+                    let dir = a.0;
+                    this.with_canvas(cx, |c, cx| c.select_neighbor(dir, cx));
+                }),
+            )
             .on_action(cx.listener(|this, a: &TogglePlanning, _, cx| {
                 let id = a.0;
                 this.refresh_saved_loops(cx);
@@ -5089,8 +5316,8 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
-                cx.listener(|this, a: &crate::commands::ImportLoopFile, _, cx| {
-                    this.import_loop_file(a.0, cx)
+                cx.listener(|this, a: &crate::commands::ImportLoopFile, window, cx| {
+                    this.import_loop_file(a.0, window, cx)
                 }),
             )
             .on_action(cx.listener(Self::toggle_planning_selected))
@@ -5297,13 +5524,17 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::new_swarm_from_loop))
             .on_action(
-                cx.listener(|this, a: &crate::commands::UseLoop, _, cx| this.use_loop(a, cx)),
+                cx.listener(|this, a: &crate::commands::UseLoop, window, cx| {
+                    this.use_loop(a, window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, a: &crate::commands::CopyLoop, _, cx| this.copy_loop(a, cx)),
             )
             .on_action(
-                cx.listener(|this, a: &crate::commands::PasteLoop, _, cx| this.paste_loop(a, cx)),
+                cx.listener(|this, a: &crate::commands::PasteLoop, window, cx| {
+                    this.paste_loop(a, window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, a: &crate::commands::ComposeSaveLoop, window, cx| {
@@ -5473,6 +5704,59 @@ pub(crate) fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::p
     crate::acp::cwd_for(path)
 }
 
+/// "How it runs ▸ default model · default permissions · Up to 5 rounds · …": the
+/// folded part of the planning inspector, and what's in it at a glance.
+fn how_it_runs_row(
+    id: &'static str,
+    open: bool,
+    summary: String,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::commands::ToggleHowItRuns), cx)
+        })
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text)
+                .hover(|d| d.text_color(theme.accent))
+                .child(if open {
+                    "How it runs ▾"
+                } else {
+                    "How it runs ▸"
+                }),
+        )
+        .when(!open, |d| {
+            d.child(div().text_xs().text_color(theme.text_faint).child(summary))
+        })
+}
+
+/// A loop text field's first lines as people read them: `{{goal}}` shown
+/// as "$goal" in the accent colour (editing still shows the raw text).
+fn prompt_preview(text: &str, accent: gpui::Hsla) -> gpui::AnyElement {
+    let (shown, ranges) = crate::loops::prompt_display(text);
+    gpui::StyledText::new(shown)
+        .with_highlights(ranges.into_iter().map(|r| {
+            (
+                r,
+                gpui::HighlightStyle {
+                    color: Some(accent),
+                    ..Default::default()
+                },
+            )
+        }))
+        .into_any_element()
+}
+
 /// Colors for inspector chips, so helpers outside `render_inspector` can
 /// draw the same chips.
 struct ChipStyle {
@@ -5555,6 +5839,16 @@ fn store_images_in(dir: &std::path::Path, attachments: &[Attachment]) -> Vec<std
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_repository_goes_by_its_folder_name() {
+        use std::path::Path;
+        assert_eq!(
+            super::repo_name(Path::new("/Users/me/src/overhead")).as_deref(),
+            Some("overhead")
+        );
+        assert_eq!(super::repo_name(Path::new("/")), None);
+    }
+
     #[test]
     fn sent_images_are_stored_once_by_content() {
         let dir = std::env::temp_dir().join(format!("overhead-images-{}", std::process::id()));
