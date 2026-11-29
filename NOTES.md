@@ -2412,3 +2412,13 @@ Landing notes:
   columns stretch to the box and it never overflows (so never scrolls).
 - Git (worktree) icons on the canvas have a tooltip; the Prompt field's
   description says what $goal/$round/$limit become.
+
+## Critique fixes 3/6: edge tabs in the gaps, centred far headers (fix/edge-tab-clear)
+
+- The off-screen "↓ ●" tabs slide along their edge to the nearest spot
+  that covers no card or branch (`clear_spot`, 4px steps, 4px room; the
+  on-screen rects come from this frame's hit rects). If the whole edge is
+  covered they stay where they were.
+- Zoomed out (level of detail), group names (and their labels) are centred
+  over the group like the dots' names under them; labels sit in the same
+  centred row instead of at an estimated offset.
