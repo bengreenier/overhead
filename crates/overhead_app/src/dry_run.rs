@@ -194,6 +194,16 @@ impl DryRun {
         if matches!(run.state, RunState::Finished(_)) {
             return Vec::new();
         }
+        // The words the diagram's ports and edges use ("Approved",
+        // "Changes requested"), so a pick reads like the line it takes.
+        let fans_out = plan.fans_out();
+        let both = |work: &StepWork| {
+            let (pass, fail) = loops::outcome_words(work, fans_out);
+            vec![
+                (loops::capitalize(pass), Outcome::Pass),
+                (loops::capitalize(fail), Outcome::Fail),
+            ]
+        };
         let named = |options: &[String]| {
             options
                 .iter()
@@ -217,16 +227,13 @@ impl DryRun {
                 } else if t.merging {
                     vec![
                         ("Merged".into(), Outcome::Pass),
-                        ("Conflict".into(), Outcome::Fail),
+                        ("Didn't merge".into(), Outcome::Fail),
                     ]
                 } else if t.asking.is_some() {
                     let StepWork::Human { options, .. } = &step.work else {
                         return None;
                     };
-                    let mut c = vec![
-                        ("Approve".into(), Outcome::Pass),
-                        ("Send back".into(), Outcome::Fail),
-                    ];
+                    let mut c = both(&step.work);
                     c.extend(named(options));
                     c
                 } else if jev.contains(&t.id) {
@@ -240,10 +247,7 @@ impl DryRun {
                     let StepWork::Check { codes, .. } = &step.work else {
                         return None;
                     };
-                    let mut c = vec![
-                        ("Passes".into(), Outcome::Pass),
-                        ("Fails".into(), Outcome::Fail),
-                    ];
+                    let mut c = both(&step.work);
                     let mut seen = Vec::new();
                     for code in codes {
                         if !seen.contains(&code.outcome) {
@@ -258,17 +262,14 @@ impl DryRun {
                 } else if !t.active.is_empty() {
                     match &step.work {
                         StepWork::Agent { decides: true, .. } => vec![
-                            ("Says it's done".into(), Outcome::Pass),
-                            ("Not done yet".into(), Outcome::Fail),
+                            ("Done".into(), Outcome::Pass),
+                            ("Not done".into(), Outcome::Fail),
                         ],
                         StepWork::Agent { .. } => {
                             vec![("Finishes its turn".into(), Outcome::Pass)]
                         }
                         StepWork::Judge { options, .. } => {
-                            let mut c = vec![
-                                ("Pass".into(), Outcome::Pass),
-                                ("Fail".into(), Outcome::Fail),
-                            ];
+                            let mut c = both(&step.work);
                             c.extend(named(options));
                             c
                         }
@@ -530,7 +531,7 @@ mod tests {
         pick(&mut run, "Finishes its turn");
         pick(&mut run, "Fails");
         assert_eq!(run.waiting()[0].title, "decide");
-        pick(&mut run, "Approve");
+        pick(&mut run, "You approve");
         pick(&mut run, "Merged");
         assert_eq!(run.finished().as_deref(), Some("done"));
         assert!(run.log.iter().any(|l| l == "check: Fails"), "{:?}", run.log);
@@ -581,11 +582,11 @@ mod tests {
         plan.apply(&LoopChange::MaxIterations(3));
         let (board, swarm) = board_with(plan);
         let mut run = DryRun::start(&board, swarm).unwrap();
-        pick(&mut run, "Says it's done");
+        pick(&mut run, "Done");
         pick(&mut run, "needs tests");
         assert_eq!(run.round(), 2, "back to the entry: a new round");
-        pick(&mut run, "Says it's done");
-        pick(&mut run, "Pass");
+        pick(&mut run, "Done");
+        pick(&mut run, "Approved");
         assert_eq!(run.finished().as_deref(), Some("done"));
         // A plan with problems doesn't start.
         let mut broken = LoopPlan::default();

@@ -607,7 +607,7 @@ impl Render for Composer {
                 let aim = match field {
                     crate::loops::TextField::Goal => format!("Goal for {name}"),
                     crate::loops::TextField::Prompt => format!(
-                        "Loop prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}"
+                        "Loop prompt for {name} · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{max_iterations}}}} {{{{previous}}}} {{{{marker}}}}"
                     ),
                     crate::loops::TextField::Marker => {
                         format!("{name}: the loop is done when a reply contains…")
@@ -636,7 +636,7 @@ impl Render for Composer {
                             format!(" · results: {}", names.join(" "))
                         };
                         format!(
-                            "{name}: step prompt · {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}{results}"
+                            "{name}: step prompt · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{previous}}}} {{{{candidates}}}} {{{{winner}}}}{results}"
                         )
                     }
                     crate::loops::TextField::StepCommand(_) => {
@@ -652,7 +652,7 @@ impl Render for Composer {
                         format!("{name}: check command (exit 0 passes; empty for none)")
                     }
                     crate::loops::TextField::JudgePrompt => format!(
-                        "Judge prompt for {name} · {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
+                        "Judge prompt for {name} · placeholders: {{{{goal}}}} {{{{iteration}}}} {{{{candidates}}}} {{{{winner}}}}"
                     ),
                 };
                 (aim, true)
@@ -661,8 +661,11 @@ impl Render for Composer {
                 let label = placements(board)
                     .into_iter()
                     .find(|(_, q)| *q == p)
-                    .map_or_else(|| "No swarm".to_string(), |(l, _)| l);
-                (format!("New agent in {label}"), true)
+                    .map(|(l, _)| l);
+                match label {
+                    Some(label) => (format!("New agent in {label}"), true),
+                    None => ("New agent".to_string(), true),
+                }
             }
             (_, Some(t)) => {
                 let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
@@ -709,7 +712,7 @@ impl Render for Composer {
                 "What should this swarm achieve?"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Prompt) => {
-                "The prompt each iteration sends…"
+                "The prompt each round sends…"
             }
             ComposerMode::LoopText(_, crate::loops::TextField::Marker) => "<promise>DONE</promise>",
             ComposerMode::LoopText(_, crate::loops::TextField::Check)
