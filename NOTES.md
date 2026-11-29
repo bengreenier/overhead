@@ -2438,12 +2438,10 @@ Landing notes:
 
 ## Critique fixes 5/6: wording and minors (fix/wording-and-minors)
 
-- A session's first branch is headed by its opening prompt (one line, 36
-  characters so it ends in "…" beside the status; the session's name when
-  there's no prompt), not "Trunk" (Paint.names). The session's name was
-  tried first but repeated the title line just above the card; the user
-  asked for the prompt. Note the body's first entry is that same prompt
-  in full, so the heading previews it.
+- A session's first branch has no heading text (just its dot and status),
+  not "Trunk". Its name repeated the title line just above the card and
+  its opening prompt repeated the boxed prompt just below; the user chose
+  the empty heading.
 - Settings: a closed "More ▸" shows only while the pointer is over its
   setting (gpui `group("setting")` + `group_hover`; transparent text keeps
   its room so nothing jumps); the agent box reads as one line ("From
