@@ -236,6 +236,11 @@ pub struct SelectPlanStep(pub SwarmId, pub Option<crate::loops::StepId>);
 #[action(namespace = overhead, no_json)]
 pub struct RevealFile(pub std::path::PathBuf);
 
+/// Scroll a branch back to its latest output and follow it again.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct FollowLatest(pub Target);
+
 /// Enter (or leave) planning mode for swarm `.0`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

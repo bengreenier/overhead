@@ -354,8 +354,10 @@ project.
         Left: ~22 ms relayouts when ~400 sessions change per poll
         (per-branch layout / staggering if it ever matters).
   - [ ] Min zoom 3–5% or a galaxy band; abbreviated swarm names far out.
-  - [ ] Collapse edge beacons per edge with a count; group needs-you.
-  - [ ] Reap idle `claude` processes, resume on demand.
+  - [x] Collapse edge beacons per edge with a count; group needs-you.
+        (Already done: one tab per edge, "↓ 3"; top-bar swarm chips.)
+  - [x] Reap idle `claude` processes, resume on demand. (Already done:
+        "Idle agents sleep", `sleep_idle_agents`, above.)
 - [x] [P1] **Long Exposure visual world** (2026-11-25; the user's "galaxy
       of thoughts / neurons" brief, chosen from three directions shown as a
       Claude artifact). Rules in DESIGN.md. Night palette (amber = needs
@@ -464,8 +466,13 @@ project.
         zooms. A thumb shows position; find jumps scroll to the match. The
         real swarm board went from boxes thousands of px tall to fitting on
         one screen at 100%.
-    - [ ] Maybe a setting for the cap, and a "↓ new output" hint while
-          scrolled up on a live branch.
+    - [x] Settings → Canvas → Branch height (Short 280 / Medium 420 /
+          Tall 640 / Very tall 960, into `LayoutConfig::max_entries_height`),
+          and a "↓ new output" pill at the bottom of a live branch you've
+          scrolled up on (`FollowLatest` → `CanvasView::follow_latest`
+          drops its scroll so it follows again). 2026-11-28,
+          `feat/box-height-and-new-output`; verified live on a streaming
+          board.
   - [x] [P1] **Need-input highlight is taller than the box it marks.**
         The pulse overlay wasn't clipped, so a ring around a box taller
         than the view ran over the status bar and composer. Now drawn under
@@ -883,8 +890,9 @@ project.
   markdown/Kbd/Tooltip/Menu. Canvas, layout, terminal and domain stay ours.
   Open decisions are listed in the doc.
 - [ ] Terminals, next (selection/⌘C done; IME and scrollback in PRs):
-      mouse reporting to apps, cursor blink, drag-to-resize, a terminal font
-      setting. Real
+      mouse reporting to apps, cursor blink, drag-to-resize and a terminal
+      font setting are done (see "Terminal niceties" / "Terminal mouse").
+      Real
       terminals untested on Linux beyond CI's PTY test.
 - [ ] [P2] Bump the pinned adapter (`v0.110.0` in `scripts/fetch-claude-acp.sh`)
       deliberately; v0.110.1 shipped without binaries.
