@@ -2480,3 +2480,10 @@ Landing notes:
   and `$name.field` references convert ("$HOME", "$5", "$1.50" stay);
   `{{…}}` typed directly still works. A word right after a variable is
   braced (`${winner}FEEDBACK`) so it reads back.
+
+## Critique 35 fixes 2/3: "Add after" over the lines (fix/add-toolbar-clear)
+
+- The selected step's "Add after" bar was in the card layer, under the
+  plan's lines, so a loop-back arc ran through its words. It's now painted
+  after the plan's lines (`plan_toolbars`); its solid background covers
+  the arc where they cross.
