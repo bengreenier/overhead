@@ -3712,6 +3712,13 @@ fn render_card(
     // title on screen (stopping short of the card's right edge).
     let left = cam.to_screen(a.rect);
     let stick = (-left.x).clamp(0., (left.w - 200. * z).max(0.));
+    // Labels only while the whole title fits beside them: with the card
+    // half off screen, the title shrank to "D" and its chips stayed whole.
+    let marks = annotation.filter(|an| {
+        let room = left.w - stick - (12. + 12. + 8. + 8.) * z;
+        let title_w = session.title.chars().count() as f32 * 14. * z * 0.55;
+        title_w + marks_width(an, z) + 8. * z <= room
+    });
     let header = div()
         .flex()
         .flex_none()
@@ -3737,7 +3744,7 @@ fn render_card(
                 .text_color(theme.text)
                 .child(session.title.clone()),
         )
-        .children(annotation.map(|a| annotation_marks(a, z, theme)))
+        .children(marks.map(|a| annotation_marks(a, z, theme)))
         // No kind badge: the body (branches or a terminal) says what it is.
         .child(
             div()
@@ -3775,6 +3782,24 @@ fn render_card(
 }
 
 /// Label chips (the first few, then "+n") and ✎ when there's a note.
+/// About how wide `annotation_marks` draws (chips, "+n", the note mark).
+fn marks_width(a: &crate::model::Annotation, z: f32) -> f32 {
+    let chips: f32 = a
+        .labels
+        .iter()
+        .chain(a.auto_labels.iter())
+        .take(3)
+        .map(|l| (l.chars().count() as f32 * 10.5 * 0.55 + 16.) * z + 4. * z)
+        .sum();
+    let more = if a.labels.len() + a.auto_labels.len() > 3 {
+        20. * z
+    } else {
+        0.
+    };
+    let note = if a.note.is_empty() { 0. } else { 18. * z };
+    chips + more + note
+}
+
 fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui::Div {
     const SHOWN: usize = 3;
     // A person's labels first, then the metadata model's (fainter).

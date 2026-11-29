@@ -2506,3 +2506,10 @@ Landing notes:
   "See it" row: the help sheet and find (both new shots); plan.png re-shot
   (panel without Edit… buttons, `$` variables). Same scratch-home demo
   capture as before.
+
+## A session's title before its tags (fix/title-before-tags, 2026-11-28)
+
+- A card's header drew its label chips at full width and let the title
+  shrink, so with the card half off the left edge it read "D [needs
+  review] [auth]". The chips are now left out unless the whole title fits
+  beside them (`marks_width` estimates them); with room they show as before.
