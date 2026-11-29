@@ -61,10 +61,11 @@ pub enum AgentSource {
 impl AgentSource {
     pub fn label(self) -> &'static str {
         match self {
+            // Shown as "from …" under Settings → Agents.
             AgentSource::Env => "$OVERHEAD_AGENT",
-            AgentSource::Setting => "Settings",
-            AgentSource::Path => "claude-agent-acp on PATH",
-            AgentSource::Bundled => "bundled (scripts/fetch-claude-acp.sh)",
+            AgentSource::Setting => "your choice here",
+            AgentSource::Path => "claude-agent-acp on your PATH",
+            AgentSource::Bundled => "the copy bundled with overhead",
         }
     }
 }

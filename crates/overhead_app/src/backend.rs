@@ -315,7 +315,11 @@ fn demo_judge(prompt: &str) -> Option<Vec<Entry>> {
 /// progress, done on iteration 3.
 fn demo_iteration(prompt: &str) -> Option<Vec<Entry>> {
     use EntryKind::*;
-    let rest = prompt.split("This is iteration ").nth(1)?;
+    // "This is iteration" in plans saved before loops said "round".
+    let rest = prompt
+        .split("This is round ")
+        .nth(1)
+        .or_else(|| prompt.split("This is iteration ").nth(1))?;
     let n: u32 = rest.split_whitespace().next()?.parse().ok()?;
     let marker = prompt
         .split("end your reply with ")
@@ -326,7 +330,7 @@ fn demo_iteration(prompt: &str) -> Option<Vec<Entry>> {
     let mut entries = vec![
         Entry::new(
             Thought,
-            format!("Iteration {n}: measure, then remove the biggest cost."),
+            format!("Round {n}: measure, then remove the biggest cost."),
         ),
         Entry::new(Tool, "hyperfine --warmup 3 ./target/release/overhead"),
     ];
