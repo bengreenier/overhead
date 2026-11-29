@@ -2060,8 +2060,9 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
 - A Jev dry-run step notes why it offers two picks and where the line is
   ("…passes at 0.80 or more"); test covers it.
 - Settings: the page fades out at the bottom while there's more below
-  (`SettingsOverlay.scroll` / `more_below`, re-measured a frame after a
-  page opens and on scroll), and each page opens at its top (the last
+  (`SettingsOverlay.scroll` / `more_below`: after every frame it looks
+  again and redraws only if the answer changed, so a page opening, a
+  "More" unfolding or a scroll all update it and it settles when idle), and each page opens at its top (the last
   page's scroll used to carry over).
 - Zoomed-out overlaps at 22–30%: the compact layout gives every branch
   and terminal exactly `COMPACT_HEIGHT` (short ones used to get less, so
@@ -2071,3 +2072,8 @@ Plan page: https://claude.ai/artifact/RBcAMCKpTgbv3nMZKiH3Fp (private).
   rising into the swarm's title ("No swarm" over "scratch"). Compact
   boards with short branches are a little taller; the test now states
   "every row a star's room".
+- Landing order notes: #127 (accessibility) overlaps #125 (planning
+  behaviour) in two places. The composer hint needs both: `match (focused,
+  on_plan)` with a `(false, false) if terminal_selected => "⌘L to type"`
+  arm. Both `on_action`s (ToggleHowItRuns, SelectNeighbor) stay. Resolved
+  and checked together on a scratch merge of all thirteen branches.

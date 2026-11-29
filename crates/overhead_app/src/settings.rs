@@ -782,9 +782,6 @@ pub struct SettingsOverlay {
     scroll: gpui::ScrollHandle,
     /// What the last frame showed: more below the fold.
     more_below: bool,
-    /// The page last measured for that (a new page measures after its
-    /// first frame).
-    measured: Option<Section>,
 }
 
 impl EventEmitter<DismissEvent> for SettingsOverlay {}
@@ -802,7 +799,6 @@ impl SettingsOverlay {
             section: Section::General,
             scroll: gpui::ScrollHandle::new(),
             more_below: false,
-            measured: None,
         }
     }
 
@@ -1052,6 +1048,15 @@ fn render_setting(
     }
 }
 
+impl SettingsOverlay {
+    /// Whether the page goes on below what shows (as last laid out).
+    fn scrolls_further(&self) -> bool {
+        let max = f32::from(self.scroll.max_offset().height);
+        let at = -f32::from(self.scroll.offset().y);
+        max > 1. && at < max - 1.
+    }
+}
+
 impl Render for SettingsOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
@@ -1100,18 +1105,17 @@ impl Render for SettingsOverlay {
                     .child(section.label())
             }));
 
-        // Whether the page goes on below what shows (from the last layout;
-        // when that changes, look again next frame, after this one lays out).
-        let more_below = {
-            let max = f32::from(self.scroll.max_offset().height);
-            let at = -f32::from(self.scroll.offset().y);
-            max > 1. && at < max - 1.
-        };
-        if more_below != self.more_below || self.measured != Some(self.section) {
-            self.more_below = more_below;
-            self.measured = Some(self.section);
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
-        }
+        // The fade follows the page: after each frame lays out (a new page,
+        // a row opening, a scroll), look again and redraw only if the
+        // answer changed, so this settles instead of redrawing forever.
+        let more_below = self.more_below;
+        cx.on_next_frame(window, |this, _, cx| {
+            let now = this.scrolls_further();
+            if now != this.more_below {
+                this.more_below = now;
+                cx.notify();
+            }
+        });
         let panel = div()
             .id("settings-panel")
             .w(px(760.))
