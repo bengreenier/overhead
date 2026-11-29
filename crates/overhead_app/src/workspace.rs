@@ -1747,36 +1747,37 @@ impl Workspace {
                     FieldControl::Text(text) => {
                         let value = text.value(s);
                         let preview: String = value.lines().take(4).collect::<Vec<_>>().join("\n");
+                        // Click the text to edit it in the bar below (an
+                        // "Edit…" button beside it did the same).
+                        let action = ComposeLoopText(swarm, text);
+                        let accent = theme.accent;
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(theme.background)
-                                    .text_color(if value.trim().is_empty() {
-                                        theme.text_faint
-                                    } else {
-                                        theme.text
-                                    })
-                                    .font_family(crate::text::MONO_FONT)
-                                    .text_xs()
-                                    .max_h(px(96.))
-                                    .overflow_hidden()
-                                    .child(if value.trim().is_empty() {
-                                        "Not set".into_any_element()
-                                    } else {
-                                        prompt_preview(&preview, theme.accent)
-                                    }),
-                            )
-                            .child(div().flex().child(chip(
-                                format!("edit-{i}"),
-                                "Edit…".into(),
-                                false,
-                                Box::new(ComposeLoopText(swarm, text)),
-                            )))
+                            .id(SharedString::from(format!("edit-{i}")))
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.background)
+                            .bg(theme.background)
+                            .cursor_pointer()
+                            .hover(move |d| d.border_color(accent))
+                            .tooltip(crate::tooltip::tip("Edit in the bar below"))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(action.boxed_clone(), cx)
+                            })
+                            .text_color(if value.trim().is_empty() {
+                                theme.text_faint
+                            } else {
+                                theme.text
+                            })
+                            .font_family(crate::text::MONO_FONT)
+                            .text_xs()
+                            .max_h(px(96.))
+                            .overflow_hidden()
+                            .child(if value.trim().is_empty() {
+                                "Not set · click to write it".into_any_element()
+                            } else {
+                                prompt_preview(&preview, theme.accent)
+                            })
                             .into_any_element()
                     }
                 };
@@ -1962,7 +1963,7 @@ impl Workspace {
         style: &ChipStyle,
         cx: &App,
     ) -> impl IntoElement {
-        use crate::loops::{LoopChange, NewStep, StepControl};
+        use crate::loops::{LoopChange, StepControl};
         let theme = cx.global::<Theme>();
         let fields = crate::loops::step_fields()
             .into_iter()
@@ -1980,36 +1981,36 @@ impl Workspace {
                         let text = make(step.id);
                         let value = text.value(s);
                         let preview: String = value.lines().take(4).collect::<Vec<_>>().join("\n");
+                        // Click the text to edit it in the bar below.
+                        let action = ComposeLoopText(swarm, text);
+                        let accent = style.accent;
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(style.background)
-                                    .text_color(if value.trim().is_empty() {
-                                        style.faint
-                                    } else {
-                                        style.text
-                                    })
-                                    .font_family(crate::text::MONO_FONT)
-                                    .text_xs()
-                                    .max_h(px(96.))
-                                    .overflow_hidden()
-                                    .child(if value.trim().is_empty() {
-                                        "Not set".into_any_element()
-                                    } else {
-                                        prompt_preview(&preview, style.accent)
-                                    }),
-                            )
-                            .child(div().flex().child(style.chip(
-                                format!("step-edit-{i}"),
-                                "Edit…".into(),
-                                false,
-                                Box::new(ComposeLoopText(swarm, text)),
-                            )))
+                            .id(SharedString::from(format!("step-edit-{i}")))
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(style.background)
+                            .bg(style.background)
+                            .cursor_pointer()
+                            .hover(move |d| d.border_color(accent))
+                            .tooltip(crate::tooltip::tip("Edit in the bar below"))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(action.boxed_clone(), cx)
+                            })
+                            .text_color(if value.trim().is_empty() {
+                                style.faint
+                            } else {
+                                style.text
+                            })
+                            .font_family(crate::text::MONO_FONT)
+                            .text_xs()
+                            .max_h(px(96.))
+                            .overflow_hidden()
+                            .child(if value.trim().is_empty() {
+                                "Not set · click to write it".into_any_element()
+                            } else {
+                                prompt_preview(&preview, style.accent)
+                            })
                             .into_any_element()
                     }
                     StepControl::Choice(options) => div()
@@ -2178,9 +2179,10 @@ impl Workspace {
                             .text_color(style.text)
                             .child(format!("Step · {}", step.title)),
                     )
+                    // "Close", not ✕: the card's × deletes the step.
                     .child(style.chip(
                         "step-close".into(),
-                        "✕".into(),
+                        "Close".into(),
                         false,
                         Box::new(SelectPlanStep(swarm, None)),
                     )),
@@ -2192,21 +2194,7 @@ impl Workspace {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(div().text_color(style.faint).child("Add after:"))
-                    .children(NewStep::ALL.iter().map(|kind| {
-                        style.chip(
-                            format!("step-add-{}", kind.label()),
-                            kind.label().into(),
-                            false,
-                            Box::new(UpdateLoop(
-                                swarm,
-                                LoopChange::AddStep {
-                                    after: step.id,
-                                    kind: *kind,
-                                },
-                            )),
-                        )
-                    }))
+                    // Adding steps is on the canvas, under the card.
                     .child(div().flex_1())
                     .when(s.plan.steps.len() > 1, |d| {
                         d.child(style.chip(
