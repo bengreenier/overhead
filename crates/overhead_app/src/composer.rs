@@ -13,11 +13,13 @@ use gpui::{
 use crate::backend::Attachment;
 
 use crate::canvas::CanvasView;
+use crate::commands;
 use crate::commands::{
     AnswerWithText, BranchAt, ComposeFork, ComposeNewSession, ComposeNewSessionIn, ComposeReply,
     ForkWithPrompt, SendMessage, StartSession, placements, target_label,
 };
 use crate::input::{InputEvent, TextInput};
+use crate::keymap::keys;
 use crate::model::{Board, Placement, SessionBody, Target};
 use crate::text::UI_FONT;
 use crate::theme::Theme;
@@ -811,13 +813,30 @@ impl Render for Composer {
                 let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
                 (format!("{} · {status}", target_label(board, t)), true)
             }
-            (_, None) if self.selected_terminal(cx).is_some() => (
-                "Terminal: click it or ⌘L to type · ⌘E back to the canvas · ⌘V pastes".into(),
-                false,
-            ),
+            (_, None) if self.selected_terminal(cx).is_some() => {
+                let mut hint = "Terminal: click it".to_string();
+                if let Some(k) = keys(cx, &commands::ComposeReply) {
+                    hint.push_str(&format!(" or {k}"));
+                }
+                hint.push_str(" to type");
+                if let Some(k) = keys(cx, &commands::BlurTerminal) {
+                    hint.push_str(&format!(" · {k} back to the canvas"));
+                }
+                if let Some(k) = keys(cx, &commands::TerminalPaste) {
+                    hint.push_str(&format!(" · {k} pastes"));
+                }
+                (hint, false)
+            }
             (_, None) => (
-                "Nothing selected: click a branch to reply to it, or start a new session (⌘N)"
-                    .into(),
+                match keys(cx, &commands::ComposeNewSession) {
+                    Some(k) => format!(
+                        "Nothing selected: click a branch to reply to it, or start a new session ({k})"
+                    ),
+                    None => {
+                        "Nothing selected: click a branch to reply to it, or start a new session"
+                            .to_string()
+                    }
+                },
                 false,
             ),
         };
@@ -831,14 +850,25 @@ impl Render for Composer {
                 .node(&t)
                 .is_some_and(|n| n.permission.is_some() && n.question.is_none())
         });
-        let placeholder = match self.mode {
+        let approve_keys = match (
+            keys(cx, &commands::AllowSelected),
+            keys(cx, &commands::RejectSelected),
+        ) {
+            (Some(a), Some(r)) => format!(" ({a} / {r})"),
+            (Some(k), None) | (None, Some(k)) => format!(" ({k})"),
+            (None, None) => String::new(),
+        };
+        let stop_keys = keys(cx, &commands::InterruptSelected)
+            .map(|k| format!(" Stop it with {k}."))
+            .unwrap_or_default();
+        let approving_text =
+            format!("Waiting for your approval: type yes or no{approve_keys}, or add why…");
+        let subagent_text =
+            format!("A subagent is run by its agent: reply on the parent branch.{stop_keys}");
+        let placeholder: &str = match self.mode {
             ComposerMode::Reply if ready && answering => "Answer the question…",
-            ComposerMode::Reply if ready && approving => {
-                "Waiting for your approval: type yes or no (⌘Y / ⇧⌘Y), or add why…"
-            }
-            ComposerMode::Reply | ComposerMode::Fork if ready && subagent => {
-                "A subagent is run by its agent: reply on the parent branch. Stop it with ⌘."
-            }
+            ComposerMode::Reply if ready && approving => &approving_text,
+            ComposerMode::Reply | ComposerMode::Fork if ready && subagent => &subagent_text,
             ComposerMode::Reply if ready => "Reply…",
             ComposerMode::Fork if ready => "Describe the alternative to explore…",
             ComposerMode::NewSession(_) => "What should the new agent work on?",
@@ -875,8 +905,8 @@ impl Render for Composer {
                 .and_then(|n| n.question.as_ref())
                 .and_then(|q| q.typing_field())
                 .map(|f| format!("Answer “{}”…", crate::model::QuestionForm::label_of(f)).into())
-                .unwrap_or(placeholder.into()),
-            _ => placeholder.into(),
+                .unwrap_or_else(|| placeholder.to_string().into()),
+            _ => placeholder.to_string().into(),
         };
         self.input
             .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
@@ -984,19 +1014,20 @@ impl Render for Composer {
                     })
                     .child(aim),
             )
-            .child(
-                div()
-                    .text_color(theme.text_faint)
-                    .child(match (focused, on_plan) {
-                        (true, true) => "↵ apply · ⇧↵ newline · esc canvas",
-                        (true, false) => "↵ send · ⇧↵ newline · esc canvas",
-                        // ⌘L lands here (set_mode turns replying into editing).
-                        (false, true) => "⌘L to edit",
-                        // ⌘L goes into the terminal, not a reply.
-                        (false, false) if terminal_selected => "⌘L to type",
-                        (false, false) => "⌘L to reply",
-                    }),
-            );
+            .child(div().text_color(theme.text_faint).child({
+                // The reply shortcut lands on the plan while one is open
+                // (set_mode turns replying into editing) and goes into a
+                // selected terminal.
+                let reply = keys(cx, &commands::ComposeReply);
+                match (focused, on_plan, reply) {
+                    (true, true, _) => "↵ apply · ⇧↵ newline · esc canvas".to_string(),
+                    (true, false, _) => "↵ send · ⇧↵ newline · esc canvas".to_string(),
+                    (false, _, None) => String::new(),
+                    (false, true, Some(k)) => format!("{k} to edit"),
+                    (false, false, Some(k)) if terminal_selected => format!("{k} to type"),
+                    (false, false, Some(k)) => format!("{k} to reply"),
+                }
+            }));
 
         div()
             .flex()

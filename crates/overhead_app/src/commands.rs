@@ -604,37 +604,6 @@ impl PaletteItem {
     }
 }
 
-/// Top-level commands that take no arguments, with display labels. The
-/// palette lists these and the Keybindings settings page shows their bindings.
-pub fn keybound_commands() -> Vec<(&'static str, Box<dyn Action>)> {
-    vec![
-        ("Command palette", Box::new(ToggleCommandPalette)),
-        ("Open settings", Box::new(ToggleSettings)),
-        ("Zoom in", Box::new(ZoomIn)),
-        ("Zoom out", Box::new(ZoomOut)),
-        ("Zoom to fit", Box::new(ZoomToFit)),
-        ("Actual size", Box::new(ActualSize)),
-        ("New agent session", Box::new(ComposeNewSession)),
-        ("New terminal session", Box::new(NewTerminalSession)),
-        ("Leave terminal", Box::new(BlurTerminal)),
-        ("Paste into terminal", Box::new(TerminalPaste)),
-        ("Reply to selected branch", Box::new(ComposeReply)),
-        ("Fork selected branch with prompt", Box::new(ComposeFork)),
-        ("Explore alternatives", Box::new(ExploreAlternatives)),
-        ("Next branch needing input", Box::new(NextNeedsInput)),
-        ("Interrupt selected branch", Box::new(InterruptSelected)),
-        ("Choose selected branch", Box::new(ChooseSelectedBranch)),
-        ("Allow selected request", Box::new(AllowSelected)),
-        ("Reject selected request", Box::new(RejectSelected)),
-        ("Delete selected session", Box::new(DeleteSelectedSession)),
-        (
-            "Plan selected swarm's loop",
-            Box::new(TogglePlanningSelected),
-        ),
-        ("Quit", Box::new(Quit)),
-    ]
-}
-
 /// What the palette needs to know to build context-sensitive commands.
 pub struct CommandContext<'a> {
     pub board: &'a Board,

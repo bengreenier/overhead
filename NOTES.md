@@ -2304,3 +2304,37 @@ Left for a next round:
 Landing notes:
 - #121 → #123 → #126 is a stack.
 - #127 conflicts with #125 in two places (see section F).
+
+## Configurable keybindings (feat/configurable-keys, 2026-11-28)
+
+- `keymap.rs` is the one table of changeable shortcuts (id, label, default
+  keys, key context, action). `main.rs` binds from it via `rebind_keys`
+  (clear → bind → `set_menus` again so menu items show the new keys), at
+  launch and whenever `Settings::keybindings` changes.
+- Settings stores only changes: `[keybindings] zoom_in = ["cmd-k"]` (empty
+  list = no shortcut). An entry equal to the defaults is dropped, so future
+  default changes still reach people who never touched that shortcut.
+- Settings → Keybindings: click a chip, press keys. Recording uses
+  `cx.intercept_keystrokes` + `stop_propagation`, so pressing a key that's
+  already bound records it instead of running it; esc cancels. "Remove it"
+  unbinds, "Reset" per row, "Reset all".
+- Rules: needs ⌘ or ⌃ (app-wide bindings beat typing, so plain/⇧/⌥ keys
+  would break terminals and text fields). A key another shortcut in the
+  same context had moves (that one keeps its other keys, or none) and the
+  page says "⌘K moved from Command palette". Shortcuts in different
+  contexts may share keys (⌘C: reply vs terminal copy).
+- Fixed on purpose: text-editing keys (`input::bindings`), esc in
+  Settings, ⌫/⌦ deleting a plan step.
+- Every hint that named a key ("⌘L to reply", "Undo ⌘Z", "⌘J goes through
+  them all", find's "⇧⌘G prev", approval/subagent hints, the top bar) now
+  reads `keymap::keys(cx, …)` and drops the key when it's unbound. Agent-
+  facing text says "the human's command palette" instead of "⌘K".
+  `commands::keybound_commands` is gone (the table replaced it).
+- Verified live (repo mode): ⌘K → Zoom in moved it off the palette (top bar
+  showed ⇧⌘P), ⌘K then zoomed to 125%, settings.toml held the change and it
+  survived a restart, the View menu showed ⌘K on Zoom In, and a plain "j"
+  was refused with recording still open.
+- Landing: conflicts expected with #123/#125/#126/#127/#128 in composer
+  hints, `render_card`'s params (#128 adds `card_header`) and settings.rs.
+  Keep both sides; any new "⌘X" text those PRs add should become
+  `keymap::keys`.

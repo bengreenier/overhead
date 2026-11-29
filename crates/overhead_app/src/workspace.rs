@@ -826,8 +826,13 @@ impl Workspace {
             .collect();
         for (swarm, name, command) in waiting {
             if self.announced_approvals.insert((swarm, command.clone())) {
+                let palette = crate::keymap::keys(cx, &ToggleCommandPalette)
+                    .map(|k| format!(" ({k})"))
+                    .unwrap_or_default();
                 self.flash(
-                    format!("{name} wants to run `{command}`: approve it on the swarm or in ⌘K"),
+                    format!(
+                        "{name} wants to run `{command}`: approve it on the swarm or in the command palette{palette}"
+                    ),
                     cx,
                 );
             }
@@ -1297,10 +1302,16 @@ impl Workspace {
         if !custom {
             return apply(self, cx);
         }
+        let detail = match crate::keymap::keys(cx, &crate::commands::UndoDelete) {
+            Some(k) => format!(
+                "This loop has steps you edited; they'll be replaced. {k} in the plan brings them back."
+            ),
+            None => "This loop has steps you edited; they'll be replaced. Undo in the plan brings them back.".to_string(),
+        };
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             "Replace your steps?",
-            Some("This loop has steps you edited; they'll be replaced. ⌘Z in the plan brings them back."),
+            Some(&detail),
             &["Replace", "Cancel"],
             cx,
         );
@@ -2273,8 +2284,11 @@ impl Workspace {
         if !self.board.read(cx).is_subagent(target) {
             return false;
         }
+        let stop = crate::keymap::keys(cx, &crate::commands::InterruptSelected)
+            .map(|k| format!(" You can stop one with {k}."))
+            .unwrap_or_default();
         self.flash(
-            "Subagents are run by their agent: reply on the parent branch. You can stop one with ⌘.",
+            format!("Subagents are run by their agent: reply on the parent branch.{stop}"),
             cx,
         );
         true
@@ -3915,7 +3929,7 @@ impl Workspace {
             BoardAction::SaveLoop(swarm, source, name, description) => {
                 let path = self.write_saved_loop(*swarm, *source, name, description, cx)?;
                 Ok(format!(
-                    "Saved \"{name}\" to {}. It's listed by list_loop_templates and in the human's ⌘K.",
+                    "Saved \"{name}\" to {}. It's listed by list_loop_templates and in the human's command palette.",
                     path.display()
                 ))
             }
@@ -4905,7 +4919,7 @@ impl Workspace {
         )
     }
 
-    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
         let settings = cx.global::<Settings>();
         let board = self.board.read(cx);
@@ -4930,8 +4944,15 @@ impl Workspace {
             Vec::new()
         };
         let zoom = self.canvas.read(cx).zoom();
-        let palette_keys = window.keystroke_text_for(&ToggleCommandPalette);
-        let next_keys = window.keystroke_text_for(&NextNeedsInput);
+        // Unbound in Settings: no keys shown (gpui would show the action's
+        // name).
+        let palette_keys = crate::keymap::keys(cx, &ToggleCommandPalette)
+            .map(|k| format!("{k}  "))
+            .unwrap_or_default();
+        let next_keys = crate::keymap::keys(cx, &NextNeedsInput)
+            .map(|k| format!("  {k}"))
+            .unwrap_or_default();
+        let undo_keys = crate::keymap::keys(cx, &crate::commands::UndoDelete);
 
         let pill = |id: &'static str, label: String, tip: &'static str, action: Box<dyn Action>| {
             div()
@@ -4988,7 +5009,7 @@ impl Workspace {
                 d.child(
                     pill(
                         "needs-input",
-                        format!("● {waiting} need input  {next_keys}"),
+                        format!("● {waiting} need input{next_keys}"),
                         "Jump to the next branch waiting on you",
                         Box::new(NextNeedsInput),
                     )
@@ -5035,7 +5056,10 @@ impl Workspace {
             .children(self.recently_deleted.as_ref().map(|d| {
                 pill(
                     "undo-delete",
-                    format!("Deleted “{}” · Undo ⌘Z", d.session.title),
+                    match &undo_keys {
+                        Some(k) => format!("Deleted “{}” · Undo {k}", d.session.title),
+                        None => format!("Deleted “{}” · Undo", d.session.title),
+                    },
                     "Bring it back (its agent keeps running until this goes)",
                     Box::new(crate::commands::UndoDelete),
                 )
@@ -5128,7 +5152,7 @@ impl Workspace {
             ))
             .child(pill(
                 "palette",
-                format!("{palette_keys}  Commands"),
+                format!("{palette_keys}Commands"),
                 "Run a command, find a branch or change a setting",
                 Box::new(ToggleCommandPalette),
             ))
@@ -5549,7 +5573,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.text)
-            .child(self.render_status_bar(window, cx))
+            .child(self.render_status_bar(cx))
             // Cached: typing in the composer or opening overlays doesn't
             // re-render the canvas; it re-renders when it notifies itself.
             .child(

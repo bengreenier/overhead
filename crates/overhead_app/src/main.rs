@@ -18,6 +18,7 @@ mod fps;
 mod grouping;
 mod input;
 mod jev;
+mod keymap;
 mod layout;
 mod loop_library;
 mod loops;
@@ -41,8 +42,8 @@ mod tooltip;
 mod workspace;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
+    prelude::*, px, size,
 };
 
 use commands::{
@@ -51,13 +52,9 @@ use commands::{
     NextNeedsInput, Quit, RejectSelected, ToggleCommandPalette, ToggleSettings, UpdateSetting,
     ZoomIn, ZoomOut, ZoomToFit,
 };
-use settings::{CloseSettings, Settings};
+use settings::Settings;
 use theme::Theme;
 use workspace::Workspace;
-
-/// Where plain keys belong to the canvas: the workspace, but not a
-/// terminal or the Settings overlay.
-const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
 
 /// What the window shows.
 enum Launch {
@@ -107,6 +104,59 @@ fn load_or_quarantine(
             None
         }
     }
+}
+
+/// Bind every shortcut from the keymap table plus the user's changes, and
+/// rebuild the menus so they show the same keys. Runs at launch and
+/// whenever a shortcut changes.
+fn rebind_keys(cx: &mut App) {
+    let bindings = keymap::bindings(&cx.global::<Settings>().keybindings);
+    cx.clear_key_bindings();
+    cx.bind_keys(bindings);
+    cx.set_menus(menus());
+}
+
+fn menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "overhead".into(),
+            items: vec![MenuItem::action("Quit overhead", Quit)],
+        },
+        Menu {
+            name: "Session".into(),
+            items: vec![
+                MenuItem::action("New Agent Session…", ComposeNewSession),
+                MenuItem::action("New Terminal Session", NewTerminalSession),
+                MenuItem::separator(),
+                MenuItem::action("Reply to Selected Branch", ComposeReply),
+                MenuItem::action("Fork Selected Branch…", ComposeFork),
+                MenuItem::action("Explore Alternatives", ExploreAlternatives),
+                MenuItem::action("Choose Selected Branch", ChooseSelectedBranch),
+                MenuItem::action("Interrupt Selected Branch", InterruptSelected),
+                MenuItem::action("Allow Selected Request", AllowSelected),
+                MenuItem::action("Reject Selected Request", RejectSelected),
+                MenuItem::separator(),
+                MenuItem::action("Next Branch Needing Input", NextNeedsInput),
+                MenuItem::separator(),
+                MenuItem::action("Delete Selected Session", DeleteSelectedSession),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Command Palette…", ToggleCommandPalette),
+                MenuItem::action("Find…", commands::Find),
+                MenuItem::action("Find Next", commands::FindNext),
+                MenuItem::action("Find Previous", commands::FindPrevious),
+                MenuItem::action("Settings…", ToggleSettings),
+                MenuItem::separator(),
+                MenuItem::action("Zoom In", ZoomIn),
+                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action("Zoom to Fit", ZoomToFit),
+                MenuItem::action("Actual Size", ActualSize),
+            ],
+        },
+    ]
 }
 
 /// `overhead_app [--demo] [repo-dir]`
@@ -159,7 +209,11 @@ fn main() {
                 .clone()
                 .filter(|_| matches!(launch, Launch::Repo(_)));
             cx.on_action(move |action: &UpdateSetting, cx| {
+                let keys_before = cx.global::<Settings>().keybindings.clone();
                 cx.update_global::<Settings, _>(|settings, _| settings.apply(&action.0));
+                if cx.global::<Settings>().keybindings != keys_before {
+                    rebind_keys(cx);
+                }
                 if let Some(dir) = &settings_dir
                     && let Err(e) = persist::save_settings(dir, cx.global::<Settings>())
                 {
@@ -171,109 +225,7 @@ fn main() {
             });
             cx.on_action(|_: &Quit, cx| cx.quit());
 
-            cx.bind_keys([
-                // Last binding for an action is the one shown in the UI.
-                KeyBinding::new("cmd-shift-p", ToggleCommandPalette, None),
-                KeyBinding::new("cmd-k", ToggleCommandPalette, None),
-                KeyBinding::new("cmd-f", commands::Find, None),
-                KeyBinding::new("cmd-g", commands::FindNext, None),
-                KeyBinding::new("cmd-shift-g", commands::FindPrevious, None),
-                KeyBinding::new("cmd-,", ToggleSettings, None),
-                KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
-                // ⌘⎋ never reaches the app on macOS, so ⌘E leaves a terminal.
-                KeyBinding::new("cmd-e", commands::BlurTerminal, Some("Terminal")),
-                KeyBinding::new("cmd-shift-l", commands::TogglePlanningSelected, None),
-                KeyBinding::new("cmd-v", commands::TerminalPaste, Some("Terminal")),
-                // On the canvas: copy the selected branch's latest reply. Text
-                // inputs bind their own ⌘C, which wins while they're focused.
-                KeyBinding::new("cmd-c", commands::CopySelected, None),
-                KeyBinding::new("cmd-c", commands::TerminalCopy, Some("Terminal")),
-                KeyBinding::new("cmd-=", ZoomIn, None),
-                KeyBinding::new("cmd--", ZoomOut, None),
-                KeyBinding::new("cmd-0", ZoomToFit, None),
-                KeyBinding::new("cmd-1", ActualSize, None),
-                KeyBinding::new("cmd-n", ComposeNewSession, None),
-                KeyBinding::new("cmd-t", NewTerminalSession, None),
-                KeyBinding::new("cmd-l", ComposeReply, None),
-                KeyBinding::new("cmd-shift-d", ComposeFork, None),
-                KeyBinding::new("cmd-d", ExploreAlternatives, None),
-                KeyBinding::new("cmd-j", NextNeedsInput, None),
-                KeyBinding::new("cmd-.", InterruptSelected, None),
-                KeyBinding::new("cmd-shift-enter", ChooseSelectedBranch, None),
-                KeyBinding::new("cmd-y", AllowSelected, None),
-                KeyBinding::new("cmd-shift-y", RejectSelected, None),
-                KeyBinding::new("cmd-backspace", DeleteSelectedSession, None),
-                KeyBinding::new("cmd-z", commands::UndoDelete, Some("Workspace")),
-                KeyBinding::new("cmd-shift-z", commands::RedoPlan, Some("Workspace")),
-                KeyBinding::new("backspace", commands::DeletePlanStep, Some("Workspace")),
-                // Arrow keys move between branches on the canvas; not while
-                // typing (inputs bind their own), in a terminal (it gets
-                // every key) or in Settings.
-                KeyBinding::new(
-                    "left",
-                    commands::SelectNeighbor(commands::Direction::Left),
-                    Some(CANVAS_KEYS),
-                ),
-                KeyBinding::new(
-                    "right",
-                    commands::SelectNeighbor(commands::Direction::Right),
-                    Some(CANVAS_KEYS),
-                ),
-                KeyBinding::new(
-                    "up",
-                    commands::SelectNeighbor(commands::Direction::Up),
-                    Some(CANVAS_KEYS),
-                ),
-                KeyBinding::new(
-                    "down",
-                    commands::SelectNeighbor(commands::Direction::Down),
-                    Some(CANVAS_KEYS),
-                ),
-                KeyBinding::new("delete", commands::DeletePlanStep, Some("Workspace")),
-                KeyBinding::new("cmd-q", Quit, None),
-            ]);
-            cx.bind_keys(input::bindings());
-
-            cx.set_menus(vec![
-                Menu {
-                    name: "overhead".into(),
-                    items: vec![MenuItem::action("Quit overhead", Quit)],
-                },
-                Menu {
-                    name: "Session".into(),
-                    items: vec![
-                        MenuItem::action("New Agent Session…", ComposeNewSession),
-                        MenuItem::action("New Terminal Session", NewTerminalSession),
-                        MenuItem::separator(),
-                        MenuItem::action("Reply to Selected Branch", ComposeReply),
-                        MenuItem::action("Fork Selected Branch…", ComposeFork),
-                        MenuItem::action("Explore Alternatives", ExploreAlternatives),
-                        MenuItem::action("Choose Selected Branch", ChooseSelectedBranch),
-                        MenuItem::action("Interrupt Selected Branch", InterruptSelected),
-                        MenuItem::action("Allow Selected Request", AllowSelected),
-                        MenuItem::action("Reject Selected Request", RejectSelected),
-                        MenuItem::separator(),
-                        MenuItem::action("Next Branch Needing Input", NextNeedsInput),
-                        MenuItem::separator(),
-                        MenuItem::action("Delete Selected Session", DeleteSelectedSession),
-                    ],
-                },
-                Menu {
-                    name: "View".into(),
-                    items: vec![
-                        MenuItem::action("Command Palette…", ToggleCommandPalette),
-                        MenuItem::action("Find…", commands::Find),
-                        MenuItem::action("Find Next", commands::FindNext),
-                        MenuItem::action("Find Previous", commands::FindPrevious),
-                        MenuItem::action("Settings…", ToggleSettings),
-                        MenuItem::separator(),
-                        MenuItem::action("Zoom In", ZoomIn),
-                        MenuItem::action("Zoom Out", ZoomOut),
-                        MenuItem::action("Zoom to Fit", ZoomToFit),
-                        MenuItem::action("Actual Size", ActualSize),
-                    ],
-                },
-            ]);
+            rebind_keys(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             cx.open_window(

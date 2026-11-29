@@ -108,7 +108,12 @@ impl Render for FindBar {
                             .flex_none()
                             .text_xs()
                             .text_color(theme.text_faint)
-                            .child("↵ next · ⇧⌘G prev · esc"),
+                            .child(
+                                match crate::keymap::keys(cx, &crate::commands::FindPrevious) {
+                                    Some(k) => format!("↵ next · {k} prev · esc"),
+                                    None => "↵ next · esc".to_string(),
+                                },
+                            ),
                     ),
             )
     }
