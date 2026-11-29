@@ -1295,6 +1295,33 @@ pub struct SessionCache {
     /// fresh in (the stalest go first when time is short).
     calls: u64,
     fresh_at: std::collections::HashMap<SessionId, u64>,
+    /// Measured entries by a hash of everything that shapes them (text,
+    /// kind, output shown, width…), two generations: a streaming branch
+    /// re-lays-out its whole session, but only its growing entry is new;
+    /// the rest (Markdown parsed and wrapped) come from here.
+    entries: std::collections::HashMap<u64, EntryFrame>,
+    entries_old: std::collections::HashMap<u64, EntryFrame>,
+}
+
+/// Entries kept per generation before the older one is dropped.
+const ENTRY_CACHE: usize = 16_384;
+
+impl SessionCache {
+    fn entry(&mut self, key: u64) -> Option<EntryFrame> {
+        if let Some(frame) = self.entries.get(&key) {
+            return Some(frame.clone());
+        }
+        let frame = self.entries_old.remove(&key)?;
+        self.keep_entry(key, frame.clone());
+        Some(frame)
+    }
+
+    fn keep_entry(&mut self, key: u64, frame: EntryFrame) {
+        if self.entries.len() >= ENTRY_CACHE {
+            self.entries_old = std::mem::take(&mut self.entries);
+        }
+        self.entries.insert(key, frame);
+    }
 }
 
 impl SessionCache {
@@ -1361,6 +1388,8 @@ fn layout_inner(
     if let Some(cache) = cache.as_deref_mut() {
         if cache.config.as_ref() != Some(config) {
             cache.frames.clear();
+            cache.entries.clear();
+            cache.entries_old.clear();
             cache.config = Some(config.clone());
         }
         let live: std::collections::HashSet<SessionId> =
@@ -1660,90 +1689,144 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                 .enumerate()
                 .skip(skip)
                 .map(|(i, entry)| {
-                    let style = entry.kind.text_style();
-                    let mut text = match (entry.kind, entry.tool) {
-                        (EntryKind::Tool, Some(status)) => {
-                            format!("{} {}", status.glyph(), entry.text)
-                        }
-                        (EntryKind::Tool, None) => format!("$ {}", entry.text),
-                        _ => entry.text.clone(),
-                    };
-                    if node.status.is_live() && i == last {
-                        text.push(LIVE_CURSOR);
-                    }
-                    // Agent replies in Markdown: wrapped block by block, styled runs.
-                    if entry.kind == EntryKind::Message
-                        && crate::markdown::looks_like_markdown(&text)
-                    {
-                        let blocks = crate::markdown::parse(&text);
-                        let rich: crate::markdown::RichLines =
-                            crate::markdown::layout(&blocks, &mut *cx.measure, width).into();
-                        let lines: Vec<SharedString> =
-                            rich.iter().map(|l| l.text().into()).collect();
-                        return EntryFrame {
-                            index: i,
-                            branchable: false,
-                            kind: entry.kind,
-                            style,
-                            tones: vec![None; lines.len()].into(),
-                            lines: lines.into(),
-                            rich: Some(rich),
-                            fold: None,
-                            images: entry.images.clone().into(),
-                            output_open: None,
-                        };
-                    }
-                    let head = cx.measure.wrap(&text, style, width);
-                    let mut lines: Vec<SharedString> = head.to_vec();
-                    let mut tones = vec![None; lines.len()];
-                    let detail = entry
+                    let live = node.status.is_live() && i == last;
+                    let output_open = entry
                         .detail
                         .as_ref()
-                        .filter(|d| entry.kind == EntryKind::Tool && !d.lines.is_empty());
-                    let output_open = detail.map(|_| node.tool_output_open(i));
-                    // Folded output: one faint line saying how much.
-                    if let (Some(detail), Some(false)) = (detail, output_open) {
-                        let n = detail.lines.len() + detail.more;
-                        lines.push(SharedString::from(format!(
-                            "▸ {n} {}",
-                            if n == 1 { "line" } else { "lines" }
-                        )));
-                        tones.push(Some(crate::tool_detail::Tone::Faint));
+                        .filter(|d| entry.kind == EntryKind::Tool && !d.lines.is_empty())
+                        .map(|_| node.tool_output_open(i));
+                    let key = entry_key(i, entry, live, output_open, width);
+                    if let Some(frame) = cx.cache.as_deref_mut().and_then(|c| c.entry(key)) {
+                        return frame;
                     }
-                    // A tool call's output or diff, under its title, in small mono.
-                    if let Some(detail) = detail.filter(|_| output_open == Some(true)) {
-                        use crate::tool_detail::Tone;
-                        let more = (detail.more > 0).then(|| crate::tool_detail::DetailLine {
-                            tone: Tone::Faint,
-                            text: format!("… {} more lines", detail.more),
-                        });
-                        for line in detail.lines.iter().chain(more.as_ref()) {
-                            let text = if line.text.is_empty() {
-                                " "
-                            } else {
-                                &line.text
-                            };
-                            for piece in cx.measure.wrap(text, TextStyle::Mono, width).iter() {
-                                lines.push(piece.clone());
-                                tones.push(Some(line.tone));
-                            }
-                        }
+                    let frame = measure_entry(cx, node, i, entry, live, width);
+                    if let Some(cache) = cx.cache.as_deref_mut() {
+                        cache.keep_entry(key, frame.clone());
                     }
-                    EntryFrame {
-                        index: i,
-                        branchable: entry.kind == EntryKind::User && entry.cursor.is_some(),
-                        kind: entry.kind,
-                        style,
-                        lines: lines.into(),
-                        tones: tones.into(),
-                        rich: None,
-                        fold: None,
-                        images: entry.images.clone().into(),
-                        output_open,
-                    }
+                    frame
                 }),
         )
         .collect()
+}
+
+/// What decides how entry `i` measures, hashed (see `SessionCache::entries`).
+fn entry_key(
+    i: usize,
+    entry: &crate::model::Entry,
+    live: bool,
+    output_open: Option<bool>,
+    width: f32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    i.hash(&mut h);
+    std::mem::discriminant(&entry.kind).hash(&mut h);
+    entry.tool.as_ref().map(std::mem::discriminant).hash(&mut h);
+    entry.text.hash(&mut h);
+    entry.cursor.is_some().hash(&mut h);
+    entry.images.hash(&mut h);
+    live.hash(&mut h);
+    output_open.hash(&mut h);
+    if output_open.is_some()
+        && let Some(detail) = &entry.detail
+    {
+        detail.more.hash(&mut h);
+        for line in &detail.lines {
+            line.text.hash(&mut h);
+            std::mem::discriminant(&line.tone).hash(&mut h);
+        }
+    }
+    width.to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// Wrap one entry into exact lines.
+fn measure_entry(
+    cx: &mut LayoutCx,
+    node: &ReasoningNode,
+    i: usize,
+    entry: &crate::model::Entry,
+    live: bool,
+    width: f32,
+) -> EntryFrame {
+    let style = entry.kind.text_style();
+    let mut text = match (entry.kind, entry.tool) {
+        (EntryKind::Tool, Some(status)) => {
+            format!("{} {}", status.glyph(), entry.text)
+        }
+        (EntryKind::Tool, None) => format!("$ {}", entry.text),
+        _ => entry.text.clone(),
+    };
+    if live {
+        text.push(LIVE_CURSOR);
+    }
+    // Agent replies in Markdown: wrapped block by block, styled runs.
+    if entry.kind == EntryKind::Message && crate::markdown::looks_like_markdown(&text) {
+        let blocks = crate::markdown::parse(&text);
+        let rich: crate::markdown::RichLines =
+            crate::markdown::layout(&blocks, &mut *cx.measure, width).into();
+        let lines: Vec<SharedString> = rich.iter().map(|l| l.text().into()).collect();
+        return EntryFrame {
+            index: i,
+            branchable: false,
+            kind: entry.kind,
+            style,
+            tones: vec![None; lines.len()].into(),
+            lines: lines.into(),
+            rich: Some(rich),
+            fold: None,
+            images: entry.images.clone().into(),
+            output_open: None,
+        };
+    }
+    let head = cx.measure.wrap(&text, style, width);
+    let mut lines: Vec<SharedString> = head.to_vec();
+    let mut tones = vec![None; lines.len()];
+    let detail = entry
+        .detail
+        .as_ref()
+        .filter(|d| entry.kind == EntryKind::Tool && !d.lines.is_empty());
+    let output_open = detail.map(|_| node.tool_output_open(i));
+    // Folded output: one faint line saying how much.
+    if let (Some(detail), Some(false)) = (detail, output_open) {
+        let n = detail.lines.len() + detail.more;
+        lines.push(SharedString::from(format!(
+            "▸ {n} {}",
+            if n == 1 { "line" } else { "lines" }
+        )));
+        tones.push(Some(crate::tool_detail::Tone::Faint));
+    }
+    // A tool call's output or diff, under its title, in small mono.
+    if let Some(detail) = detail.filter(|_| output_open == Some(true)) {
+        use crate::tool_detail::Tone;
+        let more = (detail.more > 0).then(|| crate::tool_detail::DetailLine {
+            tone: Tone::Faint,
+            text: format!("… {} more lines", detail.more),
+        });
+        for line in detail.lines.iter().chain(more.as_ref()) {
+            let text = if line.text.is_empty() {
+                " "
+            } else {
+                &line.text
+            };
+            for piece in cx.measure.wrap(text, TextStyle::Mono, width).iter() {
+                lines.push(piece.clone());
+                tones.push(Some(line.tone));
+            }
+        }
+    }
+    EntryFrame {
+        index: i,
+        branchable: entry.kind == EntryKind::User && entry.cursor.is_some(),
+        kind: entry.kind,
+        style,
+        lines: lines.into(),
+        tones: tones.into(),
+        rich: None,
+        fold: None,
+        images: entry.images.clone().into(),
+        output_open,
+    }
 }
 
 fn measure_permission(cx: &mut LayoutCx, node: &ReasoningNode) -> Option<PermissionFrame> {
@@ -2112,6 +2195,54 @@ mod tests {
             self.wraps += 1;
             self.inner.wrap(text, style, width)
         }
+    }
+
+    #[test]
+    fn streaming_re_measures_only_the_growing_entry() {
+        let mut board = mock::board();
+        let levels = [GroupKey::Swarm, GroupKey::Worktree];
+        let config = LayoutConfig::default();
+        let mut cache = SessionCache::default();
+        let mut m = Counting {
+            inner: FixedTextMeasure { advance: 6.5 },
+            wraps: 0,
+        };
+        let clusters = build_clusters(&board, &levels);
+        layout_with(&board, &clusters, &config, &mut m, Some(&mut cache));
+        let id = board.sessions[0].id;
+        let target = board.target_at(id, &[]).expect("a branch");
+        let entries = board.node(&target).map_or(0, |n| n.entries.len());
+        assert!(entries > 1, "needs earlier entries to reuse");
+        board.apply(crate::model::AgentUpdate::AppendText {
+            target: target.clone(),
+            text: " streamed on".into(),
+        });
+        m.wraps = 0;
+        let cached = layout_with(&board, &clusters, &config, &mut m, Some(&mut cache));
+        // The growing entry (plain text: one wrap); the others come from
+        // the cache.
+        assert!(m.wraps <= 1, "{} wraps", m.wraps);
+        let fresh = layout(
+            &board,
+            &clusters,
+            &config,
+            &mut FixedTextMeasure { advance: 6.5 },
+        );
+        let lines = |scene: &Scene| -> Vec<Vec<SharedString>> {
+            scene
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .into_iter()
+                .flat_map(|s| s.nodes.iter())
+                .flat_map(|n| n.entries.iter().map(|e| e.lines.to_vec()))
+                .collect()
+        };
+        assert_eq!(lines(&cached), lines(&fresh));
+        assert!(
+            lines(&cached).concat().concat().contains("streamed on"),
+            "the new text is there"
+        );
     }
 
     #[test]

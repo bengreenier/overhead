@@ -123,7 +123,23 @@ project.
       a branch was measured once per level above it. `layout_node` now lays
       children out from x = 0 and shifts them under the parent. Full layout
       91 → 55 ms; pan@fit max frame 14.9 ms (< 16 target), 93 fps.
-- [ ] Plan item 4 part 2: per-branch relayout. At zoom-to-fit everything
+- [x] Plan item 4 part 2 (2026-11-28, `perf/fit-relayout`): profiled at
+      fit, 1,024 sessions, 10% streaming. (1) Relayout was 16 ms: a
+      streaming session re-measured every entry of every branch, Markdown
+      parsed each time. Measured entries are now cached by a hash of what
+      shapes them (`SessionCache::entries`, two 16k generations; only the
+      growing entry is new): 16.3 → 6–7 ms. (2) gpui laid out and painted
+      ~4,000 star elements per frame far out: stars that are only a dot
+      and rings are now painted in one `gpui::canvas` (`Paint::far_dots`);
+      those with a status word or hover name stay elements, and far-out
+      agent cards (empty) aren't built unless selected. (3) Finding room for
+      "needs input" scanned every star per waiting star: stars are sorted
+      by y and searched by rows (`stars_between`). Result: untouched frame
+      28.8 → 12.6 ms, CPU 60 → 39%; pan@fit 7.7 → 4.2 ms avg, max 37.5 →
+      14 ms, 88 → 96 fps. Targets: max < 16 ms met; untouched ≤ 30% CPU not
+      (connector paths ~2 ms/frame and relayout remain); 110 fps isn't
+      reachable with the driver (input cadence, see above).
+- (old text of the item:) Plan item 4 part 2: per-branch relayout. At zoom-to-fit everything
       is on screen, so the budget can't help (relayout still 11–14 ms
       there); the plan's targets (pan ≥ 110 fps, max < 16 ms, untouched ≤
       30% CPU) aren't met yet. Also: the worst gap between frames stays
