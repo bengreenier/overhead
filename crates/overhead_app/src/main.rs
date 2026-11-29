@@ -72,39 +72,50 @@ fn load_or_quarantine(
     worktrees: Vec<model::Worktree>,
     cx: &mut gpui::App,
 ) -> Option<model::Board> {
-    let loaded = persist::load_board(path, worktrees);
+    let loaded = persist::load_board(path, worktrees.clone());
+    let board = match loaded {
+        Ok(board) => board,
+        Err(e) => {
+            let aside = path.with_extension(format!("toml.bad-{}", persist::unix_now()));
+            eprintln!("overhead: {e}");
+            let _ = std::fs::rename(path, &aside);
+            let name = aside.file_name().map_or_else(
+                || aside.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            // Its sessions live in their own files: bring them back (the
+            // fresh board's first save would otherwise remove them).
+            let recovered = persist::recover_sessions(path, worktrees);
+            let n = recovered.sessions.len();
+            workspace::AppWarnings::push(
+                if n == 0 {
+                    format!(
+                        "Couldn't read the saved board, so this one starts empty; the old file is kept as {name}"
+                    )
+                } else {
+                    format!(
+                        "Couldn't read the saved board; recovered {}, without their swarms or loops (old file: {name})",
+                        model::plural(n, "session")
+                    )
+                },
+                cx,
+            );
+            (n > 0).then_some(recovered)
+        }
+    };
     // Sessions that couldn't be read were left out; say so.
     let skipped = persist::take_skipped();
     if skipped > 0 {
         workspace::AppWarnings::push(
             format!(
-                "{skipped} saved session{} couldn't be read and {} left out (kept as .bad files next to the board)",
+                "{skipped} saved session{} couldn't be read and {} left out; see \"Files that couldn't be read\" in the command palette",
                 if skipped == 1 { "" } else { "s" },
                 if skipped == 1 { "was" } else { "were" }
             ),
             cx,
         );
     }
-    match loaded {
-        Ok(board) => board,
-        Err(e) => {
-            let aside = path.with_extension(format!("toml.bad-{}", persist::unix_now()));
-            eprintln!("overhead: {e}");
-            let _ = std::fs::rename(path, &aside);
-            // Without this the board just looks empty, as if work was lost.
-            workspace::AppWarnings::push(
-                format!(
-                    "Couldn't read the saved board, so this one starts empty; the old file is kept as {}",
-                    aside.file_name().map_or_else(
-                        || aside.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    )
-                ),
-                cx,
-            );
-            None
-        }
-    }
+    board
 }
 
 /// Bind every shortcut from the keymap table plus the user's changes, and

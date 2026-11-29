@@ -2565,3 +2565,26 @@ Landing notes:
   search branches use, now generic). Help and Keybindings say "Move between
   branches (plan steps, in a plan)". Verified live on Implement ↔ Review:
   → Implement, → Review, ← Implement.
+
+## Restore files that couldn't be read (feat/restore-set-aside, 2026-11-28)
+
+- Before: an unreadable session file was renamed `<id>.toml.bad-<time>`
+  and the top bar said so once; nothing in the app could bring it back.
+  An unreadable *board index* was worse: the board started empty and its
+  first save removed every session file it didn't list — all sessions
+  lost, though they were readable.
+- Now an unreadable index recovers its sessions from their own files
+  (`persist::recover_sessions`; standalone, since swarms/worktrees/loops
+  lived in the index) and says how many. ⌘K → "Files that couldn't be
+  read…" (shown only while any exist, from `persist::set_aside_files`)
+  offers "Try reading them again" (`RetrySetAside` →
+  `reread_set_aside` → `Board::restore_sessions`, which gives a taken id
+  a fresh one, renumbers branch ids, drops missing swarm/worktree refs,
+  settles; the board saves at once since the .bad files are gone) and
+  "Show <file> in Finder" (`RevealFile`). The startup warning points to
+  the palette page.
+- Verified live on a real (throwaway) repo: corrupt 2.toml → warning,
+  page lists it, fixed by hand → "Restored 1 session", 2.toml on disk
+  again; corrupt board index → "recovered 3 sessions".
+- Not done: the board index's own .bad file isn't re-read (its swarms
+  would need merging into a live board); it's listed for Show in Finder.

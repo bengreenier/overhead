@@ -2706,6 +2706,11 @@ impl Workspace {
             demo: cx
                 .try_global::<crate::settings::AgentInfo>()
                 .is_some_and(|i| i.demo),
+            set_aside: &self
+                .persistence
+                .as_ref()
+                .map(|p| crate::persist::set_aside_files(&p.path))
+                .unwrap_or_default(),
             plan_step: {
                 let canvas = self.canvas.read(cx);
                 canvas.planning().map(|swarm| (swarm, canvas.plan_step()))
@@ -4272,6 +4277,42 @@ impl Workspace {
         }
     }
 
+    /// Read the set-aside files again: sessions that read now (fixed by
+    /// hand) come back on the board; say what happened.
+    fn retry_set_aside(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.persistence.as_ref().map(|p| p.path.clone()) else {
+            return;
+        };
+        let (sessions, still) = crate::persist::reread_set_aside(&path);
+        let restored = self
+            .board
+            .update(cx, |board, cx| {
+                let ids = board.restore_sessions(sessions);
+                if !ids.is_empty() {
+                    cx.notify();
+                }
+                ids
+            })
+            .len();
+        // Their set-aside files are gone already: on disk again now, not at
+        // the next timed save.
+        if restored > 0 {
+            self.board_dirty = true;
+            self.save_if_dirty(cx);
+        }
+        let message = match (restored, still) {
+            (0, 0) => "Nothing left to read".to_string(),
+            (0, n) => format!("Still can't read {}", crate::model::plural(n, "file")),
+            (r, 0) => format!("Restored {}", crate::model::plural(r, "session")),
+            (r, n) => format!(
+                "Restored {}; still can't read {}",
+                crate::model::plural(r, "session"),
+                crate::model::plural(n, "file")
+            ),
+        };
+        self.flash(message, cx);
+    }
+
     /// Allow every waiting permission request (the palette asks first).
     /// Questions are left for the human: they need answers, not a yes.
     fn allow_all_requests(&mut self, cx: &mut Context<Self>) {
@@ -5461,6 +5502,12 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this, _: &crate::commands::RetrySetAside, _, cx| {
+                    this.retry_set_aside(cx)
+                }),
+            )
+            .on_action(cx.listener(|_, a: &crate::commands::RevealFile, _, _| reveal_file(&a.0)))
+            .on_action(
                 cx.listener(|this, _: &RejectSelected, _, cx| this.answer_selected(false, cx)),
             )
             .on_action(cx.listener(|this, a: &ResolvePermission, _, cx| {
@@ -5932,6 +5979,22 @@ fn store_images_in(dir: &std::path::Path, attachments: &[Attachment]) -> Vec<std
         out.push(path);
     }
     out
+}
+
+/// Show `path` in Finder (selected), or open its folder elsewhere.
+fn reveal_file(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(not(target_os = "macos"))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+    if let Err(e) = result {
+        eprintln!("overhead: couldn't show {}: {e}", path.display());
+    }
 }
 
 #[cfg(test)]

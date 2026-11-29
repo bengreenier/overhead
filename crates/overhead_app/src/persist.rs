@@ -411,43 +411,7 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
         .collect();
     unlisted.sort_unstable();
     order.extend(unlisted);
-    // Parsed on several threads (a 1,024-session board took ~480 ms on one),
-    // kept in order.
-    let read = |id: &u64| {
-        let path = dir.join(format!("{id}.toml"));
-        std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| toml::from_str::<SessionFile>(&t).map_err(|e| e.to_string()))
-            .map(|f| f.session)
-            .map_err(|e| {
-                // Moved aside, not left: the next save removes session files
-                // the board doesn't list, which would lose it for good.
-                let aside = path.with_extension(format!("toml.bad-{}", unix_now()));
-                match std::fs::rename(&path, &aside) {
-                    Ok(()) => format!(
-                        "skipping {}: {e}; kept as {}",
-                        path.display(),
-                        aside.display()
-                    ),
-                    Err(_) => format!("skipping {}: {e}", path.display()),
-                }
-            })
-    };
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8);
-    let chunk = order.len().div_ceil(threads).max(16);
-    let parsed: Vec<Result<Session, String>> = std::thread::scope(|scope| {
-        let parts: Vec<_> = order
-            .chunks(chunk)
-            .map(|ids| scope.spawn(move || ids.iter().map(read).collect::<Vec<_>>()))
-            .collect();
-        parts
-            .into_iter()
-            .flat_map(|p| p.join().unwrap_or_default())
-            .collect()
-    });
-    for result in parsed {
+    for result in read_sessions(&dir, &order) {
         match result {
             Ok(session) => sessions.push(session),
             Err(e) => {
@@ -469,6 +433,145 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     reconcile_worktrees(&mut board, file.worktrees);
     board.settle_after_load();
     Ok(Some(board))
+}
+
+/// Read `<id>.toml` for each of `ids` from `dir`, in order, on several
+/// threads (a 1,024-session board took ~480 ms on one). A file that can't
+/// be read is moved aside as `<id>.toml.bad-<time>` (the next save removes
+/// session files the board doesn't list, which would lose it for good).
+fn read_sessions(dir: &Path, ids: &[u64]) -> Vec<Result<Session, String>> {
+    let read = |id: &u64| {
+        let path = dir.join(format!("{id}.toml"));
+        std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| toml::from_str::<SessionFile>(&t).map_err(|e| e.to_string()))
+            .map(|f| f.session)
+            .map_err(|e| {
+                let aside = path.with_extension(format!("toml.bad-{}", unix_now()));
+                match std::fs::rename(&path, &aside) {
+                    Ok(()) => format!(
+                        "skipping {}: {e}; kept as {}",
+                        path.display(),
+                        aside.display()
+                    ),
+                    Err(_) => format!("skipping {}: {e}", path.display()),
+                }
+            })
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    let chunk = ids.len().div_ceil(threads).max(16);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = ids
+            .chunks(chunk)
+            .map(|ids| scope.spawn(move || ids.iter().map(read).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+/// The board's own index couldn't be read: its sessions, from their own
+/// files. Without the index their swarms, worktrees and loops are gone, so
+/// they come back standalone; without this, the fresh board's first save
+/// removed every session file it didn't list. Unreadable ones are counted
+/// (`take_skipped`) and moved aside as usual.
+pub fn recover_sessions(path: &Path, current: Vec<Worktree>) -> Board {
+    let dir = sessions_dir(path);
+    let mut ids: Vec<u64> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".toml")?
+                .parse::<u64>()
+                .ok()
+        })
+        .collect();
+    ids.sort_unstable();
+    let mut sessions = Vec::new();
+    for result in read_sessions(&dir, &ids) {
+        match result {
+            Ok(mut session) => {
+                session.swarm = None;
+                session.worktree = None;
+                sessions.push(session);
+            }
+            Err(e) => {
+                eprintln!("overhead: {e}");
+                SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let mut board = Board::new(Vec::new(), current, sessions);
+    board.settle_after_load();
+    board
+}
+
+/// Files loading set aside because they couldn't be read: the board's own
+/// (`<board>.toml.bad-<time>`) and its sessions' (`<id>.toml.bad-<time>`).
+pub fn set_aside_files(path: &Path) -> Vec<PathBuf> {
+    let board_prefix = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("{n}.bad-"));
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let (Some(prefix), Some(parent)) = (board_prefix, path.parent()) {
+        out.extend(
+            std::fs::read_dir(parent)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix))
+                }),
+        );
+    }
+    out.extend(
+        std::fs::read_dir(sessions_dir(path))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".toml.bad-"))
+            }),
+    );
+    out.sort();
+    out
+}
+
+/// Try the set-aside session files again (fixed by hand, or by a newer
+/// build): those that read now are returned and their files removed; the
+/// rest stay. Returns (sessions, files still unreadable).
+pub fn reread_set_aside(path: &Path) -> (Vec<Session>, usize) {
+    let mut sessions = Vec::new();
+    let mut still = 0;
+    for file in set_aside_files(path) {
+        let is_session = file.parent() == Some(sessions_dir(path).as_path());
+        let read = is_session
+            .then(|| std::fs::read_to_string(&file).ok())
+            .flatten()
+            .and_then(|t| toml::from_str::<SessionFile>(&t).ok());
+        match read {
+            Some(f) => {
+                let _ = std::fs::remove_file(&file);
+                sessions.push(f.session);
+            }
+            None => still += 1,
+        }
+    }
+    (sessions, still)
 }
 
 /// Worktree ids are positional in `git worktree list`, so they can shift
@@ -873,6 +976,56 @@ mod tests {
             .filter(|n| n.starts_with(&format!("{}.toml.bad-", first.0)))
             .collect();
         assert_eq!(kept.len(), 1, "{kept:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_aside_sessions_come_back_once_they_read() {
+        let board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("retry");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+        let first = &board.sessions[0];
+        let file = sessions_dir(&path).join(format!("{}.toml", first.id.0));
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, "not = [toml").unwrap();
+        let mut loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        let set_aside = set_aside_files(&path);
+        assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+        // Still broken: nothing comes back, the file stays.
+        assert_eq!(reread_set_aside(&path).0.len(), 0);
+        assert_eq!(set_aside_files(&path).len(), 1);
+        // Fixed by hand: it comes back (under its own id, which is free)
+        // and the set-aside file goes.
+        std::fs::write(&set_aside[0], good).unwrap();
+        let (sessions, still) = reread_set_aside(&path);
+        assert_eq!((sessions.len(), still), (1, 0));
+        let ids = loaded.restore_sessions(sessions);
+        assert_eq!(ids, vec![first.id]);
+        assert_eq!(loaded.sessions.len(), board.sessions.len());
+        assert_eq!(loaded.session(first.id).unwrap().title, first.title);
+        assert!(set_aside_files(&path).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_board_keeps_its_sessions() {
+        let board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("badindex");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+        std::fs::write(&path, "version = [").unwrap();
+        assert!(load_board(&path, board.worktrees.clone()).is_err());
+        let recovered = recover_sessions(&path, board.worktrees.clone());
+        assert_eq!(recovered.sessions.len(), board.sessions.len());
+        assert!(recovered.swarms.is_empty());
+        assert!(recovered.sessions.iter().all(|s| s.swarm.is_none()));
+        // Saved again, it loads like any board.
+        save(&path, &recovered, repo);
+        let again = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(again.sessions.len(), board.sessions.len());
         let _ = std::fs::remove_dir_all(dir);
     }
 
