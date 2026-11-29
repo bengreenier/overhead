@@ -2076,3 +2076,32 @@ stderr, which nobody running the app sees.
 - Checked live against a scratch repo: a corrupt session file, a corrupt
   board, and `settings.toml` replaced with a directory. Test:
   `unreadable_sessions_are_left_out_and_counted`.
+
+## Fresh strict critique (2026-11-28): 32/40, up from 25
+
+Scored on a local merge of all open PRs (#116–#129).
+- Changes from 25: Visibility 3→4, Match 2→3, Control 3→4,
+  Consistency 2→3, Error prevention 3→4, Aesthetic 2→3, Error recovery
+  2→3.
+- Unchanged: Recognition 3, Flexibility 3, Help 2.
+
+Left for a next round:
+- No in-app help: nothing explains swarm, worktree or loop, and there's
+  no shortcut sheet reachable from the canvas.
+- Keybindings can't be changed ("Current defaults.").
+- The planning inspector still stacks equal-weight sections (Goal,
+  Prompt, Done marker, Check command), each with an "Edit…" button that
+  duplicates the bottom bar.
+- Settings is an in-window overlay of fixed size, not a macOS Settings
+  window.
+- Smaller:
+  - the off-screen "↓ ●" tab can sit on a card's last visible line;
+  - zoomed out, swarm headers are left-aligned while star titles are
+    centred;
+  - far out in planning, a swarm's label chip touches its tiny plan
+    diagram.
+- No screen-reader tree (gpui); the README says so.
+
+Landing notes:
+- #121 → #123 → #126 is a stack.
+- #127 conflicts with #125 in two places (see section F).
