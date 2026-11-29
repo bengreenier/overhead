@@ -59,7 +59,6 @@ struct PlanHistory {
 /// Plan edits kept to undo, per swarm.
 const PLAN_UNDO_DEPTH: usize = 100;
 
-/// Where this workspace's board is saved.
 /// A repository's name as people say it: its folder's name.
 fn repo_name(path: &std::path::Path) -> Option<String> {
     path.file_name()
@@ -67,6 +66,7 @@ fn repo_name(path: &std::path::Path) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
+/// Where this workspace's board is saved.
 pub struct Persistence {
     pub path: std::path::PathBuf,
     pub repo: std::path::PathBuf,
