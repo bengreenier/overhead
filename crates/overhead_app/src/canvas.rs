@@ -372,6 +372,10 @@ struct Paint<'a> {
     worktree_grouped: bool,
     /// Shortcuts the canvas's hints name, from the live keymap.
     keys: &'a HintKeys,
+    /// Zoomed out: every star's screen point (`caption_width`).
+    stars: &'a [(f32, f32)],
+    /// Zoomed out: where each session's title sits (`title_width`).
+    titles: &'a [TitleSpot],
 }
 
 /// `text` cut (at a word, with "…") to about what fits in `lines` lines
@@ -1972,6 +1976,53 @@ impl Render for CanvasView {
         // The innermost thing under the pointer whose name is actually
         // hidden: the only hover label drawn this frame.
         let lod_now = settings.level_of_detail && z < LOD_ZOOM;
+        // Zoomed out: where every star is, so a caption can use the room up
+        // to its neighbours instead of only its own narrow column.
+        let stars: Vec<(f32, f32)> = if lod_now {
+            self.scene
+                .sessions
+                .iter()
+                .flat_map(|s| s.nodes.iter())
+                .map(|n| star_point(cam.to_screen(n.rect)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // And where each session's title sits (centred over its card), and
+        // whether it needs you (those get the room first).
+        let titles: Vec<TitleSpot> = if lod_now {
+            self.scene
+                .sessions
+                .iter()
+                .map(|s| {
+                    let r = cam.to_screen(s.rect);
+                    let session = board.session(s.id);
+                    TitleSpot {
+                        x: r.x + r.w / 2.,
+                        top: r.y,
+                        need: session.map_or(0., |s| title_need(&s.title)),
+                        // Its labels, drawn after the name only when every
+                        // neighbour's name fits too.
+                        chips: board
+                            .annotations
+                            .iter()
+                            .find(|a| a.subject == crate::model::Subject::Session(s.id))
+                            .map_or(0., |a| {
+                                a.labels
+                                    .iter()
+                                    .take(2)
+                                    .map(|l| l.chars().count() as f32 * 10.5 * 0.55 + 16.)
+                                    .sum::<f32>()
+                                    / 2.
+                                    + 4.
+                            }),
+                        urgent: session.is_some_and(|s| s.status.needs_input()),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let hovered: Option<HoverTitle> = (lod_now && settings.hover_titles)
             .then(|| {
                 self.hover_chain.iter().find(|h| match h {
@@ -1982,7 +2033,11 @@ impl Render for CanvasView {
                         .find(|s| s.id == t.session)
                         .and_then(|s| {
                             let n = s.nodes.iter().find(|n| n.id == t.node)?;
-                            Some(branch_name_hidden(&n.label, n.rect.w * z, z))
+                            Some(branch_name_hidden(
+                                &n.label,
+                                caption_width(cam.to_screen(n.rect), &stars),
+                                z,
+                            ))
                         })
                         .unwrap_or(false),
                     HoverTitle::Session(id) => self
@@ -1995,7 +2050,12 @@ impl Render for CanvasView {
                             z >= FAR_ZOOM
                                 && session_title_hidden(
                                     &s.title,
-                                    f.rect.w * z,
+                                    title_width(
+                                        cam.to_screen(f.rect),
+                                        s.status.needs_input(),
+                                        &titles,
+                                    )
+                                    .0,
                                     s.status.needs_input(),
                                 )
                         }),
@@ -2014,6 +2074,8 @@ impl Render for CanvasView {
         let hint_keys = HintKeys::read(cx);
         let paint = Paint {
             keys: &hint_keys,
+            stars: &stars,
+            titles: &titles,
             card_header: self.layout_config.card_header(),
             find_query: find_query.as_deref(),
             annotations: &annotations,
@@ -2771,9 +2833,12 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
     }
     let size = LOD_TEXT + 2.;
     let text_left = 8. + 7. + 6.;
+    // The room up to the next session's title, not just this card's width.
+    let (width, chips_fit) = title_width(r, session.status.needs_input(), paint.titles);
+    let x = r.x + r.w / 2. - width / 2.;
     // Too narrow for the whole title: just its star, and the title on hover.
     let whole = !paint.hover_titles
-        || !session_title_hidden(&session.title, r.w, session.status.needs_input());
+        || !session_title_hidden(&session.title, width, session.status.needs_input());
     // Labels at reading size after the title (two at most), when there's
     // room for them beside it.
     let labels: Vec<&String> = paint
@@ -2784,22 +2849,28 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .iter()
         .map(|l| l.chars().count() as f32 * 10.5 * 0.55 + 16.)
         .sum();
-    let show_chips = whole && !labels.is_empty() && r.w >= chips_w + text_left + 60.;
+    // Labels only when the whole title fits beside them: a name cut to
+    // make room for its labels ("Design token re…") said less.
+    let show_chips = whole
+        && chips_fit
+        && !labels.is_empty()
+        && width
+            >= chips_w + text_left + 8. + session.title.chars().count() as f32 * size * 0.92 * 0.55;
     let hovered = paint.hovered == Some(&HoverTitle::Session(session.id));
     // Centred over the card, so it sits right above the session's stars
     // (laid out down the middle) rather than off at the card's left edge.
     // gpui's own "…" misplaces centred text, so the title arrives cut.
     // `shorten` errs short (0.55em a character); centred, the title may
     // also run a little past the card's edges into the gap beside it.
-    let room = r.w + 24. - text_left - if show_chips { chips_w + 8. } else { 0. };
+    let room = width - text_left - if show_chips { chips_w + 8. } else { 0. };
     let title = shorten(&session.title, size * 0.92, room.max(0.));
     div()
         .absolute()
-        .left(px(r.x))
+        .left(px(x))
         // Bottom-aligned with the header area, so when the header is shorter
         // than the text it rises above the card instead of covering stars.
         .top(px(r.y + header - band))
-        .w(px(r.w))
+        .w(px(width))
         .h(px(band.min(r.h)))
         .opacity(card.opacity)
         .font_family(UI_FONT)
@@ -2825,7 +2896,7 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
             d.child(hover_label(
                 session.title.clone().into(),
                 size,
-                r.w / 2. - est / 2.,
+                width / 2. - est / 2.,
                 theme,
             ))
         })
@@ -2884,6 +2955,22 @@ fn shorten(text: &str, size: f32, width: f32) -> SharedString {
     cut.into()
 }
 
+/// A branch path shortened from the front ("…/tokens", not "auth/tok…"):
+/// its end is what tells siblings in one group apart.
+fn shorten_path(text: &str, size: f32, width: f32) -> SharedString {
+    if !text.contains('/') || text_fits(text, size, width) {
+        return shorten(text, size, width);
+    }
+    let keep = (chars_fitting(size, width) as usize).saturating_sub(1);
+    let chars: Vec<char> = text.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
+    // Whole segments when one fits ("…/tokens", not "…th/tokens").
+    match tail.find('/') {
+        Some(i) if i + 1 < tail.len() => format!("…{}", &tail[i..]).into(),
+        _ => format!("…{tail}").into(),
+    }
+}
+
 /// Zoomed out, is a session's title hidden (shown on hover instead)? Only
 /// when not even a meaningful start of it fits beside its star.
 fn session_title_hidden(title: &str, width: f32, urgent: bool) -> bool {
@@ -2902,6 +2989,100 @@ fn branch_name_hidden(label: &str, width: f32, z: f32) -> bool {
         && width >= 48.
         && !text_fits(label, LOD_TEXT, width.max(60.))
         && chars_fitting(LOD_TEXT, width.max(60.)) < MEANINGFUL_CHARS
+}
+
+/// How wide a star's caption may be: its own column, or the gap to the
+/// nearest star beside it on the same band (captions are centred, so each
+/// reaches halfway: two neighbours' never meet), at most 280px.
+fn caption_width(r: Rect, stars: &[(f32, f32)]) -> f32 {
+    let own = r.w.max(60.);
+    let (sx, sy) = star_point(r);
+    let band = 3. * (LOD_TEXT + 4.);
+    let nearest = stars
+        .iter()
+        .filter(|(x, y)| (y - sy).abs() < band && (x - sx).abs() > 0.5)
+        .map(|(x, _)| (x - sx).abs())
+        .fold(f32::INFINITY, f32::min);
+    if nearest.is_finite() {
+        (nearest - 12.).min(280.).max(own)
+    } else {
+        // Alone on its band: room for a full name (a wider column keeps
+        // its width: `clamp` would panic).
+        if own >= 280. {
+            own
+        } else {
+            own.clamp(200., 280.)
+        }
+    }
+}
+
+/// Where a session's title sits zoomed out (for `title_width`).
+#[derive(Clone, Copy)]
+struct TitleSpot {
+    /// Centre and top of its card, on screen.
+    x: f32,
+    top: f32,
+    /// Half the width its whole title (dot and name) needs.
+    need: f32,
+    /// Half the extra width its labels need.
+    chips: f32,
+    /// It needs you: its name gets the room first.
+    urgent: bool,
+}
+
+/// Half the width a session title needs zoomed out: its dot and its name
+/// (estimated as `shorten` does).
+fn title_need(title: &str) -> f32 {
+    let size = LOD_TEXT + 2.;
+    (8. + 7. + 6. + title.chars().count() as f32 * size * 0.92 * 0.55 + 8.) / 2.
+}
+
+/// How wide a session's title may be (centred over its card). With room
+/// for both, each neighbour on its row gets what it needs; without, a
+/// title that needs you takes the gap (a calm neighbour keeps its dot and
+/// shows its name on hover) and equals split it. At least its card's
+/// width, at most 360px; neighbours never meet.
+fn title_width(r: Rect, urgent: bool, titles: &[TitleSpot]) -> (f32, bool) {
+    const DOT: f32 = 12.;
+    let (cx, top) = (r.x + r.w / 2., r.y);
+    let me = titles
+        .iter()
+        .find(|t| (t.x - cx).abs() <= 0.5 && (t.top - top).abs() < 1.);
+    let (need, chips) = me.map_or((r.w / 2., 0.), |t| (t.need, t.chips));
+    let neighbours = || {
+        titles
+            .iter()
+            .filter(|t| (t.top - top).abs() < LOD_TEXT * 2. && (t.x - cx).abs() > 0.5)
+    };
+    // Labels only when everyone's names and labels fit.
+    let with_chips =
+        neighbours().all(|t| need + chips + t.need + t.chips + 16. <= (t.x - cx).abs());
+    let half = neighbours()
+        .map(|t| {
+            let d = (t.x - cx).abs();
+            if need + t.need + 16. <= d {
+                d - t.need - 8.
+            } else {
+                match (urgent, t.urgent) {
+                    (true, false) => d - DOT - 8.,
+                    (false, true) => d - t.need.min(d - DOT - 8.) - 8.,
+                    _ => d / 2. - 8.,
+                }
+            }
+        })
+        .fold(f32::INFINITY, f32::min);
+    let width = if half.is_finite() {
+        // `clamp` panics when min > max: a card wider than the cap keeps
+        // its own width.
+        (2. * half).min(360.).max(r.w.min(2. * half.max(0.)))
+    } else {
+        if r.w >= 360. {
+            r.w
+        } else {
+            (r.w + 24.).clamp(240., 360.)
+        }
+    };
+    (width, with_chips)
 }
 
 /// A cluster's on-screen width.
@@ -4060,7 +4241,8 @@ fn star_caption(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<(bool, usiz
     let line_h = LOD_TEXT + 4.;
     let room = ((r.h - 24. - 2. * line_h) / line_h).floor().clamp(0., 2.) as usize;
     let whole = paint.branch_name(frame).is_some()
-        && (!paint.hover_titles || !branch_name_hidden(&frame.label, r.w, paint.cam.zoom));
+        && (!paint.hover_titles
+            || !branch_name_hidden(&frame.label, caption_width(r, paint.stars), paint.cam.zoom));
     Some((whole, room))
 }
 
@@ -4069,7 +4251,7 @@ fn star_caption(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<(bool, usiz
 fn star_caption_box(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<Rect> {
     let (whole, room) = star_caption(frame, r, paint)?;
     let line_h = LOD_TEXT + 4.;
-    let width = r.w.max(60.);
+    let width = caption_width(r, paint.stars);
     // Text runs about 0.52em a character (as `fit_words` estimates).
     let em = LOD_TEXT * 0.55;
     let mut text_w = frame.status.label().chars().count().max(11) as f32 * em;
@@ -4178,7 +4360,7 @@ fn render_star(
             frame.status.label()
         };
         let line_h = LOD_TEXT + 4.;
-        let width = r.w.max(60.);
+        let width = caption_width(r, paint.stars);
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -4212,7 +4394,7 @@ fn render_star(
                             div()
                                 .whitespace_nowrap()
                                 .text_color(theme.text)
-                                .child(shorten(&frame.label, LOD_TEXT, room)),
+                                .child(shorten_path(&frame.label, LOD_TEXT, room)),
                         )
                 } else {
                     name.w(px(width)).text_center()
@@ -4286,7 +4468,7 @@ fn render_star(
     let hidden_name = (paint.hover_titles
         && paint.branch_name(frame).is_some()
         && matches!(paint.hovered, Some(HoverTitle::Branch(t)) if t.node == frame.id)
-        && branch_name_hidden(&frame.label, r.w, paint.cam.zoom))
+        && branch_name_hidden(&frame.label, caption_width(r, paint.stars), paint.cam.zoom))
     .then(|| {
         let est = frame.label.chars().count() as f32 * LOD_TEXT * 0.55 + 16.;
         div()
@@ -6284,6 +6466,54 @@ fn entry_rect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn far_captions_use_the_gap_but_never_meet() {
+        use crate::layout::Rect;
+        // Three stars 107px apart in a row, each in a 60px column.
+        let col = |x: f32| Rect::new(x - 30., 100., 60., 80.);
+        let stars: Vec<(f32, f32)> = [100., 207., 314.]
+            .iter()
+            .map(|x| super::star_point(col(*x)))
+            .collect();
+        let w = super::caption_width(col(207.), &stars);
+        assert!(w > 60., "uses the gap: {w}");
+        // Centred captions of neighbours (both this wide) don't overlap.
+        assert!(w / 2. + w / 2. <= 107., "{w}");
+        // Alone on its band: room for a full name.
+        assert!(super::caption_width(col(500.), &[super::star_point(col(500.))]) >= 200.);
+        assert_eq!(
+            super::shorten_path("auth/tokens", 12., 70.).as_ref(),
+            "…/tokens"
+        );
+        // Wider than the caps: their own width, no panic.
+        let wide = Rect::new(0., 0., 900., 80.);
+        assert_eq!(super::caption_width(wide, &stars), 900.);
+        let spot = |x: f32, need: f32, urgent: bool| super::TitleSpot {
+            x,
+            top: 0.,
+            need,
+            chips: 0.,
+            urgent,
+        };
+        let title_width = |r, u, t: &[super::TitleSpot]| super::title_width(r, u, t).0;
+        assert_eq!(title_width(wide, false, &[spot(1000., 40., false)]), 900.);
+        assert_eq!(title_width(wide, false, &[]), 900.);
+        // Two 80px cards 200px apart whose names need 120px each: room for
+        // both, so each gets what it needs and more.
+        let card = |x: f32| Rect::new(x - 40., 0., 80., 60.);
+        let roomy = [spot(0., 60., false), spot(200., 60., false)];
+        assert!(title_width(card(0.), false, &roomy) >= 120.);
+        // Names needing 200px each, cards 200px apart: no room for both.
+        // The one that needs you gets its whole name; its calm neighbour
+        // the rest, and the drawn names never meet.
+        let tight = [spot(0., 100., true), spot(200., 100., false)];
+        let urgent = title_width(card(0.), true, &tight);
+        assert!(urgent >= 200., "{urgent}");
+        let beside = title_width(card(200.), false, &tight);
+        assert!(beside < 200., "{beside}");
+        assert!((urgent / 2.).min(100.) + (beside / 2.).min(100.) <= 200.);
+    }
+
     #[test]
     fn edge_tabs_slide_into_the_nearest_gap() {
         use crate::layout::Rect;
