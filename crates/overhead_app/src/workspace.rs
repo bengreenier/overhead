@@ -59,42 +59,6 @@ struct PlanHistory {
 /// Plan edits kept to undo, per swarm.
 const PLAN_UNDO_DEPTH: usize = 100;
 
-/// "How it runs ▸ app model · app permissions · Up to 5 rounds · …": the
-/// folded part of the planning inspector, and what's in it at a glance.
-fn how_it_runs_row(
-    id: &'static str,
-    open: bool,
-    summary: String,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .gap_1()
-        .pt_2()
-        .border_t_1()
-        .border_color(theme.border)
-        .cursor_pointer()
-        .on_click(|_, window, cx| {
-            window.dispatch_action(Box::new(crate::commands::ToggleHowItRuns), cx)
-        })
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.text)
-                .hover(|d| d.text_color(theme.accent))
-                .child(if open {
-                    "How it runs ▾"
-                } else {
-                    "How it runs ▸"
-                }),
-        )
-        .when(!open, |d| {
-            d.child(div().text_xs().text_color(theme.text_faint).child(summary))
-        })
-}
-
 /// Where this workspace's board is saved.
 pub struct Persistence {
     pub path: std::path::PathBuf,
@@ -5566,6 +5530,42 @@ pub(crate) fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::p
         .and_then(|w| board.worktree(w))
         .map(|w| w.path.as_str());
     crate::acp::cwd_for(path)
+}
+
+/// "How it runs ▸ app model · app permissions · Up to 5 rounds · …": the
+/// folded part of the planning inspector, and what's in it at a glance.
+fn how_it_runs_row(
+    id: &'static str,
+    open: bool,
+    summary: String,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::commands::ToggleHowItRuns), cx)
+        })
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text)
+                .hover(|d| d.text_color(theme.accent))
+                .child(if open {
+                    "How it runs ▾"
+                } else {
+                    "How it runs ▸"
+                }),
+        )
+        .when(!open, |d| {
+            d.child(div().text_xs().text_color(theme.text_faint).child(summary))
+        })
 }
 
 /// A loop text field's first lines as people read them: `{{goal}}` shown
