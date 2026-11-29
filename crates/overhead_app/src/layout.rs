@@ -1429,13 +1429,7 @@ fn layout_cluster(
             Some(ClusterKey::Swarm(Some(_))) => config.rail_row,
             _ => 0.0,
         };
-        // Sessions outside any swarm: an untitled group, so no header band
-        // (an empty one left a gap above them).
-        let header = match cluster.key {
-            Some(ClusterKey::Swarm(None)) => config.cluster_padding,
-            _ => config.cluster_header,
-        };
-        (config.cluster_padding, header + rail)
+        (config.cluster_padding, config.cluster_header + rail)
     } else {
         (0.0, 0.0)
     };
@@ -1526,7 +1520,12 @@ fn layout_cluster(
             ClusterFrame {
                 path: path.clone(),
                 key,
-                title: key.title(cx.board).into(),
+                title: match key {
+                    ClusterKey::Swarm(None) => {
+                        crate::grouping::standalone_title(cx.board, cluster).into()
+                    }
+                    key => key.title(cx.board).into(),
+                },
                 subtitle: key.subtitle(cx.board).map(Into::into),
                 rect: scene.bounds,
                 session_count: cluster.session_count(),

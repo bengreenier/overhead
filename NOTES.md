@@ -2507,17 +2507,15 @@ Landing notes:
   (panel without Edit… buttons, `$` variables). Same scratch-home demo
   capture as before.
 
-## No "Unsorted" heading (fix/no-unsorted-heading, 2026-11-28)
+## "Standalone …" instead of "Unsorted" (fix/no-unsorted-heading, 2026-11-28)
 
-- Sessions outside any swarm no longer sit under an "Unsorted" heading
-  (the user: "looks horrible"). Their group is untitled
-  (`ClusterKey::Swarm(None)` titles ""), and an untitled group draws no
-  header row at all, so at reading zoom they're headed by their worktree
-  ("main · 1 session · ~/src/overhead") and far out they're just stars.
-  Layout gives that group no header band either (only its padding): an
-  empty band left a gap above it at 25–38%.
-  Supersedes the #120 "Unsorted" entry above. Where a word is still needed:
-  the top bar's busy-swarm pills say "outside swarms"
-  (`grouping::OUTSIDE_SWARMS`), and a placement with neither swarm nor
-  worktree is "On its own".
-- README overview.png, zoom.gif and needs-input.gif re-shot without it.
+- The group of sessions outside any swarm is headed by what's in it:
+  "Standalone agents", "Standalone terminals", or "Standalone sessions"
+  when it has both (`grouping::standalone_title`, set in layout where the
+  cluster's sessions are known). "Unsorted" looked bad (the user) and "No
+  swarm" read like an error; the user suggested "Standalone agents", and a
+  terminal-only group (the demo's "scratch") isn't agents, hence the three.
+  Superseded tries on this branch: no heading at all (then no header band).
+- Lists: the top bar's busy-swarm pills say "standalone"
+  (`grouping::OUTSIDE_SWARMS`), a placement with neither swarm nor worktree
+  is "Standalone".

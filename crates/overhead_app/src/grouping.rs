@@ -6,10 +6,30 @@
 //! session directly on the canvas. Adding a new way to slice sessions means
 //! adding a variant to `GroupKey` and a match arm in `ClusterKey::of`.
 
-/// Where sessions outside any swarm are named in lists ("No swarm" read
-/// like an error, "Unsorted" like a chore). On the canvas their group has
-/// no heading at all: it isn't a swarm, so there's nothing to name.
-pub const OUTSIDE_SWARMS: &str = "outside swarms";
+/// Sessions outside any swarm, where a list names them ("No swarm" read
+/// like an error, "Unsorted" like a chore). On the canvas their group says
+/// what's in it: see [`standalone_title`].
+pub const OUTSIDE_SWARMS: &str = "standalone";
+
+/// The heading over sessions outside any swarm: "Standalone agents",
+/// "Standalone terminals", or "Standalone sessions" when there are both.
+pub fn standalone_title(board: &Board, cluster: &Cluster) -> String {
+    let mut ids = Vec::new();
+    cluster.collect_sessions(&mut ids);
+    let kinds: std::collections::HashSet<SessionKind> = ids
+        .iter()
+        .filter_map(|id| board.session(*id).map(Session::kind))
+        .collect();
+    match (
+        kinds.contains(&SessionKind::Agent),
+        kinds.contains(&SessionKind::Terminal),
+    ) {
+        (true, false) => "Standalone agents",
+        (false, true) => "Standalone terminals",
+        _ => "Standalone sessions",
+    }
+    .into()
+}
 
 use crate::model::{Board, Session, SessionId, SessionKind, Status, SwarmId, WorktreeId};
 
@@ -45,8 +65,9 @@ impl ClusterKey {
             ClusterKey::Swarm(Some(id)) => board
                 .swarm(id)
                 .map_or_else(|| id.to_string(), |s| s.name.clone()),
-            // Untitled: no heading drawn over sessions that aren't in a swarm.
-            ClusterKey::Swarm(None) => String::new(),
+            // What's in it decides ("Standalone agents"): layout uses
+            // `standalone_title`, which can see the sessions.
+            ClusterKey::Swarm(None) => "Standalone sessions".into(),
             ClusterKey::Worktree(Some(id)) => board.worktree(id).map_or_else(
                 || id.to_string(),
                 |w| {
@@ -83,6 +104,14 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Every session under this cluster, depth-first.
+    pub fn collect_sessions(&self, out: &mut Vec<SessionId>) {
+        out.extend(&self.sessions);
+        for child in &self.children {
+            child.collect_sessions(out);
+        }
+    }
+
     /// Depth-first count of sessions under this cluster.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
@@ -144,6 +173,28 @@ fn fill(cluster: &mut Cluster, sessions: &[&Session], levels: &[GroupKey]) {
 #[cfg(test)]
 mod empty_swarm_tests {
     use super::*;
+
+    #[test]
+    fn sessions_outside_swarms_are_named_by_what_they_are() {
+        use crate::model::Placement;
+        let title = |board: &Board| {
+            let root = build_clusters(board, &[GroupKey::Swarm]);
+            let lone = root
+                .children
+                .iter()
+                .find(|c| c.key == Some(ClusterKey::Swarm(None)))
+                .expect("a group for sessions outside swarms");
+            standalone_title(board, lone)
+        };
+        let mut board = Board::default();
+        board.create_agent_session(Placement::default(), "hi", "m");
+        assert_eq!(title(&board), "Standalone agents");
+        board.create_terminal_session(Placement::default(), "zsh".into());
+        assert_eq!(title(&board), "Standalone sessions");
+        let mut terminals = Board::default();
+        terminals.create_terminal_session(Placement::default(), "zsh".into());
+        assert_eq!(title(&terminals), "Standalone terminals");
+    }
 
     #[test]
     fn swarms_without_sessions_still_get_a_cluster() {
