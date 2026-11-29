@@ -637,13 +637,17 @@ pub fn placements(board: &Board) -> Vec<(String, Placement)> {
         if out.iter().any(|(_, q)| *q == p) {
             return;
         }
+        // Outside any swarm it's just its worktree ("main"), not
+        // "No swarm › main".
         let swarm = p
             .swarm
             .and_then(|id| board.swarm(id))
-            .map_or("No swarm", |s| s.name.as_str());
-        let label = match p.worktree.and_then(|id| board.worktree(id)) {
-            Some(w) => format!("{swarm} › {}", w.branch),
-            None => swarm.to_string(),
+            .map(|s| s.name.as_str());
+        let label = match (swarm, p.worktree.and_then(|id| board.worktree(id))) {
+            (Some(swarm), Some(w)) => format!("{swarm} › {}", w.branch),
+            (None, Some(w)) => w.branch.clone(),
+            (Some(swarm), None) => swarm.to_string(),
+            (None, None) => crate::grouping::UNSORTED.to_string(),
         };
         out.push((label, p));
     };
@@ -790,11 +794,15 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         items.push(PaletteItem::page("Agent", "Go to branch…", branches));
     }
 
+    // What needs you, moved to the top below (after the selected branch's
+    // own actions): ⌘K with "2 need input" in the top bar shouldn't open
+    // on "Open settings".
+    let urgent_start = items.len();
     let waiting = cx.board.waiting_targets();
     if !waiting.is_empty() {
         items.push(
             PaletteItem::run("Agent", "Next branch needing input", NextNeedsInput)
-                .detail(format!("{} waiting", waiting.len())),
+                .detail(format!("{} need input", waiting.len())),
         );
         items.push(PaletteItem::page(
             "Agent",
@@ -808,6 +816,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 .collect(),
         ));
     }
+    let urgent: Vec<PaletteItem> = items.drain(urgent_start..).collect();
 
     // The selected branch's own actions, moved to the top below: with a
     // branch selected, ⌘K opens on what you can do to it, not on "Zoom in".
@@ -1052,7 +1061,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
             })
             .collect();
         swarms.push(
-            PaletteItem::run("Swarm", "No swarm", MoveSelectedToSwarm(None))
+            PaletteItem::run("Swarm", "None", MoveSelectedToSwarm(None))
                 .checked(selected.swarm.is_none()),
         );
         swarms.push(PaletteItem::run(
@@ -1184,7 +1193,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     }
 
     items.push(PaletteItem::run("App", "Quit", Quit));
-    items.splice(0..0, branch);
+    items.splice(0..0, branch.into_iter().chain(urgent));
     items
 }
 
@@ -1236,11 +1245,11 @@ pub fn loop_status(board: &Board, swarm: &crate::model::Swarm) -> String {
         Some(run) => {
             let state = match &run.state {
                 RunState::Running if run.awaiting_approval().is_some() => {
-                    "waiting for check approval".to_string()
+                    "check needs approval".to_string()
                 }
                 RunState::Running if !run.checks().is_empty() => "checking".to_string(),
                 RunState::Running | RunState::Paused if run.asking().is_some() => {
-                    "waiting for you".to_string()
+                    "needs input".to_string()
                 }
                 RunState::Running if run.merging() => "merging".to_string(),
                 RunState::Running if run.judge().is_some() => "judging".to_string(),
@@ -1438,6 +1447,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn places_outside_a_swarm_go_by_their_worktree() {
+        let mut board = Board::default();
+        let main = board.add_worktree("/repo".into(), "main".into());
+        let swarm = board.create_swarm("auth");
+        let labels: Vec<String> = placements(&board).into_iter().map(|(l, _)| l).collect();
+        assert!(labels.contains(&"main".to_string()), "{labels:?}");
+        assert!(labels.contains(&"auth".to_string()), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("No swarm")), "{labels:?}");
+        let _ = (main, swarm);
+    }
+
+    #[test]
     fn fuzzy_prefers_word_starts_and_runs() {
         assert!(fuzzy_score("zf", "View Zoom to fit").is_some());
         assert!(fuzzy_score("xyz", "View Zoom to fit").is_none());
@@ -1503,7 +1524,13 @@ mod tests {
             .map(|i| i.title.to_string())
             .collect::<Vec<_>>()
         };
-        assert_eq!(titles(None)[0], "Open settings");
+        // Nothing selected: what needs you comes first (the demo board has
+        // branches waiting), ahead of "Open settings".
+        assert!(!board.waiting_targets().is_empty());
+        let none = titles(None);
+        assert_eq!(none[0], "Next branch needing input", "{none:?}");
+        assert_eq!(none[1], "Needs input…");
+        assert!(none.iter().position(|t| t == "Open settings").unwrap() > 1);
         let target = board.active_target(board.sessions[0].id).unwrap();
         let with = titles(Some(&target));
         let reply = with
@@ -1512,6 +1539,12 @@ mod tests {
             .unwrap();
         let settings_at = with.iter().position(|t| t == "Open settings").unwrap();
         assert!(reply < settings_at, "{with:?}");
+        // The branch's own actions, then what needs you, then the rest.
+        let next = with
+            .iter()
+            .position(|t| t == "Next branch needing input")
+            .unwrap();
+        assert!(reply < next && next < settings_at, "{with:?}");
         assert!(
             with[0] == "Reply to selected branch" || with[0].starts_with("Answer"),
             "{with:?}"
