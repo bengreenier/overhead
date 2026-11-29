@@ -211,6 +211,7 @@ const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
 fn fixed() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
+        KeyBinding::new("cmd-w", CloseSettings, Some("SettingsOverlay")),
         KeyBinding::new("escape", crate::help::CloseHelp, Some("HelpOverlay")),
         KeyBinding::new("backspace", DeletePlanStep, Some("Workspace")),
         KeyBinding::new("delete", DeletePlanStep, Some("Workspace")),

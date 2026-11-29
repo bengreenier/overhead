@@ -243,6 +243,7 @@ fn main() {
                 }
             });
             cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &ToggleSettings, cx| settings::open_window(cx));
 
             rebind_keys(cx);
 
@@ -310,7 +311,7 @@ fn main() {
             .expect("failed to open window");
 
             cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
+                if cx.windows().into_iter().all(settings::is_settings_window) {
                     cx.quit();
                 }
             })

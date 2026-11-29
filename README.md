@@ -91,8 +91,8 @@ its status in words, so a failed or waiting branch stands out.
 </td>
 <td width="50%" valign="top">
 
-**Your keys.** Change any shortcut in Settings → Keybindings: click it,
-press the new keys. Menus and hints follow.
+**Your keys.** Change any shortcut in Settings (⌘,, its own window) →
+Keybindings: click it, press the new keys. Menus and hints follow.
 
 <img src="docs/media/keybindings.png" alt="Settings → Keybindings after moving ⌘K to Zoom in: a note says ⌘K moved from Command palette">
 
@@ -239,7 +239,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 | ⌘Z / ⌘⇧Z | undo a delete or plan edit / redo a plan edit |
 | ⌘F / ⌘G / ⌘⇧G | find on the board / next / previous |
 | ← ↑ → ↓ | move between branches on the canvas |
-| ⌘, | settings |
+| ⌘, | settings (a window of its own; esc or ⌘W closes it) |
 | ⌘/ | shortcuts and terms |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
 | ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |
@@ -274,7 +274,7 @@ crates/
       anim.rs          springs and keyed enter/move/exit tracks
       model.rs         Board, sessions, branch trees, NodeId, AgentUpdate
       commands.rs      every action + the ⌘K registry
-      settings.rs      settings, their single definitions table, overlay
+      settings.rs      settings, their single definitions table, window
       composer.rs      docked composer; palette.rs ⌘K; input.rs text input
       backend.rs       AgentBackend trait, AgentCommand, MockBackend
       terminal.rs      terminal sessions: PTY + alacritty_terminal emulation

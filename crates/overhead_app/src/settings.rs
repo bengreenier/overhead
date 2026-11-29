@@ -8,8 +8,7 @@
 
 use gpui::{
     Action, App, Context, DismissEvent, ElementId, EventEmitter, FocusHandle, Focusable, Global,
-    IntoElement, MouseButton, ParentElement, Render, SharedString, Styled, Window, actions, div,
-    prelude::*, px,
+    IntoElement, ParentElement, Render, SharedString, Styled, Window, actions, div, prelude::*, px,
 };
 
 use std::collections::BTreeMap;
@@ -958,8 +957,8 @@ impl SettingsOverlay {
         true
     }
 
-    fn dismiss(&mut self, _: &CloseSettings, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(DismissEvent);
+    fn dismiss(&mut self, _: &CloseSettings, window: &mut Window, _: &mut Context<Self>) {
+        window.remove_window();
     }
 
     fn render_section(
@@ -1471,19 +1470,20 @@ impl Render for SettingsOverlay {
                 cx.notify();
             }
         });
-        let panel = div()
-            .id("settings-panel")
-            .w(px(760.))
-            .h(px(520.))
+        div()
+            .id("settings")
+            .key_context("SettingsOverlay")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::dismiss))
+            // Keep keys (esc, ⌘W) here after a click on a row or button.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, _| this.focus_handle.focus(window)),
+            )
+            .size_full()
             .flex()
-            .rounded_lg()
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.border_strong)
             .bg(theme.background)
-            .shadow_lg()
-            // Clicks inside the panel shouldn't reach the backdrop.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .text_color(theme.text)
             .child(nav)
             .child(
                 div()
@@ -1494,19 +1494,7 @@ impl Render for SettingsOverlay {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div().flex().justify_end().p_2().child(
-                            div()
-                                .id("settings-close")
-                                .px_2()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_color(theme.text_muted)
-                                .hover(|d| d.bg(theme.surface_raised))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
-                                .child("esc ✕"),
-                        ),
-                    )
+                    .child(div().h(px(16.)))
                     .child(
                         div()
                             .id("settings-scroll")
@@ -1537,26 +1525,56 @@ impl Render for SettingsOverlay {
                                 )),
                         )
                     }),
-            );
-
-        div()
-            .id("settings-overlay")
-            .key_context("SettingsOverlay")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::dismiss))
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme.backdrop)
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.emit(DismissEvent)),
             )
-            .child(panel)
     }
+}
+
+/// The open Settings window, if any.
+struct SettingsWindow(gpui::WindowHandle<SettingsOverlay>);
+
+impl Global for SettingsWindow {}
+
+/// ⌘, and Settings…: a window of its own (a Mac app's settings are), so the
+/// board stays in view and reacts as settings change. Already open: brought
+/// to the front.
+pub fn open_window(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<SettingsWindow>().map(|w| w.0)
+        && handle
+            .update(cx, |view, window, _| {
+                window.activate_window();
+                view.focus_handle.focus(window);
+            })
+            .is_ok()
+    {
+        return;
+    }
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(820.), px(600.)), cx);
+    let opened = cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Settings".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(gpui::size(px(640.), px(400.))),
+            ..Default::default()
+        },
+        |window, cx| {
+            let view = cx.new(SettingsOverlay::new);
+            view.focus_handle(cx).focus(window);
+            view
+        },
+    );
+    match opened {
+        Ok(handle) => cx.set_global(SettingsWindow(handle)),
+        Err(e) => eprintln!("overhead: couldn't open settings: {e}"),
+    }
+}
+
+/// Whether `window` is the Settings window (closing the board's window
+/// quits even while Settings is open).
+pub fn is_settings_window(window: gpui::AnyWindowHandle) -> bool {
+    window.downcast::<SettingsOverlay>().is_some()
 }
 
 fn heading(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {

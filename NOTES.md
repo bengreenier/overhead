@@ -2596,3 +2596,20 @@ Landing notes:
   again; corrupt board index → "recovered 3 sessions".
 - Not done: the board index's own .bad file isn't re-read (its swarms
   would need merging into a live board); it's listed for Show in Finder.
+
+## Settings in its own window (feat/settings-window, 2026-11-28)
+
+- ⌘, / Settings… / the palette's Open settings open a real window
+  ("Settings", 820×600, min 640×400) instead of an overlay over the board,
+  so the board stays visible and reacts as you change things (grouping,
+  glow, …). Already open: brought to the front and focused. Esc / ⌘W /
+  the red button close it. Every change is still `UpdateSetting`, handled
+  app-wide in main.rs, so nothing needed the Workspace; `ToggleSettings`
+  moved there too (`settings::open_window`, handle kept in the
+  `SettingsWindow` global). Closing the board's window quits even with
+  Settings open (`is_settings_window`).
+- gpui gotcha: clicking a row/button left nothing focused, so esc stopped
+  working; the root refocuses on mouse down, and re-fronting refocuses.
+- Verified live: ⌘, opens it beside the board; picking "Kind → Swarm"
+  regrouped the board behind it; esc and ⌘W close, also after a click and
+  after ⌘, re-fronts it. README keybindings shot redone as the window.
