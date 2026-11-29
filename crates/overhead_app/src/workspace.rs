@@ -59,7 +59,6 @@ struct PlanHistory {
 /// Plan edits kept to undo, per swarm.
 const PLAN_UNDO_DEPTH: usize = 100;
 
-/// Where this workspace's board is saved.
 /// "How it runs ▸ app model · app permissions · Up to 5 rounds · …": the
 /// folded part of the planning inspector, and what's in it at a glance.
 fn how_it_runs_row(
@@ -96,23 +95,7 @@ fn how_it_runs_row(
         })
 }
 
-/// A loop text field's first lines as people read them: `{{goal}}` shown
-/// as "$goal" in the accent colour (editing still shows the raw text).
-fn prompt_preview(text: &str, accent: gpui::Hsla) -> gpui::AnyElement {
-    let (shown, ranges) = crate::loops::prompt_display(text);
-    gpui::StyledText::new(shown)
-        .with_highlights(ranges.into_iter().map(|r| {
-            (
-                r,
-                gpui::HighlightStyle {
-                    color: Some(accent),
-                    ..Default::default()
-                },
-            )
-        }))
-        .into_any_element()
-}
-
+/// Where this workspace's board is saved.
 pub struct Persistence {
     pub path: std::path::PathBuf,
     pub repo: std::path::PathBuf,
@@ -5583,6 +5566,23 @@ pub(crate) fn cwd_for(board: &Board, session: crate::model::SessionId) -> std::p
         .and_then(|w| board.worktree(w))
         .map(|w| w.path.as_str());
     crate::acp::cwd_for(path)
+}
+
+/// A loop text field's first lines as people read them: `{{goal}}` shown
+/// as "$goal" in the accent colour (editing still shows the raw text).
+fn prompt_preview(text: &str, accent: gpui::Hsla) -> gpui::AnyElement {
+    let (shown, ranges) = crate::loops::prompt_display(text);
+    gpui::StyledText::new(shown)
+        .with_highlights(ranges.into_iter().map(|r| {
+            (
+                r,
+                gpui::HighlightStyle {
+                    color: Some(accent),
+                    ..Default::default()
+                },
+            )
+        }))
+        .into_any_element()
 }
 
 /// Colors for inspector chips, so helpers outside `render_inspector` can
