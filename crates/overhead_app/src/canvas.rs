@@ -372,7 +372,7 @@ struct Paint<'a> {
     worktree_grouped: bool,
     /// Shortcuts the canvas's hints name, from the live keymap.
     keys: &'a HintKeys,
-    /// Each session's title (a first branch is called by it).
+    /// What heads each session's first branch: its opening prompt.
     names: &'a HashMap<SessionId, SharedString>,
     /// Zoomed out: every star's screen point (`caption_width`).
     stars: &'a [(f32, f32)],
@@ -2074,12 +2074,27 @@ impl Render for CanvasView {
         let annotations = self.board.read(cx).annotations.clone();
         let find_query = self.find_query.clone();
         let hint_keys = HintKeys::read(cx);
+        // A session's first branch is headed by what it was asked (its
+        // opening prompt, on one line); the session's name, if none.
         let names: HashMap<SessionId, SharedString> = self
             .board
             .read(cx)
             .sessions
             .iter()
-            .map(|s| (s.id, s.title.clone().into()))
+            .map(|s| {
+                let prompt = match &s.body {
+                    SessionBody::Agent(agent) => agent
+                        .root
+                        .entries
+                        .iter()
+                        .find(|e| e.kind == crate::model::EntryKind::User)
+                        // Short enough to end in "…" beside the status
+                        // (gpui cuts unsized text without one).
+                        .map(|e| crate::commands::one_line(&e.text, 36)),
+                    _ => None,
+                };
+                (s.id, prompt.unwrap_or_else(|| s.title.clone()).into())
+            })
             .collect();
         let paint = Paint {
             keys: &hint_keys,
@@ -4604,8 +4619,9 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .map(|d| match paint.branch_name(frame) {
                     Some(name) => d.child(name.clone()),
                     // The first branch, named for the worktree the group
-                    // header above already names: the session's own name
-                    // ("Trunk" meant nothing to anyone).
+                    // header above already names: headed by the session's
+                    // opening prompt ("Trunk" meant nothing; the session's
+                    // name is already on the line above).
                     None => d
                         .text_color(theme.text_muted)
                         .child(paint.names.get(&session).cloned().unwrap_or_default()),
