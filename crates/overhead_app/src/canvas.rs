@@ -1028,7 +1028,7 @@ impl CanvasView {
         let selected = self.selected.as_ref().and_then(|t| {
             nodes()
                 .find(|(id, n)| *id == t.session && n.id == t.node)
-                .map(|(_, n)| n.rect)
+                .map(|(id, n)| (id, n.rect))
         });
         let nearest = || {
             let (vw, vh) = self.viewport_size();
@@ -1038,16 +1038,21 @@ impl CanvasView {
                 .to_world(vw / 2., vh / 2.);
             let d = |r: &Rect| (r.x + r.w / 2. - mx).powi(2) + (r.y + r.h / 2. - my).powi(2);
             nodes()
-                .map(|(_, n)| n.rect)
-                .chain(self.scene.sessions.iter().map(|s| s.rect))
-                .min_by(|a, b| d(a).total_cmp(&d(b)))
+                .map(|(id, n)| (id, n.rect))
+                .chain(self.scene.sessions.iter().map(|s| (s.id, s.rect)))
+                .min_by(|a, b| d(&a.1).total_cmp(&d(&b.1)))
         };
         match selected.or_else(nearest) {
-            // Its top in view: a tall branch shows its header, not its middle.
-            Some(r) => {
-                let (_, vh) = self.viewport_size();
-                let y = (r.y + r.h / 2.).min(r.y + vh / zoom / 2. - 40.);
-                self.rig.animate_to(r.x + r.w / 2., y, zoom);
+            Some((session, r)) => {
+                let (vw, vh) = self.viewport_size();
+                let session = self
+                    .scene
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session)
+                    .map(|s| s.rect);
+                let (x, y) = actual_size_spot(r, session, vw / zoom, vh / zoom);
+                self.rig.animate_to(x, y, zoom);
             }
             None => self.rig.set_zoom_target(zoom),
         }
@@ -6844,6 +6849,29 @@ impl CanvasView {
     }
 }
 
+/// Where ⌘1 centres the view (world units; `view_w`/`view_h` the view at
+/// 100%) to land on branch `r`: its middle, with a tall branch's header in
+/// view; then nudged so its whole session fits across when it can, and its
+/// title shows at the top while the branch's header still does.
+fn actual_size_spot(r: Rect, session: Option<Rect>, view_w: f32, view_h: f32) -> (f32, f32) {
+    const MARGIN: f32 = 40.;
+    let mut x = r.x + r.w / 2.;
+    let mut y = (r.y + r.h / 2.).min(r.y + view_h / 2. - MARGIN);
+    if let Some(s) = session {
+        let half_w = view_w / 2. - MARGIN;
+        if s.w <= 2. * half_w {
+            x = x.min(s.x + half_w).max(s.right() - half_w);
+        }
+        let half_h = view_h / 2. - MARGIN;
+        let title_y = y.min(s.y + half_h);
+        // The branch's header (its first ~60 units) must stay in view.
+        if r.y + 60. <= title_y + half_h {
+            y = title_y;
+        }
+    }
+    (x, y)
+}
+
 /// Remember a branch's scroll; at the bottom it follows new output again.
 fn set_scroll(map: &mut HashMap<Target, f32>, target: Target, frame: &NodeFrame, top: f32) {
     if top >= frame.scroll_range() - 0.5 {
@@ -7143,5 +7171,33 @@ mod tests {
         rig.step(1.0 / 60.0, omega_for(0.35));
         let z = rig.zoom();
         assert!(z > 0.5 && z < 0.7, "zoom jumped to {z}");
+    }
+
+    #[test]
+    fn actual_size_frames_the_whole_session_when_it_fits() {
+        // A 1,000-wide view; a session 800 wide whose rightmost branch is
+        // near its edge: centring on the branch would cut the session's
+        // left side off, so the view moves to fit it.
+        let session = Rect::new(0., 0., 800., 600.);
+        let branch = Rect::new(560., 200., 220., 120.);
+        let (x, _) = super::actual_size_spot(branch, Some(session), 1000., 800.);
+        assert!(x - 460. <= 0., "left edge in view: {x}");
+        assert!(x + 460. >= 800., "right edge in view: {x}");
+        // Wider than the view: centred on the branch, as before.
+        let wide = Rect::new(0., 0., 3000., 600.);
+        let (x, _) = super::actual_size_spot(branch, Some(wide), 1000., 800.);
+        assert_eq!(x, branch.x + branch.w / 2.);
+        // The title shows when the branch's header still does...
+        let (_, y) = super::actual_size_spot(branch, Some(session), 1000., 800.);
+        assert!(y - 360. <= session.y, "title in view: {y}");
+        // ...but not at the cost of the branch: deep in a tall session,
+        // its header wins.
+        let deep = Rect::new(560., 2000., 220., 120.);
+        let tall = Rect::new(0., 0., 800., 2400.);
+        let (_, y) = super::actual_size_spot(deep, Some(tall), 1000., 800.);
+        assert!(
+            y - 400. <= deep.y && deep.y + 60. <= y + 400.,
+            "header in view: {y}"
+        );
     }
 }
