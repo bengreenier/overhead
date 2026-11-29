@@ -61,6 +61,8 @@ actions!(
         ChooseSelectedBranch,
         /// Approve the selected branch's pending request (narrowest "allow").
         AllowSelected,
+        /// Allow every branch's waiting permission request at once.
+        AllowAllRequests,
         /// Reject the selected branch's pending request.
         RejectSelected,
         /// Open the palette on the guided loop setup.
@@ -615,6 +617,8 @@ pub struct CommandContext<'a> {
     pub label_filter: Option<&'a str>,
     /// Loops to start from (built-in and saved).
     pub loops: &'a [crate::loop_library::Entry],
+    /// The demo board (demo-only settings are offered).
+    pub demo: bool,
 }
 
 /// Places a new session could go: every swarm/worktree pair in use, plus
@@ -804,6 +808,32 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 })
                 .collect(),
         ));
+    }
+    // Several approvals waiting: allow them all, after one confirmation.
+    let requests = waiting
+        .iter()
+        .filter(|t| {
+            cx.board
+                .node(t)
+                .is_some_and(|n| n.permission.is_some() && n.question.is_none())
+        })
+        .count();
+    if requests >= 2 {
+        items.push(
+            PaletteItem::page(
+                "Agent",
+                "Allow all waiting requests…",
+                vec![PaletteItem::run(
+                    "Agent",
+                    format!("Allow all {requests}"),
+                    AllowAllRequests,
+                )],
+            )
+            .asks(format!(
+                "Allow {requests} requests? Each agent then does what it asked to."
+            ))
+            .detail(format!("{requests} requests")),
+        );
     }
     let urgent: Vec<PaletteItem> = items.drain(urgent_start..).collect();
 
@@ -1134,7 +1164,10 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
         );
     }
 
-    for def in settings::definitions() {
+    for def in settings::definitions()
+        .into_iter()
+        .filter(|d| cx.demo || !d.demo_only())
+    {
         let item = match def.control {
             Control::Toggle(field) => {
                 let on = cx.settings.get_bool(field);
@@ -1215,7 +1248,7 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 
 /// `text` on one line: whitespace runs (newlines included) become single
 /// spaces, cut to `max` characters with an ellipsis.
-fn one_line(text: &str, max: usize) -> String {
+pub fn one_line(text: &str, max: usize) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.chars().count() <= max {
         return joined;
@@ -1508,6 +1541,7 @@ mod tests {
                 selected,
                 label_filter: None,
                 loops: &[],
+                demo: false,
             })
             .into_iter()
             .map(|i| i.title.to_string())
@@ -1550,12 +1584,69 @@ mod tests {
             selected: None,
             label_filter: None,
             loops: &[],
+            demo: false,
         });
         let settings_items = items
             .iter()
             .filter(|i| i.category == "Settings" && !i.search_only)
             .count();
-        assert_eq!(settings_items, settings::definitions().len());
+        // All but the demo-only ones (this isn't the demo).
+        assert_eq!(
+            settings_items,
+            settings::definitions()
+                .iter()
+                .filter(|d| !d.demo_only())
+                .count()
+        );
+    }
+
+    #[test]
+    fn several_waiting_approvals_can_be_allowed_at_once() {
+        use crate::model::{AgentUpdate, PermissionChoice, PermissionRequest};
+        let mut board = Board::default();
+        let request = || PermissionRequest {
+            title: "cargo test".into(),
+            options: vec![PermissionChoice {
+                id: "once".into(),
+                label: "Allow".into(),
+                allows: true,
+                always: false,
+            }],
+        };
+        let settings = Settings::default();
+        let titles = |board: &Board| -> Vec<String> {
+            palette_items(&CommandContext {
+                board,
+                settings: &settings,
+                selected: None,
+                label_filter: None,
+                loops: &[],
+                demo: false,
+            })
+            .into_iter()
+            .map(|i| i.title.to_string())
+            .collect()
+        };
+        let a = board.create_agent_session(Placement::default(), "a", "m");
+        board.apply(AgentUpdate::PermissionRequested {
+            target: a,
+            request: request(),
+        });
+        // One: answer it where it is.
+        assert!(!titles(&board).iter().any(|t| t.starts_with("Allow all")));
+        let b = board.create_agent_session(Placement::default(), "b", "m");
+        board.apply(AgentUpdate::PermissionRequested {
+            target: b,
+            request: request(),
+        });
+        let two = titles(&board);
+        let at = two
+            .iter()
+            .position(|t| t == "Allow all waiting requests…")
+            .expect("offered with two waiting");
+        // After what needs you: going to them comes first.
+        assert_eq!(two[0], "Next branch needing input");
+        assert!(at > 1, "{two:?}");
     }
 
     #[test]
@@ -1569,6 +1660,7 @@ mod tests {
             selected: None,
             label_filter: None,
             loops: &loops,
+            demo: false,
         });
         let page = |items: &[PaletteItem], title: &str| -> Vec<String> {
             let item = items
@@ -1616,6 +1708,7 @@ mod tests {
             selected: None,
             label_filter: None,
             loops: &[],
+            demo: false,
         });
         let hits: Vec<_> = items
             .iter()

@@ -2715,6 +2715,9 @@ impl Workspace {
             selected: self.canvas.read(cx).selected(),
             label_filter: self.canvas.read(cx).label_filter(),
             loops: &loops,
+            demo: cx
+                .try_global::<crate::settings::AgentInfo>()
+                .is_some_and(|i| i.demo),
         });
         let palette = cx.new(|cx| CommandPalette::new(items, cx));
         let sub = cx.subscribe_in(
@@ -2926,8 +2929,16 @@ impl Workspace {
                         cx.notify();
                     }
                 });
+                // Which card, since the match is also selected (the bar
+                // below now replies to it).
+                let card = commands::target_label(self.board.read(cx), &target);
                 self.with_canvas(cx, |c, cx| c.focus_entry(target, entry, cx));
-                format!("{} of {}", self.find_at + 1, self.find_hits.len())
+                format!(
+                    "{} of {} · {}",
+                    self.find_at + 1,
+                    self.find_hits.len(),
+                    commands::one_line(&card, 40)
+                )
             }
             None => {
                 self.with_canvas(cx, |c, cx| c.clear_highlight(cx));
@@ -4269,6 +4280,42 @@ impl Workspace {
         }
     }
 
+    /// Allow every waiting permission request (the palette asks first).
+    /// Questions are left for the human: they need answers, not a yes.
+    fn allow_all_requests(&mut self, cx: &mut Context<Self>) {
+        let board = self.board.read(cx);
+        let allow: Vec<(Target, String)> = board
+            .waiting_targets()
+            .into_iter()
+            .filter_map(|t| {
+                let node = board.node(&t)?;
+                if node.question.is_some() {
+                    return None;
+                }
+                let option = node
+                    .permission
+                    .as_ref()?
+                    .options
+                    .iter()
+                    .filter(|o| o.allows)
+                    .min_by_key(|o| o.always)?
+                    .id
+                    .clone();
+                Some((t, option))
+            })
+            .collect();
+        let n = allow.len();
+        for (target, option) in allow {
+            self.resolve(target, option, cx);
+        }
+        if n > 0 {
+            self.flash(
+                format!("Allowed {}", crate::model::plural(n, "request")),
+                cx,
+            );
+        }
+    }
+
     fn interrupt_selected(
         &mut self,
         _: &InterruptSelected,
@@ -5414,6 +5461,11 @@ impl Render for Workspace {
                 this.compose(mode, window, cx)
             }))
             .on_action(cx.listener(|this, _: &AllowSelected, _, cx| this.answer_selected(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::AllowAllRequests, _, cx| {
+                    this.allow_all_requests(cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &RejectSelected, _, cx| this.answer_selected(false, cx)),
             )

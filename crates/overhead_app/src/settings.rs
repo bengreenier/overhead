@@ -512,6 +512,13 @@ pub enum Control {
     Choice(fn() -> Vec<(SharedString, SettingChange)>),
 }
 
+impl SettingDef {
+    /// Only means something on the demo board (hidden elsewhere).
+    pub fn demo_only(&self) -> bool {
+        matches!(self.control, Control::Toggle(BoolSetting::SimulateActivity))
+    }
+}
+
 pub struct SettingDef {
     pub section: Section,
     pub title: &'static str,
@@ -961,6 +968,7 @@ impl SettingsOverlay {
         settings: &Settings,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let demo = cx.try_global::<AgentInfo>().is_some_and(|i| i.demo);
         match self.section {
             Section::Keybindings => self.render_keys(theme, settings, cx),
             section => div()
@@ -975,6 +983,7 @@ impl SettingsOverlay {
                     definitions()
                         .into_iter()
                         .filter(|d| d.section == section)
+                        .filter(|d| demo || !d.demo_only())
                         .enumerate()
                         .map(|(i, def)| {
                             let more = (!def.details.is_empty())
@@ -1222,6 +1231,7 @@ fn render_agent_choice(
         .gap_2()
         .child(
             div()
+                .group("setting")
                 .flex()
                 .flex_col()
                 .child(label_block(
@@ -1242,16 +1252,28 @@ fn render_agent_choice(
                 .when_some(info.path.clone(), |d, path| {
                     d.child(mono(crate::repo::tilde(&path), theme.text))
                 })
-                .when(!info.source.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(format!("from {}", info.source)),
-                    )
-                })
-                .when(!info.status.is_empty() && info.error.is_none(), |d| {
-                    d.child(div().text_xs().text_color(theme.text_muted).child(info.status.clone()))
+                // Where it came from and how it's doing, as one line.
+                .when(!info.source.is_empty() || !info.status.is_empty(), |d| {
+                    let source = if info.demo {
+                        "Demo agent (simulated)".to_string()
+                    } else if info.source.is_empty() {
+                        String::new()
+                    } else {
+                        format!("From {}", info.source)
+                    };
+                    let status = info
+                        .status
+                        .trim_end_matches(" · demo")
+                        .to_string();
+                    let line = match (source.is_empty(), status.is_empty() || info.error.is_some()) {
+                        (false, false) => format!("{source} · {status}"),
+                        (false, true) => source,
+                        (true, false) => status,
+                        (true, true) => String::new(),
+                    };
+                    d.when(!line.is_empty(), |d| {
+                        d.child(div().text_xs().text_color(theme.text_muted).child(line))
+                    })
                 })
                 .when_some(info.error.clone(), |d, e| {
                     d.child(
@@ -1310,6 +1332,7 @@ fn render_setting(
     more: Option<More>,
 ) -> gpui::AnyElement {
     let label = div()
+        .group("setting")
         .flex()
         .flex_col()
         .child(label_block(def.title, def.description, theme))
@@ -1551,8 +1574,11 @@ fn heading(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
         )
 }
 
-/// "More ▸" under a setting's line; open, its details below it.
+/// "More ▸" under a setting's line; open, its details below it. Closed,
+/// it shows only while the pointer is over its setting (a "More" under
+/// every line was noise); its room stays, so nothing jumps.
 fn more_block(more: More, theme: &Theme) -> gpui::AnyElement {
+    let faint = theme.text_faint;
     div()
         .flex()
         .flex_col()
@@ -1561,7 +1587,12 @@ fn more_block(more: More, theme: &Theme) -> gpui::AnyElement {
             div()
                 .id(SharedString::from(format!("more-{}", more.title)))
                 .text_xs()
-                .text_color(theme.text_faint)
+                .text_color(if more.open {
+                    faint
+                } else {
+                    gpui::transparent_black()
+                })
+                .group_hover("setting", move |s| s.text_color(faint))
                 .cursor_pointer()
                 .hover(|d| d.text_color(theme.accent))
                 .on_click(move |e, window, cx| (more.on_toggle)(e, window, cx))

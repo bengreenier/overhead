@@ -2435,3 +2435,22 @@ Landing notes:
 - Branch paths shorten from the front at a "/" ("…/tokens").
 - gpui/Rust gotcha: `f32::clamp` panics when min > max; a card wider than
   a cap must keep its own width (`.min(cap).max(own)`).
+
+## Critique fixes 5/6: wording and minors (fix/wording-and-minors)
+
+- A session's first branch is headed by the session's name, not "Trunk"
+  (Paint.names). It repeats the title line just above it on the card at
+  full zoom; the user chose that over keeping "Trunk".
+- Settings: a closed "More ▸" shows only while the pointer is over its
+  setting (gpui `group("setting")` + `group_hover`; transparent text keeps
+  its room so nothing jumps); the agent box reads as one line ("From
+  claude-agent-acp on your PATH · Claude Agent 0.110.0", "Demo agent
+  (simulated) · running"); "Animate the demo" (`SettingDef::demo_only`) is
+  shown, in Settings and the palette, only on the demo board
+  (`CommandContext::demo`).
+- Find: the bar says which card the match is in ("1 of 3 · Design token
+  refresh"); the match is still selected, so the reply bar's new target is
+  named right there.
+- "Allow all waiting requests…" in the palette when 2+ approvals wait (a
+  page that asks "Allow N requests?" first; questions are left alone);
+  after the needs-input rows. `AllowAllRequests` → `allow_all_requests`.

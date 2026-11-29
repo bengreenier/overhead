@@ -372,6 +372,8 @@ struct Paint<'a> {
     worktree_grouped: bool,
     /// Shortcuts the canvas's hints name, from the live keymap.
     keys: &'a HintKeys,
+    /// Each session's title (a first branch is called by it).
+    names: &'a HashMap<SessionId, SharedString>,
     /// Zoomed out: every star's screen point (`caption_width`).
     stars: &'a [(f32, f32)],
     /// Zoomed out: where each session's title sits (`title_width`).
@@ -2072,10 +2074,18 @@ impl Render for CanvasView {
         let annotations = self.board.read(cx).annotations.clone();
         let find_query = self.find_query.clone();
         let hint_keys = HintKeys::read(cx);
+        let names: HashMap<SessionId, SharedString> = self
+            .board
+            .read(cx)
+            .sessions
+            .iter()
+            .map(|s| (s.id, s.title.clone().into()))
+            .collect();
         let paint = Paint {
             keys: &hint_keys,
             stars: &stars,
             titles: &titles,
+            names: &names,
             card_header: self.layout_config.card_header(),
             find_query: find_query.as_deref(),
             annotations: &annotations,
@@ -4594,9 +4604,11 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 .map(|d| match paint.branch_name(frame) {
                     Some(name) => d.child(name.clone()),
                     // The first branch, named for the worktree the group
-                    // header above already names: call it what it is
-                    // rather than leave the header blank.
-                    None => d.text_color(theme.text_muted).child("Trunk"),
+                    // header above already names: the session's own name
+                    // ("Trunk" meant nothing to anyone).
+                    None => d
+                        .text_color(theme.text_muted)
+                        .child(paint.names.get(&session).cloned().unwrap_or_default()),
                 }),
         )
         .children(
