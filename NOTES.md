@@ -2487,3 +2487,14 @@ Landing notes:
   plan's lines, so a loop-back arc ran through its words. It's now painted
   after the plan's lines (`plan_toolbars`); its solid background covers
   the arc where they cross.
+
+## Critique 35 fixes 3/3: the panel stops repeating (fix/panel-no-edit-buttons)
+
+- Plan and step text fields have no "Edit…" button: the preview itself is
+  clickable (accent border on hover, tooltip "Edit in the bar below"; empty
+  ones say "Not set · click to write it") and dispatches the same
+  `ComposeLoopText`.
+- The step panel's ✕ is "Close" (it deselects); the card's × deletes the
+  step, and one glyph meaning both was the real problem.
+- The panel's "Add after" row is gone (the canvas has the same bar under
+  the selected card); "Delete step" stays, labelled.
