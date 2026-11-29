@@ -346,6 +346,54 @@ impl HintKeys {
     }
 }
 
+/// A branch star far out: a dot, and a ring when selected.
+struct FarDot {
+    x: f32,
+    y: f32,
+    core: f32,
+    color: Hsla,
+    /// Outlines round it: (gap outside the dot, colour).
+    rings: Vec<(f32, Hsla)>,
+}
+
+/// Paint far-out stars in one element (see `Paint::far_dots`).
+fn render_far_dots(dots: Vec<FarDot>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let o = bounds.origin;
+            for d in &dots {
+                window.paint_quad(
+                    gpui::fill(
+                        gpui::Bounds::new(
+                            o + point(px(d.x - d.core), px(d.y - d.core)),
+                            gpui::size(px(d.core * 2.), px(d.core * 2.)),
+                        ),
+                        d.color,
+                    )
+                    .corner_radii(px(d.core)),
+                );
+                for &(gap, ring) in &d.rings {
+                    let r = d.core + gap;
+                    window.paint_quad(gpui::quad(
+                        gpui::Bounds::new(
+                            o + point(px(d.x - r), px(d.y - r)),
+                            gpui::size(px(r * 2.), px(r * 2.)),
+                        ),
+                        px(r),
+                        gpui::transparent_black(),
+                        px(1.),
+                        ring,
+                        Default::default(),
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 struct Paint<'a> {
     cam: Camera,
     /// The card's title band in the current layout (canvas units).
@@ -378,6 +426,10 @@ struct Paint<'a> {
     keys: &'a HintKeys,
     /// Zoomed out: every star's screen point (`caption_width`).
     stars: &'a [(f32, f32)],
+    /// Far out (dots only): branch stars to paint in one pass instead of
+    /// an element each (a 1,024-session board had ~4,000 of them, and
+    /// gpui's layout and paint of those was most of each frame).
+    far_dots: &'a std::cell::RefCell<Vec<FarDot>>,
     /// Zoomed out: where each session's title sits (`title_width`).
     titles: &'a [TitleSpot],
 }
@@ -1688,6 +1740,7 @@ impl CanvasView {
         self.layout_config.axes = settings.flow.axes();
         self.layout_config.visible_turns = settings.visible_turns;
         self.layout_config.terminal_font = settings.terminal_font_size;
+        self.layout_config.max_entries_height = settings.branch_height;
         let board = self.board.read(cx);
         let clusters = build_clusters(board, settings.grouping_levels());
         // On-screen sessions (and a margin) are always laid out fresh;
@@ -2055,6 +2108,10 @@ impl Render for CanvasView {
         } else {
             Vec::new()
         };
+        // Sorted top to bottom: lookups take the rows they need
+        // (`stars_between`), not every star for every star.
+        let mut stars = stars;
+        stars.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
         // And where each session's title sits (centred over its card), and
         // whether it needs you (those get the room first).
         let titles: Vec<TitleSpot> = if lod_now {
@@ -2139,9 +2196,11 @@ impl Render for CanvasView {
         let annotations = self.board.read(cx).annotations.clone();
         let find_query = self.find_query.clone();
         let hint_keys = HintKeys::read(cx);
+        let far_dots = std::cell::RefCell::new(Vec::new());
         let paint = Paint {
             keys: &hint_keys,
             stars: &stars,
+            far_dots: &far_dots,
             titles: &titles,
             card_header: self.layout_config.card_header(),
             find_query: find_query.as_deref(),
@@ -2611,7 +2670,7 @@ impl Render for CanvasView {
                             rect: a.rect.translate(card.rect.x, card.rect.y),
                             opacity: a.opacity * card.opacity,
                         };
-                        card_layer.push(render_node(id, ghost, a, &paint));
+                        card_layer.extend(render_node(id, ghost, a, &paint));
                     }
                 }
             }
@@ -2810,6 +2869,7 @@ impl Render for CanvasView {
             .children(intro.map(|i| render_black_hole(&i, vw, vh)))
             .children(cluster_layer)
             .children(card_layer)
+            .child(render_far_dots(paint.far_dots.take()))
             .child(connector_layer)
             .child(plan_edge_layer)
             .children(plan_toolbars)
@@ -2849,18 +2909,26 @@ fn push_session(
 ) {
     let selected = paint.selected.is_some_and(|t| t.session == session.id);
     let annotation = paint.annotation(crate::model::Subject::Session(session.id));
-    out.push(render_card(
-        session,
-        card,
-        selected,
-        paint.lod,
-        &paint.cam,
-        paint.theme,
-        paint.terms.get(&session.id),
-        annotation,
-        paint.keys.palette.as_deref(),
-        paint.card_header,
-    ));
+    // Far out an agent session is only its stars: its (empty) card isn't
+    // drawn unless it's selected (its outline).
+    let far_agent = paint.lod
+        && paint.cam.zoom < FAR_ZOOM
+        && matches!(session.body, SessionBody::Agent(_))
+        && !selected;
+    if !far_agent {
+        out.push(render_card(
+            session,
+            card,
+            selected,
+            paint.lod,
+            &paint.cam,
+            paint.theme,
+            paint.terms.get(&session.id),
+            annotation,
+            paint.keys.palette.as_deref(),
+            paint.card_header,
+        ));
+    }
 
     for (a, frame) in nodes {
         if let Some(parent) = frame.parent
@@ -2914,7 +2982,7 @@ fn push_session(
                 _ => connectors.push((start, end, color.opacity(fade * a.opacity))),
             }
         }
-        out.push(render_node(session.id, frame, *a, paint));
+        out.extend(render_node(session.id, frame, *a, paint));
     }
     // Far out it's points of light under their swarm's name; session titles
     // join in the middle band.
@@ -3109,17 +3177,17 @@ fn far_word_spot(
         (sx + core + 4., sy - h / 2.),
     ];
     let clear = |(x, y): (f32, f32)| {
-        !stars.iter().any(|&(px_, py_)| {
-            // Itself (the list is where layout puts stars; this one may be
-            // a few pixels along its animation).
-            (px_ - sx).abs() + (py_ - sy).abs() > core + 4.
+        !stars_between(stars, y - 4., y + h + 4.)
+            .iter()
+            .any(|&(px_, py_)| {
+                // Itself (the list is where layout puts stars; this one may be
+                // a few pixels along its animation).
+                (px_ - sx).abs() + (py_ - sy).abs() > core + 4.
                 // A star (about 3pt across) touching the box, with a little
                 // room; more than that caught the star's own row.
                 && px_ > x - 5.
                 && px_ < x + w + 5.
-                && py_ > y - 4.
-                && py_ < y + h + 4.
-        })
+            })
     };
     spots.into_iter().find(|s| clear(*s))
 }
@@ -3127,13 +3195,20 @@ fn far_word_spot(
 /// How wide a star's caption may be: its own column, or the gap to the
 /// nearest star beside it on the same band (captions are centred, so each
 /// reaches halfway: two neighbours' never meet), at most 280px.
+/// The stars (sorted by y, as `Paint::stars` is) with `y0 < y < y1`.
+fn stars_between(stars: &[(f32, f32)], y0: f32, y1: f32) -> &[(f32, f32)] {
+    let from = stars.partition_point(|&(_, y)| y <= y0);
+    let to = stars.partition_point(|&(_, y)| y < y1);
+    &stars[from..to.max(from)]
+}
+
 fn caption_width(r: Rect, stars: &[(f32, f32)]) -> f32 {
     let own = r.w.max(60.);
     let (sx, sy) = star_point(r);
     let band = 3. * (LOD_TEXT + 4.);
-    let nearest = stars
+    let nearest = stars_between(stars, sy - band, sy + band)
         .iter()
-        .filter(|(x, y)| (y - sy).abs() < band && (x - sx).abs() > 0.5)
+        .filter(|(x, _)| (x - sx).abs() > 0.5)
         .map(|(x, _)| (x - sx).abs())
         .fold(f32::INFINITY, f32::min);
     if nearest.is_finite() {
@@ -4496,7 +4571,7 @@ fn render_star(
     waiting: bool,
     color: Hsla,
     paint: &Paint,
-) -> AnyElement {
+) -> Option<AnyElement> {
     let theme = paint.theme;
     let r = paint.cam.to_screen(a.rect);
     let (sx, sy) = star_point(r);
@@ -4505,40 +4580,6 @@ fn render_star(
     let mut halo = color;
     halo.a = 0.8;
     let opacity = a.opacity * if frame.collapsed { 0.4 } else { 1.0 };
-
-    let star = div()
-        .absolute()
-        .left(px(sx - core))
-        .top(px(sy - core))
-        .size(px(core * 2.))
-        .rounded_full()
-        .bg(color)
-        // Only a star that wants attention glows. A dim star's halo peaked
-        // near 4% alpha, nearly invisible, yet with thousands of them at
-        // zoom-to-fit their blurred shadows were most of the GPU's work.
-        // Far out (dots only) not even those: there the halo spreads under
-        // a few pixels' worth of dot and can't be seen (checked magnified),
-        // yet a board of waiting stars at fit spent half its GPU time on
-        // them (p95 7.5 → 3.4 ms a frame without). Colour and the waiting
-        // ring still mark them.
-        .when(bright && paint.cam.zoom >= FAR_ZOOM, |d| {
-            d.shadow(vec![gpui::BoxShadow {
-                color: halo,
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(core * 6.),
-                spread_radius: px(core * 0.8),
-            }])
-        });
-    let ring = selected.then(|| {
-        div()
-            .absolute()
-            .left(px(sx - core - 5.))
-            .top(px(sy - core - 5.))
-            .size(px(core * 2. + 10.))
-            .rounded_full()
-            .border_1()
-            .border_color(theme.selection.opacity(0.8))
-    });
 
     // Middle band: name, state and the latest line, centred under the star.
     let label = star_caption(frame, r, paint).map(|(whole, room)| {
@@ -4686,22 +4727,85 @@ fn render_star(
             ))
     });
 
-    div()
+    // Far out, a star with nothing but its dot and rings is painted with
+    // the rest in one pass (`Paint::far_dots`), not as elements: ~4,000 of
+    // them on a 1,024-session board were most of each frame.
+    if paint.cam.zoom < FAR_ZOOM && far_word.is_none() && label.is_none() && hidden_name.is_none() {
+        let mut rings = Vec::new();
+        if waiting {
+            rings.push((3., color.opacity(opacity)));
+        }
+        if selected {
+            rings.push((5., theme.selection.opacity(0.8 * opacity)));
+        }
+        paint.far_dots.borrow_mut().push(FarDot {
+            x: sx,
+            y: sy,
+            core,
+            color: color.opacity(opacity),
+            rings,
+        });
+        return None;
+    }
+    let star = div()
         .absolute()
-        .left_0()
-        .top_0()
-        .size_full()
-        .opacity(opacity)
-        .child(star)
-        .children(ring)
-        .children(far_ring)
-        .children(far_word)
-        .children(label)
-        .children(hidden_name)
-        .into_any_element()
+        .left(px(sx - core))
+        .top(px(sy - core))
+        .size(px(core * 2.))
+        .rounded_full()
+        .bg(color)
+        // Only a star that wants attention glows. A dim star's halo peaked
+        // near 4% alpha, nearly invisible, yet with thousands of them at
+        // zoom-to-fit their blurred shadows were most of the GPU's work.
+        // Far out (dots only) not even those: there the halo spreads under
+        // a few pixels' worth of dot and can't be seen (checked magnified),
+        // yet a board of waiting stars at fit spent half its GPU time on
+        // them (p95 7.5 → 3.4 ms a frame without). Colour and the waiting
+        // ring still mark them.
+        .when(bright && paint.cam.zoom >= FAR_ZOOM, |d| {
+            d.shadow(vec![gpui::BoxShadow {
+                color: halo,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(core * 6.),
+                spread_radius: px(core * 0.8),
+            }])
+        });
+    let ring = selected.then(|| {
+        div()
+            .absolute()
+            .left(px(sx - core - 5.))
+            .top(px(sy - core - 5.))
+            .size(px(core * 2. + 10.))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.selection.opacity(0.8))
+    });
+
+    Some(
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .opacity(opacity)
+            .child(star)
+            .children(ring)
+            .children(far_ring)
+            .children(far_word)
+            .children(label)
+            .children(hidden_name)
+            .into_any_element(),
+    )
 }
 
-fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint) -> AnyElement {
+/// A branch: its card, its star zoomed out, or (far out) nothing: its dot
+/// goes to `paint.far_dots`.
+fn render_node(
+    session: SessionId,
+    frame: &NodeFrame,
+    a: Animated,
+    paint: &Paint,
+) -> Option<AnyElement> {
     let z = paint.cam.zoom;
     let theme = paint.theme;
     let status = frame.status;
@@ -5398,6 +5502,49 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
         .h(px(frame.entries_view * z))
         .overflow_hidden()
         .child(entries)
+        // Scrolled up on a branch that's still working: its new output is
+        // below; this takes you back to it (and following it again).
+        .when(
+            range > 0.0 && live && top < range - 0.5 && paint.scroll.contains_key(&target),
+            |d| {
+                let color = theme.status(Status::Running);
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6. * z))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("follow-{session}-{}", frame.id)))
+                                .px(px(8. * z))
+                                .py(px(2. * z))
+                                .rounded(px(10. * z))
+                                .bg(theme.surface_raised)
+                                .border(px(z.max(0.5)))
+                                .border_color(color.opacity(0.6))
+                                .text_size(px(11. * z))
+                                .text_color(color)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(color.opacity(0.15)))
+                                .on_click({
+                                    let target = target.clone();
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.dispatch_action(
+                                            Box::new(crate::commands::FollowLatest(target.clone())),
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .child("↓ new output"),
+                        ),
+                )
+            },
+        )
         .when(range > 0.0, |d| {
             let view = frame.entries_view;
             let thumb = (view * view / frame.entries_h).max(24.0);
@@ -5414,12 +5561,14 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
             )
         });
 
-    panel
-        .child(header)
-        .when(!frame.collapsed, |d| d.child(viewport))
-        .children(permission)
-        .children(question)
-        .into_any_element()
+    Some(
+        panel
+            .child(header)
+            .when(!frame.collapsed, |d| d.child(viewport))
+            .children(permission)
+            .children(question)
+            .into_any_element(),
+    )
 }
 
 /// One line of an agent's Markdown reply: indent and marker, then its
@@ -6667,6 +6816,16 @@ fn cull_entries(
     out
 }
 
+impl CanvasView {
+    /// Back to a branch's latest output, following it again ("↓ new
+    /// output").
+    pub fn follow_latest(&mut self, target: &Target, cx: &mut Context<Self>) {
+        if self.node_scroll.remove(target).is_some() {
+            cx.notify();
+        }
+    }
+}
+
 /// Remember a branch's scroll; at the bottom it follows new output again.
 fn set_scroll(map: &mut HashMap<Target, f32>, target: Target, frame: &NodeFrame, top: f32) {
     if top >= frame.scroll_range() - 0.5 {
@@ -6766,7 +6925,8 @@ mod tests {
         let (_, y) = super::far_word_spot((100., 100.), 3., (w, h), &stars).unwrap();
         assert!(y < 100., "{y}");
         // Stars on every side: no word (the ring still marks it).
-        let boxed = [(110., 112.), (110., 88.), (120., 100.)];
+        // (Sorted top to bottom, as the canvas passes them.)
+        let boxed = [(110., 88.), (120., 100.), (110., 112.)];
         assert_eq!(super::far_word_spot((100., 100.), 3., (w, h), &boxed), None);
     }
 
