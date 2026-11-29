@@ -637,13 +637,17 @@ pub fn placements(board: &Board) -> Vec<(String, Placement)> {
         if out.iter().any(|(_, q)| *q == p) {
             return;
         }
+        // Outside any swarm it's just its worktree ("main"), not
+        // "No swarm › main".
         let swarm = p
             .swarm
             .and_then(|id| board.swarm(id))
-            .map_or("No swarm", |s| s.name.as_str());
-        let label = match p.worktree.and_then(|id| board.worktree(id)) {
-            Some(w) => format!("{swarm} › {}", w.branch),
-            None => swarm.to_string(),
+            .map(|s| s.name.as_str());
+        let label = match (swarm, p.worktree.and_then(|id| board.worktree(id))) {
+            (Some(swarm), Some(w)) => format!("{swarm} › {}", w.branch),
+            (None, Some(w)) => w.branch.clone(),
+            (Some(swarm), None) => swarm.to_string(),
+            (None, None) => crate::grouping::UNSORTED.to_string(),
         };
         out.push((label, p));
     };
@@ -1052,7 +1056,7 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
             })
             .collect();
         swarms.push(
-            PaletteItem::run("Swarm", "No swarm", MoveSelectedToSwarm(None))
+            PaletteItem::run("Swarm", "None", MoveSelectedToSwarm(None))
                 .checked(selected.swarm.is_none()),
         );
         swarms.push(PaletteItem::run(
@@ -1436,6 +1440,18 @@ fn loop_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_outside_a_swarm_go_by_their_worktree() {
+        let mut board = Board::default();
+        let main = board.add_worktree("/repo".into(), "main".into());
+        let swarm = board.create_swarm("auth");
+        let labels: Vec<String> = placements(&board).into_iter().map(|(l, _)| l).collect();
+        assert!(labels.contains(&"main".to_string()), "{labels:?}");
+        assert!(labels.contains(&"auth".to_string()), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("No swarm")), "{labels:?}");
+        let _ = (main, swarm);
+    }
 
     #[test]
     fn fuzzy_prefers_word_starts_and_runs() {
