@@ -2422,3 +2422,16 @@ Landing notes:
 - Zoomed out (level of detail), group names (and their labels) are centred
   over the group like the dots' names under them; labels sit in the same
   centred row instead of at an estimated offset.
+
+## Critique fixes 4/6: far-out names readable (fix/far-names)
+
+- Zoomed out, captions use the room beside them, not only their own
+  narrow column: a branch's caption gets the gap to the nearest star on
+  its band (`caption_width`; centred, so neighbours' never meet); a
+  session's title gets what it needs when its row has room, else a title
+  that needs you takes the gap (a calm neighbour keeps its dot, name on
+  hover) and equals split it (`title_width`, `TitleSpot`). Labels after a
+  title only when every neighbour's name and labels fit too.
+- Branch paths shorten from the front at a "/" ("…/tokens").
+- gpui/Rust gotcha: `f32::clamp` panics when min > max; a card wider than
+  a cap must keep its own width (`.min(cap).max(own)`).
