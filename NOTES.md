@@ -2178,3 +2178,13 @@ first, both planning behaviour changes, all five issues plus minors, and
   "default model · default permissions" (they said "App setting" on the
   chips and "app model · app permissions" on cards); each field's
   description says "Default follows Settings."
+
+### B. Layout: off-screen tab, trunk name (fix/layout-pill-trunk)
+
+- The off-screen "needs you" marker was a pill with the title (up to
+  320px) laid over the cards at the edge. Now a 22px tab flush to the edge
+  ("↓ ●", or "↓ 3"); the title is its tooltip ("Profile cold start needs
+  you · click to go there"); the top bar still names the count and ⌘J.
+- The first branch's header was blank when grouped by worktree (its name
+  is the worktree's, which the group header shows): it says "Trunk".
+- The Goal card's limits wrapping is fixed in #123 (two short lines).

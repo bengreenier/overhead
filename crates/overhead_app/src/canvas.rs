@@ -4181,7 +4181,13 @@ fn render_node(session: SessionId, frame: &NodeFrame, a: Animated, paint: &Paint
                 })
                 .truncate()
                 .when(frame.collapsed, |d| d.line_through())
-                .children(paint.branch_name(frame).cloned()),
+                .map(|d| match paint.branch_name(frame) {
+                    Some(name) => d.child(name.clone()),
+                    // The first branch, named for the worktree the group
+                    // header above already names: call it what it is
+                    // rather than leave the header blank.
+                    None => d.text_color(theme.text_muted).child("Trunk"),
+                }),
         )
         .children(
             paint
@@ -5535,10 +5541,13 @@ fn render_beacons(
     if w <= 0. || h <= 0. || beacons.is_empty() {
         return Vec::new();
     }
-    // One pill per edge, hugging it, at the average place its branches
-    // lie: "↓ Profile cold start needs you", or "↓ 3 need you". Solid, with
-    // a shadow: an overlay at the edge, not words dropped onto a card.
-    const EDGE: f32 = 8.;
+    // One small tab per edge, flush against it, at the average place its
+    // branches lie: an arrow and a warm dot ("↓ ●"), or how many ("↓ 3").
+    // Small, so it covers next to nothing of the cards under it (a pill
+    // with the title covered whole lines); the name is in its tooltip, and
+    // the top bar's "2 need input ⌘J" names them too.
+    const EDGE: f32 = 4.;
+    const TAB: f32 = 22.;
     let (cx, cy) = (w / 2., h / 2.);
     #[derive(Clone, Copy, PartialEq)]
     enum Side {
@@ -5587,10 +5596,10 @@ fn render_beacons(
                 Side::Left => "←",
                 Side::Right => "→",
             };
-            let text = if n == 1 {
-                format!("{arrow}  {} needs you", items[0].1)
+            let tip = if n == 1 {
+                format!("{} needs you · click to go there", items[0].1)
             } else {
-                format!("{arrow}  {n} need you")
+                format!("{n} branches need you this way · click for the nearest; ⌘J goes through them all")
             };
             let mx = items.iter().map(|i| i.2).sum::<f32>() / n as f32;
             let my = items.iter().map(|i| i.3).sum::<f32>() / n as f32;
@@ -5599,10 +5608,12 @@ fn render_beacons(
                 .absolute()
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .max_w(px(320.))
-                .rounded(px(12.))
+                .justify_center()
+                .gap(px(4.))
+                .h(px(TAB))
+                .min_w(px(TAB))
+                .px(px(6.))
+                .rounded(px(TAB / 2.))
                 .bg(theme.surface_raised)
                 .border_1()
                 .border_color(color.opacity(0.5))
@@ -5616,22 +5627,23 @@ fn render_beacons(
                 .text_color(color)
                 .font_family(UI_FONT)
                 .whitespace_nowrap()
-                .overflow_hidden()
                 .cursor_pointer()
-                .tooltip(crate::tooltip::tip(if n == 1 {
-                    "Go to the branch that needs you"
-                } else {
-                    "Go to the nearest; ⌘J goes through them all"
-                }))
+                .tooltip(crate::tooltip::tip(tip))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(
                         Box::new(crate::commands::FocusTarget(nearest.clone())),
                         cx,
                     )
                 })
-                .child(text);
-            // Estimated width, to keep it on screen when centred on (mx, my).
-            let est = 260f32.min(w - 2. * EDGE);
+                .child(arrow)
+                .child(if n == 1 {
+                    div().size(px(7.)).rounded_full().bg(color).into_any_element()
+                } else {
+                    div().child(n.to_string()).into_any_element()
+                });
+            // Its width (arrow, gap, dot or count, padding), to keep it on
+            // screen when centred on (mx, my).
+            let est = 12. + 4. + if n == 1 { 7. } else { 8. * n.to_string().len() as f32 } + 12.;
             match side {
                 Side::Top => pill
                     .top(px(EDGE))
@@ -5641,10 +5653,10 @@ fn render_beacons(
                     .left(px((mx - est / 2.).clamp(EDGE, w - est - EDGE))),
                 Side::Left => pill
                     .left(px(EDGE))
-                    .top(px((my - 12.).clamp(EDGE + 30., h - 36.))),
+                    .top(px((my - TAB / 2.).clamp(EDGE + TAB + 8., h - 2. * TAB - 8.))),
                 Side::Right => pill
                     .right(px(EDGE))
-                    .top(px((my - 12.).clamp(EDGE + 30., h - 36.))),
+                    .top(px((my - TAB / 2.).clamp(EDGE + TAB + 8., h - 2. * TAB - 8.))),
             }
             .into_any_element()
         })
