@@ -72,16 +72,38 @@ enum Launch {
 fn load_or_quarantine(
     path: &std::path::Path,
     worktrees: Vec<model::Worktree>,
+    cx: &mut gpui::App,
 ) -> Option<model::Board> {
-    match persist::load_board(path, worktrees) {
+    let loaded = persist::load_board(path, worktrees);
+    // Sessions that couldn't be read were left out; say so.
+    let skipped = persist::take_skipped();
+    if skipped > 0 {
+        workspace::AppWarnings::push(
+            format!(
+                "{skipped} saved session{} couldn't be read and {} left out (kept as .bad files next to the board)",
+                if skipped == 1 { "" } else { "s" },
+                if skipped == 1 { "was" } else { "were" }
+            ),
+            cx,
+        );
+    }
+    match loaded {
         Ok(board) => board,
         Err(e) => {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let aside = path.with_extension(format!("toml.bad-{stamp}"));
-            eprintln!("overhead: {e}; moved it to {}", aside.display());
+            let aside = path.with_extension(format!("toml.bad-{}", persist::unix_now()));
+            eprintln!("overhead: {e}");
             let _ = std::fs::rename(path, &aside);
+            // Without this the board just looks empty, as if work was lost.
+            workspace::AppWarnings::push(
+                format!(
+                    "Couldn't read the saved board, so this one starts empty; the old file is kept as {}",
+                    aside.file_name().map_or_else(
+                        || aside.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ),
+                cx,
+            );
             None
         }
     }
@@ -141,7 +163,10 @@ fn main() {
                 if let Some(dir) = &settings_dir
                     && let Err(e) = persist::save_settings(dir, cx.global::<Settings>())
                 {
-                    eprintln!("overhead: couldn't save settings: {e}");
+                    workspace::AppWarnings::push(
+                        format!("Couldn't save settings ({e}); the change lasts until you quit"),
+                        cx,
+                    );
                 }
             });
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -294,7 +319,7 @@ fn main() {
                             });
                             let board = persistence
                                 .as_ref()
-                                .and_then(|p| load_or_quarantine(&p.path, worktrees.clone()))
+                                .and_then(|p| load_or_quarantine(&p.path, worktrees.clone(), cx))
                                 .unwrap_or_else(|| model::Board::for_worktrees(worktrees));
                             (
                                 board,

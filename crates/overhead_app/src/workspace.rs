@@ -204,10 +204,31 @@ impl Default for IdleAgents {
     }
 }
 
+/// Problems found outside any window (a board that couldn't be read,
+/// settings that couldn't be saved). They used to go to stderr only, which
+/// nobody running the app sees; a window takes them and says them in its
+/// status bar.
+#[derive(Default)]
+pub struct AppWarnings(pub Vec<String>);
+
+impl gpui::Global for AppWarnings {}
+
+impl AppWarnings {
+    /// Add one and let open windows know.
+    pub fn push(message: String, cx: &mut App) {
+        eprintln!("overhead: {message}");
+        cx.default_global::<AppWarnings>().0.push(message);
+    }
+}
+
+/// How long a warning stays (longer than a flash: it explains a surprise).
+const WARN_FOR: Duration = Duration::from_secs(15);
+
 pub struct Workspace {
     focus_handle: FocusHandle,
-    /// A short message in the status bar (e.g. why a loop couldn't start).
-    flash: Option<(SharedString, std::time::Instant)>,
+    /// A short message in the status bar (e.g. why a loop couldn't start),
+    /// when it was shown, and for how long.
+    flash: Option<(SharedString, std::time::Instant, Duration)>,
     /// Check approvals already announced (once each).
     announced_approvals: std::collections::HashSet<(SwarmId, String)>,
     /// Held while keystrokes go to a terminal (`active_terminal`).
@@ -322,6 +343,7 @@ impl Workspace {
         let composer = cx.new(|cx| Composer::new(board.clone(), canvas.clone(), window, cx));
 
         let subscriptions = vec![
+            cx.observe_global::<AppWarnings>(|this, cx| this.take_warnings(cx)),
             // Choosing another agent in Settings restarts the backend.
             cx.observe_global::<Settings>(|this, cx| {
                 let wanted = cx.global::<Settings>().agent_command.clone();
@@ -640,6 +662,8 @@ impl Workspace {
             _save: save,
             _subscriptions: subscriptions,
         };
+        // Anything that went wrong while loading this board.
+        this.take_warnings(cx);
         // Terminals on the board (restored or demo) get a fresh shell.
         let ids: Vec<SessionId> = this
             .board
@@ -2372,11 +2396,34 @@ impl Workspace {
         }
     }
 
+    /// Say what went wrong outside the window (one line, all of them).
+    fn take_warnings(&mut self, cx: &mut Context<Self>) {
+        // Look before taking: taking changes the global, which tells its
+        // observers (this one included) again, and an empty look ends that.
+        if cx
+            .try_global::<AppWarnings>()
+            .is_none_or(|w| w.0.is_empty())
+        {
+            return;
+        }
+        let warnings = std::mem::take(&mut cx.global_mut::<AppWarnings>().0);
+        self.flash_for(warnings.join(" · "), WARN_FOR, cx);
+    }
+
     fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.flash = Some((message.into(), std::time::Instant::now()));
+        self.flash_for(message, FLASH_FOR, cx);
+    }
+
+    fn flash_for(
+        &mut self,
+        message: impl Into<SharedString>,
+        long: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.flash = Some((message.into(), std::time::Instant::now(), long));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FLASH_FOR).await;
+            cx.background_executor().timer(long).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -4998,10 +5045,17 @@ impl Workspace {
             .children(
                 self.flash
                     .as_ref()
-                    .filter(|(_, at)| at.elapsed() < FLASH_FOR)
-                    .map(|(message, _)| {
+                    .filter(|(_, at, long)| at.elapsed() < *long)
+                    .map(|(message, _, _)| {
+                        // Long ones (a file name) cut short in a narrow
+                        // window; the whole line is on hover.
                         div()
+                            .id("flash")
+                            .min_w_0()
+                            .flex_shrink()
+                            .truncate()
                             .text_color(theme.status(crate::model::Status::Blocked))
+                            .tooltip(crate::tooltip::tip(message.to_string()))
                             .child(message.clone())
                     }),
             )

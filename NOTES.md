@@ -2251,3 +2251,56 @@ first, both planning behaviour changes, all five issues plus minors, and
   on_plan)` with a `(false, false) if terminal_selected => "⌘L to type"`
   arm. Both `on_action`s (ToggleHowItRuns, SelectNeighbor) stay. Resolved
   and checked together on a scratch merge of all thirteen branches.
+
+## Problems you can see (fix/visible-errors, 2026-11-28)
+
+The strict critique scored Error Recovery 2/4: three failures went only to
+stderr, which nobody running the app sees.
+
+- `workspace::AppWarnings` (a gpui Global): main pushes problems found
+  outside a window; each workspace takes them (on creation and when the
+  global changes) and shows them in the top bar for 15 s (`WARN_FOR`;
+  `flash_for` lets a flash last longer than the usual 5 s). It looks
+  before taking, because taking changes the global, which notifies its
+  observers again. Long lines cut short; the whole line is on hover.
+- A board that can't be read: "Couldn't read the saved board, so this one
+  starts empty; the old file is kept as <name>.toml.bad-<time>". Before,
+  the board just looked empty, as if the work was gone.
+- Session files that can't be read: "N saved sessions couldn't be read
+  and were left out (kept as .bad files next to the board)". They're
+  moved aside now (`persist::take_skipped` counts them). Before, the next
+  save deleted them as stale files, so they were lost for good.
+- Settings that can't be saved: "Couldn't save settings (…); the change
+  lasts until you quit".
+- Checked live against a scratch repo: a corrupt session file, a corrupt
+  board, and `settings.toml` replaced with a directory. Test:
+  `unreadable_sessions_are_left_out_and_counted`.
+
+## Fresh strict critique (2026-11-28): 32/40, up from 25
+
+Scored on a local merge of all open PRs (#116–#129).
+- Changes from 25: Visibility 3→4, Match 2→3, Control 3→4,
+  Consistency 2→3, Error prevention 3→4, Aesthetic 2→3, Error recovery
+  2→3.
+- Unchanged: Recognition 3, Flexibility 3, Help 2.
+
+Left for a next round:
+- No in-app help: nothing explains swarm, worktree or loop, and there's
+  no shortcut sheet reachable from the canvas.
+- Keybindings can't be changed ("Current defaults.").
+- The planning inspector still stacks equal-weight sections (Goal,
+  Prompt, Done marker, Check command), each with an "Edit…" button that
+  duplicates the bottom bar.
+- Settings is an in-window overlay of fixed size, not a macOS Settings
+  window.
+- Smaller:
+  - the off-screen "↓ ●" tab can sit on a card's last visible line;
+  - zoomed out, swarm headers are left-aligned while star titles are
+    centred;
+  - far out in planning, a swarm's label chip touches its tiny plan
+    diagram.
+- No screen-reader tree (gpui); the README says so.
+
+Landing notes:
+- #121 → #123 → #126 is a stack.
+- #127 conflicts with #125 in two places (see section F).

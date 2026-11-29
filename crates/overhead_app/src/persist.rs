@@ -350,6 +350,22 @@ pub fn save_board(path: &Path, snapshot: &BoardSnapshot, written: &mut Written) 
     remove_stale(&dir, &live)
 }
 
+/// Sessions the last `load_board` left out because their files couldn't be
+/// read (the app says how many; the details go to stderr).
+static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Seconds since the epoch, for names of files moved aside.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// How many sessions loading left out since the last call.
+pub fn take_skipped() -> usize {
+    SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Load the saved board for a repository and reconcile it with the worktrees
 /// that exist now. `Ok(None)` when nothing was saved yet.
 pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, String> {
@@ -403,7 +419,19 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
             .map_err(|e| e.to_string())
             .and_then(|t| toml::from_str::<SessionFile>(&t).map_err(|e| e.to_string()))
             .map(|f| f.session)
-            .map_err(|e| format!("skipping {}: {e}", path.display()))
+            .map_err(|e| {
+                // Moved aside, not left: the next save removes session files
+                // the board doesn't list, which would lose it for good.
+                let aside = path.with_extension(format!("toml.bad-{}", unix_now()));
+                match std::fs::rename(&path, &aside) {
+                    Ok(()) => format!(
+                        "skipping {}: {e}; kept as {}",
+                        path.display(),
+                        aside.display()
+                    ),
+                    Err(_) => format!("skipping {}: {e}", path.display()),
+                }
+            })
     };
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -422,7 +450,10 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
     for result in parsed {
         match result {
             Ok(session) => sessions.push(session),
-            Err(e) => eprintln!("overhead: {e}"),
+            Err(e) => {
+                eprintln!("overhead: {e}");
+                SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     // `Board::new` assigns ids to nodes saved before ids existed.
@@ -813,6 +844,35 @@ mod tests {
         std::fs::write(&path, toml::to_string(&index).unwrap()).unwrap();
         let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
         assert_eq!(loaded.sessions.len(), board.sessions.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_sessions_are_left_out_and_counted() {
+        let board = crate::mock::board();
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("unreadable");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+        let first = board.sessions[0].id;
+        std::fs::write(
+            sessions_dir(&path).join(format!("{}.toml", first.0)),
+            "not = [toml",
+        )
+        .unwrap();
+        let loaded = load_board(&path, board.worktrees.clone()).unwrap().unwrap();
+        assert_eq!(loaded.sessions.len(), board.sessions.len() - 1);
+        // Other tests load boards in parallel, so at least this one.
+        assert!(take_skipped() >= 1);
+        // The unreadable file is kept, under a name saving won't remove.
+        save(&path, &loaded, repo);
+        let kept: Vec<String> = std::fs::read_dir(sessions_dir(&path))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{}.toml.bad-", first.0)))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
