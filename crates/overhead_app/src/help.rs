@@ -46,7 +46,7 @@ pub const TERMS: &[(&str, &str)] = &[
     ),
     (
         "$goal · $round · $limit",
-        "Written in a prompt, they become the swarm's goal, this round's number and the most rounds.",
+        "In a prompt: the goal, this round's number, the most rounds. $step.reply is an earlier step's reply.",
     ),
 ];
 

@@ -5163,6 +5163,25 @@ pub fn main_text_field(step: Option<&Step>) -> TextField {
 }
 
 impl TextField {
+    /// A prompt (shown and typed with `$` variables).
+    fn is_prompt(self) -> bool {
+        matches!(
+            self,
+            TextField::Prompt | TextField::JudgePrompt | TextField::StepPrompt(_)
+        )
+    }
+
+    /// The text as the bottom bar edits it: prompts with `$round`, not
+    /// `{{iteration}}` (`change` stores it back).
+    pub fn editable(self, swarm: &crate::model::Swarm) -> String {
+        let value = self.value(swarm);
+        if self.is_prompt() {
+            prompt_display(&value).0
+        } else {
+            value
+        }
+    }
+
     pub fn value(self, swarm: &crate::model::Swarm) -> String {
         match self {
             TextField::Goal => swarm.goal.clone(),
@@ -5209,6 +5228,11 @@ impl TextField {
     }
 
     pub fn change(self, text: String) -> LoopChange {
+        let text = if self.is_prompt() {
+            prompt_storage(&text)
+        } else {
+            text
+        };
         match self {
             TextField::Goal => LoopChange::Goal(text),
             TextField::Prompt => LoopChange::Prompt(text),
@@ -5716,6 +5740,7 @@ fn result_lines(plan: &LoopPlan, step: &Step) -> Vec<NoteGroup> {
         .into_iter()
         .map(|(title, vars, earlier)| {
             let when = if earlier { "" } else { " (last round's)" };
+            let vars = vars.iter().map(|v| prompt_display(v).0).collect();
             (format!("{title}{when}"), vars)
         })
         .collect::<Vec<_>>();
@@ -6408,18 +6433,38 @@ impl LoopPlan {
 /// A prompt as people read it: each `{{variable}}` shown by name
 /// ("$goal", "$round"), with the byte ranges of those names for
 /// highlighting. Unknown `{{…}}` stay as written.
+/// A prompt variable as people see and type it (`$round`) for the name
+/// it's stored under (`{{iteration}}`). The one table both ways.
+const PROMPT_VARS: &[(&str, &str)] = &[
+    ("goal", "goal"),
+    ("iteration", "round"),
+    ("max_iterations", "limit"),
+    ("marker", "marker"),
+    ("previous", "feedback"),
+    ("candidates", "candidates"),
+    ("winner", "winner"),
+];
+
+/// `{{name.field}}`'s parts, when it's a step's result reference.
+fn result_ref(inner: &str) -> Option<(&str, &str)> {
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let (name, field) = inner.split_once('.')?;
+    (word(name) && word(field) && name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+        .then_some((name, field))
+}
+
+/// A prompt as people read and edit it: `{{iteration}}` is `$round`,
+/// `{{spec.reply}}` is `$spec.reply` (with where each variable is, to mark
+/// them). `prompt_storage` turns it back.
 pub fn prompt_display(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
     // One word each, after a `$` (a word character to gpui's wrapper, so
     // "$limit" never breaks across lines; brackets like ‹› would).
-    let name = |var: &str| match var {
-        "goal" => Some("goal"),
-        "iteration" => Some("round"),
-        "max_iterations" => Some("limit"),
-        "marker" => Some("marker"),
-        "previous" => Some("feedback"),
-        "candidates" => Some("candidates"),
-        "winner" => Some("winner"),
-        _ => None,
+    let name = |var: &str| -> Option<String> {
+        PROMPT_VARS
+            .iter()
+            .find(|(stored, _)| *stored == var)
+            .map(|(_, shown)| shown.to_string())
+            .or_else(|| result_ref(var).map(|(n, f)| format!("{n}.{f}")))
     };
     let mut out = String::new();
     let mut ranges = Vec::new();
@@ -6432,7 +6477,17 @@ pub fn prompt_display(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
         match name(rest[open + 2..close].trim()) {
             Some(label) => {
                 let start = out.len();
-                out.push_str(&format!("${label}"));
+                // A word right after it ("{{winner}}FEEDBACK") would read as
+                // part of the name: `${winner}` then.
+                let joined = rest[close + 2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if joined {
+                    out.push_str(&format!("${{{label}}}"));
+                } else {
+                    out.push_str(&format!("${label}"));
+                }
                 ranges.push(start..out.len());
             }
             None => out.push_str(&rest[open..close + 2]),
@@ -6441,6 +6496,57 @@ pub fn prompt_display(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
     }
     out.push_str(rest);
     (out, ranges)
+}
+
+/// A prompt as typed (`$round`, `$spec.reply`) in the form it's stored and
+/// sent (`{{iteration}}`, `{{spec.reply}}`). Only known variable names and
+/// `$name.field` result references change, so "$HOME" or "$5" stay as
+/// written; `{{…}}` typed directly still works.
+pub fn prompt_storage(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        // `${name}` (a word follows it directly).
+        if let Some(inner) = after
+            .strip_prefix('{')
+            .and_then(|b| b.find('}').map(|end| &b[..end]))
+        {
+            let stored = PROMPT_VARS
+                .iter()
+                .find(|(_, shown)| *shown == inner)
+                .map(|(stored, _)| stored.to_string())
+                .or_else(|| result_ref(inner).map(|_| inner.to_string()));
+            if let Some(stored) = stored {
+                out.push_str(&format!("{{{{{stored}}}}}"));
+                rest = &after[inner.len() + 2..];
+                continue;
+            }
+        }
+        let first: String = after.chars().take_while(|c| word(*c)).collect();
+        // `$name.field`: a step's result.
+        let dotted = after[first.len()..]
+            .strip_prefix('.')
+            .map(|tail| tail.chars().take_while(|c| word(*c)).collect::<String>())
+            .filter(|field| !field.is_empty());
+        let reference = dotted
+            .as_ref()
+            .and_then(|field| result_ref(&format!("{first}.{field}")).map(|_| field.clone()));
+        if let Some(field) = reference {
+            out.push_str(&format!("{{{{{first}.{field}}}}}"));
+            rest = &after[first.len() + 1 + field.len()..];
+        } else if let Some((stored, _)) = PROMPT_VARS.iter().find(|(_, shown)| *shown == first) {
+            out.push_str(&format!("{{{{{stored}}}}}"));
+            rest = &after[first.len()..];
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What a step's pass and fail are called on its edges and ports
@@ -6648,6 +6754,60 @@ pub fn settle_after_load(plan: &mut LoopPlan, run: Option<&mut LoopRun>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_are_edited_with_dollar_names_and_stored_as_before() {
+        // Every built-in prompt survives the round trip unchanged.
+        for stored in [
+            DEFAULT_PROMPT,
+            DEFAULT_WORKER_PROMPT,
+            DEFAULT_JUDGE_PROMPT,
+            DEFAULT_HUMAN_PROMPT,
+            "Build this spec:\n{{spec.reply}}\nThe last review said: {{review.feedback}}",
+        ] {
+            let shown = prompt_display(stored).0;
+            assert!(!shown.contains("{{goal}}"), "{shown}");
+            assert_eq!(prompt_storage(&shown), stored);
+        }
+        assert_eq!(
+            prompt_display("Round {{iteration}} of {{max_iterations}}: {{spec.reply}}").0,
+            "Round $round of $limit: $spec.reply"
+        );
+        assert_eq!(
+            prompt_storage("Round $round of $limit, see $spec.reply. Goal: $goal."),
+            "Round {{iteration}} of {{max_iterations}}, see {{spec.reply}}. Goal: {{goal}}."
+        );
+        // A word straight after a variable: braced so it reads back.
+        assert_eq!(prompt_display("{{winner}}FEEDBACK").0, "${winner}FEEDBACK");
+        assert_eq!(prompt_storage("${winner}FEEDBACK"), "{{winner}}FEEDBACK");
+        // Not variables: left as typed.
+
+        for plain in [
+            "echo $HOME",
+            "${HOME}",
+            "costs $5",
+            "$1.50 each",
+            "a $ sign",
+            "$",
+            "{{goal}} still works",
+        ] {
+            assert_eq!(prompt_storage(plain), plain);
+        }
+        // The bar edits the shown form and stores the old one.
+        let mut board = crate::model::Board::default();
+        let id = board.create_swarm("s");
+        let swarm = board.swarms.iter_mut().find(|s| s.id == id).unwrap();
+        swarm.plan.prompt = "{{goal}} (round {{iteration}})".into();
+        assert_eq!(TextField::Prompt.editable(swarm), "$goal (round $round)");
+        assert!(matches!(
+            TextField::Prompt.change("$goal, round $round".into()),
+            LoopChange::Prompt(p) if p == "{{goal}}, round {{iteration}}"
+        ));
+        // Other fields are left alone.
+        assert!(
+            matches!(TextField::Goal.change("$round".into()), LoopChange::Goal(g) if g == "$round")
+        );
+    }
     use crate::backend::{AgentBackend, MockBackend};
 
     #[test]

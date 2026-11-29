@@ -2455,3 +2455,28 @@ Landing notes:
 - "Allow all waiting requests…" in the palette when 2+ approvals wait (a
   page that asks "Allow N requests?" first; questions are left alone);
   after the needs-input rows. `AllowAllRequests` → `allow_all_requests`.
+
+## Design critique after #116–#137 (2026-11-28): 35/40
+
+- Native method. Visibility 4, match 3, control 4, consistency 3, error
+  prevention 4, recognition 4, flexibility 4, aesthetic 3, error recovery
+  3, help 3. Saved under `.impeccable/critique/`.
+- Priority: [P1] two placeholder syntaxes in planning ($goal/$round/$limit
+  in the panel and help vs {{goal}}/{{iteration}}/{{max_iterations}} in the
+  bar's editor and hint, {{agent.reply}} in results); [P2] the "Add after"
+  toolbar sits on the loop-back arc; [P2] panel Edit… buttons and ×
+  duplicate the bar/card, prompt shown three times; [P3] the empty
+  first-card heading leaves a full-height strip with only a dot.
+
+## Critique 35 fixes 1/3: one placeholder syntax (fix/one-placeholder-syntax)
+
+- Prompts are shown and edited with `$` names everywhere (panel, the bar's
+  editor and hint, "Results it can use", help): `$goal $round $limit
+  $feedback $marker $candidates $winner`, results `$step.reply`. One table
+  (`PROMPT_VARS`) maps them to the stored names, which don't change
+  (`{{iteration}}` …), so saved loops, agents' loop JSON and the engine are
+  untouched: `TextField::editable` shows a prompt the `$` way and
+  `TextField::change` stores it back (`prompt_storage`). Only known names
+  and `$name.field` references convert ("$HOME", "$5", "$1.50" stay);
+  `{{…}}` typed directly still works. A word right after a variable is
+  braced (`${winner}FEEDBACK`) so it reads back.
