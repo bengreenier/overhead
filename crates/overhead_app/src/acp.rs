@@ -95,6 +95,11 @@ pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource)
         return Err("No agent yet: choose any ACP agent in Settings → Agents".to_string());
     };
     let mut env = Vec::new();
+    // Opened from the Dock: the agent (often a script needing its
+    // interpreter) and `claude` see the user's shell PATH, as in a terminal.
+    if let Some(path) = search_path().filter(|_| shell_path().is_some()) {
+        env.push(("PATH".into(), path.to_string_lossy().into_owned()));
+    }
     let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
         .ok()
         .or_else(|| which("claude").map(|p| p.display().to_string()));
@@ -147,7 +152,12 @@ fn installed(name: &str) -> Option<PathBuf> {
     [
         Some(PathBuf::from("/opt/homebrew/bin")),
         Some(PathBuf::from("/usr/local/bin")),
-        home.map(|h| h.join(".local/bin")),
+        home.as_ref().map(|h| h.join(".local/bin")),
+        // `pnpm add -g` (macOS, then Linux), unless PNPM_HOME moved it.
+        std::env::var_os("PNPM_HOME").map(PathBuf::from),
+        home.as_ref().map(|h| h.join("Library/pnpm/bin")),
+        home.as_ref().map(|h| h.join("Library/pnpm")),
+        home.as_ref().map(|h| h.join(".local/share/pnpm")),
     ]
     .into_iter()
     .flatten()
@@ -155,8 +165,71 @@ fn installed(name: &str) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// The user's login-shell PATH when overhead wasn't started from a
+/// terminal (no `TERM`: opened from the Dock or Finder, whose PATH is the
+/// short system default and misses Homebrew, pnpm, nvm…). Asked once, with a
+/// time limit; `None` from a terminal or if the shell doesn't answer.
+fn shell_path() -> Option<&'static std::ffi::OsString> {
+    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        if std::env::var_os("TERM").is_some() {
+            return None;
+        }
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        const MARK: &str = "__overhead_path__";
+        let mut child = std::process::Command::new(shell)
+            .args([
+                "-l",
+                "-i",
+                "-c",
+                &format!("printf '\\n{MARK}%s\\n' \"$PATH\""),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < std::time::Duration::from_secs(3) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    return None;
+                }
+            }
+        }
+        let mut out = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
+        out.lines()
+            .find_map(|l| l.strip_prefix(MARK))
+            .filter(|p| !p.is_empty())
+            .map(Into::into)
+    })
+    .as_ref()
+}
+
+/// Where to look for programs: the login shell's PATH first (see
+/// `shell_path`), then this process's.
+fn search_path() -> Option<std::ffi::OsString> {
+    let own = std::env::var_os("PATH");
+    match (shell_path(), own) {
+        (Some(shell), Some(own)) => {
+            let mut all = shell.clone();
+            all.push(":");
+            all.push(own);
+            Some(all)
+        }
+        (Some(shell), None) => Some(shell.clone()),
+        (None, own) => own,
+    }
+}
+
 fn which(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
+    let paths = search_path()?;
     std::env::split_paths(&paths)
         .map(|p| p.join(name))
         .find(|p| p.is_file())
@@ -225,6 +298,9 @@ struct Shared {
     /// answer the agent (the transport's responder, wrapped).
     board_replies: Mutex<HashMap<u64, Respond>>,
     next_board: AtomicU64,
+    /// The agent's last few stderr lines: why it died, if it does before
+    /// answering (`AcpBackend::spawn`'s start deadline quotes them).
+    stderr_tail: Mutex<std::collections::VecDeque<String>>,
 }
 
 /// How to answer one inner MCP request (wraps the transport's responder).
@@ -480,6 +556,7 @@ impl Shared {
             next_server: AtomicU64::new(0),
             board_replies: Mutex::default(),
             next_board: AtomicU64::new(1),
+            stderr_tail: Mutex::default(),
             pending_children: Mutex::default(),
             children: Mutex::default(),
             prompting: Mutex::default(),
@@ -1193,14 +1270,69 @@ pub struct AcpBackend {
     status: Arc<Mutex<BackendStatus>>,
 }
 
+/// A `with_debug` hook that keeps the agent's last few stderr lines.
+fn keep_stderr(
+    shared: &Arc<Shared>,
+) -> impl Fn(&str, agent_client_protocol::LineDirection) + Send + Sync + 'static {
+    let shared = shared.clone();
+    move |line, direction| {
+        if matches!(direction, agent_client_protocol::LineDirection::Stderr)
+            && !line.trim().is_empty()
+        {
+            let mut tail = shared.stderr_tail.lock().unwrap();
+            if tail.len() == 5 {
+                tail.pop_front();
+            }
+            tail.push_back(line.trim().to_string());
+        }
+    }
+}
+
+/// How long an agent may take to answer `initialize` before overhead says
+/// it didn't start. An agent that dies at launch (e.g. a script whose
+/// interpreter isn't on the app's PATH) otherwise left it "starting…"
+/// forever: the connection doesn't notice.
+const START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl AcpBackend {
     /// Start the agent on a background thread. With `Err`, every command is
     /// answered with that error so the UI can say what's wrong.
     pub fn spawn(config: Result<AgentConfig, String>) -> Self {
+        Self::spawn_with_deadline(config, START_DEADLINE)
+    }
+
+    fn spawn_with_deadline(
+        config: Result<AgentConfig, String>,
+        deadline: std::time::Duration,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = fmpsc::unbounded();
         let (upd_tx, upd_rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(BackendStatus::Starting));
         let shared = Arc::new(Shared::new(upd_tx));
+        if let Ok(config) = &config {
+            let (status, shared) = (status.clone(), shared.clone());
+            let program = config.command.display().to_string();
+            std::thread::Builder::new()
+                .name("acp-start-deadline".into())
+                .spawn(move || {
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        if !matches!(*status.lock().unwrap(), BackendStatus::Starting) {
+                            return;
+                        }
+                    }
+                    let why = shared.stderr_tail.lock().unwrap().back().cloned();
+                    let mut status = status.lock().unwrap();
+                    if matches!(*status, BackendStatus::Starting) {
+                        *status = BackendStatus::Failed(match why {
+                            Some(line) => format!("The agent didn't start: {line}"),
+                            None => format!("The agent didn't start ({program} didn't answer)"),
+                        });
+                    }
+                })
+                .ok();
+        }
 
         let thread_status = status.clone();
         std::thread::Builder::new()
@@ -1278,7 +1410,7 @@ fn run(
     for (k, v) in &config.env {
         agent_config = agent_config.env(k.clone(), v.clone());
     }
-    let agent = AcpAgent::new(agent_config);
+    let agent = AcpAgent::new(agent_config).with_debug(keep_stderr(&shared));
 
     // The receiver moves into the connection; if connecting fails before it's
     // taken, hand it back so failures can still be reported.
@@ -2080,7 +2212,7 @@ mod v2 {
         for (k, v) in &config.env {
             agent_config = agent_config.env(k.clone(), v.clone());
         }
-        let agent = AcpAgent::new(agent_config);
+        let agent = AcpAgent::new(agent_config).with_debug(super::keep_stderr(&shared));
         let commands = Arc::new(Mutex::new(Some(commands)));
         let commands_for_run = commands.clone();
         let not_v2 = Arc::new(AtomicBool::new(false));
@@ -2568,6 +2700,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_agent_that_dies_at_launch_says_why() {
+        use crate::backend::AgentBackend;
+        // As a script-launched agent does when its interpreter isn't on
+        // the app's PATH.
+        let dir = std::env::temp_dir().join(format!("overhead-dead-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agent");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'exec: interpreter: not found' >&2\nexit 127\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let backend = AcpBackend::spawn_with_deadline(
+            Ok(AgentConfig {
+                command: script,
+                env: Vec::new(),
+            }),
+            std::time::Duration::from_secs(1),
+        );
+        let started = std::time::Instant::now();
+        let why = loop {
+            match backend.status() {
+                BackendStatus::Failed(e) => break e,
+                BackendStatus::Ready { .. } => panic!("a dead agent can't be ready"),
+                BackendStatus::Starting => {
+                    assert!(started.elapsed().as_secs() < 10, "still starting");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        };
+        assert!(why.contains("interpreter: not found"), "{why}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -2717,3 +2717,16 @@ Landing notes:
 - Note for existing installs: an Overhead.app installed before this still
   has the bundled copy; re-installing removes it, so put claude-agent-acp
   on PATH (or ~/.local/bin) or choose it in Settings first.
+- Same PR, after installing the adapter with `pnpm add -g` (user's
+  choice): a pnpm global command is a script that needs its interpreter,
+  and an app opened from the Dock gets the short system PATH, so the agent
+  died at launch and overhead sat on "agent starting…" forever (the ACP
+  connection doesn't notice the exit). Fixes: (1) a start deadline
+  (`START_DEADLINE`, 15 s) turns it into "The agent didn't start: <its last
+  stderr line>" (`keep_stderr` via the crate's `with_debug`); test
+  `an_agent_that_dies_at_launch_says_why`. (2) Started without a terminal
+  (no TERM), overhead asks the login shell for its PATH once (`shell_path`,
+  3 s limit, as editors do) and uses it to find the agent and `claude`, and
+  passes it to the agent. Verified: `env -i HOME=… PATH=/usr/bin:/bin`
+  launch found the pnpm adapter and showed "Agent: Claude Agent 0.113.0".
+  pnpm's global folders are also in the fallback list.

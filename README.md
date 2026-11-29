@@ -187,9 +187,9 @@ need you when zoomed far out).
 Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,
 and for real agents any [ACP](https://agentclientprotocol.com) agent. For
 Claude: an installed, logged-in [Claude Code](https://claude.com/claude-code)
-(`claude`) and the standalone `claude-agent-acp` adapter from its
-[releases](https://github.com/agentclientprotocol/claude-agent-acp/releases)
-on your PATH.
+(`claude`) and the `claude-agent-acp` adapter on your PATH: a standalone
+binary from its [releases](https://github.com/agentclientprotocol/claude-agent-acp/releases),
+or `pnpm add -g @agentclientprotocol/claude-agent-acp`.
 
 ```sh
 # Try the UI with a scripted demo board (no agent, nothing saved):
@@ -252,7 +252,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 
 | | |
 |---|---|
-| `OVERHEAD_AGENT` | ACP agent binary (default: Settings → Agents, then `claude-agent-acp` on PATH or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
+| `OVERHEAD_AGENT` | ACP agent binary (default: Settings → Agents, then `claude-agent-acp` on PATH or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, pnpm's global folder) |
 | `CLAUDE_CODE_EXECUTABLE` | the `claude` the adapter runs (default: the one on PATH) |
 | `OVERHEAD_DATA_DIR` | where settings and boards are saved |
 
