@@ -2727,3 +2727,22 @@ Landing notes:
   `an_agent_that_dies_at_launch_says_why`. The app doesn't fix up PATH
   itself (tried a login-shell PATH lookup; the user preferred setting the
   PATH GUI apps get: `launchctl config user path …`, then log out and in).
+
+## Download the agent from Settings (feat/download-agent, 2026-12-04)
+- Settings → Agents → "Download the Claude adapter (~200 MB)": the pinned
+  standalone build (adapter + the Claude CLI it runs, no runtime) from the
+  release, streamed to disk while hashed (sha2 0.10, already in the tree),
+  checked against the pinned SHA-256, unpacked with the system's
+  unzip/tar, moved into `<data dir>/agents/claude-agent-acp/<version>/`,
+  then selected (the agent restarts). `agent_download.rs`; the
+  `AgentDownload` global carries progress ("Downloading… 69%") and errors
+  ("Try the download again"); already downloaded but not chosen → "Use the
+  downloaded Claude adapter". Pins equal `scripts/fetch-claude-acp.sh`
+  (test `pins_match_the_fetch_script`; bump both together).
+- Found while verifying: since Settings became its own window (#148) its
+  Agents status line never updated (the board's redraws don't reach it);
+  Settings now observes `AgentInfo`. Also "No agent yet" reads "choose one,
+  or download the Claude adapter" on that page.
+- Verified live on a scratch data dir with PATH=/usr/bin:/bin: download
+  (~3 s here), selected, "From your choice here · running · Claude Agent
+  0.113.0"; with it present but unchosen, the Use button.

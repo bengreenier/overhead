@@ -878,6 +878,11 @@ pub struct SettingsOverlay {
     /// Catches keys before bindings run while `recording`, so pressing a
     /// key that's already a shortcut records it instead of running it.
     _intercept: gpui::Subscription,
+    /// Redraws as an agent download moves along, and as the agent's status
+    /// changes (Settings is its own window: the board's redraws don't reach
+    /// it).
+    _download: gpui::Subscription,
+    _agent: gpui::Subscription,
     /// The page's scroll, to show when there's more below.
     scroll: gpui::ScrollHandle,
     /// What the last frame showed: more below the fold.
@@ -939,7 +944,13 @@ impl SettingsOverlay {
                 cx.stop_propagation();
             }
         });
+        cx.default_global::<AgentDownload>();
+        let download = cx.observe_global::<AgentDownload>(|_, cx| cx.notify());
+        cx.default_global::<AgentInfo>();
+        let agent = cx.observe_global::<AgentInfo>(|_, cx| cx.notify());
         Self {
+            _download: download,
+            _agent: agent,
             focus_handle: cx.focus_handle(),
             section: Section::General,
             recording: None,
@@ -1246,6 +1257,85 @@ impl SettingsOverlay {
 
 /// Settings → Agents: which agent runs, where it came from, its status,
 /// and a way to choose another binary.
+/// Settings → Agents → "Download the Claude adapter", while it runs or
+/// after it failed. App-wide, so closing Settings doesn't lose it.
+#[derive(Clone, Default)]
+pub enum AgentDownload {
+    #[default]
+    Idle,
+    Running {
+        done: u64,
+        total: Option<u64>,
+    },
+    Failed(String),
+}
+
+impl Global for AgentDownload {}
+
+/// Download the pinned Claude adapter into the data folder (off the UI
+/// thread), then make it the agent (which restarts the agent).
+fn start_agent_download(cx: &mut App) {
+    if matches!(
+        cx.try_global::<AgentDownload>(),
+        Some(AgentDownload::Running { .. })
+    ) {
+        return;
+    }
+    let Some(data_dir) = crate::persist::data_dir() else {
+        cx.set_global(AgentDownload::Failed(
+            "overhead has no data folder to put it in".into(),
+        ));
+        return;
+    };
+    cx.set_global(AgentDownload::Running {
+        done: 0,
+        total: None,
+    });
+    let progress = std::sync::Arc::new(std::sync::Mutex::new((0u64, None::<u64>)));
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let (progress, result) = (progress.clone(), result.clone());
+        std::thread::Builder::new()
+            .name("agent-download".into())
+            .spawn(move || {
+                let report = move |done, total| *progress.lock().unwrap() = (done, total);
+                let outcome = crate::agent_download::download(&data_dir, &report);
+                *result.lock().unwrap() = Some(outcome);
+            })
+            .ok();
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let finished = result.lock().unwrap().take();
+            let (done, total) = *progress.lock().unwrap();
+            let still = cx.update(|cx| match finished {
+                None => {
+                    cx.set_global(AgentDownload::Running { done, total });
+                    true
+                }
+                Some(Ok(path)) => {
+                    cx.set_global(AgentDownload::Idle);
+                    cx.dispatch_action(&UpdateSetting(SettingChange::AgentCommand(Some(
+                        path.display().to_string(),
+                    ))));
+                    false
+                }
+                Some(Err(e)) => {
+                    cx.set_global(AgentDownload::Failed(e));
+                    false
+                }
+            });
+            if !matches!(still, Ok(true)) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 fn render_agent_choice(
     settings: &Settings,
     theme: &Theme,
@@ -1327,6 +1417,13 @@ fn render_agent_choice(
                     })
                 })
                 .when_some(info.error.clone(), |d, e| {
+                    // The top bar's "choose one in Settings → Agents", said
+                    // where you already are.
+                    let e = if e.starts_with("No agent yet") {
+                        "No agent yet: choose one, or download the Claude adapter".to_string()
+                    } else {
+                        e
+                    };
                     d.child(
                         div()
                             .text_xs()
@@ -1365,10 +1462,100 @@ fn render_agent_choice(
                         d.child(button("agent-default", "Use default").on_click(
                             dispatch(UpdateSetting(SettingChange::AgentCommand(None))),
                         ))
-                    }),
+                    })
+                    .children(download_button(settings, &button, cx)),
             )
+            .children(download_note(theme, cx))
         })
         .into_any_element()
+}
+
+/// "Download the Claude adapter", its progress, or "Use the downloaded…"
+/// when it's there but another agent is chosen. None when it's the agent
+/// already or there's no build for this platform.
+fn download_button(
+    settings: &Settings,
+    button: &dyn Fn(&'static str, &'static str) -> gpui::Stateful<gpui::Div>,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
+    crate::agent_download::asset()?;
+    let data_dir = crate::persist::data_dir()?;
+    let state = cx
+        .try_global::<AgentDownload>()
+        .cloned()
+        .unwrap_or_default();
+    if let AgentDownload::Running { done, total } = state {
+        let mb = done as f64 / 1_048_576.;
+        let label = match total.filter(|t| *t > 0) {
+            Some(t) => format!("Downloading… {}%", done * 100 / t),
+            None => format!("Downloading… {mb:.0} MB"),
+        };
+        return Some(
+            div()
+                .px_2()
+                .py(px(2.))
+                .text_sm()
+                .text_color(cx.global::<Theme>().text_muted)
+                .child(label)
+                .into_any_element(),
+        );
+    }
+    match crate::agent_download::installed(&data_dir) {
+        Some(path) => {
+            let chosen = settings.agent_command.as_deref() == Some(&*path.to_string_lossy());
+            (!chosen).then(|| {
+                button("agent-use-downloaded", "Use the downloaded Claude adapter")
+                    .on_click(dispatch(UpdateSetting(SettingChange::AgentCommand(Some(
+                        path.display().to_string(),
+                    )))))
+                    .into_any_element()
+            })
+        }
+        None => {
+            let label = if matches!(state, AgentDownload::Failed(_)) {
+                "Try the download again"
+            } else {
+                "Download the Claude adapter (~200 MB)"
+            };
+            Some(
+                button("agent-download", label)
+                    .on_click(|_, _, cx| start_agent_download(cx))
+                    .into_any_element(),
+            )
+        }
+    }
+}
+
+/// Under the buttons: why a download failed, or what it gets you.
+fn download_note(theme: &Theme, cx: &App) -> Option<gpui::AnyElement> {
+    crate::agent_download::asset()?;
+    let data_dir = crate::persist::data_dir()?;
+    let text_xs = |text: String, color| {
+        div()
+            .text_xs()
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    };
+    match cx.try_global::<AgentDownload>()? {
+        AgentDownload::Failed(e) => Some(text_xs(e.clone(), theme.status(crate::model::Status::Failed))),
+        AgentDownload::Running { .. } => Some(text_xs(
+            format!(
+                "Claude ACP adapter {} with the Claude CLI it runs, checked against its published checksum.",
+                crate::agent_download::VERSION
+            ),
+            theme.text_muted,
+        )),
+        AgentDownload::Idle => crate::agent_download::installed(&data_dir).is_none().then(|| {
+            text_xs(
+                format!(
+                    "The Claude ACP adapter {} with the Claude CLI it runs, into overhead's data folder. Sign in with Claude once if you haven't.",
+                    crate::agent_download::VERSION
+                ),
+                theme.text_muted,
+            )
+        }),
+    }
 }
 
 fn dispatch(action: impl Action) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {

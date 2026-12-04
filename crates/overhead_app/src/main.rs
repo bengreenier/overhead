@@ -2,6 +2,7 @@
 //! on an infinite canvas.
 
 mod acp;
+mod agent_download;
 mod anim;
 mod app_tools;
 mod assets;

@@ -154,8 +154,10 @@ card each match is in, and ↵ flies to the next.
   shortcut as you've set it, beside a short glossary of the canvas's words.
 - **Bring any ACP agent.** overhead ships none: it runs whatever you
   choose in Settings → Agents (or `$OVERHEAD_AGENT`), else
-  `claude-agent-acp` from your PATH. Settings shows which binary runs, from
-  where, and its status.
+  `claude-agent-acp` from your PATH. No agent yet? Settings → Agents →
+  **Download the Claude adapter** fetches the pinned, checksummed standalone
+  build (with the Claude CLI it runs) into overhead's data folder and
+  selects it. Settings shows which binary runs, from where, and its status.
 - **Persistent.** Boards (including which Claude session backs each branch)
   survive restarts and resume where you left off. A file that can't be read
   is kept aside as a `.bad` copy and the top bar says so, instead of
@@ -187,9 +189,10 @@ need you when zoomed far out).
 Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,
 and for real agents any [ACP](https://agentclientprotocol.com) agent. For
 Claude: an installed, logged-in [Claude Code](https://claude.com/claude-code)
-(`claude`) and the `claude-agent-acp` adapter on your PATH: a standalone
-binary from its [releases](https://github.com/agentclientprotocol/claude-agent-acp/releases),
-or `pnpm add -g @agentclientprotocol/claude-agent-acp`.
+(`claude`) and the `claude-agent-acp` adapter: one click in Settings →
+Agents → Download the Claude adapter, or on your PATH (a standalone binary
+from its [releases](https://github.com/agentclientprotocol/claude-agent-acp/releases),
+or `pnpm add -g @agentclientprotocol/claude-agent-acp`).
 
 ```sh
 # Try the UI with a scripted demo board (no agent, nothing saved):
