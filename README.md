@@ -155,9 +155,12 @@ card each match is in, and ↵ flies to the next.
 - **Bring any ACP agent.** overhead ships none: it runs whatever you
   choose in Settings → Agents (or `$OVERHEAD_AGENT`), else
   `claude-agent-acp` from your PATH. No agent yet? Settings → Agents →
-  **Download the Claude adapter** fetches the pinned, checksummed standalone
-  build (with the Claude CLI it runs) into overhead's data folder and
-  selects it. Settings shows which binary runs, from where, and its status.
+  **Download the Claude adapter** fetches the latest standalone build (with
+  the Claude CLI it runs), checks it against the checksum GitHub publishes,
+  puts it in overhead's data folder and selects it. overhead looks for a
+  newer one at launch and offers **Update** (old versions are removed once
+  the new one runs). Settings shows which binary runs, from where, and its
+  status.
 - **Persistent.** Boards (including which Claude session backs each branch)
   survive restarts and resume where you left off. A file that can't be read
   is kept aside as a `.bad` copy and the top bar says so, instead of

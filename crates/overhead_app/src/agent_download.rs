@@ -1,115 +1,209 @@
-//! Settings → Agents → "Download the Claude adapter": fetch the standalone
-//! `claude-agent-acp` build (it carries the Claude CLI it runs; no runtime
-//! needed) into overhead's data folder, check it against a pinned SHA-256,
-//! and hand back the binary for the agent setting.
+//! Settings → Agents → "Download the Claude adapter" and "Update": fetch
+//! the latest standalone `claude-agent-acp` build (it carries the Claude
+//! CLI it runs; no runtime needed) into overhead's data folder, check it
+//! against the SHA-256 GitHub publishes for that file, and hand back the
+//! binary for the agent setting.
 //!
-//! overhead ships no agent; this is the one-click way to get one. Version
-//! and checksums match `scripts/fetch-claude-acp.sh` (a test keeps the two
-//! in step), and they come from the release's own published digests.
+//! overhead ships no agent; this is the one-click way to get one and keep
+//! it current. Each version lives in its own folder
+//! (`<data dir>/agents/claude-agent-acp/<tag>/`), so an update never pulls
+//! the binary out from under a running agent; older ones are removed once
+//! the new one is the agent. CI and tests don't use this: they pin a
+//! version with `scripts/fetch-claude-acp.sh`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "v0.113.0";
 const REPO: &str = "agentclientprotocol/claude-agent-acp";
 
-/// This platform's archive and its SHA-256, if there's a build for it.
-pub fn asset() -> Option<(&'static str, &'static str)> {
+/// A release with a build for this platform.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    /// "v0.114.0".
+    pub tag: String,
+    url: String,
+    /// Lowercase hex SHA-256 of the archive, as GitHub publishes it.
+    sha: String,
+    pub size: u64,
+}
+
+/// This platform's archive name, if the adapter is built for it.
+pub fn asset_name() -> Option<&'static str> {
     asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn asset_for(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+fn asset_for(os: &str, arch: &str) -> Option<&'static str> {
     Some(match (os, arch) {
-        ("macos", "aarch64") => (
-            "claude-agent-acp-darwin-arm64.zip",
-            "68064a101b35cb4b671861270909435c083fdcd35701043394d6e376b192b482",
-        ),
-        ("macos", "x86_64") => (
-            "claude-agent-acp-darwin-x64.zip",
-            "3ecfe12daa3171bc9a2dbdb07b616ac053e360aa548f69c61f051b8450d9078b",
-        ),
-        ("linux", "aarch64") => (
-            "claude-agent-acp-linux-arm64.tar.gz",
-            "b695145e2ef07bb8ff9ce8aa9277e5538ff834a6c625fc4b5710116ded228abf",
-        ),
-        ("linux", "x86_64") => (
-            "claude-agent-acp-linux-x64.tar.gz",
-            "493595c4caef6dfb5d20f187ae96f887188262a281b0db95bb794d1977ddaf02",
-        ),
+        ("macos", "aarch64") => "claude-agent-acp-darwin-arm64.zip",
+        ("macos", "x86_64") => "claude-agent-acp-darwin-x64.zip",
+        ("linux", "aarch64") => "claude-agent-acp-linux-arm64.tar.gz",
+        ("linux", "x86_64") => "claude-agent-acp-linux-x64.tar.gz",
         _ => return None,
     })
 }
 
-/// Where this version lives: `<data dir>/agents/claude-agent-acp/<version>/`.
-pub fn install_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("agents/claude-agent-acp").join(VERSION)
+/// The newest release with a build for this platform (blocking). Some
+/// releases ship without builds; those are skipped.
+pub fn latest() -> Result<Release, String> {
+    let name = asset_name().ok_or("There's no Claude adapter build for this platform")?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut response = agent
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases?per_page=15"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "overhead")
+        .call()
+        .map_err(|e| format!("Couldn't check for the Claude adapter: {e}"))?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Couldn't check for the Claude adapter: {e}"))?;
+    let releases: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
+    pick(&releases, name)
+        .ok_or_else(|| "No Claude adapter release has a build for this platform".into())
 }
 
-/// The downloaded binary, if this version is already there.
-pub fn installed(data_dir: &Path) -> Option<PathBuf> {
-    Some(install_dir(data_dir).join("claude-agent-acp")).filter(|p| p.is_file())
+/// The first non-draft, non-prerelease entry with `name` and its digest.
+fn pick(releases: &serde_json::Value, name: &str) -> Option<Release> {
+    releases.as_array()?.iter().find_map(|r| {
+        if r["draft"].as_bool() == Some(true) || r["prerelease"].as_bool() == Some(true) {
+            return None;
+        }
+        let asset = r["assets"].as_array()?.iter().find(|a| a["name"] == name)?;
+        Some(Release {
+            tag: r["tag_name"].as_str()?.to_string(),
+            url: asset["browser_download_url"].as_str()?.to_string(),
+            sha: asset["digest"]
+                .as_str()?
+                .strip_prefix("sha256:")?
+                .to_lowercase(),
+            size: asset["size"].as_u64().unwrap_or(0),
+        })
+    })
 }
 
-/// Progress: bytes so far, and the total when the server said.
+/// "v0.114.0" → (0, 114, 0), for comparing; `None` if it isn't one.
+pub fn version(tag: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = tag.trim_start_matches('v').split(['.', '-']);
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+/// Whether `latest` is newer than `installed`.
+pub fn newer(latest: &str, installed: &str) -> bool {
+    match (version(latest), version(installed)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+fn root(data_dir: &Path) -> PathBuf {
+    data_dir.join("agents/claude-agent-acp")
+}
+
+/// Downloaded versions, newest first: (tag, binary).
+pub fn downloaded(data_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(root(data_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let tag = e.file_name().to_str()?.to_string();
+            version(&tag)?;
+            let bin = e.path().join("claude-agent-acp");
+            bin.is_file().then_some((tag, bin))
+        })
+        .collect();
+    out.sort_by_key(|(tag, _)| std::cmp::Reverse(version(tag)));
+    out
+}
+
+/// The version of `agent` when it's one overhead downloaded.
+pub fn managed_version(data_dir: &Path, agent: &Path) -> Option<String> {
+    let rest = agent.strip_prefix(root(data_dir)).ok()?;
+    let mut parts = rest.components();
+    let tag = parts.next()?.as_os_str().to_str()?.to_string();
+    (parts.next()?.as_os_str() == "claude-agent-acp" && version(&tag).is_some()).then_some(tag)
+}
+
+/// Remove downloaded versions other than the one at `keep`.
+pub fn prune(data_dir: &Path, keep: &Path) {
+    for (_, bin) in downloaded(data_dir) {
+        if bin != keep
+            && let Some(dir) = bin.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Progress: bytes so far, and the total when known.
 pub type Progress = dyn Fn(u64, Option<u64>) + Send + Sync;
 
-/// Download, verify and unpack this version (blocking; run it off the UI
+/// Download, verify and unpack `release` (blocking; run it off the UI
 /// thread). Returns the binary. Nothing lands in the install folder unless
-/// the checksum matches and the archive holds the binary.
-pub fn download(data_dir: &Path, progress: &Progress) -> Result<PathBuf, String> {
-    if let Some(done) = installed(data_dir) {
-        return Ok(done);
+/// the checksum matches and the archive holds the binary; a version that's
+/// already there is returned as is.
+pub fn download(
+    data_dir: &Path,
+    release: &Release,
+    progress: &Progress,
+) -> Result<PathBuf, String> {
+    let dest = root(data_dir).join(&release.tag);
+    if dest.join("claude-agent-acp").is_file() {
+        return Ok(dest.join("claude-agent-acp"));
     }
-    let (name, sha) = asset().ok_or_else(|| {
-        format!(
-            "There's no Claude adapter build for {} {}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )
-    })?;
-    let url = format!("https://github.com/{REPO}/releases/download/{VERSION}/{name}");
-    let root = data_dir.join("agents/claude-agent-acp");
-    std::fs::create_dir_all(&root)
-        .map_err(|e| format!("Couldn't create {}: {e}", root.display()))?;
+    let name = asset_name().ok_or("There's no Claude adapter build for this platform")?;
+    std::fs::create_dir_all(root(data_dir))
+        .map_err(|e| format!("Couldn't create {}: {e}", root(data_dir).display()))?;
     // Work in a scratch folder beside the target, so the final move is a
     // rename on the same disk; it goes whatever happens.
-    let work = root.join(format!(".download-{}", std::process::id()));
+    let work = root(data_dir).join(format!(".download-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let result = (|| {
         let archive = work.join(name);
-        fetch(&url, &archive, sha, progress)?;
+        fetch(&release.url, &archive, &release.sha, release.size, progress)?;
         let unpacked = work.join("unpacked");
         std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
         unpack(&archive, &unpacked)?;
         let bin = find(&unpacked, "claude-agent-acp")
             .ok_or("The download didn't contain claude-agent-acp")?;
         let from = bin.parent().unwrap_or(&unpacked).to_path_buf();
-        let dest = install_dir(data_dir);
         let _ = std::fs::remove_dir_all(&dest);
         std::fs::rename(&from, &dest)
             .map_err(|e| format!("Couldn't move it into {}: {e}", dest.display()))?;
-        let bin = dest.join("claude-agent-acp");
-        make_executable(&bin)?;
         if let Ok(entries) = std::fs::read_dir(&dest) {
             for entry in entries.flatten() {
-                let _ = make_executable(&entry.path());
+                make_executable(&entry.path())?;
             }
         }
-        Ok(bin)
+        Ok(dest.join("claude-agent-acp"))
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
 /// GET `url` into `to`, hashing as it goes; an error unless it matches `sha`.
-fn fetch(url: &str, to: &Path, sha: &str, progress: &Progress) -> Result<(), String> {
+fn fetch(url: &str, to: &Path, sha: &str, size: u64, progress: &Progress) -> Result<(), String> {
     let mut response = ureq::get(url)
+        .header("User-Agent", "overhead")
         .call()
         .map_err(|e| format!("Couldn't download the adapter: {e}"))?;
-    let total = response.body().content_length();
+    let total = response
+        .body()
+        .content_length()
+        .or((size > 0).then_some(size));
     let mut reader = response.body_mut().as_reader();
     let mut file = std::fs::File::create(to).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
@@ -131,14 +225,14 @@ fn fetch(url: &str, to: &Path, sha: &str, progress: &Progress) -> Result<(), Str
     check(&hasher.finalize(), sha)
 }
 
-/// The downloaded bytes' digest against the pinned one.
+/// The downloaded bytes' digest against the published one.
 fn check(digest: &[u8], sha: &str) -> Result<(), String> {
     let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     if got == sha {
         Ok(())
     } else {
         Err(format!(
-            "The download didn't match its checksum (expected {sha}, got {got}); nothing was installed"
+            "The download didn't match its published checksum (expected {sha}, got {got}); nothing was installed"
         ))
     }
 }
@@ -206,28 +300,57 @@ fn make_executable(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The app and `scripts/fetch-claude-acp.sh` (CI, tests) pin the same
-    /// adapter: bump both together.
     #[test]
-    fn pins_match_the_fetch_script() {
-        let script = include_str!("../../../scripts/fetch-claude-acp.sh");
-        assert!(
-            script.contains(&format!("VERSION=\"{VERSION}\"")),
-            "fetch-claude-acp.sh pins another version"
-        );
-        for (os, arch) in [
-            ("macos", "aarch64"),
-            ("macos", "x86_64"),
-            ("linux", "aarch64"),
-            ("linux", "x86_64"),
-        ] {
-            let (name, sha) = asset_for(os, arch).unwrap();
-            let line = script
-                .lines()
-                .find(|l| l.contains(&format!("ASSET=\"{name}\"")))
-                .unwrap_or_else(|| panic!("no {name} in fetch-claude-acp.sh"));
-            assert!(line.contains(sha), "{name}: checksums differ");
+    fn the_newest_release_with_a_build_wins() {
+        let name = "claude-agent-acp-darwin-arm64.zip";
+        let asset = |sha: &str| {
+            serde_json::json!({"name": name, "digest": format!("sha256:{sha}"),
+                "browser_download_url": "https://example.invalid/a.zip", "size": 7})
+        };
+        let releases = serde_json::json!([
+            {"tag_name": "v0.116.0", "draft": true, "prerelease": false, "assets": [asset("AA")]},
+            {"tag_name": "v0.115.0-rc1", "draft": false, "prerelease": true, "assets": [asset("BB")]},
+            {"tag_name": "v0.114.1", "draft": false, "prerelease": false, "assets": []},
+            {"tag_name": "v0.114.0", "draft": false, "prerelease": false, "assets": [asset("CC")]},
+            {"tag_name": "v0.113.0", "draft": false, "prerelease": false, "assets": [asset("DD")]},
+        ]);
+        let r = pick(&releases, name).unwrap();
+        assert_eq!(r.tag, "v0.114.0");
+        assert_eq!(r.sha, "cc");
+        assert_eq!(r.size, 7);
+        assert_eq!(pick(&releases, "claude-agent-acp-linux-x64.tar.gz"), None);
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(newer("v0.114.0", "v0.113.0"));
+        assert!(newer("v0.110.0", "v0.99.9"));
+        assert!(!newer("v0.113.0", "v0.113.0"));
+        assert!(!newer("v0.112.0", "v0.113.0"));
+        assert!(!newer("latest", "v0.113.0"));
+    }
+
+    #[test]
+    fn downloaded_versions_are_known_and_pruned() {
+        let data = std::env::temp_dir().join(format!("overhead-agent-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        for tag in ["v0.112.0", "v0.114.0", "v0.113.0"] {
+            let dir = root(&data).join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("claude-agent-acp"), "").unwrap();
         }
+        let tags: Vec<String> = downloaded(&data).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(tags, ["v0.114.0", "v0.113.0", "v0.112.0"]);
+        let keep = root(&data).join("v0.114.0/claude-agent-acp");
+        assert_eq!(managed_version(&data, &keep).as_deref(), Some("v0.114.0"));
+        assert_eq!(
+            managed_version(&data, Path::new("/usr/local/bin/claude-agent-acp")),
+            None
+        );
+        prune(&data, &keep);
+        let tags: Vec<String> = downloaded(&data).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(tags, ["v0.114.0"]);
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]
@@ -241,7 +364,8 @@ mod tests {
 
     #[test]
     fn unpacks_and_finds_the_binary() {
-        let dir = std::env::temp_dir().join(format!("overhead-agent-dl-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("overhead-agent-unpack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let src = dir.join("src/claude-agent-acp-x");
         std::fs::create_dir_all(&src).unwrap();
@@ -263,5 +387,18 @@ mod tests {
         let bin = find(&out, "claude-agent-acp").expect("found");
         assert!(bin.ends_with("claude-agent-acp-x/claude-agent-acp"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_supported_platform_has_an_archive() {
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "aarch64"),
+            ("linux", "x86_64"),
+        ] {
+            assert!(asset_for(os, arch).is_some(), "{os} {arch}");
+        }
+        assert_eq!(asset_for("windows", "x86_64"), None);
     }
 }

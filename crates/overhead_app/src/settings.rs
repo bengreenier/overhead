@@ -883,6 +883,7 @@ pub struct SettingsOverlay {
     /// it).
     _download: gpui::Subscription,
     _agent: gpui::Subscription,
+    _updates: gpui::Subscription,
     /// The page's scroll, to show when there's more below.
     scroll: gpui::ScrollHandle,
     /// What the last frame showed: more below the fold.
@@ -948,9 +949,13 @@ impl SettingsOverlay {
         let download = cx.observe_global::<AgentDownload>(|_, cx| cx.notify());
         cx.default_global::<AgentInfo>();
         let agent = cx.observe_global::<AgentInfo>(|_, cx| cx.notify());
+        cx.default_global::<AgentUpdates>();
+        let updates = cx.observe_global::<AgentUpdates>(|_, cx| cx.notify());
+        check_agent_updates(cx);
         Self {
             _download: download,
             _agent: agent,
+            _updates: updates,
             focus_handle: cx.focus_handle(),
             section: Section::General,
             recording: None,
@@ -1255,10 +1260,8 @@ impl SettingsOverlay {
     }
 }
 
-/// Settings → Agents: which agent runs, where it came from, its status,
-/// and a way to choose another binary.
-/// Settings → Agents → "Download the Claude adapter", while it runs or
-/// after it failed. App-wide, so closing Settings doesn't lose it.
+/// Settings → Agents → "Download the Claude adapter" (or "Update"), while
+/// it runs or after it failed. App-wide, so closing Settings doesn't lose it.
 #[derive(Clone, Default)]
 pub enum AgentDownload {
     #[default]
@@ -1272,8 +1275,103 @@ pub enum AgentDownload {
 
 impl Global for AgentDownload {}
 
-/// Download the pinned Claude adapter into the data folder (off the UI
-/// thread), then make it the agent (which restarts the agent).
+/// The latest Claude adapter release, as last asked of GitHub (at startup
+/// and when Settings opens, at most hourly).
+#[derive(Clone, Default)]
+pub struct AgentUpdates {
+    pub latest: Option<crate::agent_download::Release>,
+    checked: Option<std::time::Instant>,
+    checking: bool,
+    /// The update already announced in the top bar (once per run).
+    announced: Option<String>,
+}
+
+impl Global for AgentUpdates {}
+
+/// The downloaded adapter version the agent setting points at, if any.
+fn chosen_download(settings: &Settings) -> Option<(std::path::PathBuf, String)> {
+    let data_dir = crate::persist::data_dir()?;
+    let chosen = std::path::PathBuf::from(settings.agent_command.as_deref()?);
+    let tag = crate::agent_download::managed_version(&data_dir, &chosen)?;
+    Some((chosen, tag))
+}
+
+/// A newer release than the downloaded adapter in use: (installed, latest).
+fn agent_update(cx: &App) -> Option<(String, String)> {
+    let (_, current) = chosen_download(cx.global::<Settings>())?;
+    let latest = cx.try_global::<AgentUpdates>()?.latest.as_ref()?;
+    crate::agent_download::newer(&latest.tag, &current).then(|| (current, latest.tag.clone()))
+}
+
+/// At startup (real repos): drop downloaded adapter versions the agent no
+/// longer uses, and look for a newer one.
+pub fn start_agent_upkeep(cx: &mut App) {
+    if let (Some(data_dir), Some((chosen, _))) = (
+        crate::persist::data_dir(),
+        chosen_download(cx.global::<Settings>()),
+    ) {
+        crate::agent_download::prune(&data_dir, &chosen);
+    }
+    check_agent_updates(cx);
+}
+
+/// Ask GitHub for the latest release (off the UI thread), unless asked in
+/// the last hour; announce an update for the downloaded adapter in use.
+pub fn check_agent_updates(cx: &mut App) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+    if crate::agent_download::asset_name().is_none() {
+        return;
+    }
+    let updates = cx.default_global::<AgentUpdates>();
+    if updates.checking || updates.checked.is_some_and(|t| t.elapsed() < EVERY) {
+        return;
+    }
+    updates.checking = true;
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let result = result.clone();
+        std::thread::Builder::new()
+            .name("agent-update-check".into())
+            .spawn(move || *result.lock().unwrap() = Some(crate::agent_download::latest()))
+            .ok();
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let Some(found) = result.lock().unwrap().take() else {
+                continue;
+            };
+            let _ = cx.update(|cx| {
+                let mut updates = cx.global::<AgentUpdates>().clone();
+                updates.checking = false;
+                updates.checked = Some(std::time::Instant::now());
+                match found {
+                    Ok(release) => updates.latest = Some(release),
+                    // Offline or rate-limited: try again next time.
+                    Err(e) => eprintln!("overhead: {e}"),
+                }
+                cx.set_global(updates);
+                if let Some((current, latest)) = agent_update(cx)
+                    && cx.global::<AgentUpdates>().announced.as_deref() != Some(&latest)
+                {
+                    cx.global_mut::<AgentUpdates>().announced = Some(latest.clone());
+                    crate::workspace::AppWarnings::push(
+                        format!("Claude adapter {latest} is out (you have {current}): Settings → Agents → Update"),
+                        cx,
+                    );
+                }
+            });
+            break;
+        }
+    })
+    .detach();
+}
+
+/// Download the latest Claude adapter into the data folder (off the UI
+/// thread), make it the agent (which restarts it), then remove the
+/// versions it replaced.
 fn start_agent_download(cx: &mut App) {
     if matches!(
         cx.try_global::<AgentDownload>(),
@@ -1287,55 +1385,88 @@ fn start_agent_download(cx: &mut App) {
         ));
         return;
     };
+    let known = cx
+        .try_global::<AgentUpdates>()
+        .and_then(|u| u.latest.clone());
     cx.set_global(AgentDownload::Running {
         done: 0,
-        total: None,
+        total: known.as_ref().map(|r| r.size).filter(|s| *s > 0),
     });
     let progress = std::sync::Arc::new(std::sync::Mutex::new((0u64, None::<u64>)));
     let result = std::sync::Arc::new(std::sync::Mutex::new(None));
     {
-        let (progress, result) = (progress.clone(), result.clone());
+        let (progress, result, data_dir) = (progress.clone(), result.clone(), data_dir.clone());
         std::thread::Builder::new()
             .name("agent-download".into())
             .spawn(move || {
                 let report = move |done, total| *progress.lock().unwrap() = (done, total);
-                let outcome = crate::agent_download::download(&data_dir, &report);
+                let outcome = known
+                    .map_or_else(crate::agent_download::latest, Ok)
+                    .and_then(|release| {
+                        crate::agent_download::download(&data_dir, &release, &report)
+                            .map(|path| (release, path))
+                    });
                 *result.lock().unwrap() = Some(outcome);
             })
             .ok();
     }
     cx.spawn(async move |cx| {
+        // Once it's the agent, the versions it replaced go.
+        let mut switched: Option<(std::path::PathBuf, u32)> = None;
         loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
+            if let Some((path, ticks)) = switched.as_mut() {
+                let chosen = cx
+                    .update(|cx| cx.global::<Settings>().agent_command.clone())
+                    .ok()
+                    .flatten();
+                if chosen.as_deref() == Some(&*path.to_string_lossy()) {
+                    crate::agent_download::prune(&data_dir, path);
+                    break;
+                }
+                // Refused (agents were working): keep everything.
+                *ticks += 1;
+                if *ticks > 20 {
+                    break;
+                }
+                continue;
+            }
             let finished = result.lock().unwrap().take();
             let (done, total) = *progress.lock().unwrap();
-            let still = cx.update(|cx| match finished {
+            let next = cx.update(|cx| match finished {
                 None => {
                     cx.set_global(AgentDownload::Running { done, total });
-                    true
+                    None
                 }
-                Some(Ok(path)) => {
+                Some(Ok((release, path))) => {
                     cx.set_global(AgentDownload::Idle);
+                    let mut updates = cx.default_global::<AgentUpdates>().clone();
+                    updates.latest = Some(release);
+                    cx.set_global(updates);
                     cx.dispatch_action(&UpdateSetting(SettingChange::AgentCommand(Some(
                         path.display().to_string(),
                     ))));
-                    false
+                    Some(Some(path))
                 }
                 Some(Err(e)) => {
                     cx.set_global(AgentDownload::Failed(e));
-                    false
+                    Some(None)
                 }
             });
-            if !matches!(still, Ok(true)) {
-                break;
+            match next {
+                Ok(None) => {}
+                Ok(Some(Some(path))) => switched = Some((path, 0)),
+                _ => break,
             }
         }
     })
     .detach();
 }
 
+/// Settings → Agents: which agent runs, where it came from, its status,
+/// and ways to choose, download or update one.
 fn render_agent_choice(
     settings: &Settings,
     theme: &Theme,
@@ -1343,7 +1474,7 @@ fn render_agent_choice(
     cx: &App,
 ) -> gpui::AnyElement {
     let info = cx.try_global::<AgentInfo>().cloned().unwrap_or_default();
-    let button = |id: &'static str, label: &'static str| {
+    let button = |id: &'static str, label: SharedString| {
         div()
             .id(id)
             .px_2()
@@ -1437,7 +1568,7 @@ fn render_agent_choice(
                 div()
                     .flex()
                     .gap_2()
-                    .child(button("agent-choose", "Choose…").on_click(
+                    .child(button("agent-choose", "Choose…".into()).on_click(
                         |_, _, cx| {
                             let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                                 files: true,
@@ -1459,36 +1590,39 @@ fn render_agent_choice(
                         },
                     ))
                     .when(settings.agent_command.is_some(), |d| {
-                        d.child(button("agent-default", "Use default").on_click(
+                        d.child(button("agent-default", "Use default".into()).on_click(
                             dispatch(UpdateSetting(SettingChange::AgentCommand(None))),
                         ))
                     })
                     .children(download_button(settings, &button, cx)),
             )
-            .children(download_note(theme, cx))
+            .children(download_note(settings, theme, cx))
         })
         .into_any_element()
 }
 
-/// "Download the Claude adapter", its progress, or "Use the downloaded…"
-/// when it's there but another agent is chosen. None when it's the agent
-/// already or there's no build for this platform.
+/// "Download the Claude adapter" (always the latest), "Update the Claude
+/// adapter (old → new)", its progress, or "Use the downloaded…" when one
+/// is there but another agent is chosen. None when the downloaded adapter
+/// in use is current, or there's no build for this platform.
 fn download_button(
     settings: &Settings,
-    button: &dyn Fn(&'static str, &'static str) -> gpui::Stateful<gpui::Div>,
+    button: &dyn Fn(&'static str, SharedString) -> gpui::Stateful<gpui::Div>,
     cx: &App,
 ) -> Option<gpui::AnyElement> {
-    crate::agent_download::asset()?;
+    crate::agent_download::asset_name()?;
     let data_dir = crate::persist::data_dir()?;
     let state = cx
         .try_global::<AgentDownload>()
         .cloned()
         .unwrap_or_default();
+    let latest = cx
+        .try_global::<AgentUpdates>()
+        .and_then(|u| u.latest.clone());
     if let AgentDownload::Running { done, total } = state {
-        let mb = done as f64 / 1_048_576.;
         let label = match total.filter(|t| *t > 0) {
             Some(t) => format!("Downloading… {}%", done * 100 / t),
-            None => format!("Downloading… {mb:.0} MB"),
+            None => format!("Downloading… {:.0} MB", done as f64 / 1_048_576.),
         };
         return Some(
             div()
@@ -1500,61 +1634,91 @@ fn download_button(
                 .into_any_element(),
         );
     }
-    match crate::agent_download::installed(&data_dir) {
-        Some(path) => {
-            let chosen = settings.agent_command.as_deref() == Some(&*path.to_string_lossy());
-            (!chosen).then(|| {
-                button("agent-use-downloaded", "Use the downloaded Claude adapter")
-                    .on_click(dispatch(UpdateSetting(SettingChange::AgentCommand(Some(
-                        path.display().to_string(),
-                    )))))
-                    .into_any_element()
-            })
-        }
-        None => {
-            let label = if matches!(state, AgentDownload::Failed(_)) {
-                "Try the download again"
-            } else {
-                "Download the Claude adapter (~200 MB)"
-            };
+    let download = |label: String| {
+        button("agent-download", label.into())
+            .on_click(|_, _, cx| start_agent_download(cx))
+            .into_any_element()
+    };
+    if let Some((_, current)) = chosen_download(settings) {
+        // In use: offer the update when there's one.
+        return agent_update(cx)
+            .map(|(_, new)| download(format!("Update the Claude adapter ({current} → {new})")));
+    }
+    let failed = matches!(state, AgentDownload::Failed(_));
+    match crate::agent_download::downloaded(&data_dir)
+        .into_iter()
+        .next()
+    {
+        // One is here and nothing newer is known: just use it.
+        Some((tag, path))
+            if !failed
+                && latest
+                    .as_ref()
+                    .is_none_or(|l| !crate::agent_download::newer(&l.tag, &tag)) =>
+        {
             Some(
-                button("agent-download", label)
-                    .on_click(|_, _, cx| start_agent_download(cx))
-                    .into_any_element(),
+                button(
+                    "agent-use-downloaded",
+                    format!("Use the downloaded Claude adapter ({tag})").into(),
+                )
+                .on_click(dispatch(UpdateSetting(SettingChange::AgentCommand(Some(
+                    path.display().to_string(),
+                )))))
+                .into_any_element(),
             )
+        }
+        _ if failed => Some(download("Try the download again".into())),
+        _ => {
+            let size = latest
+                .as_ref()
+                .map(|l| l.size)
+                .filter(|s| *s > 0)
+                .map_or("~200 MB".to_string(), |s| format!("{} MB", s / 1_048_576));
+            Some(download(format!("Download the Claude adapter ({size})")))
         }
     }
 }
 
-/// Under the buttons: why a download failed, or what it gets you.
-fn download_note(theme: &Theme, cx: &App) -> Option<gpui::AnyElement> {
-    crate::agent_download::asset()?;
+/// Under the buttons: why a download failed, what it gets you, or whether
+/// the downloaded adapter in use is current.
+fn download_note(settings: &Settings, theme: &Theme, cx: &App) -> Option<gpui::AnyElement> {
+    crate::agent_download::asset_name()?;
     let data_dir = crate::persist::data_dir()?;
-    let text_xs = |text: String, color| {
+    let note = |text: String, color| {
         div()
             .text_xs()
             .text_color(color)
             .child(text)
             .into_any_element()
     };
+    let latest = cx
+        .try_global::<AgentUpdates>()
+        .and_then(|u| u.latest.clone());
+    let tag = latest
+        .as_ref()
+        .map_or(String::new(), |l| format!(" {}", l.tag));
     match cx.try_global::<AgentDownload>()? {
-        AgentDownload::Failed(e) => Some(text_xs(e.clone(), theme.status(crate::model::Status::Failed))),
-        AgentDownload::Running { .. } => Some(text_xs(
-            format!(
-                "Claude ACP adapter {} with the Claude CLI it runs, checked against its published checksum.",
-                crate::agent_download::VERSION
-            ),
+        AgentDownload::Failed(e) => Some(note(e.clone(), theme.status(crate::model::Status::Failed))),
+        AgentDownload::Running { .. } => Some(note(
+            format!("Claude ACP adapter{tag} with the Claude CLI it runs, checked against the checksum GitHub publishes for it."),
             theme.text_muted,
         )),
-        AgentDownload::Idle => crate::agent_download::installed(&data_dir).is_none().then(|| {
-            text_xs(
-                format!(
-                    "The Claude ACP adapter {} with the Claude CLI it runs, into overhead's data folder. Sign in with Claude once if you haven't.",
-                    crate::agent_download::VERSION
-                ),
+        AgentDownload::Idle => match chosen_download(settings) {
+            Some((_, current)) => Some(note(
+                match agent_update(cx) {
+                    Some((_, new)) => format!("{new} is out. Updating restarts the agent (not while agents are working)."),
+                    None if latest.is_some() => format!("The downloaded Claude adapter, {current}: up to date."),
+                    None => format!("The downloaded Claude adapter, {current}."),
+                },
                 theme.text_muted,
-            )
-        }),
+            )),
+            None => crate::agent_download::downloaded(&data_dir).is_empty().then(|| {
+                note(
+                    format!("The latest Claude ACP adapter{tag} with the Claude CLI it runs, into overhead's data folder. Sign in with Claude once if you haven't."),
+                    theme.text_muted,
+                )
+            }),
+        },
     }
 }
 

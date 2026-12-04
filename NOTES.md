@@ -2729,20 +2729,25 @@ Landing notes:
   PATH GUI apps get: `launchctl config user path …`, then log out and in).
 
 ## Download the agent from Settings (feat/download-agent, 2026-12-04)
-- Settings → Agents → "Download the Claude adapter (~200 MB)": the pinned
-  standalone build (adapter + the Claude CLI it runs, no runtime) from the
-  release, streamed to disk while hashed (sha2 0.10, already in the tree),
-  checked against the pinned SHA-256, unpacked with the system's
-  unzip/tar, moved into `<data dir>/agents/claude-agent-acp/<version>/`,
-  then selected (the agent restarts). `agent_download.rs`; the
-  `AgentDownload` global carries progress ("Downloading… 69%") and errors
-  ("Try the download again"); already downloaded but not chosen → "Use the
-  downloaded Claude adapter". Pins equal `scripts/fetch-claude-acp.sh`
-  (test `pins_match_the_fetch_script`; bump both together).
+- Settings → Agents → "Download the Claude adapter (208 MB)": the latest
+  release with a build for this platform (GitHub API, skipping drafts,
+  prereleases and releases without builds), streamed to disk while hashed
+  (sha2 0.10, already in the tree), checked against the digest GitHub
+  publishes for the asset, unpacked with the system's unzip/tar into
+  `<data dir>/agents/claude-agent-acp/<tag>/`, then selected (the agent
+  restarts). Not pinned in the app (user's call: always latest); CI and
+  tests still pin via `scripts/fetch-claude-acp.sh`.
+- Updates: at launch (real repos) and when Settings opens, at most hourly,
+  overhead asks for the latest release (`AgentUpdates`). If the agent in
+  use is a downloaded one and older, the top bar says so once and Settings
+  offers "Update the Claude adapter (v0.113.0 → v0.114.0)"; once the new one
+  is the agent, older downloaded versions are removed (`prune`; also at
+  launch). A refused switch (agents working) keeps everything. Agents the
+  user chose themselves are never touched. `agent_download.rs`.
 - Found while verifying: since Settings became its own window (#148) its
   Agents status line never updated (the board's redraws don't reach it);
   Settings now observes `AgentInfo`. Also "No agent yet" reads "choose one,
   or download the Claude adapter" on that page.
-- Verified live on a scratch data dir with PATH=/usr/bin:/bin: download
-  (~3 s here), selected, "From your choice here · running · Claude Agent
-  0.113.0"; with it present but unchosen, the Use button.
+- Verified live (scratch data dirs, PATH=/usr/bin:/bin): fresh download →
+  v0.114.0 running; a downloaded v0.113.0 in use → top-bar notice, Update →
+  v0.114.0 running, v0.113.0 removed; present but unchosen → Use button.
