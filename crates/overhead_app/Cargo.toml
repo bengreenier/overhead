@@ -29,6 +29,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Jev judges (`jev.rs`): one HTTPS POST per verdict.
 ureq = { version = "3", features = ["json"] }
+# Settings → Agents downloads: checked against a pinned SHA-256.
+sha2 = "0.10"
 toml = "1"
 unicode-segmentation = "1.13.3"
 

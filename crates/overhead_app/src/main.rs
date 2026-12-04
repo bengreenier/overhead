@@ -2,6 +2,7 @@
 //! on an infinite canvas.
 
 mod acp;
+mod agent_download;
 mod anim;
 mod app_tools;
 mod assets;
@@ -274,6 +275,9 @@ fn main() {
                             (board, Box::new(backend), None)
                         }
                         Launch::Repo(dir) => {
+                            // A downloaded Claude adapter: tidy old versions,
+                            // look for a newer one (in the background).
+                            settings::start_agent_upkeep(cx);
                             let worktrees = repo::worktrees(dir);
                             let persistence = data_dir.as_deref().map(|data| {
                                 let path = persist::board_path(data, dir);
