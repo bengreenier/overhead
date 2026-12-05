@@ -5230,10 +5230,62 @@ impl Workspace {
                             "Open a terminal",
                             "A real shell in this repository, on the canvas.",
                             Box::new(NewTerminalSession),
-                        )),
+                        ))
+                        .child(self.first_run_permissions(cx)),
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The first-run panel's permissions row: what agents may do without
+    /// asking is a choice to make before the first one runs, not a setting
+    /// to discover later.
+    fn first_run_permissions(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::settings::{AgentMode, SettingChange, chip};
+        let theme = cx.global::<Theme>().clone();
+        let current = cx.global::<Settings>().agent_mode;
+        div()
+            .mt_2()
+            .mx_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text)
+                    .child("Before an agent acts"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(AgentMode::ALL.into_iter().map(|mode| {
+                        chip(
+                            SharedString::from(format!("first-mode-{}", mode.acp_id())),
+                            mode.label(),
+                            mode == current,
+                            &theme,
+                            move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::commands::UpdateSetting(
+                                        SettingChange::AgentMode(mode),
+                                    )),
+                                    cx,
+                                )
+                            },
+                        )
+                    })),
+            )
+            .child(div().text_xs().text_color(theme.text_muted).child(format!(
+                "{} Change it any time in Settings \u{2192} Agents.",
+                current.what()
+            )))
+            .into_any_element()
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
