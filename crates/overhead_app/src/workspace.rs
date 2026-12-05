@@ -5985,6 +5985,20 @@ impl Render for Workspace {
                                     .cached(gpui::StyleRefinement::default().size_full()),
                             )
                             .child(self.render_pulse_rings(cx))
+                            // A short fade under the top bar: a card or
+                            // button scrolled almost out of view left a
+                            // sliver that read as a glitch.
+                            .child({
+                                let bg = cx.global::<Theme>().background;
+                                div().absolute().top_0().left_0().right_0().h(px(16.)).bg(
+                                    gpui::linear_gradient(
+                                        180.,
+                                        // Solid for the top 8px, then fading.
+                                        gpui::linear_color_stop(bg, 0.5),
+                                        gpui::linear_color_stop(bg.opacity(0.), 1.),
+                                    ),
+                                )
+                            })
                             .children(self.render_first_run(window, cx))
                             .children(self.terminal_input_layer(window, cx))
                             .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
