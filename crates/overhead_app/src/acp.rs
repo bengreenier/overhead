@@ -94,13 +94,13 @@ pub fn resolve_agent(setting: Option<&str>) -> Result<(AgentConfig, AgentSource)
         // where overhead looks (PATH, $OVERHEAD_AGENT).
         return Err("No agent yet: choose any ACP agent in Settings → Agents".to_string());
     };
+    // The adapter runs the Claude Code it ships with, which always matches
+    // it. We used to point it at the `claude` on PATH, but adapters from
+    // v0.114.0 refuse an installed Claude Code older than they need (MCP
+    // servers go over stdin), so every session with our tools failed to
+    // start. A CLAUDE_CODE_EXECUTABLE the user set still reaches it: the
+    // agent inherits our environment.
     let mut env = Vec::new();
-    let claude = std::env::var("CLAUDE_CODE_EXECUTABLE")
-        .ok()
-        .or_else(|| which("claude").map(|p| p.display().to_string()));
-    if let Some(claude) = claude {
-        env.push(("CLAUDE_CODE_EXECUTABLE".into(), claude));
-    }
     // Claude Code ends any MCP tool call after a fixed wall-clock limit
     // (progress doesn't extend it). The board tools' `wait` and
     // `branch_self` may take up to 30 minutes: leave them room, unless the

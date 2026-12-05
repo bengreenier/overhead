@@ -11,9 +11,10 @@ cargo run -p overhead_app -- [repo-dir]  # real agents over ACP (default: cwd)
 cargo run -p overhead_app -- --demo      # scripted demo board, no agent
 ```
 
-The agent is found via `$OVERHEAD_AGENT`, then `claude-agent-acp` on `PATH`,
-then `target/agents/claude-agent-acp/<version>/`. The adapter is pointed at the
-installed `claude` (`CLAUDE_CODE_EXECUTABLE`) when one is on `PATH`.
+The agent is found via `$OVERHEAD_AGENT`, then Settings → Agents, then
+`claude-agent-acp` on `PATH` (or the usual bin folders). The adapter runs the
+Claude Code it ships with; overhead no longer points it at the `claude` on
+`PATH` (adapters from v0.114.0 refuse an older one).
 
 ## Onboarding
 
@@ -409,8 +410,6 @@ project.
         Verified live on a streaming board (trail ~20% → ~55% → ~75%
         across 3 min; header "running · 1m"). Middle-band star captions
         say it too ("running · 1m", `feat/caption-running-time`).
-- [ ] [P1] **Visual design pass** (2026-11-25, dogfooding: "still feeling
-        still say just "running".
 - [x] [P1] **Visual design pass** (every item below done; later
       critiques are logged as their own entries) (2026-11-25, dogfooding: "still feeling
       very developer designed"). Installed two design skills with
@@ -923,6 +922,20 @@ project.
       and was answered. Not exercised: closing a session (unchanged path).
       Note: acp_probe sets no mode, so there the session used the machine's
       default (auto) and Write didn't ask; the app sets the mode itself.
+- [x] [P1] Adapter v0.115.0 + `agent-client-protocol` =5.6.1 (2026-12-04,
+      `chore/acp-bump`). Found: adapters from v0.114.0 refuse an installed
+      Claude Code older than 2.1.328 when `CLAUDE_CODE_EXECUTABLE` names it
+      (MCP servers now go over stdin), and overhead set it to the `claude`
+      on PATH, so every session (they all carry our MCP server) failed with
+      "Couldn't start a session: … too old". That hit the Settings download
+      (#159 gets the latest). overhead no longer sets it: the adapter runs
+      the Claude Code it ships with; a user's own CLAUDE_CODE_EXECUTABLE is
+      inherited. 5.6.1 routes MCP-over-ACP requests by server id. Verified
+      on Ollama: real-agent test, acp_probe (fork at cursor remembers prompt
+      1), and the app: `mcp__overhead__board` listed the board. Note: in
+      Auto mode on Ollama, MCP calls fail with "Auto mode is unavailable"
+      (its classifier needs Anthropic's API); use Accept edits for local
+      test runs.
 - [ ] [P2] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
