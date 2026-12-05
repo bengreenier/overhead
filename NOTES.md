@@ -1045,8 +1045,17 @@ zoomed-out overlap fixes all landed. The user asked to fix 1–5 and 8:
       (`AgentMode::what`); one click saves it. `feat/first-run-permissions`.
 - [ ] 1. Settings → Agents is a junk drawer; "Jev" unexplained; loop
       toggles under Agents.
-- [ ] 2. An older adapter on PATH is used silently while the latest is
-      offered just below.
+- [x] 2. An older adapter on PATH is used silently while the latest is
+      offered just below. `feat/adapter-behind`: the running adapter's
+      version comes from its status line (`running_claude_version`: Claude
+      adapters only); when one overhead didn't download is older than the
+      latest release (`outside_update`), Settings says so in orange, the
+      button reads "Download v0.115.0 and use it (208 MB)" (the download
+      already switches to it; the PATH copy is left alone), and the top bar
+      says it once per run (`announce_agent_update`, also called when the
+      agent reports its version, since the release check can finish first).
+      Verified with this machine's pnpm-installed 0.113.0. The download
+      itself wasn't rerun (unchanged since #159).
 - [x] 4. The demo's terminals are real login shells showing user@host.
       `fix/demo-terminals`: in the demo, terminal sessions run
       `overhead demo-shell <name> <dir>` (`mock::demo_shell`) in the PTY:
