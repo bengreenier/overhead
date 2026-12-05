@@ -213,6 +213,7 @@ fn main() {
     Application::new()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            text::init_fonts(cx.text_system());
             cx.set_global(Theme::dark());
             let data_dir = persist::data_dir();
             cx.set_global(

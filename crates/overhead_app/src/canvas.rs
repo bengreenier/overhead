@@ -42,7 +42,7 @@ use crate::model::{
 };
 use crate::settings::Settings;
 use crate::terminal::{CursorKind, Screen, Terminals};
-use crate::text::{GpuiTextMeasure, MONO_FONT, TextStyle, UI_FONT};
+use crate::text::{GpuiTextMeasure, TextStyle, UI_FONT, mono_font};
 use crate::theme::Theme;
 
 /// Below this zoom (with level of detail on) cards render as outlines.
@@ -3933,7 +3933,7 @@ fn render_card(
                         .text_center()
                         .whitespace_nowrap()
                         .truncate()
-                        .font_family(MONO_FONT)
+                        .font_family(mono_font())
                         .text_color(theme.text_faint)
                         .child(line)
                 }))
@@ -4240,7 +4240,7 @@ fn render_terminal(
     };
     let Some(screen) = view.screen.clone() else {
         return body
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_size(px(view.font_size * z))
             .text_color(theme.text_muted)
             .child(match palette_keys {

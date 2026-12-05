@@ -20,7 +20,43 @@ use gpui::{Font, FontStyle, FontWeight, SharedString, TextSystem, font, px};
 /// linearly. The macOS system font (SF Pro) swaps to wider optical variants
 /// at small sizes, which made zoomed-out text overflow its measured lines.
 pub const UI_FONT: &str = "Helvetica Neue";
-pub const MONO_FONT: &str = "Menlo";
+
+/// Monospace families in order of preference. Menlo first, so macOS is
+/// unchanged; then what Linux desktops ship. gpui on Linux matches family
+/// names exactly (no fontconfig aliases like `monospace`), so a missing Menlo
+/// fell back to a proportional sans and terminal text spread out across its
+/// cells. Windows names are listed for when that build exists.
+const MONO_FAMILIES: [&str; 8] = [
+    "Menlo",
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+    "Adwaita Mono",
+    "Cascadia Mono",
+    "Consolas",
+];
+
+static MONO_FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The first of [`MONO_FAMILIES`] that's installed (Menlo if none are, which
+/// at worst falls back as before).
+pub fn pick_mono_font(installed: &[String]) -> &'static str {
+    MONO_FAMILIES
+        .into_iter()
+        .find(|family| installed.iter().any(|name| name == family))
+        .unwrap_or(MONO_FAMILIES[0])
+}
+
+/// Choose the monospace family once, at launch, before anything measures.
+pub fn init_fonts(text_system: &TextSystem) {
+    let _ = MONO_FONT.set(pick_mono_font(&text_system.all_font_names()));
+}
+
+/// The monospace family for code, terminals and numbers.
+pub fn mono_font() -> &'static str {
+    MONO_FONT.get().copied().unwrap_or(MONO_FAMILIES[0])
+}
 
 /// The text styles layout knows how to measure. Every style used for wrapped
 /// text on the canvas must be listed here so measure and render agree.
@@ -43,7 +79,7 @@ impl TextStyle {
     pub fn family(self) -> &'static str {
         match self {
             TextStyle::Body | TextStyle::Italic => UI_FONT,
-            TextStyle::Mono => MONO_FONT,
+            TextStyle::Mono => mono_font(),
         }
     }
 
@@ -113,7 +149,7 @@ impl GpuiTextMeasure {
 
 impl TextMeasure for GpuiTextMeasure {
     fn cell_width(&mut self, font_size: f32) -> f32 {
-        let font_id = self.text_system.resolve_font(&gpui::font(MONO_FONT));
+        let font_id = self.text_system.resolve_font(&gpui::font(mono_font()));
         self.text_system
             .em_advance(font_id, px(font_size))
             .map_or(font_size * 0.6, f32::from)
@@ -289,5 +325,31 @@ mod code_wrap_tests {
         let lines = wrap_code(&long, 10);
         assert!(lines.iter().all(|l| l.chars().count() <= 10), "{lines:?}");
         assert_eq!(lines.concat().replace(' ', ""), long);
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::pick_mono_font;
+
+    #[test]
+    fn the_mono_font_is_one_that_is_installed() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // macOS: Menlo, even when others are installed too.
+        assert_eq!(
+            pick_mono_font(&names(&["Courier", "DejaVu Sans Mono", "Menlo"])),
+            "Menlo"
+        );
+        // A Linux desktop without Menlo gets a real monospace family.
+        assert_eq!(
+            pick_mono_font(&names(&["DejaVu Sans", "Liberation Mono"])),
+            "Liberation Mono"
+        );
+        assert_eq!(
+            pick_mono_font(&names(&["Noto Sans Mono", "DejaVu Sans Mono"])),
+            "DejaVu Sans Mono"
+        );
+        // Nothing known: Menlo, which falls back as before.
+        assert_eq!(pick_mono_font(&names(&["Comic Neue"])), "Menlo");
     }
 }

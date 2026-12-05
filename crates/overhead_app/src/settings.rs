@@ -1492,7 +1492,7 @@ fn render_agent_choice(
     let mono = |text: String, color| {
         div()
             .text_xs()
-            .font_family(crate::text::MONO_FONT)
+            .font_family(crate::text::mono_font())
             .text_color(color)
             .overflow_hidden()
             .child(text)

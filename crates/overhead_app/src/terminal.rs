@@ -38,10 +38,10 @@ pub const LINE_HEIGHT: f32 = 16.0;
 pub fn line_height(font_size: f32) -> f32 {
     (font_size * LINE_HEIGHT / FONT_SIZE).round()
 }
-/// The terminal font: Menlo sets the cell metrics; Nerd Font families (when
+/// The terminal font: the mono family (Menlo on macOS) sets the cell metrics; Nerd Font families (when
 /// installed) supply the icon glyphs prompt themes use.
 pub fn font() -> gpui::Font {
-    let mut font = gpui::font(crate::text::MONO_FONT);
+    let mut font = gpui::font(crate::text::mono_font());
     font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
         [
             "Symbols Nerd Font Mono",
@@ -150,7 +150,8 @@ pub struct Screen {
     pub scrolled: usize,
 }
 
-/// One row: its text (one char per cell, wide-char spacers dropped) and
+/// One row: its text (one char per cell; a wide char's second cell is a
+/// space, so drawing one glyph per cell keeps every column in place) and
 /// runs of identically styled cells covering it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScreenRow {
@@ -256,11 +257,7 @@ pub fn screen<T: EventListener>(term: &Term<T>, palette: &Palette) -> Screen {
         let Some(point) = term::point_to_viewport(offset, cell.point) else {
             continue;
         };
-        if point.line >= lines
-            || cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
+        if point.line >= lines {
             continue;
         }
         let mut fg = resolve(cell.fg, colors, palette);
@@ -287,8 +284,14 @@ pub fn screen<T: EventListener>(term: &Term<T>, palette: &Palette) -> Screen {
         };
         let row = &mut rows[point.line];
         let before = row.text.len();
-        row.text.push(cell.c);
-        if let Some(extra) = cell.zerowidth() {
+        // A wide char's spacer cell becomes a space: the renderer forces one
+        // glyph per cell, so without it the next char lands on the wide
+        // char's second half (CJK text overlapped itself).
+        let spacer = cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+        row.text.push(if spacer { ' ' } else { cell.c });
+        if !spacer && let Some(extra) = cell.zerowidth() {
             row.text.extend(extra);
         }
         let len = row.text.len() - before;
@@ -723,11 +726,15 @@ impl Terminal {
             shell: Some(shell),
             working_directory: Some(cwd.to_path_buf()),
             drain_on_exit: true,
-            env: HashMap::from([
-                ("TERM".to_string(), "xterm-256color".to_string()),
-                ("COLORTERM".to_string(), "truecolor".to_string()),
-                ("TERM_PROGRAM".to_string(), "overhead".to_string()),
-            ]),
+            env: HashMap::from_iter(
+                [
+                    ("TERM".to_string(), "xterm-256color".to_string()),
+                    ("COLORTERM".to_string(), "truecolor".to_string()),
+                    ("TERM_PROGRAM".to_string(), "overhead".to_string()),
+                ]
+                .into_iter()
+                .chain(utf8_locale(|k| std::env::var(k).ok())),
+            ),
             ..Default::default()
         };
         let pty = tty::new(&options, size.window_size(), generation)?;
@@ -1003,6 +1010,22 @@ fn expand_home(path: &str) -> std::path::PathBuf {
     }
 }
 
+/// `LANG` for the shell when nothing names a locale. An app started from a
+/// desktop launcher or the Dock often has none, and then shells run in the C
+/// locale: bash's line editor turned a typed "é" into two Meta keys and
+/// printed nothing. Like Alacritty, fall back to UTF-8.
+fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    let named = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .any(|k| var(k).is_some_and(|v| !v.is_empty()));
+    let fallback = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    (!named).then(|| ("LANG".to_string(), fallback.to_string()))
+}
+
 /// The user's shell program (`$SHELL`, else `/bin/sh`).
 fn login_shell() -> String {
     std::env::var("SHELL")
@@ -1106,11 +1129,36 @@ mod tests {
     }
 
     #[test]
-    fn wide_chars_take_one_char_and_lines_wrap_into_rows() {
-        let term = term_with("你好\r\nabc".as_bytes(), GridSize { cols: 6, rows: 2 });
+    fn wide_chars_take_two_cells_and_lines_wrap_into_rows() {
+        let term = term_with("你好|\r\nabc".as_bytes(), GridSize { cols: 6, rows: 2 });
         let s = screen(&term, &Palette::dark());
-        assert_eq!(s.rows[0].text.trim_end(), "你好");
+        // One char per cell: the "|" after two wide chars is the fifth.
+        assert_eq!(s.rows[0].text.chars().position(|c| c == '|'), Some(4));
+        assert_eq!(s.rows[0].text.trim_end(), "你 好 |");
         assert_eq!(s.rows[1].text.trim_end(), "abc");
+    }
+
+    #[test]
+    fn shells_get_a_utf8_locale_only_when_none_is_named() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let (key, value) = utf8_locale(env(&[])).unwrap();
+        assert_eq!(key, "LANG");
+        assert!(value.ends_with(".UTF-8"));
+        assert_eq!(
+            utf8_locale(env(&[("LANG", "")])).map(|(k, _)| k),
+            Some("LANG".into())
+        );
+        // The user's own locale always wins.
+        assert_eq!(utf8_locale(env(&[("LANG", "de_DE.UTF-8")])), None);
+        assert_eq!(utf8_locale(env(&[("LC_ALL", "C")])), None);
+        assert_eq!(utf8_locale(env(&[("LC_CTYPE", "UTF-8")])), None);
     }
 
     #[test]
