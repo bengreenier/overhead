@@ -2269,6 +2269,8 @@ impl Workspace {
             .is_some_and(|i| i.status != status)
         {
             cx.update_global::<crate::settings::AgentInfo, _>(|i, _| i.status = status);
+            // Now its version is known: is it behind the latest release?
+            crate::settings::announce_agent_update(cx);
         }
     }
 

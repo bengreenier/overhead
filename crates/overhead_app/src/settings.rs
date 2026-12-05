@@ -1342,6 +1342,53 @@ fn agent_update(cx: &App) -> Option<(String, String)> {
     crate::agent_download::newer(&latest.tag, &current).then(|| (current, latest.tag.clone()))
 }
 
+/// The version the running agent reported, when it's the Claude adapter
+/// ("running · Claude Agent 0.113.0" → "0.113.0"; v2 adds " · ACP v2").
+pub fn running_claude_version(status: &str) -> Option<String> {
+    let name = status.strip_prefix("running · ")?.split(" · ").next()?;
+    if !name.starts_with("Claude") {
+        return None;
+    }
+    let version = name.rsplit(' ').next()?;
+    crate::agent_download::version(version)?;
+    Some(version.to_string())
+}
+
+/// A Claude adapter overhead didn't download (found on PATH, chosen in
+/// Settings, `$OVERHEAD_AGENT`) older than the latest release:
+/// (running, latest). It used to be used without a word while the latest
+/// was offered just below it.
+fn outside_update(cx: &App) -> Option<(String, String)> {
+    if chosen_download(cx.global::<Settings>()).is_some() {
+        return None;
+    }
+    let info = cx.try_global::<AgentInfo>().filter(|i| !i.demo)?;
+    let running = running_claude_version(&info.status)?;
+    let latest = cx.try_global::<AgentUpdates>()?.latest.as_ref()?;
+    crate::agent_download::newer(&latest.tag, &running).then(|| (running, latest.tag.clone()))
+}
+
+/// Say once per run in the top bar that a newer Claude adapter is out,
+/// for the downloaded one in use or one from elsewhere. Called when the
+/// release check finishes and when the agent reports its version.
+pub fn announce_agent_update(cx: &mut App) {
+    let (current, latest, how) = if let Some((c, l)) = agent_update(cx) {
+        (c, l, "Update")
+    } else if let Some((c, l)) = outside_update(cx) {
+        (c, l, "Download")
+    } else {
+        return;
+    };
+    if cx.default_global::<AgentUpdates>().announced.as_deref() == Some(&latest) {
+        return;
+    }
+    cx.global_mut::<AgentUpdates>().announced = Some(latest.clone());
+    crate::workspace::AppWarnings::push(
+        format!("Claude adapter {latest} is out (you have {current}): Settings → Agents → {how}"),
+        cx,
+    );
+}
+
 /// At startup (real repos): drop downloaded adapter versions the agent no
 /// longer uses, and look for a newer one.
 pub fn start_agent_upkeep(cx: &mut App) {
@@ -1392,15 +1439,7 @@ pub fn check_agent_updates(cx: &mut App) {
                     Err(e) => eprintln!("overhead: {e}"),
                 }
                 cx.set_global(updates);
-                if let Some((current, latest)) = agent_update(cx)
-                    && cx.global::<AgentUpdates>().announced.as_deref() != Some(&latest)
-                {
-                    cx.global_mut::<AgentUpdates>().announced = Some(latest.clone());
-                    crate::workspace::AppWarnings::push(
-                        format!("Claude adapter {latest} is out (you have {current}): Settings → Agents → Update"),
-                        cx,
-                    );
-                }
+                announce_agent_update(cx);
             });
             break;
         }
@@ -1713,7 +1752,10 @@ fn download_button(
                 .map(|l| l.size)
                 .filter(|s| *s > 0)
                 .map_or("~200 MB".to_string(), |s| format!("{} MB", s / 1_048_576));
-            Some(download(format!("Download the Claude adapter ({size})")))
+            Some(download(match outside_update(cx) {
+                Some((_, new)) => format!("Download {new} and use it ({size})"),
+                None => format!("Download the Claude adapter ({size})"),
+            }))
         }
     }
 }
@@ -1751,12 +1793,18 @@ fn download_note(settings: &Settings, theme: &Theme, cx: &App) -> Option<gpui::A
                 },
                 theme.text_muted,
             )),
-            None => crate::agent_download::downloaded(&data_dir).is_empty().then(|| {
-                note(
-                    format!("The latest Claude ACP adapter{tag} with the Claude CLI it runs, into overhead's data folder. Sign in with Claude once if you haven't."),
-                    theme.text_muted,
-                )
-            }),
+            None => match outside_update(cx) {
+                Some((current, new)) => Some(note(
+                    format!("This Claude adapter is {current}; {new} is out. Downloading puts {new} in overhead's data folder and switches to it; the one you have now is left where it is."),
+                    theme.status(crate::model::Status::Waiting),
+                )),
+                None => crate::agent_download::downloaded(&data_dir).is_empty().then(|| {
+                    note(
+                        format!("The latest Claude ACP adapter{tag} with the Claude CLI it runs, into overhead's data folder. Sign in with Claude once if you haven't."),
+                        theme.text_muted,
+                    )
+                }),
+            },
         },
     }
 }
@@ -2105,6 +2153,23 @@ pub(crate) fn chip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_running_claude_adapter_says_its_version() {
+        let v = |s: &str| running_claude_version(s);
+        assert_eq!(
+            v("running · Claude Agent 0.113.0").as_deref(),
+            Some("0.113.0")
+        );
+        assert_eq!(
+            v("running · Claude Agent 0.115.0 · ACP v2").as_deref(),
+            Some("0.115.0")
+        );
+        // Not running, not Claude, or no version: nothing to compare.
+        assert_eq!(v("starting…"), None);
+        assert_eq!(v("running · Codex 1.2.0"), None);
+        assert_eq!(v("running · agent"), None);
+    }
 
     #[test]
     fn titles_on_hover_default_on_and_toggle() {
