@@ -1033,6 +1033,27 @@ project.
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
 
+## Reddit-style review, round 3 (2026-12-05)
+
+Written as an /r/dev post from fresh screenshots (demo + empty repo).
+Verdict 8/10 (was 7): ⌘J, context palette, glossary, repo title and the
+zoomed-out overlap fixes all landed. The user asked to fix 1–5 and 8:
+- [x] 3. Permission default was a surprise (Auto on a fresh install). Auto
+      stays the default (dogfooding round 1: Ask first stalled work), but
+      the first-run panel now has "Before an agent acts" with the four
+      modes as chips and a line on what the current one means
+      (`AgentMode::what`); one click saves it. `feat/first-run-permissions`.
+- [ ] 1. Settings → Agents is a junk drawer; "Jev" unexplained; loop
+      toggles under Agents.
+- [ ] 2. An older adapter on PATH is used silently while the latest is
+      offered just below.
+- [ ] 4. The demo's terminals are real login shells showing user@host.
+- [ ] 5. Zoomed-out summaries cut to ~3 words ("write…").
+- [ ] 8. "⌘⇧enter" spelled out; swarm-header buttons peek under the top
+      bar; a "Settings" heading under a window titled Settings.
+- Not taken now: 6. the dashed spawned-by line isn't explained; 7. the
+  root card's header has no name.
+
 ## Metadata model (2026-11-26)
 
 Asked for by the user: a second, configurable model that keeps names,

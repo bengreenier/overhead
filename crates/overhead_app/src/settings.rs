@@ -123,6 +123,16 @@ impl AgentMode {
         }
     }
 
+    /// What it means, in a line.
+    pub fn what(self) -> &'static str {
+        match self {
+            AgentMode::Manual => "Agents ask before every edit and command.",
+            AgentMode::AcceptEdits => "Agents edit files freely and ask before commands.",
+            AgentMode::Plan => "Agents read and propose; they change nothing.",
+            AgentMode::Auto => "Agents act on their own and ask only before risky actions.",
+        }
+    }
+
     /// The Claude adapter's session mode id.
     pub fn acp_id(self) -> &'static str {
         match self {
@@ -2077,7 +2087,7 @@ fn label_block(title: &str, subtitle: &str, theme: &Theme) -> impl IntoElement {
         )
 }
 
-fn chip(
+pub(crate) fn chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
