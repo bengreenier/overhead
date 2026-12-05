@@ -906,8 +906,43 @@ project.
 - [ ] Terminals, next (selection/⌘C done; IME and scrollback in PRs):
       mouse reporting to apps, cursor blink, drag-to-resize and a terminal
       font setting are done (see "Terminal niceties" / "Terminal mouse").
-      Real
-      terminals untested on Linux beyond CI's PTY test.
+      Linux checked 2026-12-05 (see "Terminals on Linux").
+- [x] Terminals on Linux (2026-12-05, `fix/linux-terminal`). Ran the app in
+      an Ubuntu 24.04 arm64 container (OrbStack) under Xvfb with llvmpipe
+      Vulkan, driven by xdotool, screenshots with `import`. Scratch scripts:
+      `scratchpad/linux/{Dockerfile,start.sh,run.sh,key.sh,snap.sh}`.
+      Found and fixed:
+      - Terminal text letter-spaced ("r o o t"): Menlo doesn't exist, and
+        gpui on Linux matches family names exactly (no fontconfig aliases),
+        so it fell back to DejaVu Sans, a proportional font forced onto
+        cells sized by its "m". `text::mono_font()` now picks the first
+        installed of Menlo, DejaVu Sans Mono, Noto Sans Mono, Liberation
+        Mono, Ubuntu Mono, Adwaita Mono, Cascadia Mono, Consolas (chosen once
+        at launch, `text::init_fonts`). macOS still gets Menlo.
+      - Wide chars (CJK, emoji) overlapped on every platform: gpui's
+        `force_width` puts glyph i at cell i, and `screen()` dropped the
+        wide char's spacer cell. The spacer is now a space in the same run.
+        Side effect: the card's two-line preview shows "你 好" (small,
+        not fixed).
+      - Typed "é" vanished in bash when the app had no locale (launcher or
+        Dock starts often have none): readline in the C locale reads the
+        two UTF-8 bytes as Meta keys. Shells now get `LANG=C.UTF-8`
+        (`en_US.UTF-8` on macOS) when LC_ALL/LC_CTYPE/LANG are all unset,
+        like Alacritty.
+      Worked as-is: bash login shell, TERM/COLORTERM, 16/256/truecolor, bold,
+      vim (insert, Esc, yank/put, alternate screen), Ctrl-C, `exit 3` →
+      "exited 3", wheel scrollback, typing returns to bottom, Super+V paste
+      (xclip), htop mouse click (F10 Quit), restore after relaunch, palette
+      resize to 80×24 + restart, Super+E/Super+N, box drawing.
+      Not covered: Wayland, real IME (fcitx/ibus), HiDPI scale, OSC 52 copy.
+- [ ] [P1] Linux shortcuts use Super (shown ❖): gpui's "cmd" is the logo
+      key there. Desktops claim many of these (GNOME: Super+L locks the
+      screen, Super+V opens notifications, Super alone opens Activities), so
+      "❖L to type" would lock the screen. Needs a decision: Ctrl-based
+      defaults on Linux (conflicts with terminal Ctrl keys; most Linux
+      terminals use Ctrl+Shift) or keep Super and document it.
+- Xvfb quirk (test only): with no window manager gpui never draws its first
+  frame until a visibility change; `run.sh` unmaps and maps the window.
 - [x] [P2] Bump the pinned adapter deliberately (2026-11-29,
       `chore/adapter-0.113`): v0.110.0 → v0.113.0 (v0.110.1 and v0.111.0
       shipped without binaries; v0.112.0 and v0.113.0 have them). Checksums

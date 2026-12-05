@@ -1768,7 +1768,7 @@ impl Workspace {
                             } else {
                                 theme.text
                             })
-                            .font_family(crate::text::MONO_FONT)
+                            .font_family(crate::text::mono_font())
                             .text_xs()
                             .max_h(px(96.))
                             .overflow_hidden()
@@ -2001,7 +2001,7 @@ impl Workspace {
                             } else {
                                 style.text
                             })
-                            .font_family(crate::text::MONO_FONT)
+                            .font_family(crate::text::mono_font())
                             .text_xs()
                             .max_h(px(96.))
                             .overflow_hidden()
@@ -2041,7 +2041,7 @@ impl Workspace {
                                 .children(words.into_iter().map(|w| {
                                     div()
                                         .whitespace_nowrap()
-                                        .font_family(crate::text::MONO_FONT)
+                                        .font_family(crate::text::mono_font())
                                         .text_color(style.faint)
                                         .child(w)
                                 }))

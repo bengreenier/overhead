@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::settings::Settings;
-use crate::text::MONO_FONT;
+use crate::text::mono_font;
 use crate::theme::Theme;
 
 /// How often the meter takes a reading.
@@ -137,7 +137,7 @@ impl Render for FpsMeter {
             .border_1()
             .border_color(theme.border)
             .bg(theme.surface.opacity(0.92))
-            .font_family(MONO_FONT)
+            .font_family(mono_font())
             .text_size(px(11.))
             .flex()
             .flex_col()
