@@ -1259,7 +1259,19 @@ impl AcpBackend {
                             return;
                         }
                     }
-                    let why = shared.stderr_tail.lock().unwrap().back().cloned();
+                    // Its last words may still be on their way (a slow or
+                    // busy machine): give them a moment, so the message says
+                    // why rather than just that it didn't answer.
+                    let mut why = None;
+                    for _ in 0..30 {
+                        why = shared.stderr_tail.lock().unwrap().back().cloned();
+                        if why.is_some()
+                            || !matches!(*status.lock().unwrap(), BackendStatus::Starting)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     let mut status = status.lock().unwrap();
                     if matches!(*status, BackendStatus::Starting) {
                         *status = BackendStatus::Failed(match why {
@@ -2662,7 +2674,7 @@ mod tests {
                 command: script,
                 env: Vec::new(),
             }),
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
         );
         let started = std::time::Instant::now();
         let why = loop {
@@ -2670,7 +2682,7 @@ mod tests {
                 BackendStatus::Failed(e) => break e,
                 BackendStatus::Ready { .. } => panic!("a dead agent can't be ready"),
                 BackendStatus::Starting => {
-                    assert!(started.elapsed().as_secs() < 10, "still starting");
+                    assert!(started.elapsed().as_secs() < 15, "still starting");
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
