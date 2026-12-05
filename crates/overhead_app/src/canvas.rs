@@ -4664,7 +4664,22 @@ fn render_star(
                     .child(word),
             )
             // Its latest words, whole (not wrapped-line fragments).
-            .when(room > 0 && !frame.preview.is_empty(), |d| {
+            // One line: never wrapped. Wrapped and clamped to one line, it
+            // kept only the first wrapped line ("Viable as a…", "write…")
+            // whenever the estimate ran long; cut at the width instead, it
+            // says as much as fits.
+            .when(room == 1 && !frame.preview.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w(px(width))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_color(theme.text_faint)
+                        .child(frame.preview.clone()),
+                )
+            })
+            .when(room > 1 && !frame.preview.is_empty(), |d| {
                 d.child(
                     div()
                         .w(px(width))
