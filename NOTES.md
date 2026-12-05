@@ -972,6 +972,13 @@ project.
     create_swarm/configure_loop ralph → dry_run_loop ("round 1: Agent →
     Done, Finished: done"). The local model fixed its own wrong arguments
     from the errors.
+- [x] CI flake (2026-12-05, `fix/start-deadline-stderr`): main's run after
+      #161 failed `an_agent_that_dies_at_launch_says_why`: on a busy runner
+      the 1 s start deadline fired before the dead agent's stderr line was
+      read, so it said "didn't answer" instead of why. The deadline now
+      waits up to 3 s more for that line (the app's message too, not just
+      the test); the test's deadline is 2 s. Passed 5× and 3× under 12
+      busy loops locally.
 - [ ] [P2] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
