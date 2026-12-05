@@ -1048,7 +1048,13 @@ zoomed-out overlap fixes all landed. The user asked to fix 1–5 and 8:
 - [ ] 2. An older adapter on PATH is used silently while the latest is
       offered just below.
 - [ ] 4. The demo's terminals are real login shells showing user@host.
-- [ ] 5. Zoomed-out summaries cut to ~3 words ("write…").
+- [x] 5. Zoomed-out summaries cut to ~3 words ("write…"). Cause: the
+      one-line caption was wrapped and clamped to one line, so gpui kept
+      only the first wrapped line whenever `fit_words`' estimate (0.52em a
+      character) ran long, and a path couldn't wrap at all. A one-line
+      caption is now unwrapped and truncated at the exact width ("Viable as
+      a baseline; …", "write 0042_backfill.sql"); two lines still wrap.
+      `fix/far-summaries`.
 - [x] 8. "⌘⇧enter" spelled out; swarm-header buttons peek under the top
       bar; a "Settings" heading under a window titled Settings.
       `fix/review-polish`: macOS labels draw named keys as symbols
