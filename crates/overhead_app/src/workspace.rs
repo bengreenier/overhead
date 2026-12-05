@@ -3133,11 +3133,29 @@ impl Workspace {
             return;
         }
         self.meta_checked = now;
+        let unix_now = crate::persist::unix_now();
+        let refresh = (settings.meta_refresh_minutes > 0).then(|| meta::Refresh {
+            now: unix_now,
+            every: u64::from(settings.meta_refresh_minutes) * 60,
+        });
         let jobs = meta::Jobs {
             names: settings.meta_names,
             labels: settings.meta_labels && !settings.label_vocabulary.is_empty(),
             summary: settings.meta_summary,
+            refresh,
         };
+        // Refresh tracks what was done before it was on from now, so
+        // turning it on doesn't redo everything at once.
+        if refresh.is_some() {
+            self.board.update(cx, |board, cx| {
+                let mut state = std::mem::take(&mut board.meta);
+                let added = meta::track_existing(board, &mut state, unix_now);
+                board.meta = state;
+                if added {
+                    cx.notify();
+                }
+            });
+        }
         const AT_ONCE: usize = 2;
         let room = AT_ONCE.saturating_sub(self.meta_in_flight.len());
         if room == 0 {
@@ -3245,7 +3263,9 @@ impl Workspace {
                 return;
             }
         };
+        let ran = (job.key(), job.print());
         self.board.update(cx, |board, cx| {
+            board.meta.ran(ran.0, crate::persist::unix_now(), ran.1);
             fn upsert(v: &mut Vec<(SessionId, u64)>, s: SessionId, p: u64) {
                 match v.iter_mut().find(|(x, _)| *x == s) {
                     Some(e) => e.1 = p,

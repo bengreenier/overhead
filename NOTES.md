@@ -1074,6 +1074,21 @@ Claude Code: the app makes its own calls (`meta.rs`).
   review"; the summary note arrived once thinking was disabled. Fork
   naming is covered by unit tests only.
 
+- Periodic refresh (2026-12-05, `feat/meta-refresh`, asked for by the
+  user: "so that titles and whatnot stay up to date"). Before: titles
+  redone only at 2×/4×/… user turns, fork and swarm names once, labels and
+  summary at turn ends; nothing while an agent works, so a long run kept
+  its first title. Now Settings → Agents → "Refresh names and notes"
+  (`meta_refresh_minutes`: turn ends only / 5 / 15 (default) / 60): every
+  job whose subject changed since it last ran is redone once the interval
+  has passed, working sessions included (their first title and note come
+  right away). Fingerprints: the conversation (`output_print`) for titles,
+  labels, summaries; the node for forks; the goal for swarms (a model-named
+  swarm follows a new goal). `MetaState::refreshed` (key, unix time,
+  print), written when any job finishes. `meta::track_existing` records
+  what an older version named as of now, so turning refresh on doesn't
+  redo the whole board. People's names and notes stay theirs.
+
 ## UX review pass (2026-11-26)
 
 `$impeccable critique` of the whole app scored 27/40 (snapshot in
