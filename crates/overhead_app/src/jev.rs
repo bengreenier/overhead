@@ -57,8 +57,8 @@ impl JevProvider {
 
     pub fn label(self) -> &'static str {
         match self {
-            JevProvider::TypeSafe => "TypeSafe (Jev)",
-            JevProvider::Ollama => "Ollama (Kev)",
+            JevProvider::TypeSafe => "TypeSafe (hosted)",
+            JevProvider::Ollama => "Ollama (Kev, on this machine)",
             JevProvider::Custom => "Custom endpoint",
         }
     }
@@ -131,7 +131,7 @@ impl JevConfig {
     pub fn missing(&self) -> Option<String> {
         if self.endpoint.trim().is_empty() {
             return Some(
-                "No Jev endpoint: set jev_endpoint in settings.toml (or JEV_ENDPOINT), or pick Ollama or TypeSafe in Settings → Agents → Jev judge."
+                "No Jev endpoint: set jev_endpoint in settings.toml (or JEV_ENDPOINT), or pick Ollama or TypeSafe in Settings → Loops → Yes/no judge."
                     .into(),
             );
         }
@@ -139,7 +139,7 @@ impl JevConfig {
             return Some("No Jev model: set jev_model in settings.toml (or JEV_MODEL).".into());
         }
         (self.provider == JevProvider::TypeSafe && self.api_key.is_none()).then(|| {
-            "No Jev API key: set TYPESAFE_API_KEY (or JEV_API_KEY) in the environment overhead runs in, or judge with Kev on Ollama (Settings → Agents → Jev judge)."
+            "No Jev API key: set TYPESAFE_API_KEY (or JEV_API_KEY) in the environment overhead runs in, or judge with Kev on Ollama (Settings → Loops → Yes/no judge)."
                 .into()
         })
     }

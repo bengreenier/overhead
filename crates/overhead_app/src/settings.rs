@@ -506,15 +506,23 @@ pub enum Section {
     General,
     Canvas,
     Agents,
+    /// What agents may do to the board (and outside agents).
+    BoardTools,
+    /// The metadata model: names, labels, summaries.
+    Names,
+    Loops,
     Terminals,
     Keybindings,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    const ALL: [Section; 8] = [
         Section::General,
         Section::Canvas,
         Section::Agents,
+        Section::BoardTools,
+        Section::Names,
+        Section::Loops,
         Section::Terminals,
         Section::Keybindings,
     ];
@@ -524,6 +532,9 @@ impl Section {
             Section::General => "General",
             Section::Canvas => "Canvas",
             Section::Agents => "Agents",
+            Section::BoardTools => "Board tools",
+            Section::Names => "Names & labels",
+            Section::Loops => "Loops",
             Section::Terminals => "Terminals",
             Section::Keybindings => "Keybindings",
         }
@@ -607,14 +618,14 @@ pub fn definitions() -> Vec<SettingDef> {
             control: Control::Toggle(BoolSetting::Notifications),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Loops,
             title: "Merge the winner",
             description: "Merge a Best-of-N run's winning branch when it completes.",
             details: "Into the branch the run started from, as a merge commit. Skipped if that checkout has uncommitted changes; conflicts are aborted.",
             control: Control::Toggle(BoolSetting::MergeWinner),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Loops,
             title: "Clean up loop worktrees",
             description: "Remove a finished Best-of-N run's losing worktrees.",
             details: "Removes its candidate worktrees and losing branches; the winner's branch stays. Worktrees with uncommitted changes are never removed.",
@@ -645,7 +656,7 @@ pub fn definitions() -> Vec<SettingDef> {
             }),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::BoardTools,
             title: "Agent board tools",
             description: "What agents may do to the board.",
             details: "See it, start helper agents (real sessions you can steer), fork themselves, and message and wait for their helpers. Own swarm keeps them inside the swarm they work in. Caps: 4 helpers per agent, 2 levels deep, 12 agents working at once (agent_max_* in settings.toml).",
@@ -657,21 +668,21 @@ pub fn definitions() -> Vec<SettingDef> {
             }),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::BoardTools,
             title: "Ask before risky agent actions",
             description: "Agents ask you before risky board actions.",
             details: "An approval card on their branch, before deleting, merging, removing worktrees or starting loops past budget. Off: they just do it, headless, for when you know what you're doing. Caps still apply.",
             control: Control::Toggle(BoolSetting::AgentToolApprovals),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::BoardTools,
             title: "Let outside agents use the board",
             description: "Let agents outside overhead use the board tools.",
             details: "Claude Code in a terminal or any MCP client: add it with `claude mcp add overhead -- overhead mcp`. They see and act on the whole board (Read only stays read only); actions that would ask you first are refused unless approvals are off.",
             control: Control::Toggle(BoolSetting::AgentBridge),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Names,
             title: "Names and labels by",
             description: "Who keeps names, labels and notes up to date.",
             details: "A metadata model runs at turn ends (and every few minutes, see Refresh), so the agents can be Claude while a local model does the naming; anything you name, label or write yourself is left alone. Model and endpoint: meta_model / meta_endpoint in settings.toml (Ollama: gemma4:latest; Anthropic: claude-haiku-5-5); key: OVERHEAD_META_API_KEY (or ANTHROPIC_API_KEY).",
@@ -683,24 +694,24 @@ pub fn definitions() -> Vec<SettingDef> {
             }),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Names,
             title: "Keep names up to date",
             description: "Name sessions, forks and swarms as they go.",
             details: "Session titles after the first reply and as the conversation grows, names for forks, and names for swarms still called swarm-N (or whose goal changed). With Refresh on, names follow what the conversation has become. Needs a metadata model.",
             control: Control::Toggle(BoolSetting::MetaNames),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Names,
             title: "Keep status labels up to date",
             description: "Put fitting status labels on at each turn end.",
             details: "Chosen only from label_vocabulary in settings.toml (default: blocked, needs review, done, risky). Shown fainter than yours; yours are never touched.",
             control: Control::Toggle(BoolSetting::MetaLabels),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Names,
             title: "Status labels picked by",
             description: "Who decides which status labels fit.",
-            details: "Jev answers yes or no per label with a probability, so only confident labels go on (asked through the Jev judge). Or the metadata model itself.",
+            details: "The yes/no judge (Settings → Loops) answers yes or no per label with how sure it is, so only confident labels go on. Or the metadata model itself.",
             control: Control::Choice(|| {
                 crate::meta::LabelPicker::ALL
                     .into_iter()
@@ -709,10 +720,10 @@ pub fn definitions() -> Vec<SettingDef> {
             }),
         },
         SettingDef {
-            section: Section::Agents,
-            title: "Jev judge",
-            description: "Who answers when a loop judges with Jev.",
-            details: "Also used for Jev status labels. TypeSafe's hosted Jev needs TYPESAFE_API_KEY (or JEV_API_KEY) in overhead's environment. Ollama runs an open decision model on this machine with no key: Kev by default (ollama pull kev; Ollama 0.35 or later). Custom: any Jev-compatible endpoint (jev_endpoint in settings.toml; a key is sent if set). jev_endpoint / jev_model in settings.toml change a provider's endpoint or model (e.g. kev:4b).",
+            section: Section::Loops,
+            title: "Yes/no judge",
+            description: "The small model that answers yes or no, with how sure it is.",
+            details: "It's called Jev. Loop steps that judge with it ask it whether to go on, and it can pick status labels (Names & labels). TypeSafe's hosted Jev needs TYPESAFE_API_KEY (or JEV_API_KEY) in overhead's environment. Ollama runs an open decision model on this machine with no key: Kev by default (ollama pull kev; Ollama 0.35 or later). Custom: any Jev-compatible endpoint (jev_endpoint in settings.toml; a key is sent if set). jev_endpoint / jev_model in settings.toml change a provider's endpoint or model (e.g. kev:4b).",
             control: Control::Choice(|| {
                 crate::jev::JevProvider::ALL
                     .into_iter()
@@ -721,14 +732,14 @@ pub fn definitions() -> Vec<SettingDef> {
             }),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Names,
             title: "Keep a summary note",
             description: "A short \"where this stands\" note on each session.",
             details: "Updated at turn ends, only on sessions without a note of yours.",
             control: Control::Toggle(BoolSetting::MetaSummary),
         },
         SettingDef {
-            section: Section::Agents,
+            section: Section::Names,
             title: "Refresh names and notes",
             description: "Redo titles, names, labels and notes as work goes on.",
             details: "Every so often, anything whose conversation changed since it was last named, labelled or summarized is done again, including sessions whose agents are still working. Unchanged sessions cost nothing. Turn ends only: names settle (titles again at 2, 4, 8 … turns) and working sessions wait for their turn to end. Needs a metadata model.",
