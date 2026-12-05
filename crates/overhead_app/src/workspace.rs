@@ -3477,6 +3477,25 @@ impl Workspace {
                     &entry.plan,
                 )))
             }
+            "dry_run_loop" => {
+                let board = self.board.read(cx);
+                let swarm = bt::parse_swarm(board, args.get("swarm"))?;
+                let picks: Vec<(String, String)> = args
+                    .get("outcomes")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|o| {
+                                Some((
+                                    o.get("step")?.as_str()?.to_string(),
+                                    o.get("outcome")?.as_str()?.to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                bt::dry_run_report(board, swarm, &picks).map(Some)
+            }
             // Everything below changes the board.
             _ if scope == crate::settings::AgentTools::ReadOnly => {
                 Err("Board tools are read-only (Settings → Agents).".into())
@@ -3487,7 +3506,11 @@ impl Workspace {
                     return Err("`prompt` is required.".into());
                 }
                 bt::check_spawn(self.board.read(cx), caller, &settings)?;
-                let defaults = Self::agent_defaults(cx);
+                let mut defaults = Self::agent_defaults(cx);
+                defaults.model = bt::helper_model(&str_arg("model"), &settings.agent_model)?;
+                defaults.mode = bt::helper_mode(&str_arg("mode"), settings.agent_mode)?
+                    .acp_id()
+                    .into();
                 // By default a helper is a branch under the caller's, like a
                 // subagent (with its own fresh conversation). Naming a swarm
                 // or worktree, or calling from outside, makes it a session.
@@ -3556,11 +3579,7 @@ impl Workspace {
                     return Err("That's your own branch.".into());
                 }
                 let board = self.board.read(cx);
-                let mine = t.session == caller.session
-                    || board
-                        .spawned_by(&t)
-                        .is_some_and(|by| by.session == caller.session);
-                if scope != crate::settings::AgentTools::Everywhere && !mine {
+                if !bt::may_steer(board, caller, &t, scope) {
                     return Err("You can only message helpers you started (Settings → Agents → Everywhere allows any branch).".into());
                 }
                 if board.is_subagent(&t) {
@@ -3672,6 +3691,192 @@ impl Workspace {
                     });
                 }
                 Ok(Some(bt::annotation_report(self.board.read(cx), subject)))
+            }
+            "answer" => {
+                let t = branch(self, &str_arg("branch"), cx)?;
+                let board = self.board.read(cx);
+                if !bt::may_steer(board, caller, &t, scope) {
+                    return Err("You can only answer helpers you started.".into());
+                }
+                let node = board.node(&t).ok_or("That branch is gone.")?;
+                let Some(form) = node.question.clone() else {
+                    return Err(if node.permission.is_some() {
+                        "That branch waits on the human's approval, not a question; only they can give it."
+                    } else {
+                        "That branch isn't asking anything."
+                    }
+                    .into());
+                };
+                if crate::loops::asked_by_loop(board, &t).is_some() {
+                    return Err("That's the loop's question for the human.".into());
+                }
+                let skip = args
+                    .get("skip")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let response = if skip {
+                    FormResponse::Decline
+                } else {
+                    FormResponse::Accept(bt::form_answers(&form, args)?)
+                };
+                self.backend.submit(AgentCommand::Answer {
+                    target: t.clone(),
+                    response,
+                });
+                Ok(Some(format!(
+                    "{} {}. Call wait with it for what it does next.",
+                    if skip {
+                        "Skipped the question on"
+                    } else {
+                        "Answered"
+                    },
+                    bt::branch_id(&t)
+                )))
+            }
+            "interrupt" => {
+                let t = branch(self, &str_arg("branch"), cx)?;
+                if t == *caller {
+                    return Err("That's your own branch; just end your turn.".into());
+                }
+                if !bt::may_steer(self.board.read(cx), caller, &t, scope) {
+                    return Err("You can only interrupt helpers you started.".into());
+                }
+                if self.board_approvals.contains_key(&t) {
+                    self.resolve(t.clone(), BOARD_DENY.into(), cx);
+                }
+                self.backend
+                    .submit(AgentCommand::Interrupt { target: t.clone() });
+                Ok(Some(format!(
+                    "Interrupted {}. It keeps its conversation; message it to go on.",
+                    bt::branch_id(&t)
+                )))
+            }
+            "fork_branch" => {
+                let t = branch(self, &str_arg("branch"), cx)?;
+                let prompt = str_arg("prompt");
+                if prompt.is_empty() {
+                    return Err("`prompt` is required.".into());
+                }
+                if t == *caller {
+                    return Err("To fork yourself, use branch_self.".into());
+                }
+                let board = self.board.read(cx);
+                if !bt::may_steer(board, caller, &t, scope) {
+                    return Err("You can only fork helpers you started.".into());
+                }
+                if board.is_subagent(&t) {
+                    return Err("That's a subagent; fork its parent branch.".into());
+                }
+                if board.fork_source(&t).is_none() {
+                    return Err("That branch has no agent conversation to fork yet.".into());
+                }
+                bt::check_spawn(board, caller, &settings)?;
+                let fork = self
+                    .fork_text(&t, &prompt, &[], cx)
+                    .ok_or("Couldn't fork that branch.")?;
+                self.board
+                    .update(cx, |board, _| board.record_spawn(caller, &fork, true));
+                Ok(Some(format!(
+                    "Forked {} as branch {}. Call wait with it to get the result.",
+                    bt::branch_id(&t),
+                    bt::branch_id(&fork)
+                )))
+            }
+            "choose_branch" => {
+                let t = branch(self, &str_arg("branch"), cx)?;
+                bt::check_choose(self.board.read(cx), caller, &t, scope)?;
+                let stopped = self.board.update(cx, |board, cx| {
+                    let stopped = board.choose_branch(&t);
+                    cx.notify();
+                    stopped
+                });
+                for target in &stopped {
+                    self.backend.submit(AgentCommand::Cancel {
+                        target: target.clone(),
+                    });
+                }
+                Ok(Some(format!(
+                    "Kept {}; folded its alternatives{}.",
+                    bt::branch_id(&t),
+                    if stopped.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" and stopped {}", stopped.len())
+                    }
+                )))
+            }
+            "rename" => {
+                use crate::model::Subject;
+                let name = str_arg("name");
+                if name.is_empty() {
+                    return Err("`name` is required.".into());
+                }
+                let id_arg = |k: &str| -> Option<String> {
+                    match args.get(k)? {
+                        serde_json::Value::Number(n) => Some(n.to_string()),
+                        serde_json::Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    }
+                };
+                let subject = if args.get("swarm").is_some() {
+                    Subject::Swarm(own_swarm(self, cx)?)
+                } else if let Some(raw) = id_arg("session") {
+                    let t = branch(self, &raw, cx)?;
+                    if !bt::may_steer(self.board.read(cx), caller, &t, scope) {
+                        return Err("You can only rename your own session or helpers.".into());
+                    }
+                    Subject::Session(t.session)
+                } else if let Some(raw) = id_arg("branch") {
+                    let t = branch(self, &raw, cx)?;
+                    if !bt::may_steer(self.board.read(cx), caller, &t, scope) {
+                        return Err("You can only rename your own branches or helpers.".into());
+                    }
+                    Subject::branch(&t)
+                } else {
+                    return Err("Pass one of `branch`, `session` or `swarm`.".into());
+                };
+                self.board.update(cx, |board, cx| {
+                    board.rename(subject, &name);
+                    cx.notify();
+                });
+                Ok(Some(format!("Renamed to \"{name}\".")))
+            }
+            "move_session" => {
+                let raw = match args.get("session") {
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    _ => return Err("`session` is required.".into()),
+                };
+                let t = branch(self, &raw, cx)?;
+                let board = self.board.read(cx);
+                let started = board
+                    .session_spawned_by(t.session)
+                    .is_some_and(|by| by.session == caller.session);
+                if scope != crate::settings::AgentTools::Everywhere && !started {
+                    return Err("You can only move helper sessions you started.".into());
+                }
+                let swarm = match args.get("swarm") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(_) => Some(Some(own_swarm(self, cx)?)),
+                };
+                let worktree = match args.get("worktree") {
+                    None => None,
+                    Some(arg) => Some(bt::parse_worktree(self.board.read(cx), Some(arg))?),
+                };
+                if swarm.is_none() && worktree.is_none() {
+                    return Err("Pass `swarm` and/or `worktree`.".into());
+                }
+                self.board.update(cx, |board, cx| {
+                    if let Some(swarm) = swarm {
+                        board.reswarm(t.session, swarm);
+                    }
+                    if let Some(wt) = worktree {
+                        board.move_session_to_worktree(t.session, wt);
+                    }
+                    cx.notify();
+                });
+                Ok(Some(format!("Moved session {}.", t.session.0)))
             }
             "create_worktree" => {
                 let name = worktree_name(&str_arg("name"));

@@ -320,6 +320,14 @@ impl ReasoningNode {
         self.forks.iter_mut().find_map(|f| f.find_mut(id))
     }
 
+    /// The parent of `id` in this subtree.
+    pub fn parent_of(&self, id: NodeId) -> Option<&ReasoningNode> {
+        if self.forks.iter().any(|f| f.id == id) {
+            return Some(self);
+        }
+        self.forks.iter().find_map(|f| f.parent_of(id))
+    }
+
     /// The parent of `id` and `id`'s index among its siblings.
     fn parent_of_mut(&mut self, id: NodeId) -> Option<(&mut ReasoningNode, usize)> {
         if let Some(i) = self.forks.iter().position(|f| f.id == id) {
@@ -2506,6 +2514,28 @@ impl Board {
 
     /// Keep `target` and fold its siblings. Returns siblings that were still
     /// running, so the caller can interrupt them.
+    /// The other branches of `target`'s parent (what `choose_branch` folds).
+    pub fn siblings(&self, target: &Target) -> Vec<Target> {
+        let Some(SessionBody::Agent(agent)) = self.session(target.session).map(|s| &s.body) else {
+            return Vec::new();
+        };
+        agent
+            .root
+            .parent_of(target.node)
+            .map(|parent| {
+                parent
+                    .forks
+                    .iter()
+                    .filter(|f| f.id != target.node)
+                    .map(|f| Target {
+                        session: target.session,
+                        node: f.id,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn choose_branch(&mut self, target: &Target) -> Vec<Target> {
         let Some(SessionBody::Agent(agent)) = self.session_mut(target.session).map(|s| &mut s.body)
         else {

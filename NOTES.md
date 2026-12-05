@@ -936,30 +936,42 @@ project.
       Auto mode on Ollama, MCP calls fail with "Auto mode is unavailable"
       (its classifier needs Anthropic's API); use Accept edits for local
       test runs.
-- [ ] [P1] **Agents driving overhead: gaps** (review 2026-12-04, from the
-      17 board tools vs the human's actions). Agents can look (`board`,
-      `read_branch`), spawn/message/wait helpers, branch themselves, label,
-      make worktrees/swarms, and run loops end to end (risky steps wait for
-      the human). Gaps, in order:
-  - [ ] [P1] A helper that needs input stalls its lead: `wait` says only
-        "needs input" (not the question or the tool asking, nor that the
-        human must answer), and no tool answers a helper's question
-        (`PickAnswer`/`AnswerWithText`). Plan: `wait`/`read_branch` show
-        the pending request and who can answer it; an `answer` tool for
-        questions from your own helpers. Permissions stay the human's.
-  - [ ] [P1] No way to stop a helper: only `delete_session` (needs
-        approval, loses the work). Plan: `interrupt` (own helpers).
-  - [ ] [P2] `spawn_agent` takes no model or mode (cheap helpers, a
-        plan-only reviewer).
-  - [ ] [P2] No fork/choose on a helper's branch (`ForkWithPrompt`,
-        `ChooseSelectedBranch`): hand-run best-of-N leaves siblings open.
-  - [ ] [P2] No rename (only labels/notes); no move to swarm/worktree; no
-        loop dry run.
-  - [ ] [P2] Agents get no primer: they learn the board from tool
-        descriptions only. A short appended system prompt (its branch id,
-        how helpers' questions come back) would help.
-  - Not gaps (on purpose): settings, terminals, merging/removing without
-    the human, permissions.
+- [x] [P1] **Agents driving overhead: gaps closed** (review 2026-12-04,
+      done 2026-12-05, `feat/agent-tools-gaps`). The 17 board tools vs the
+      human's actions left agents unable to: answer a helper's question
+      (`wait` said only "needs input"), stop a helper, pick a helper's model
+      or mode, fork or choose among a helper's branches, rename, move a
+      session, or dry-run a loop; and they got no primer. Now 24 tools:
+  - `wait`/`read_branch` show what a waiting branch waits on
+    (`board_tools::pending_report`): a question's fields and options ("answer
+    it with answer"), or an approval only the human can give. A loop's own
+    Human-step question is the human's too.
+  - `answer` (fields by key, by option value or label; `text` fills the
+    one required field, since Claude's questions carry an optional custom
+    field; `skip`). Approvals stay the human's.
+  - `interrupt` (also withdraws a waiting approval card), `fork_branch`
+    (a branch under the forked one; fork twice to compare), `choose_branch`
+    (`check_choose`: never folds the caller or branches it can't steer),
+    `rename`, `move_session` (helper sessions it started), `dry_run_loop`
+    (walks the real engine on a copy; "pass" unless `outcomes` say
+    otherwise; allowed read-only).
+  - `spawn_agent` takes `model` (the human's aliases) and `mode` (never
+    looser than the human's: plan < ask < accept edits < auto).
+  - Steering rule in one place: `board_tools::may_steer` (own session or
+    helpers it started; Everywhere: any).
+  - Primer: agents with the tools get `board_tools::PRIMER` appended to
+    their system prompt (`_meta.systemPrompt.append`; claude-agent-acp
+    reads it in `sessionSystemPrompt`).
+  - Verified on Ollama (Accept edits; Auto refuses MCP calls on local
+    models): a lead spawned a plan-mode helper that used AskUserQuestion,
+    `wait` showed the question's fields, the lead answered (its `text` try
+    hit the two-field case, since fixed; it retried with the field key)
+    and the helper replied "sqlite". Second run: spawn → interrupt →
+    fork_branch → wait → choose_branch ("no alternatives": a fork sits
+    under its branch, so the descriptions now say fork twice) → rename →
+    create_swarm/configure_loop ralph → dry_run_loop ("round 1: Agent →
+    Done, Finished: done"). The local model fixed its own wrong arguments
+    from the errors.
 - [ ] [P2] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
