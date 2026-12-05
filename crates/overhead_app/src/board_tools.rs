@@ -11,9 +11,10 @@ use serde_json::Value;
 
 use crate::loops::{Carry, LoopChange, LoopTemplate, RunState};
 use crate::model::{
-    Board, EntryKind, ReasoningNode, SessionBody, SessionId, SwarmId, Target, WorktreeId,
+    Board, EntryKind, FieldKind, FormAnswer, FormField, QuestionForm, ReasoningNode, SessionBody,
+    SessionId, SwarmId, Target, WorktreeId,
 };
-use crate::settings::{AgentTools, Settings};
+use crate::settings::{AgentMode, AgentTools, Settings};
 
 /// A branch id as agents see it: "session:branch".
 pub fn branch_id(t: &Target) -> String {
@@ -578,8 +579,11 @@ pub fn read_branch(board: &Board, target: &Target, max_chars: usize) -> Option<S
     if skipped > 0 {
         out = format!("[{skipped} earlier entries not shown]\n{out}");
     }
+    let pending = pending_report(board, target)
+        .map(|p| format!("\n{p}"))
+        .unwrap_or_default();
     Some(format!(
-        "branch {} \"{}\" — {}\n{}",
+        "branch {} \"{}\" — {}\n{}{pending}",
         branch_id(target),
         node.label,
         status_word(node),
@@ -604,13 +608,19 @@ pub fn wait_report(board: &Board, targets: &[Target], timed_out: bool) -> String
     }
     for t in targets {
         match board.node(t) {
-            Some(node) => out.push_str(&format!(
-                "branch {} \"{}\" — {}\n  latest reply: {}\n",
-                branch_id(t),
-                node.label,
-                status_word(node),
-                clip(&last_reply(node), 1500)
-            )),
+            Some(node) => {
+                out.push_str(&format!(
+                    "branch {} \"{}\" — {}\n  latest reply: {}\n",
+                    branch_id(t),
+                    node.label,
+                    status_word(node),
+                    clip(&last_reply(node), 1500)
+                ));
+                if let Some(p) = pending_report(board, t) {
+                    out.push_str(&p);
+                    out.push('\n');
+                }
+            }
             None => out.push_str(&format!("branch {} — gone\n", branch_id(t))),
         }
     }
@@ -652,6 +662,384 @@ pub fn wait_timeout(args: &Value) -> u64 {
         .unwrap_or(300)
         .clamp(1, 1800)
 }
+
+/// May `caller` steer `t` (message, answer, interrupt, fork, choose)? A
+/// branch of its own session, or one its agent started; Everywhere: any.
+pub fn may_steer(board: &Board, caller: &Target, t: &Target, scope: AgentTools) -> bool {
+    scope == AgentTools::Everywhere
+        || t.session == caller.session
+        || board
+            .spawned_by(t)
+            .is_some_and(|by| by.session == caller.session)
+}
+
+/// Why `caller` can't choose `t` (folding its siblings), if it can't: never
+/// its own branch or one it's under, nor branches it couldn't steer.
+pub fn check_choose(
+    board: &Board,
+    caller: &Target,
+    t: &Target,
+    scope: AgentTools,
+) -> Result<(), String> {
+    let siblings = board.siblings(t);
+    if siblings.is_empty() {
+        return Err("That branch has no alternatives to choose between.".into());
+    }
+    for sib in &siblings {
+        let holds_caller = sib.session == caller.session
+            && board
+                .node(sib)
+                .is_some_and(|n| n.find(caller.node).is_some());
+        if holds_caller {
+            return Err("Choosing it would fold your own branch.".into());
+        }
+        if !may_steer(board, caller, sib, scope) {
+            return Err(format!(
+                "Branch {} beside it isn't yours to fold.",
+                branch_id(sib)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a branch that needs input is waiting on, and who can answer it, for
+/// `wait`, `read_branch` and `board`: without it a lead only sees "needs
+/// input" and waits again.
+pub fn pending_report(board: &Board, target: &Target) -> Option<String> {
+    let node = board.node(target)?;
+    if let Some(form) = &node.question {
+        if crate::loops::asked_by_loop(board, target).is_some() {
+            return Some(format!(
+                "  waiting on the human: the loop's question \"{}\"",
+                clip(form.message.trim(), 300)
+            ));
+        }
+        let mut out = format!(
+            "  waiting on a question (answer it with answer): {}",
+            clip(form.message.trim(), 600)
+        );
+        if let Some(url) = &form.url {
+            out.push_str(&format!(
+                "\n    it asks the human to open {url}; only they can"
+            ));
+        }
+        for f in &form.fields {
+            let what = match &f.kind {
+                FieldKind::Choice { options, multi } => format!(
+                    "{} of: {}",
+                    if *multi { "any" } else { "one" },
+                    options
+                        .iter()
+                        .map(|o| format!("\"{}\"", o.value))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                FieldKind::Text => "text".into(),
+                FieldKind::Number { integer: true } => "a whole number".into(),
+                FieldKind::Number { integer: false } => "a number".into(),
+                FieldKind::Boolean => "true or false".into(),
+            };
+            let label = f.prompt.as_deref().or(f.title.as_deref()).unwrap_or("");
+            out.push_str(&format!(
+                "\n    field \"{}\"{}{}: {what}",
+                f.key,
+                if label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", clip(label, 200))
+                },
+                if f.required { ", required" } else { "" }
+            ));
+        }
+        return Some(out);
+    }
+    node.permission.as_ref().map(|p| {
+        format!(
+            "  waiting on the human's approval: {} (only they can approve; interrupt it, or wait)",
+            clip(p.title.trim(), 300)
+        )
+    })
+}
+
+/// `answer`'s answers for `form`, from `answers` (field key → value) or,
+/// for a form with one field to fill, `text`. Checked against the fields so
+/// a wrong value gets a useful error, not a silent half-answer.
+pub fn form_answers(
+    form: &QuestionForm,
+    args: &Value,
+) -> Result<std::collections::BTreeMap<String, FormAnswer>, String> {
+    if form.url.is_some() {
+        return Err("This question asks the human to open a link; only they can answer it.".into());
+    }
+    let mut given: Vec<(String, Value)> = match args.get("answers") {
+        Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => return Err("`answers` maps field keys to values.".into()),
+    };
+    if let Some(text) = args.get("text").and_then(Value::as_str) {
+        let mut open: Vec<&FormField> = form
+            .fields
+            .iter()
+            .filter(|f| !given.iter().any(|(k, _)| *k == f.key))
+            .collect();
+        // Claude's questions carry an optional "custom answer" field beside
+        // each choice: `text` means the one that needs an answer.
+        if open.len() > 1 && open.iter().filter(|f| f.required).count() == 1 {
+            open.retain(|f| f.required);
+        }
+        match open.as_slice() {
+            [one] => given.push((one.key.clone(), Value::String(text.to_string()))),
+            [] => return Err("Every field already has an answer; drop `text`.".into()),
+            _ => {
+                return Err(format!(
+                    "This question has several fields; pass `answers` with {}.",
+                    open.iter()
+                        .map(|f| format!("\"{}\"", f.key))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in given {
+        let field = form
+            .fields
+            .iter()
+            .find(|f| f.key == key)
+            .ok_or_else(|| format!("No field \"{key}\" on this question."))?;
+        out.insert(key, field_answer(field, &value)?);
+    }
+    if let Some(missing) = form
+        .fields
+        .iter()
+        .find(|f| f.required && !out.contains_key(&f.key))
+    {
+        return Err(format!("Field \"{}\" needs an answer.", missing.key));
+    }
+    Ok(out)
+}
+
+fn field_answer(field: &FormField, value: &Value) -> Result<FormAnswer, String> {
+    let key = &field.key;
+    match &field.kind {
+        FieldKind::Choice { options, multi } => {
+            let picks: Vec<String> = match value {
+                Value::Array(a) => a
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .collect(),
+                Value::String(s) => vec![s.clone()],
+                other => vec![other.to_string()],
+            };
+            // An option's value or its label, either way.
+            let mut values = Vec::new();
+            for pick in &picks {
+                let found = options.iter().find(|o| {
+                    o.value.eq_ignore_ascii_case(pick.trim())
+                        || o.label.eq_ignore_ascii_case(pick.trim())
+                });
+                match found {
+                    Some(o) => values.push(o.value.clone()),
+                    None => {
+                        return Err(format!(
+                            "\"{pick}\" isn't an option of \"{key}\" ({}).",
+                            options
+                                .iter()
+                                .map(|o| format!("\"{}\"", o.value))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                }
+            }
+            if values.is_empty() {
+                return Err(format!("Pick an option for \"{key}\"."));
+            }
+            if !multi && values.len() > 1 {
+                return Err(format!("\"{key}\" takes one option."));
+            }
+            Ok(FormAnswer::Choices(values))
+        }
+        FieldKind::Text => match value {
+            Value::String(s) => Ok(FormAnswer::Text(s.clone())),
+            other => Ok(FormAnswer::Text(other.to_string())),
+        },
+        FieldKind::Number { integer } => {
+            let n = match value {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| format!("\"{key}\" takes a number."))?;
+            if *integer && n.fract() != 0.0 {
+                return Err(format!("\"{key}\" takes a whole number."));
+            }
+            Ok(FormAnswer::Number(n))
+        }
+        FieldKind::Boolean => match value {
+            Value::Bool(b) => Ok(FormAnswer::Bool(*b)),
+            Value::String(s) if s.eq_ignore_ascii_case("true") || s == "yes" => {
+                Ok(FormAnswer::Bool(true))
+            }
+            Value::String(s) if s.eq_ignore_ascii_case("false") || s == "no" => {
+                Ok(FormAnswer::Bool(false))
+            }
+            _ => Err(format!("\"{key}\" takes true or false.")),
+        },
+    }
+}
+
+/// A helper's permission mode from `spawn_agent`'s `mode`: never looser
+/// than the human's own setting, so an agent can't hand a helper more
+/// freedom than the human gave it.
+pub fn helper_mode(arg: &str, human: AgentMode) -> Result<AgentMode, String> {
+    let mode = match arg
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_")
+        .as_str()
+    {
+        "" => return Ok(human),
+        "plan" | "plan_only" => AgentMode::Plan,
+        "ask" | "ask_first" | "default" | "manual" => AgentMode::Manual,
+        "accept_edits" | "acceptedits" => AgentMode::AcceptEdits,
+        "auto" => AgentMode::Auto,
+        other => {
+            return Err(format!(
+                "`mode` is plan, ask, accept_edits or auto (not \"{other}\")."
+            ));
+        }
+    };
+    // Plan < ask < accept edits < auto.
+    let rank = |m: AgentMode| match m {
+        AgentMode::Plan => 0,
+        AgentMode::Manual => 1,
+        AgentMode::AcceptEdits => 2,
+        AgentMode::Auto => 3,
+    };
+    if rank(mode) > rank(human) {
+        return Err(format!(
+            "Helpers can't get a looser mode than the human's ({}); use that or stricter.",
+            human.label()
+        ));
+    }
+    Ok(mode)
+}
+
+/// A helper's model from `spawn_agent`'s `model`: one of the aliases the
+/// human can pick too.
+pub fn helper_model(arg: &str, human: &str) -> Result<String, String> {
+    let arg = arg.trim().to_ascii_lowercase();
+    if arg.is_empty() {
+        return Ok(human.to_string());
+    }
+    crate::settings::AGENT_MODELS
+        .iter()
+        .find(|(label, value)| *value == arg || label.eq_ignore_ascii_case(&arg))
+        .map(|(_, value)| (*value).to_string())
+        .ok_or_else(|| {
+            format!(
+                "`model` is one of: {}.",
+                crate::settings::AGENT_MODELS
+                    .iter()
+                    .map(|(_, v)| *v)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+}
+
+/// `dry_run_loop`'s answer: walk a swarm's loop with picked outcomes (by
+/// step id or title, used in order), "pass" where none is given, and report
+/// the path. Nothing runs: it's the dry run the human steps through by hand.
+pub fn dry_run_report(
+    board: &Board,
+    swarm: SwarmId,
+    picks: &[(String, String)],
+) -> Result<String, String> {
+    let mut run = crate::dry_run::DryRun::start(board, swarm)?;
+    let mut picks: Vec<(String, String)> = picks.to_vec();
+    let mut out = String::new();
+    // A loop that never ends on passes alone stops here.
+    for _ in 0..60 {
+        if let Some(reason) = run.finished() {
+            out.push_str(&format!("Finished: {reason}\n"));
+            return Ok(out);
+        }
+        let waiting = run.waiting();
+        let Some(w) = waiting.iter().find(|w| !w.choices.is_empty()) else {
+            let why = waiting
+                .iter()
+                .filter_map(|w| w.note.as_deref().map(|n| format!("{} {n}", w.title)))
+                .collect::<Vec<_>>()
+                .join("; ");
+            out.push_str(&format!(
+                "Stuck: nothing can move{}\n",
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({why})")
+                }
+            ));
+            return Ok(out);
+        };
+        let step = w.step.to_string();
+        let scripted = picks.iter().position(|(at, _)| {
+            at.eq_ignore_ascii_case(&step) || at.eq_ignore_ascii_case(&w.title)
+        });
+        let choice = match scripted {
+            Some(i) => {
+                let (_, outcome) = picks.remove(i);
+                w.choices
+                    .iter()
+                    .find(|(label, o)| {
+                        String::from(o.clone()).eq_ignore_ascii_case(&outcome)
+                            || label.eq_ignore_ascii_case(&outcome)
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "\"{outcome}\" can't happen at {} (it can: {}).",
+                            w.title,
+                            w.choices
+                                .iter()
+                                .map(|(l, o)| format!("{} = {l}", String::from(o.clone())))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })?
+            }
+            None => w.choices[0].clone(),
+        };
+        out.push_str(&format!(
+            "round {}: {}{} → {}\n",
+            run.round(),
+            w.title,
+            w.lane
+                .as_ref()
+                .map(|l| format!(" [{l}]"))
+                .unwrap_or_default(),
+            choice.0
+        ));
+        run.pick(w.token, &choice.1);
+    }
+    out.push_str("Stopped after 60 steps without finishing; give outcomes that end it.\n");
+    Ok(out)
+}
+
+/// Appended to the system prompt of agents that have the board tools, so
+/// they know where they are before they read a tool list.
+pub const PRIMER: &str = "You are running inside overhead, a canvas where a human watches and steers many agent sessions. \
+The mcp__overhead__* tools act on that board: `board` lists it (your own session and branch are marked \"(you)\"), \
+`spawn_agent` starts helpers you can `message`, `wait` on, `answer` when they ask a question, `interrupt`, fork or choose between. \
+When `wait` says a helper waits on the human's approval, only the human can give it: carry on or interrupt the helper. \
+The human sees everything you start, and risky actions wait for their approval.";
 
 #[cfg(test)]
 mod tests {
@@ -1005,5 +1393,182 @@ mod tests {
             read.contains("[user] helper") && read.contains("[agent] pong"),
             "{read}"
         );
+    }
+    fn choice_form() -> crate::model::QuestionForm {
+        use crate::model::{FieldKind, FormField, FormOption};
+        let opt = |v: &str| FormOption {
+            value: v.into(),
+            label: format!("{v} label"),
+            description: None,
+        };
+        crate::model::QuestionForm {
+            message: "Which store?".into(),
+            fields: vec![
+                FormField {
+                    key: "store".into(),
+                    title: None,
+                    prompt: Some("Pick one".into()),
+                    kind: FieldKind::Choice {
+                        options: vec![opt("redis"), opt("sqlite")],
+                        multi: false,
+                    },
+                    required: true,
+                },
+                FormField {
+                    key: "why".into(),
+                    title: None,
+                    prompt: None,
+                    kind: FieldKind::Text,
+                    required: false,
+                },
+            ],
+            answers: Default::default(),
+            url: None,
+            focus: None,
+        }
+    }
+
+    #[test]
+    fn a_waiting_helper_says_what_it_waits_on_and_who_can_answer() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "hi", "m");
+        board.apply(AgentUpdate::QuestionAsked {
+            target: t.clone(),
+            form: choice_form(),
+        });
+        let report = wait_report(&board, std::slice::from_ref(&t), false);
+        assert!(report.contains("needs input"), "{report}");
+        assert!(report.contains("answer it with answer"), "{report}");
+        assert!(
+            report.contains("field \"store\" (Pick one), required: one of: \"redis\", \"sqlite\""),
+            "{report}"
+        );
+        assert!(
+            read_branch(&board, &t, 4000)
+                .unwrap()
+                .contains("Which store?")
+        );
+
+        let p = board.create_agent_session(Placement::default(), "go", "m");
+        board.apply(AgentUpdate::PermissionRequested {
+            target: p.clone(),
+            request: crate::model::PermissionRequest {
+                title: "rm -rf build".into(),
+                options: vec![],
+            },
+        });
+        let report = wait_report(&board, std::slice::from_ref(&p), false);
+        assert!(
+            report.contains("waiting on the human's approval: rm -rf build"),
+            "{report}"
+        );
+        assert!(report.contains("only they can approve"), "{report}");
+    }
+
+    #[test]
+    fn answers_are_checked_against_the_question() {
+        use crate::model::FormAnswer;
+        let form = choice_form();
+        // By value or label, any case.
+        let a = form_answers(&form, &json!({"answers": {"store": "SQLite label"}})).unwrap();
+        assert_eq!(a["store"], FormAnswer::Choices(vec!["sqlite".into()]));
+        let e = form_answers(&form, &json!({"answers": {"store": "mongo"}})).unwrap_err();
+        assert!(e.contains("\"redis\", \"sqlite\""), "{e}");
+        assert!(form_answers(&form, &json!({"answers": {"store": ["redis", "sqlite"]}})).is_err());
+        assert!(form_answers(&form, &json!({"answers": {"nope": "x"}})).is_err());
+        // Required fields need an answer.
+        let e = form_answers(&form, &json!({"answers": {"why": "fast"}})).unwrap_err();
+        assert!(e.contains("\"store\""), "{e}");
+        // `text` fills the one field left; with two open it asks for `answers`.
+        let a = form_answers(
+            &form,
+            &json!({"answers": {"store": "redis"}, "text": "fast"}),
+        )
+        .unwrap();
+        assert_eq!(a["why"], FormAnswer::Text("fast".into()));
+        // With one required field open, `text` answers it.
+        let a = form_answers(&form, &json!({"text": "redis"})).unwrap();
+        assert_eq!(a["store"], FormAnswer::Choices(vec!["redis".into()]));
+        let mut two = form.clone();
+        two.fields[1].required = true;
+        assert!(
+            form_answers(&two, &json!({"text": "redis"}))
+                .unwrap_err()
+                .contains("several fields")
+        );
+        // A link is for the human.
+        let mut link = form.clone();
+        link.url = Some("https://example.com".into());
+        assert!(form_answers(&link, &json!({"answers": {"store": "redis"}})).is_err());
+    }
+
+    #[test]
+    fn helpers_never_get_a_looser_mode_than_the_human() {
+        use crate::settings::AgentMode;
+        assert_eq!(
+            helper_mode("", AgentMode::AcceptEdits),
+            Ok(AgentMode::AcceptEdits)
+        );
+        assert_eq!(helper_mode("plan", AgentMode::Manual), Ok(AgentMode::Plan));
+        assert_eq!(helper_mode("Ask", AgentMode::Auto), Ok(AgentMode::Manual));
+        assert!(helper_mode("auto", AgentMode::AcceptEdits).is_err());
+        assert!(helper_mode("accept_edits", AgentMode::Plan).is_err());
+        assert!(helper_mode("yolo", AgentMode::Auto).is_err());
+        assert_eq!(helper_model("", "opus").unwrap(), "opus");
+        assert_eq!(helper_model("Sonnet", "opus").unwrap(), "sonnet");
+        assert!(helper_model("gpt-5", "opus").is_err());
+    }
+
+    #[test]
+    fn choosing_never_folds_the_caller_or_branches_it_cant_steer() {
+        let mut board = Board::default();
+        let lead = board.create_agent_session(Placement::default(), "lead", "m");
+        let a = board.add_child_branch(&lead, "a").unwrap();
+        board.record_spawn(&lead, &a, true);
+        let b = board.add_child_branch(&lead, "b").unwrap();
+        board.record_spawn(&lead, &b, true);
+        assert_eq!(board.siblings(&a), vec![b.clone()]);
+        assert_eq!(
+            check_choose(&board, &lead, &a, AgentTools::OwnSwarm),
+            Ok(())
+        );
+        // The lead itself has no alternatives to fold.
+        assert!(check_choose(&board, &lead, &lead, AgentTools::OwnSwarm).is_err());
+        // A helper choosing its sibling would fold itself.
+        let e = check_choose(&board, &a, &b, AgentTools::Everywhere).unwrap_err();
+        assert!(e.contains("your own branch"), "{e}");
+        // Someone else's alternatives aren't another agent's to fold.
+        let other = board.create_agent_session(Placement::default(), "other", "m");
+        assert!(check_choose(&board, &other, &a, AgentTools::OwnSwarm).is_err());
+        assert!(may_steer(&board, &lead, &a, AgentTools::OwnSwarm));
+        assert!(!may_steer(&board, &other, &a, AgentTools::OwnSwarm));
+        assert!(may_steer(&board, &other, &a, AgentTools::Everywhere));
+    }
+
+    #[test]
+    fn a_dry_run_walks_the_loop_with_the_given_outcomes() {
+        let plan = crate::loop_library::from_json(
+            &json!({"steps": [
+                {"id": "build", "kind": "agent", "prompt": "x", "exits": {"pass": "test"}},
+                {"id": "test", "kind": "check", "command": "make test",
+                 "exits": {"pass": "done", "fail": {"to": "fix", "max": 2, "then": "done"}}},
+                {"id": "fix", "kind": "agent", "prompt": "x", "exits": {"pass": "test"}}
+            ]}),
+            &crate::loops::LoopPlan::default(),
+        )
+        .unwrap();
+        let mut board = Board::default();
+        let swarm = board.create_swarm("s");
+        board.swarm_mut(swarm).unwrap().plan = plan;
+        let report = dry_run_report(&board, swarm, &[]).unwrap();
+        assert!(report.contains("build → Finishes its turn"), "{report}");
+        assert!(report.ends_with("Finished: done\n"), "{report}");
+        // One failing check sends it to fix, then back to test.
+        let report = dry_run_report(&board, swarm, &[("test".into(), "fail".into())]).unwrap();
+        assert!(report.contains("fix → Finishes its turn"), "{report}");
+        assert_eq!(report.matches("test →").count(), 2, "{report}");
+        let e = dry_run_report(&board, swarm, &[("test".into(), "maybe".into())]).unwrap_err();
+        assert!(e.contains("can't happen at test"), "{e}");
+        assert!(board.sessions.is_empty());
     }
 }

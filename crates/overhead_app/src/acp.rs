@@ -239,15 +239,25 @@ const MCP_TOOL_TIMEOUT_MS: u64 = 31 * 60 * 1000;
 
 /// `_meta` for a new, forked or resumed session: Claude Code options from
 /// the app (claude-agent-acp hands `_meta.claudeCode.options` to Claude
-/// Code). `None` when there's nothing to say.
+/// Code), and, for agents with the board tools, a short primer appended to
+/// the system prompt (`_meta.systemPrompt.append`). `None` when there's
+/// nothing to say.
 fn session_meta(defaults: &AgentDefaults) -> Option<serde_json::Map<String, serde_json::Value>> {
-    // "Task" is the Agent tool's older name.
-    defaults.hide_agent_tool.then(|| {
-        serde_json::json!({"claudeCode": {"options": {"disallowedTools": ["Agent", "Task"]}}})
-            .as_object()
-            .cloned()
-            .unwrap_or_default()
-    })
+    let mut meta = serde_json::Map::new();
+    if defaults.hide_agent_tool {
+        // "Task" is the Agent tool's older name.
+        meta.insert(
+            "claudeCode".into(),
+            serde_json::json!({"options": {"disallowedTools": ["Agent", "Task"]}}),
+        );
+    }
+    if defaults.board_tools {
+        meta.insert(
+            "systemPrompt".into(),
+            serde_json::json!({"append": crate::board_tools::PRIMER}),
+        );
+    }
+    (!meta.is_empty()).then_some(meta)
 }
 
 /// A subagent's traffic from before its branch exists.
@@ -2689,11 +2699,19 @@ mod tests {
             model: "default".into(),
             verdict_tool: false,
             verdict_outcomes: Vec::new(),
-            board_tools: true,
+            board_tools: false,
             hide_agent_tool: false,
             costs_are_estimates: false,
         };
         assert_eq!(session_meta(&defaults), None);
+        defaults.board_tools = true;
+        let meta = serde_json::Value::Object(session_meta(&defaults).unwrap());
+        assert!(
+            meta["systemPrompt"]["append"]
+                .as_str()
+                .unwrap()
+                .contains("overhead")
+        );
         defaults.hide_agent_tool = true;
         let meta = serde_json::Value::Object(session_meta(&defaults).unwrap());
         let tools = &meta["claudeCode"]["options"]["disallowedTools"];

@@ -123,14 +123,24 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
 ## Board tools: agents acting on the board
 
 - Settings → Agents → **"Agent board tools"** offers every session the
-  tools in `app_tools::BOARD_TOOLS` (`board`, `annotate`, `branch_self`,
-  `read_branch`, `spawn_agent`, `message`, `wait`, `create_worktree`,
-  `create_swarm`, `configure_loop`, `loop`, `approve_check`, `merge_loop`,
-  `remove_worktree`, `delete_session`). Scope: own swarm (plus swarms its
-  agent created; `Board::lineage` records who made what, saved with the
-  board) or everywhere. "Ask before risky agent actions" puts an approval
-  card on the branch before deleting, merging, removing worktrees or
-  starting loops past budget.
+  tools in `app_tools::BOARD_TOOLS`: look (`board`, `read_branch`), steer
+  helpers (`spawn_agent` with optional `model`/`mode`, `message`, `wait`,
+  `answer`, `interrupt`, `fork_branch`, `choose_branch`, `branch_self`),
+  tidy (`annotate`, `rename`, `move_session`), worktrees and loops
+  (`create_worktree`, `create_swarm`, `configure_loop`,
+  `list_loop_templates`, `save_loop`, `dry_run_loop`, `loop`,
+  `approve_check`, `merge_loop`, `remove_worktree`, `delete_session`).
+  Scope: own swarm (plus swarms its agent created; `Board::lineage` records
+  who made what, saved with the board) or everywhere; steering needs
+  `board_tools::may_steer` (own session or helpers it started). "Ask
+  before risky agent actions" puts an approval card on the branch before
+  deleting, merging, removing worktrees or starting loops past budget.
+- Agents never answer approvals (a helper's permission request is the
+  human's); `wait`/`read_branch` say so (`pending_report`), and show a
+  question's fields so `answer` can reply. A helper's `mode` is never
+  looser than the human's (`helper_mode`). Agents with the tools get
+  `board_tools::PRIMER` appended to their system prompt
+  (`_meta.systemPrompt.append`, read by claude-agent-acp).
 - Flow: `app_tools::handle_with` → `Outcome::Board(name, args)` → the
   workspace checks and describes it with `board_tools.rs` (pure), then runs
   the **same handler the UI uses** and answers over ACP. Never give a tool

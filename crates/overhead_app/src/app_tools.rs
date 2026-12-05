@@ -35,14 +35,21 @@ pub struct Offer {
 /// The board tools' names (answered by the workspace).
 /// (Not "fork" for `branch_self`: Claude Code's Agent tool has a fork of
 /// its own, and models mixed the two up.)
-pub const BOARD_TOOLS: [&str; 17] = [
+pub const BOARD_TOOLS: [&str; 24] = [
     "board",
     "annotate",
+    "rename",
     "branch_self",
     "read_branch",
     "spawn_agent",
     "message",
     "wait",
+    "answer",
+    "interrupt",
+    "fork_branch",
+    "choose_branch",
+    "move_session",
+    "dry_run_loop",
     "create_worktree",
     "create_swarm",
     "configure_loop",
@@ -163,7 +170,9 @@ fn board_tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "The helper's task, self-contained."},
                 "swarm": swarm.clone(),
-                "worktree": {"type": ["string", "integer"], "description": "A worktree id or branch (from board or create_worktree) for the helper to work in."}
+                "worktree": {"type": ["string", "integer"], "description": "A worktree id or branch (from board or create_worktree) for the helper to work in."},
+                "model": {"type": "string", "description": "default, sonnet, opus or fable (default: the human's setting). A smaller model for simple helpers saves money."},
+                "mode": {"type": "string", "enum": ["plan", "ask", "accept_edits", "auto"], "description": "How much the helper may do before asking (default: the human's setting; never looser than it). plan: read and plan only."}
             }, "required": ["prompt"]}
         }),
         json!({
@@ -176,11 +185,73 @@ fn board_tools() -> Vec<Value> {
         }),
         json!({
             "name": "wait",
-            "description": "Wait until branches stop working (or need input), then return each one's status and latest reply.",
+            "description": "Wait until branches stop working (or need input), then return each one's status and latest reply, and what any of them waits on: a question you can answer (answer) or an approval only the human can give.",
             "inputSchema": {"type": "object", "properties": {
                 "branches": {"type": "array", "items": branch},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Default 300."}
             }, "required": ["branches"]}
+        }),
+        json!({
+            "name": "answer",
+            "description": "Answer the question a helper of yours is asking (wait and read_branch show its fields and options), or skip it. Approvals are the human's; this answers questions only.",
+            "inputSchema": {"type": "object", "properties": {
+                "branch": branch.clone(),
+                "answers": {"type": "object", "description": "Field key → value: an option's value (or a list, for fields that take several), text, a number or true/false."},
+                "text": {"type": "string", "description": "The answer, for a question with one field to fill."},
+                "skip": {"type": "boolean", "description": "Let the helper carry on without an answer."}
+            }, "required": ["branch"]}
+        }),
+        json!({
+            "name": "interrupt",
+            "description": "Stop a helper's current turn (it keeps its conversation; message it to go on). Also withdraws an approval it's waiting on.",
+            "inputSchema": {"type": "object", "properties": {
+                "branch": branch.clone()
+            }, "required": ["branch"]}
+        }),
+        json!({
+            "name": "fork_branch",
+            "description": "Fork a helper's branch: a copy of its conversation so far continues with `prompt` as a new branch under it. Fork the same branch more than once to try alternatives side by side, then choose_branch the best. Returns the new branch id right away; use wait to collect it.",
+            "inputSchema": {"type": "object", "properties": {
+                "branch": branch.clone(),
+                "prompt": {"type": "string"}
+            }, "required": ["branch", "prompt"]}
+        }),
+        json!({
+            "name": "choose_branch",
+            "description": "Keep one branch and fold the others forked from the same branch (its alternatives), stopping any still working. Use it after fork_branch-ing one branch several times.",
+            "inputSchema": {"type": "object", "properties": {
+                "branch": branch.clone()
+            }, "required": ["branch"]}
+        }),
+        json!({
+            "name": "rename",
+            "description": "Rename a branch, session or swarm, so the human can tell them apart at a glance.",
+            "inputSchema": {"type": "object", "properties": {
+                "branch": branch.clone(),
+                "session": {"type": ["string", "integer"], "description": "A session id (or a branch id in it)."},
+                "swarm": swarm.clone(),
+                "name": {"type": "string"}
+            }, "required": ["name"]}
+        }),
+        json!({
+            "name": "move_session",
+            "description": "Move a helper session of yours to another swarm (null: none) and/or group it under another worktree.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": ["string", "integer"], "description": "A session id (or a branch id in it)."},
+                "swarm": {"type": ["string", "integer", "null"], "description": "A swarm id or name, or null for no swarm."},
+                "worktree": {"type": ["string", "integer"]}
+            }, "required": ["session"]}
+        }),
+        json!({
+            "name": "dry_run_loop",
+            "description": "Walk a swarm's loop without running anything, to check it does what you meant before starting it. Steps finish as \"pass\" unless `outcomes` says otherwise; the reply lists each step taken and how it ended.",
+            "inputSchema": {"type": "object", "properties": {
+                "swarm": swarm.clone(),
+                "outcomes": {"type": "array", "items": {"type": "object", "properties": {
+                    "step": {"type": "string", "description": "A step id or title."},
+                    "outcome": {"type": "string", "description": "pass, fail, or a named outcome."}
+                }, "required": ["step", "outcome"]}, "description": "Outcomes in order; each is used once, the next time that step decides."}
+            }, "required": ["swarm"]}
         }),
         json!({
             "name": "branch_self",
