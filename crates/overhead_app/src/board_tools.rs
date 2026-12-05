@@ -117,8 +117,8 @@ pub fn can_see(board: &Board, caller: &Target, target: &Target, scope: AgentTool
 pub fn can_act(scope: AgentTools) -> Result<(), String> {
     match scope {
         AgentTools::OwnSwarm | AgentTools::Everywhere => Ok(()),
-        AgentTools::ReadOnly => Err("Board tools are read-only (Settings → Agents).".into()),
-        AgentTools::Off => Err("Board tools are off (Settings → Agents).".into()),
+        AgentTools::ReadOnly => Err("Board tools are read-only (Settings → Board tools).".into()),
+        AgentTools::Off => Err("Board tools are off (Settings → Board tools).".into()),
     }
 }
 

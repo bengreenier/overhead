@@ -218,7 +218,7 @@ pub fn run_client() -> ! {
         Ok(s) => s,
         Err(_) => {
             eprintln!(
-                "overhead mcp: overhead isn't running, or Settings → Agents → \
+                "overhead mcp: overhead isn't running, or Settings → Board tools → \
                  \"Let outside agents use the board\" is off ({})",
                 path.display()
             );

@@ -5436,7 +5436,7 @@ pub fn fields() -> Vec<LoopField> {
         LoopField {
             title: "Judge with",
             group: FieldGroup::Does,
-            description: "An agent session, or Jev: a decision model that answers in one quick request. Which Jev answers is set in Settings → Agents.",
+            description: "An agent session, or Jev: a decision model that answers in one quick request. Which one answers is set in Settings → Loops → Yes/no judge.",
             control: FieldControl::Choice(|s| {
                 [("Agent", JudgeWith::Agent), ("Jev", JudgeWith::Jev)]
                     .map(|(label, j)| {

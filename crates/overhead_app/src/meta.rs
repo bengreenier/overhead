@@ -81,7 +81,7 @@ impl LabelPicker {
 
     pub fn label(self) -> &'static str {
         match self {
-            LabelPicker::Jev => "Jev",
+            LabelPicker::Jev => "The yes/no judge (Jev)",
             LabelPicker::MetadataModel => "The metadata model",
         }
     }

@@ -1043,8 +1043,19 @@ zoomed-out overlap fixes all landed. The user asked to fix 1–5 and 8:
       the first-run panel now has "Before an agent acts" with the four
       modes as chips and a line on what the current one means
       (`AgentMode::what`); one click saves it. `feat/first-run-permissions`.
-- [ ] 1. Settings → Agents is a junk drawer; "Jev" unexplained; loop
-      toggles under Agents.
+- [x] 1. Settings → Agents is a junk drawer; "Jev" unexplained; loop
+      toggles under Agents. `feat/settings-sections`: three new sections.
+      Agents keeps the agent, notifications, permissions, model and
+      Claude's subagents; **Board tools** (scope, ask before risky actions,
+      outside agents); **Names & labels** (the metadata model and its five
+      options); **Loops** (merge the winner, clean up worktrees, and the
+      judge, now "Yes/no judge": "the small model that answers yes or no,
+      with how sure it is"; Jev is named in its details; providers read
+      "TypeSafe (hosted)" / "Ollama (Kev, on this machine)"; the label
+      picker says "The yes/no judge (Jev)"). Every message that pointed at
+      "Settings → Agents" for a moved setting now names its new section
+      (board tools errors, the outside-agent relay, Jev setup errors, the
+      loop judge help, metadata label errors); the acp-agents skill too.
 - [x] 2. An older adapter on PATH is used silently while the latest is
       offered just below. `feat/adapter-behind`: the running adapter's
       version comes from its status line (`running_claude_version`: Claude

@@ -122,7 +122,7 @@ v1 if the agent doesn't advertise v2 sessions. Differences that matter:
 
 ## Board tools: agents acting on the board
 
-- Settings → Agents → **"Agent board tools"** offers every session the
+- Settings → Board tools → **"Agent board tools"** offers every session the
   tools in `app_tools::BOARD_TOOLS`: look (`board`, `read_branch`), steer
   helpers (`spawn_agent` with optional `model`/`mode`, `message`, `wait`,
   `answer`, `interrupt`, `fork_branch`, `choose_branch`, `branch_self`),
@@ -157,7 +157,7 @@ A second, small model keeps the board's words current (session titles,
 branch/swarm names, status labels, a summary note) so Claude can do the
 work while a local model does the naming. The app calls it itself, at turn
 ends (`Workspace::meta_jobs`), over the Anthropic Messages API (Ollama ≥ 0.14
-serves it too). Settings → Agents → "Names and labels by" picks the provider; `meta_model` / `meta_endpoint` in settings.toml; key from
+serves it too). Settings → Names & labels → "Names and labels by" picks the provider; `meta_model` / `meta_endpoint` in settings.toml; key from
 `OVERHEAD_META_API_KEY` or `ANTHROPIC_API_KEY`. Anything a person named is
 never overwritten.
 

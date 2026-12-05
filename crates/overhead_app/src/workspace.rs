@@ -3232,8 +3232,8 @@ impl Workspace {
                         meta::LabelPicker::Jev => {
                             if let Some(why) = jev.missing() {
                                 return Err(format!(
-                                    "status labels by Jev: {why} Or pick the metadata model in \
-                                     Settings → Agents."
+                                    "status labels by the yes/no judge (Jev): {why} Or pick the metadata \
+                                     model in Settings → Names & labels."
                                 ));
                             }
                             let body =
@@ -3419,7 +3419,7 @@ impl Workspace {
             scope => scope,
         };
         if scope == crate::settings::AgentTools::Off {
-            return Err("Board tools are off (Settings → Agents).".into());
+            return Err("Board tools are off (Settings → Board tools).".into());
         }
         let str_arg = |k: &str| {
             args.get(k)
@@ -3537,7 +3537,7 @@ impl Workspace {
             }
             // Everything below changes the board.
             _ if scope == crate::settings::AgentTools::ReadOnly => {
-                Err("Board tools are read-only (Settings → Agents).".into())
+                Err("Board tools are read-only (Settings → Board tools).".into())
             }
             "spawn_agent" => {
                 let prompt = str_arg("prompt");
@@ -3619,7 +3619,7 @@ impl Workspace {
                 }
                 let board = self.board.read(cx);
                 if !bt::may_steer(board, caller, &t, scope) {
-                    return Err("You can only message helpers you started (Settings → Agents → Everywhere allows any branch).".into());
+                    return Err("You can only message helpers you started (Settings → Board tools → Everywhere allows any branch).".into());
                 }
                 if board.is_subagent(&t) {
                     return Err("That's a subagent; message its parent branch.".into());
