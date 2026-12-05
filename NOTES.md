@@ -1047,7 +1047,15 @@ zoomed-out overlap fixes all landed. The user asked to fix 1–5 and 8:
       toggles under Agents.
 - [ ] 2. An older adapter on PATH is used silently while the latest is
       offered just below.
-- [ ] 4. The demo's terminals are real login shells showing user@host.
+- [x] 4. The demo's terminals are real login shells showing user@host.
+      `fix/demo-terminals`: in the demo, terminal sessions run
+      `overhead demo-shell <name> <dir>` (`mock::demo_shell`) in the PTY:
+      canned output ("bench" plays a cargo bench run), a `demo@overhead`
+      prompt, and anything typed is answered "not run (this is the demo)";
+      `exit` ends it. `Terminals::open` takes a program + args now. Found
+      on the way: a terminal's zoomed-out caption was as wide as its card,
+      so a long last line ran into the next caption; it's capped like a
+      branch caption (halfway to the nearest star).
 - [x] 5. Zoomed-out summaries cut to ~3 words ("write…"). Cause: the
       one-line caption was wrapped and clamped to one line, so gpui kept
       only the first wrapped line whenever `fit_words`' estimate (0.52em a

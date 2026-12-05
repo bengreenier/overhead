@@ -707,7 +707,7 @@ pub struct Terminal {
 
 impl Terminal {
     fn spawn(
-        shell: Option<&str>,
+        program: Option<&(String, Vec<String>)>,
         cwd: &Path,
         size: GridSize,
         generation: u64,
@@ -716,8 +716,8 @@ impl Terminal {
         // Run the shell directly as a login shell. (Leaving `shell` unset
         // makes alacritty go through macOS `login`, which always exits 0 and
         // hides the shell's exit code.)
-        let shell = match shell {
-            Some(program) => tty::Shell::new(program.to_string(), Vec::new()),
+        let shell = match program {
+            Some((program, args)) => tty::Shell::new(program.clone(), args.clone()),
             None => tty::Shell::new(login_shell(), vec!["-l".into()]),
         };
         // `..Default` covers Windows-only fields (`escape_args`).
@@ -873,12 +873,13 @@ impl Terminals {
         self.live.get(&id)
     }
 
-    /// Start (or restart) the shell for `id`. A missing `cwd` falls back to
-    /// the home directory.
+    /// Start (or restart) the shell for `id` (`program`: something else to
+    /// run, with its arguments). A missing `cwd` falls back to the home
+    /// directory.
     pub fn open(
         &mut self,
         id: SessionId,
-        shell: Option<&str>,
+        program: Option<&(String, Vec<String>)>,
         cwd: &str,
         size: GridSize,
         history: Option<&str>,
@@ -892,7 +893,7 @@ impl Terminals {
         };
         let generation = self.next_generation;
         self.next_generation += 1;
-        let (terminal, mut events) = Terminal::spawn(shell, &cwd, size, generation, history)?;
+        let (terminal, mut events) = Terminal::spawn(program, &cwd, size, generation, history)?;
         self.live.insert(id, terminal);
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -1306,7 +1307,7 @@ mod tests {
     fn exit_code_comes_through_the_pty() {
         let dir = std::env::temp_dir();
         let (term, mut events) = Terminal::spawn(
-            Some("/bin/sh"),
+            Some(&("/bin/sh".to_string(), Vec::new())),
             &dir,
             GridSize { cols: 20, rows: 4 },
             1,
