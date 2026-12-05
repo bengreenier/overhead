@@ -936,6 +936,30 @@ project.
       Auto mode on Ollama, MCP calls fail with "Auto mode is unavailable"
       (its classifier needs Anthropic's API); use Accept edits for local
       test runs.
+- [ ] [P1] **Agents driving overhead: gaps** (review 2026-12-04, from the
+      17 board tools vs the human's actions). Agents can look (`board`,
+      `read_branch`), spawn/message/wait helpers, branch themselves, label,
+      make worktrees/swarms, and run loops end to end (risky steps wait for
+      the human). Gaps, in order:
+  - [ ] [P1] A helper that needs input stalls its lead: `wait` says only
+        "needs input" (not the question or the tool asking, nor that the
+        human must answer), and no tool answers a helper's question
+        (`PickAnswer`/`AnswerWithText`). Plan: `wait`/`read_branch` show
+        the pending request and who can answer it; an `answer` tool for
+        questions from your own helpers. Permissions stay the human's.
+  - [ ] [P1] No way to stop a helper: only `delete_session` (needs
+        approval, loses the work). Plan: `interrupt` (own helpers).
+  - [ ] [P2] `spawn_agent` takes no model or mode (cheap helpers, a
+        plan-only reviewer).
+  - [ ] [P2] No fork/choose on a helper's branch (`ForkWithPrompt`,
+        `ChooseSelectedBranch`): hand-run best-of-N leaves siblings open.
+  - [ ] [P2] No rename (only labels/notes); no move to swarm/worktree; no
+        loop dry run.
+  - [ ] [P2] Agents get no primer: they learn the board from tool
+        descriptions only. A short appended system prompt (its branch id,
+        how helpers' questions come back) would help.
+  - Not gaps (on purpose): settings, terminals, merging/removing without
+    the human, permissions.
 - [ ] [P2] `crates_release.yaml` is manual-only (`workflow_dispatch`) so pushes to
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
