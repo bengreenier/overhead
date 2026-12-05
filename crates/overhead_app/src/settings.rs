@@ -1205,7 +1205,11 @@ impl SettingsOverlay {
                     .gap_4()
                     .child(div().flex_1().min_w_0().child(heading(
                         "Keybindings",
-                        "Click a shortcut, then press the new keys. Shortcuts need ⌘ or ⌃. While you type, text keys like ⌘A, ⌘C and ⌘V edit the text.",
+                        if cfg!(target_os = "macos") {
+                            "Click a shortcut, then press the new keys. Shortcuts need ⌘ or ⌃. While you type, text keys like ⌘A, ⌘C and ⌘V edit the text."
+                        } else {
+                            "Click a shortcut, then press the new keys. Shortcuts need Ctrl or Super. While you type, text keys like Ctrl+A, Ctrl+C and Ctrl+V edit the text."
+                        },
                         theme,
                     )))
                     .when(changed, |d| {

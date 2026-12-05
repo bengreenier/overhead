@@ -238,9 +238,7 @@ impl Render for CommandPalette {
             let item = &page.items[item_ix];
             let selected = row == self.selected;
             let shortcut = match &item.kind {
-                PaletteKind::Run(action) => window
-                    .highest_precedence_binding_for_action(&**action)
-                    .map(|_| window.keystroke_text_for(&**action)),
+                PaletteKind::Run(action) => crate::tooltip::shortcut(window, &**action),
                 PaletteKind::Page(_) => None,
             };
             let is_page = matches!(item.kind, PaletteKind::Page(_));

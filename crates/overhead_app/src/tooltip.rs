@@ -67,9 +67,9 @@ pub fn tip_with_keys(
     }
 }
 
-/// The shortcut for `action`, or None when it has none (gpui's fallback is
-/// the action's name).
+/// The shortcut for `action` as the UI shows it, or None when it has none.
 pub fn shortcut(window: &Window, action: &dyn Action) -> Option<SharedString> {
-    let keys = window.keystroke_text_for(action);
-    (keys != action.name()).then(|| keys.into())
+    window
+        .highest_precedence_binding_for_action(action)
+        .map(|b| crate::keymap::binding_text(&b).into())
 }

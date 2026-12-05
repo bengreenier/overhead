@@ -1008,15 +1008,22 @@ impl Render for TextInput {
     }
 }
 
-/// Key bindings for every [`TextInput`].
+/// Key bindings for every [`TextInput`]. Text keys are ⌘ on macOS and Ctrl
+/// elsewhere (`keymap::text_key`).
 pub fn bindings() -> Vec<gpui::KeyBinding> {
+    use crate::keymap::{platform_key, text_key};
     use gpui::KeyBinding;
     let c = Some(KEY_CONTEXT);
-    vec![
+    let mut out = vec![
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("delete", Delete, c),
-        // Also shadows app-level cmd-backspace (delete session) while typing.
-        KeyBinding::new("cmd-backspace", DeleteToLineStart, c),
+        KeyBinding::new(&text_key("cmd-backspace"), DeleteToLineStart, c),
+        // Also shadow the app's delete-session keys while typing.
+        KeyBinding::new(
+            &platform_key("cmd-backspace", !cfg!(target_os = "macos")),
+            DeleteToLineStart,
+            c,
+        ),
         KeyBinding::new("left", Left, c),
         KeyBinding::new("right", Right, c),
         KeyBinding::new("up", Up, c),
@@ -1025,20 +1032,27 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("shift-right", SelectRight, c),
         KeyBinding::new("shift-up", SelectUp, c),
         KeyBinding::new("shift-down", SelectDown, c),
-        KeyBinding::new("cmd-a", SelectAll, c),
-        KeyBinding::new("cmd-v", Paste, c),
-        KeyBinding::new("cmd-c", Copy, c),
-        KeyBinding::new("cmd-x", Cut, c),
+        KeyBinding::new(&text_key("cmd-a"), SelectAll, c),
+        KeyBinding::new(&text_key("cmd-v"), Paste, c),
+        KeyBinding::new(&text_key("cmd-c"), Copy, c),
+        KeyBinding::new(&text_key("cmd-x"), Cut, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
-        KeyBinding::new("cmd-left", Home, c),
-        KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("enter", Submit, c),
         KeyBinding::new("tab", Complete, c),
         KeyBinding::new("shift-enter", Newline, c),
         KeyBinding::new("escape", Cancel, c),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
-    ]
+    ];
+    // macOS only: ⌘←/⌘→ are line start/end there (Ctrl+← is a word
+    // elsewhere), and the emoji & symbols palette.
+    if cfg!(target_os = "macos") {
+        out.extend([
+            KeyBinding::new("cmd-left", Home, c),
+            KeyBinding::new("cmd-right", End, c),
+            KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
+        ]);
+    }
+    out
 }
 
 #[cfg(test)]

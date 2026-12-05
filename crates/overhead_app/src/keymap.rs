@@ -211,7 +211,11 @@ const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
 fn fixed() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("escape", CloseSettings, Some("SettingsOverlay")),
-        KeyBinding::new("cmd-w", CloseSettings, Some("SettingsOverlay")),
+        KeyBinding::new(
+            &platform_key("cmd-w", CTRL_SHIFT),
+            CloseSettings,
+            Some("SettingsOverlay"),
+        ),
         KeyBinding::new("escape", crate::help::CloseHelp, Some("HelpOverlay")),
         KeyBinding::new("backspace", DeletePlanStep, Some("Workspace")),
         KeyBinding::new("delete", DeletePlanStep, Some("Workspace")),
@@ -227,10 +231,58 @@ fn fixed() -> Vec<KeyBinding> {
 
 /// A shortcut's keys after the user's changes (empty: none).
 pub fn effective(s: &Shortcut, overrides: &BTreeMap<String, Vec<String>>) -> Vec<String> {
-    overrides
-        .get(s.id)
-        .cloned()
-        .unwrap_or_else(|| s.keys.iter().map(|k| k.to_string()).collect())
+    overrides.get(s.id).cloned().unwrap_or_else(|| defaults(s))
+}
+
+/// Whether defaults move off ⌘ (everywhere but macOS).
+const CTRL_SHIFT: bool = !cfg!(target_os = "macos");
+
+/// A shortcut's default keys on this platform.
+pub fn defaults(s: &Shortcut) -> Vec<String> {
+    s.keys.iter().map(|k| platform_key(k, CTRL_SHIFT)).collect()
+}
+
+/// A default written for macOS, as it is on this platform. Off macOS, ⌘ is
+/// the Super key, which desktops claim (GNOME: Super+L locks the screen,
+/// Super+V opens notifications), so defaults use Ctrl+Shift like Linux
+/// terminals do, and plain Ctrl keys still reach the shell:
+/// - ⌘ + a letter or named key → Ctrl+Shift (⌘D → Ctrl+Shift+D);
+/// - ⇧⌘ + a letter → Ctrl+Alt+Shift, so it stays apart from ⌘D (Ctrl+Alt
+///   alone collides with desktops: Ctrl+Alt+L locks Ubuntu);
+/// - ⌘ + a digit or symbol → Ctrl (Ctrl+= zooms). With Shift most layouts
+///   type another symbol, and gpui on Linux reports Ctrl+Shift+= as "ctrl-+",
+///   so a Ctrl+Shift+= binding would never fire.
+///
+/// The user's own shortcuts are never translated: "cmd" there means Super.
+pub fn platform_key(key: &str, ctrl_shift: bool) -> String {
+    let Ok(mut k) = Keystroke::parse(key) else {
+        return key.to_string();
+    };
+    if !ctrl_shift || !k.modifiers.platform {
+        return key.to_string();
+    }
+    let m = &mut k.modifiers;
+    m.platform = false;
+    m.control = true;
+    let symbol = k.key.chars().count() == 1 && !k.key.chars().all(char::is_alphabetic);
+    if !symbol {
+        if m.shift {
+            m.alt = true;
+        } else {
+            m.shift = true;
+        }
+    }
+    spell(&k)
+}
+
+/// A text-editing key (⌘A, ⌘C…) on this platform: plain Ctrl off macOS,
+/// as in every Linux text field.
+pub fn text_key(key: &str) -> String {
+    if CTRL_SHIFT {
+        key.replace("cmd-", "ctrl-")
+    } else {
+        key.to_string()
+    }
 }
 
 /// What to do to one shortcut.
@@ -283,7 +335,7 @@ pub fn change(overrides: &mut BTreeMap<String, Vec<String>>, id: &str, change: &
             Err(_) => return,
         },
         KeyChange::Remove => Vec::new(),
-        KeyChange::Reset => target.keys.iter().map(|k| k.to_string()).collect(),
+        KeyChange::Reset => defaults(target),
     };
     for other in all
         .iter()
@@ -303,7 +355,7 @@ pub fn change(overrides: &mut BTreeMap<String, Vec<String>>, id: &str, change: &
 }
 
 fn set(overrides: &mut BTreeMap<String, Vec<String>>, s: &Shortcut, keys: Vec<String>) {
-    if keys.iter().map(String::as_str).eq(s.keys.iter().copied()) {
+    if keys == defaults(s) {
         overrides.remove(s.id);
     } else {
         overrides.insert(s.id.to_string(), keys);
@@ -342,7 +394,11 @@ pub fn bindings(overrides: &BTreeMap<String, Vec<String>>) -> Vec<KeyBinding> {
 pub fn check(keys: &str) -> Result<Keystroke, &'static str> {
     let k = Keystroke::parse(keys).map_err(|_| "That key can't be used")?;
     if !(k.modifiers.platform || k.modifiers.control) {
-        return Err("Shortcuts need ⌘ or ⌃, so typing still works");
+        return Err(if CTRL_SHIFT {
+            "Shortcuts need Ctrl or Super, so typing still works"
+        } else {
+            "Shortcuts need ⌘ or ⌃, so typing still works"
+        });
     }
     if k.key.is_empty()
         || matches!(
@@ -379,7 +435,60 @@ pub fn spell(k: &Keystroke) -> String {
 
 /// A keystroke as the UI shows it ("⇧⌘K"); unparseable text as is.
 pub fn display(keys: &str) -> String {
-    Keystroke::parse(keys).map_or_else(|_| keys.to_string(), |k| k.to_string())
+    Keystroke::parse(keys).map_or_else(|_| keys.to_string(), |k| show(&k))
+}
+
+/// A binding's keys for the UI (see [`show`]).
+pub fn binding_text(binding: &KeyBinding) -> String {
+    binding
+        .keystrokes()
+        .iter()
+        .map(|k| show(k.inner()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One keystroke for the UI: gpui's symbols on macOS ("⇧⌘K"); elsewhere
+/// the words Linux apps use ("Ctrl+Shift+K"), where gpui would print
+/// "ctrl-shift-K".
+fn show(k: &Keystroke) -> String {
+    if cfg!(target_os = "macos") {
+        k.to_string()
+    } else {
+        words(k)
+    }
+}
+
+/// "Ctrl+Alt+Shift+K", "Ctrl+=", "Ctrl+Shift+Enter", "Super+K".
+fn words(k: &Keystroke) -> String {
+    let m = k.modifiers;
+    let mut parts: Vec<String> = [
+        (m.control, "Ctrl"),
+        (m.alt, "Alt"),
+        (m.shift, "Shift"),
+        (m.platform, "Super"),
+        (m.function, "Fn"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, name)| name.to_string())
+    .collect();
+    let mut chars = k.key.chars();
+    parts.push(match (chars.next(), chars.next()) {
+        (Some(c), None) => c.to_uppercase().collect(),
+        _ => match k.key.as_str() {
+            "pageup" => "Page Up".into(),
+            "pagedown" => "Page Down".into(),
+            "space" => "Space".into(),
+            key => {
+                let mut c = key.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect())
+                    .unwrap_or_default()
+            }
+        },
+    });
+    parts.join("+")
 }
 
 /// The shown shortcut for `action` in the live keymap (its last binding),
@@ -387,15 +496,7 @@ pub fn display(keys: &str) -> String {
 pub fn keys(cx: &App, action: &dyn Action) -> Option<String> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
-    let binding = keymap.bindings_for_action(action).last()?;
-    Some(
-        binding
-            .keystrokes()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    keymap.bindings_for_action(action).last().map(binding_text)
 }
 
 #[cfg(test)]
@@ -405,6 +506,54 @@ mod tests {
     fn keys_of(id: &str, overrides: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         let all = shortcuts();
         effective(all.iter().find(|s| s.id == id).unwrap(), overrides)
+    }
+
+    #[test]
+    fn off_macos_defaults_use_ctrl_shift_and_never_collide() {
+        assert_eq!(platform_key("cmd-k", true), "ctrl-shift-k");
+        assert_eq!(platform_key("cmd-shift-d", true), "ctrl-alt-shift-d");
+        assert_eq!(platform_key("cmd-enter", true), "ctrl-shift-enter");
+        assert_eq!(
+            platform_key("cmd-shift-enter", true),
+            "ctrl-alt-shift-enter"
+        );
+        assert_eq!(platform_key("cmd-=", true), "ctrl-=");
+        assert_eq!(platform_key("cmd-0", true), "ctrl-0");
+        assert_eq!(platform_key("cmd-,", true), "ctrl-,");
+        // No ⌘ to move, or on macOS: unchanged.
+        assert_eq!(platform_key("ctrl-k", true), "ctrl-k");
+        assert_eq!(platform_key("cmd-k", false), "cmd-k");
+
+        let all = shortcuts();
+        let keys = |s: &Shortcut| -> Vec<String> {
+            s.keys.iter().map(|k| platform_key(k, true)).collect()
+        };
+        for (i, s) in all.iter().enumerate() {
+            for k in keys(s) {
+                let parsed = check(&k).unwrap_or_else(|e| panic!("{}: {k}: {e}", s.id));
+                assert!(!parsed.modifiers.platform, "{}: {k} uses Super", s.id);
+                // Plain Ctrl+letter belongs to the shell in a terminal.
+                assert!(
+                    parsed.modifiers.shift
+                        || parsed.key.chars().count() != 1
+                        || !parsed.key.chars().all(char::is_alphabetic),
+                    "{}: {k} would take a terminal's Ctrl key",
+                    s.id
+                );
+            }
+            for other in &all[i + 1..] {
+                if s.context == other.context {
+                    for k in keys(s) {
+                        assert!(
+                            !keys(other).iter().any(|o| same(o, &k)),
+                            "{} and {} share {k}",
+                            s.id,
+                            other.id
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -438,44 +587,66 @@ mod tests {
         );
     }
 
+    /// A default key as this platform has it (⌘ off macOS is Ctrl+Shift).
+    fn d(key: &str) -> String {
+        platform_key(key, CTRL_SHIFT)
+    }
+
     #[test]
     fn a_taken_key_moves_and_the_other_keeps_the_rest() {
         let mut o = BTreeMap::new();
-        assert_eq!(conflict("zoom_in", "cmd-k", &o), Some("Command palette"));
-        change(&mut o, "zoom_in", &KeyChange::Set("cmd-k".into()));
-        assert_eq!(keys_of("zoom_in", &o), ["cmd-k"]);
+        assert_eq!(
+            conflict("zoom_in", &d("cmd-k"), &o),
+            Some("Command palette")
+        );
+        change(&mut o, "zoom_in", &KeyChange::Set(d("cmd-k")));
+        assert_eq!(keys_of("zoom_in", &o), [d("cmd-k")]);
         // The palette had two; it keeps ⇧⌘P.
-        assert_eq!(keys_of("command_palette", &o), ["cmd-shift-p"]);
+        assert_eq!(keys_of("command_palette", &o), [d("cmd-shift-p")]);
         // A one-key shortcut is left with none.
-        change(&mut o, "zoom_out", &KeyChange::Set("cmd-,".into()));
+        change(&mut o, "zoom_out", &KeyChange::Set(d("cmd-,")));
         assert!(keys_of("settings", &o).is_empty());
-        assert_eq!(conflict("zoom_out", "cmd-,", &o), None);
+        assert_eq!(conflict("zoom_out", &d("cmd-,"), &o), None);
     }
 
     #[test]
     fn different_contexts_may_share_keys() {
         let mut o = BTreeMap::new();
         // ⌘C copies the reply on the canvas and the selection in a terminal.
-        assert_eq!(conflict("copy_reply", "cmd-c", &o), None);
-        change(&mut o, "leave_terminal", &KeyChange::Set("cmd-l".into()));
-        assert_eq!(keys_of("reply", &o), ["cmd-l"]);
-        assert_eq!(keys_of("leave_terminal", &o), ["cmd-l"]);
+        assert_eq!(conflict("copy_reply", &d("cmd-c"), &o), None);
+        change(&mut o, "leave_terminal", &KeyChange::Set(d("cmd-l")));
+        assert_eq!(keys_of("reply", &o), [d("cmd-l")]);
+        assert_eq!(keys_of("leave_terminal", &o), [d("cmd-l")]);
     }
 
     #[test]
     fn reset_takes_its_keys_back_and_defaults_leave_no_entry() {
         let mut o = BTreeMap::new();
-        change(&mut o, "zoom_in", &KeyChange::Set("cmd-k".into()));
+        change(&mut o, "zoom_in", &KeyChange::Set(d("cmd-k")));
         change(&mut o, "command_palette", &KeyChange::Reset);
-        assert_eq!(keys_of("command_palette", &o), ["cmd-shift-p", "cmd-k"]);
+        assert_eq!(
+            keys_of("command_palette", &o),
+            [d("cmd-shift-p"), d("cmd-k")]
+        );
         assert!(keys_of("zoom_in", &o).is_empty());
         change(&mut o, "zoom_in", &KeyChange::Reset);
         assert!(o.is_empty(), "{o:?}");
         // Setting a one-key shortcut to its default is no change either.
-        change(&mut o, "find", &KeyChange::Set("cmd-f".into()));
+        change(&mut o, "find", &KeyChange::Set(d("cmd-f")));
         assert!(o.is_empty(), "{o:?}");
         change(&mut o, "quit", &KeyChange::Remove);
         assert_eq!(o.get("quit"), Some(&Vec::new()));
+    }
+
+    #[test]
+    fn keys_read_as_words_off_macos() {
+        let w = |k: &str| words(&Keystroke::parse(k).unwrap());
+        assert_eq!(w("ctrl-shift-k"), "Ctrl+Shift+K");
+        assert_eq!(w("ctrl-alt-shift-d"), "Ctrl+Alt+Shift+D");
+        assert_eq!(w("ctrl-="), "Ctrl+=");
+        assert_eq!(w("ctrl-shift-enter"), "Ctrl+Shift+Enter");
+        assert_eq!(w("ctrl-shift-backspace"), "Ctrl+Shift+Backspace");
+        assert_eq!(w("cmd-k"), "Super+K");
     }
 
     #[test]

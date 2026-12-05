@@ -935,12 +935,27 @@ project.
       (xclip), htop mouse click (F10 Quit), restore after relaunch, palette
       resize to 80×24 + restart, Super+E/Super+N, box drawing.
       Not covered: Wayland, real IME (fcitx/ibus), HiDPI scale, OSC 52 copy.
-- [ ] [P1] Linux shortcuts use Super (shown ❖): gpui's "cmd" is the logo
-      key there. Desktops claim many of these (GNOME: Super+L locks the
-      screen, Super+V opens notifications, Super alone opens Activities), so
-      "❖L to type" would lock the screen. Needs a decision: Ctrl-based
-      defaults on Linux (conflicts with terminal Ctrl keys; most Linux
-      terminals use Ctrl+Shift) or keep Super and document it.
+- [x] [P1] Linux shortcuts used Super (shown ❖): gpui's "cmd" is the logo
+      key there, and desktops claim many (GNOME: Super+L locks the screen).
+      User's call (2026-12-05): Ctrl+Shift by default. `feat/linux-ctrl-shift`
+      (stacked on `fix/linux-terminal`): `keymap::platform_key` translates
+      the macOS table off macOS: ⌘+letter/named key → Ctrl+Shift, ⇧⌘+letter
+      → Ctrl+Alt+Shift (Ctrl+Alt alone hits desktops: Ctrl+Alt+L locks
+      Ubuntu), ⌘+digit/symbol → Ctrl (gpui on Linux reports Ctrl+Shift+= as
+      "ctrl-+", so it would never match). Applied to defaults, Reset, the
+      "is it the default" check and the fixed ⌘W; user overrides are
+      literal ("cmd" = Super). Text fields use plain Ctrl (`keymap::text_key`);
+      ⌘←/⌘→ and the character palette are macOS-only; inputs also shadow
+      Ctrl+Shift+Backspace (delete session) while typing. Labels off macOS
+      read "Ctrl+Shift+K" (`keymap::show`/`binding_text`; tooltips and the
+      palette no longer use gpui's `keystroke_text_for`, which printed
+      "ctrl-shift-K"). The first-run card's text column got `min_w_0` (the
+      longer label pushed it out of the card). Verified in the Xvfb
+      container: labels, Ctrl+Shift+T/E/N/K/V, Ctrl+, , Ctrl+C reaching the
+      shell, Ctrl+A in the composer, Keybindings page. Tests:
+      `off_macos_defaults_use_ctrl_shift_and_never_collide`,
+      `keys_read_as_words_off_macos`; three keymap tests now use the
+      platform's defaults (they failed on Linux first).
 - Xvfb quirk (test only): with no window manager gpui never draws its first
   frame until a visibility change; `run.sh` unmaps and maps the window.
 - [x] [P2] Bump the pinned adapter deliberately (2026-11-29,
