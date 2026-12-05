@@ -1049,8 +1049,12 @@ zoomed-out overlap fixes all landed. The user asked to fix 1–5 and 8:
       offered just below.
 - [ ] 4. The demo's terminals are real login shells showing user@host.
 - [ ] 5. Zoomed-out summaries cut to ~3 words ("write…").
-- [ ] 8. "⌘⇧enter" spelled out; swarm-header buttons peek under the top
+- [x] 8. "⌘⇧enter" spelled out; swarm-header buttons peek under the top
       bar; a "Settings" heading under a window titled Settings.
+      `fix/review-polish`: macOS labels draw named keys as symbols
+      (`keymap::symbols`: ↩ ⎋ ⇥; gpui leaves them as words); a 16px fade
+      (solid for 8) under the top bar hides slivers of anything scrolled
+      almost out of view; the Settings sidebar heading is gone.
 - Not taken now: 6. the dashed spawned-by line isn't explained; 7. the
   root card's header has no name.
 

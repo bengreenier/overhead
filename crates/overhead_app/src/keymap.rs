@@ -453,9 +453,26 @@ pub fn binding_text(binding: &KeyBinding) -> String {
 /// "ctrl-shift-K".
 fn show(k: &Keystroke) -> String {
     if cfg!(target_os = "macos") {
-        k.to_string()
+        symbols(k)
     } else {
         words(k)
+    }
+}
+
+/// gpui's macOS spelling, with the keys it leaves as words drawn as the
+/// symbols macOS menus use ("⌘⇧enter" → "⌘⇧↩").
+fn symbols(k: &Keystroke) -> String {
+    let text = k.to_string();
+    let symbol = match k.key.as_str() {
+        "enter" => "↩",
+        "escape" => "⎋",
+        "tab" => "⇥",
+        "space" => "Space",
+        _ => return text,
+    };
+    match text.strip_suffix(k.key.as_str()) {
+        Some(mods) => format!("{mods}{symbol}"),
+        None => text,
     }
 }
 
@@ -636,6 +653,20 @@ mod tests {
         assert!(o.is_empty(), "{o:?}");
         change(&mut o, "quit", &KeyChange::Remove);
         assert_eq!(o.get("quit"), Some(&Vec::new()));
+    }
+
+    #[test]
+    fn named_keys_are_symbols_on_macos() {
+        let k = |s: &str| symbols(&Keystroke::parse(s).unwrap());
+        assert!(
+            k("cmd-shift-enter").ends_with('↩'),
+            "{}",
+            k("cmd-shift-enter")
+        );
+        assert!(!k("cmd-shift-enter").contains("enter"));
+        assert!(k("cmd-escape").ends_with('⎋'));
+        // Letters keep gpui's spelling.
+        assert_eq!(k("cmd-k"), Keystroke::parse("cmd-k").unwrap().to_string());
     }
 
     #[test]

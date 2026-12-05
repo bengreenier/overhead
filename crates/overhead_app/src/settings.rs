@@ -1862,15 +1862,7 @@ impl Render for SettingsOverlay {
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.surface)
-            .child(
-                div()
-                    .px_2()
-                    .pb_2()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child("Settings"),
-            )
+            // No "Settings" heading: the window's title already says it.
             .children(Section::ALL.into_iter().map(|section| {
                 let active = section == self.section;
                 div()
