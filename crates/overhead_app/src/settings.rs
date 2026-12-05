@@ -187,6 +187,8 @@ pub enum SettingChange {
     AgentModel(&'static str),
     AgentTools(AgentTools),
     MetaProvider(crate::meta::Provider),
+    /// Minutes between metadata refreshes (0: turn ends only).
+    MetaRefresh(u32),
     LabelPicker(crate::meta::LabelPicker),
     JevProvider(crate::jev::JevProvider),
     /// The ACP agent to run (`None`: find it automatically).
@@ -264,6 +266,9 @@ pub struct Settings {
     pub meta_names: bool,
     pub meta_labels: bool,
     pub meta_summary: bool,
+    /// Also redo names, labels and notes whose conversation changed, every
+    /// this many minutes, while agents work too (0: only at turn ends).
+    pub meta_refresh_minutes: u32,
     /// Who picks status labels.
     pub label_picker: crate::meta::LabelPicker,
     /// The status labels it may apply.
@@ -329,6 +334,7 @@ impl Default for Settings {
             meta_names: true,
             meta_labels: true,
             meta_summary: true,
+            meta_refresh_minutes: 15,
             label_picker: crate::meta::LabelPicker::Jev,
             label_vocabulary: ["blocked", "needs review", "done", "risky"]
                 .map(String::from)
@@ -444,6 +450,7 @@ impl Settings {
             SettingChange::AgentMode(m) => self.agent_mode = m,
             SettingChange::AgentTools(t) => self.agent_tools = t,
             SettingChange::MetaProvider(p) => self.meta_provider = p,
+            SettingChange::MetaRefresh(m) => self.meta_refresh_minutes = m,
             SettingChange::LabelPicker(p) => self.label_picker = p,
             SettingChange::JevProvider(p) => self.jev_provider = p,
             SettingChange::AgentModel(m) => self.agent_model = m.into(),
@@ -474,6 +481,7 @@ impl Settings {
             SettingChange::AgentMode(m) => self.agent_mode == m,
             SettingChange::AgentTools(t) => self.agent_tools == t,
             SettingChange::MetaProvider(p) => self.meta_provider == p,
+            SettingChange::MetaRefresh(m) => self.meta_refresh_minutes == m,
             SettingChange::LabelPicker(p) => self.label_picker == p,
             SettingChange::JevProvider(p) => self.jev_provider == p,
             SettingChange::AgentModel(m) => self.agent_model == m,
@@ -656,7 +664,7 @@ pub fn definitions() -> Vec<SettingDef> {
             section: Section::Agents,
             title: "Names and labels by",
             description: "Who keeps names, labels and notes up to date.",
-            details: "A metadata model runs at turn ends, so the agents can be Claude while a local model does the naming; anything you name, label or write yourself is left alone. Model and endpoint: meta_model / meta_endpoint in settings.toml (Ollama: gemma4:latest; Anthropic: claude-haiku-5-5); key: OVERHEAD_META_API_KEY (or ANTHROPIC_API_KEY).",
+            details: "A metadata model runs at turn ends (and every few minutes, see Refresh), so the agents can be Claude while a local model does the naming; anything you name, label or write yourself is left alone. Model and endpoint: meta_model / meta_endpoint in settings.toml (Ollama: gemma4:latest; Anthropic: claude-haiku-5-5); key: OVERHEAD_META_API_KEY (or ANTHROPIC_API_KEY).",
             control: Control::Choice(|| {
                 crate::meta::Provider::ALL
                     .into_iter()
@@ -668,7 +676,7 @@ pub fn definitions() -> Vec<SettingDef> {
             section: Section::Agents,
             title: "Keep names up to date",
             description: "Name sessions, forks and swarms as they go.",
-            details: "Session titles after the first reply and as the conversation grows, names for forks, and names for swarms still called swarm-N. Needs a metadata model.",
+            details: "Session titles after the first reply and as the conversation grows, names for forks, and names for swarms still called swarm-N (or whose goal changed). With Refresh on, names follow what the conversation has become. Needs a metadata model.",
             control: Control::Toggle(BoolSetting::MetaNames),
         },
         SettingDef {
@@ -708,6 +716,23 @@ pub fn definitions() -> Vec<SettingDef> {
             description: "A short \"where this stands\" note on each session.",
             details: "Updated at turn ends, only on sessions without a note of yours.",
             control: Control::Toggle(BoolSetting::MetaSummary),
+        },
+        SettingDef {
+            section: Section::Agents,
+            title: "Refresh names and notes",
+            description: "Redo titles, names, labels and notes as work goes on.",
+            details: "Every so often, anything whose conversation changed since it was last named, labelled or summarized is done again, including sessions whose agents are still working. Unchanged sessions cost nothing. Turn ends only: names settle (titles again at 2, 4, 8 … turns) and working sessions wait for their turn to end. Needs a metadata model.",
+            control: Control::Choice(|| {
+                [
+                    (0, "Turn ends only"),
+                    (5, "Every 5 minutes"),
+                    (15, "Every 15 minutes"),
+                    (60, "Every hour"),
+                ]
+                .into_iter()
+                .map(|(m, label)| (label.into(), SettingChange::MetaRefresh(m)))
+                .collect()
+            }),
         },
         SettingDef {
             section: Section::Agents,

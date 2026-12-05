@@ -90,6 +90,7 @@ const ALL_JOBS: crate::meta::Jobs = crate::meta::Jobs {
     names: true,
     labels: true,
     summary: true,
+    refresh: None,
 };
 
 #[test]

@@ -388,11 +388,45 @@ pub struct MetaState {
     pub labeled_at: Vec<(SessionId, u64)>,
     #[serde(default)]
     pub summarized_at: Vec<(SessionId, u64)>,
+    /// For periodic refresh: when each job last ran and on what, by
+    /// [`Job::key`].
+    #[serde(default)]
+    pub refreshed: Vec<Refreshed>,
+}
+
+/// When a job last ran (unix seconds) and the fingerprint it ran on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Refreshed {
+    pub kind: u8,
+    pub subject: u64,
+    pub at: u64,
+    pub print: u64,
 }
 
 impl MetaState {
     pub fn is_empty(&self) -> bool {
         *self == MetaState::default()
+    }
+
+    /// Remember that the job with `key` ran at `at` on `print`.
+    pub fn ran(&mut self, key: (u8, u64), at: u64, print: u64) {
+        let (kind, subject) = key;
+        match self
+            .refreshed
+            .iter_mut()
+            .find(|r| (r.kind, r.subject) == key)
+        {
+            Some(r) => {
+                r.at = at;
+                r.print = print;
+            }
+            None => self.refreshed.push(Refreshed {
+                kind,
+                subject,
+                at,
+                print,
+            }),
+        }
     }
 }
 
@@ -403,14 +437,17 @@ pub enum Job {
     Title {
         session: SessionId,
         turns: usize,
+        print: u64,
         transcript: String,
     },
     BranchName {
         branch: Target,
+        print: u64,
         transcript: String,
     },
     SwarmName {
         swarm: SwarmId,
+        print: u64,
         goal: String,
     },
     Labels {
@@ -430,12 +467,29 @@ impl Job {
     pub fn key(&self) -> (u8, u64) {
         match self {
             Job::Title { session, .. } => (0, session.0),
-            Job::BranchName { branch, .. } => (1, branch.session.0 << 20 | branch.node.0),
+            Job::BranchName { branch, .. } => branch_key(branch),
             Job::SwarmName { swarm, .. } => (2, swarm.0),
             Job::Labels { session, .. } => (3, session.0),
             Job::Summary { session, .. } => (4, session.0),
         }
     }
+}
+
+impl Job {
+    /// The fingerprint of what it ran on.
+    pub fn print(&self) -> u64 {
+        match self {
+            Job::Title { print, .. }
+            | Job::BranchName { print, .. }
+            | Job::SwarmName { print, .. }
+            | Job::Labels { print, .. }
+            | Job::Summary { print, .. } => *print,
+        }
+    }
+}
+
+fn branch_key(branch: &Target) -> (u8, u64) {
+    (1, branch.session.0 << 20 | branch.node.0)
 }
 
 /// Which jobs are on.
@@ -444,6 +498,18 @@ pub struct Jobs {
     pub names: bool,
     pub labels: bool,
     pub summary: bool,
+    /// Periodic refresh, if on.
+    pub refresh: Option<Refresh>,
+}
+
+/// Periodic refresh: anything whose conversation (or swarm goal) changed
+/// since its job last ran is redone once `every` seconds have passed, also
+/// while agents are working. Without it, jobs run only at turn ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Refresh {
+    /// Unix seconds.
+    pub now: u64,
+    pub every: u64,
 }
 
 /// What's worth asking now (every job; the app takes a few at a time with
@@ -487,7 +553,9 @@ fn fill_transcript(board: &Board, job: &mut Job) {
                 *transcript = self::transcript(&active_path(root), 6000);
             }
         }
-        Job::BranchName { branch, transcript } => {
+        Job::BranchName {
+            branch, transcript, ..
+        } => {
             if let Some(node) = root(branch.session).and_then(|r| r.find(branch.node)) {
                 *transcript = self::transcript(&[node], 3000);
             }
@@ -529,6 +597,17 @@ fn find_jobs(
     let summarized: HashSet<SessionId> = state.summarized.iter().copied().collect();
     let labeled_at: HashMap<SessionId, u64> = state.labeled_at.iter().copied().collect();
     let summarized_at: HashMap<SessionId, u64> = state.summarized_at.iter().copied().collect();
+    let refreshed: HashMap<(u8, u64), (u64, u64)> = state
+        .refreshed
+        .iter()
+        .map(|r| ((r.kind, r.subject), (r.at, r.print)))
+        .collect();
+    // Due for a periodic refresh: ran before, on something else, long enough ago.
+    let due = |key: (u8, u64), print: u64| match (jobs.refresh, refreshed.get(&key)) {
+        (Some(r), Some(&(at, last))) => last != print && r.now >= at.saturating_add(r.every),
+        _ => false,
+    };
+    let refreshing = jobs.refresh.is_some();
     let noted: HashSet<Subject> = board
         .annotations
         .iter()
@@ -548,7 +627,9 @@ fn find_jobs(
         let SessionBody::Agent(agent) = &session.body else {
             continue;
         };
-        if any_live(&agent.root) {
+        // Working agents are looked at only by periodic refresh.
+        let live = any_live(&agent.root);
+        if live && !refreshing {
             continue;
         }
         let path = active_path(&agent.root);
@@ -565,15 +646,23 @@ fn find_jobs(
             continue;
         }
         let subject = Subject::Session(session.id);
+        let print = output_print(&path);
         if jobs.names && !human_named.contains(&subject) {
             let last = titled.get(&session.id).copied();
-            // First reply, then again as the conversation grows (2, 4, 8 … turns).
-            if last.is_none_or(|t| turns >= (t * 2).max(t + 1)) {
+            // At rest: the first reply, then again as the conversation grows
+            // (2, 4, 8 … turns). Working: a first title, then refreshes.
+            let regular = if live {
+                last.is_none()
+            } else {
+                last.is_none_or(|t| turns >= (t * 2).max(t + 1))
+            };
+            if regular || due((0, session.id.0), print) {
                 push(
                     &mut out,
                     Job::Title {
                         session: session.id,
                         turns,
+                        print,
                         transcript: String::new(),
                     },
                 );
@@ -587,23 +676,36 @@ fn find_jobs(
                     node: node.id,
                 };
                 if node.id == agent.root.id
-                    || named_branches.contains(&t)
                     || human_named.contains(&Subject::branch(&t))
                     || !node.entries.iter().any(|e| e.kind == EntryKind::Message)
                 {
+                    return;
+                }
+                let print = output_print(&[node]);
+                // Named once, then again only when refresh finds it changed.
+                if named_branches.contains(&t) && !due(branch_key(&t), print) {
                     return;
                 }
                 push(
                     &mut out,
                     Job::BranchName {
                         branch: t,
+                        print,
                         transcript: String::new(),
                     },
                 );
             });
         }
-        let print = output_print(&path);
-        if jobs.labels && labeled_at.get(&session.id) != Some(&print) {
+        // At rest: whenever the conversation changed. Working: once, then
+        // refreshes.
+        let changed = |at: &HashMap<SessionId, u64>| {
+            if live {
+                !at.contains_key(&session.id)
+            } else {
+                at.get(&session.id) != Some(&print)
+            }
+        };
+        if jobs.labels && (changed(&labeled_at) || due((3, session.id.0), print)) {
             push(
                 &mut out,
                 Job::Labels {
@@ -614,7 +716,7 @@ fn find_jobs(
             );
         }
         if jobs.summary
-            && summarized_at.get(&session.id) != Some(&print)
+            && (changed(&summarized_at) || due((4, session.id.0), print))
             && (!noted.contains(&subject) || summarized.contains(&session.id))
         {
             push(
@@ -629,23 +731,96 @@ fn find_jobs(
     }
     if jobs.names {
         for swarm in &board.swarms {
-            if state.named_swarms.contains(&swarm.id)
-                || human_named.contains(&Subject::Swarm(swarm.id))
-                || swarm.goal.trim().is_empty()
-                || !is_default_swarm_name(&swarm.name)
-            {
+            if human_named.contains(&Subject::Swarm(swarm.id)) || swarm.goal.trim().is_empty() {
                 continue;
             }
-            push(
-                &mut out,
-                Job::SwarmName {
-                    swarm: swarm.id,
-                    goal: swarm.goal.clone(),
-                },
-            );
+            let print = goal_print(&swarm.goal);
+            // Placeholder names get one; a model's name follows a new goal.
+            let wanted = if state.named_swarms.contains(&swarm.id) {
+                due((2, swarm.id.0), print)
+            } else {
+                is_default_swarm_name(&swarm.name)
+            };
+            if wanted {
+                push(
+                    &mut out,
+                    Job::SwarmName {
+                        swarm: swarm.id,
+                        print,
+                        goal: swarm.goal.clone(),
+                    },
+                );
+            }
         }
     }
     out
+}
+
+fn goal_print(goal: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    goal.trim().hash(&mut h);
+    h.finish()
+}
+
+/// Start tracking, for periodic refresh, what was named, labelled or
+/// summarized before it was on (or before this version): as of `now`, on
+/// what's there now, so turning refresh on redoes only what changes from
+/// here instead of everything at once. Returns whether anything was added.
+pub fn track_existing(board: &Board, state: &mut MetaState, now: u64) -> bool {
+    use std::collections::HashSet;
+    let known: HashSet<(u8, u64)> = state
+        .refreshed
+        .iter()
+        .map(|r| (r.kind, r.subject))
+        .collect();
+    let mut add: Vec<((u8, u64), u64)> = Vec::new();
+    let path_print = |session: SessionId| match &board.session(session)?.body {
+        SessionBody::Agent(agent) => Some(output_print(&active_path(&agent.root))),
+        SessionBody::Terminal(_) => None,
+    };
+    for &(session, _) in &state.titled {
+        let key = (0, session.0);
+        if !known.contains(&key)
+            && let Some(p) = path_print(session)
+        {
+            add.push((key, p));
+        }
+    }
+    for branch in &state.named_branches {
+        let key = branch_key(branch);
+        if known.contains(&key) {
+            continue;
+        }
+        let node = match board.session(branch.session).map(|s| &s.body) {
+            Some(SessionBody::Agent(agent)) => agent.root.find(branch.node),
+            _ => None,
+        };
+        if let Some(node) = node {
+            add.push((key, output_print(&[node])));
+        }
+    }
+    for swarm in &state.named_swarms {
+        let key = (2, swarm.0);
+        if !known.contains(&key)
+            && let Some(s) = board.swarms.iter().find(|s| s.id == *swarm)
+        {
+            add.push((key, goal_print(&s.goal)));
+        }
+    }
+    // Labels and summaries know what they last ran on.
+    for (kind, list) in [(3u8, &state.labeled_at), (4, &state.summarized_at)] {
+        for &(session, print) in list {
+            if !known.contains(&(kind, session.0)) {
+                add.push(((kind, session.0), print));
+            }
+        }
+    }
+    let changed = !add.is_empty();
+    for (key, print) in add {
+        state.ran(key, now, print);
+    }
+    changed
 }
 
 /// "swarm-3": the app's placeholder name.
@@ -750,6 +925,7 @@ mod tests {
             names: true,
             labels: true,
             summary: true,
+            refresh: None,
         };
         // Still working: nothing.
         assert!(meta_jobs(&board, &MetaState::default(), jobs).is_empty());
@@ -840,5 +1016,147 @@ mod tests {
                 .any(|j| matches!(j, Job::SwarmName { .. }))
         );
         let _ = Entry::new(EntryKind::User, "");
+    }
+
+    #[test]
+    fn refresh_redoes_what_changed_once_the_interval_passes() {
+        let say = |board: &mut Board, t: &Target, id: &str, text: &str, status| {
+            board.apply(AgentUpdate::Chunk {
+                target: t.clone(),
+                kind: EntryKind::Message,
+                id: Some(id.into()),
+                text: text.into(),
+            });
+            board.apply(AgentUpdate::SetStatus {
+                target: t.clone(),
+                status,
+            });
+        };
+        let jobs = |refresh: Option<Refresh>| Jobs {
+            names: true,
+            labels: true,
+            summary: true,
+            refresh,
+        };
+        let every = |now| Some(Refresh { now, every: 900 });
+        let kinds = |js: &[Job]| -> Vec<u8> { js.iter().map(|j| j.key().0).collect() };
+
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Speed up cold start", "m");
+        // Working, never named: refresh names it and notes it right away;
+        // turn ends only waits.
+        say(&mut board, &t, "a", "Profiling startup.", Status::Running);
+        let state = MetaState::default();
+        assert!(meta_jobs(&board, &state, jobs(None)).is_empty());
+        let first = meta_jobs(&board, &state, jobs(every(1_000)));
+        assert_eq!(kinds(&first), [0, 3, 4], "{first:?}");
+
+        // Done once at t=1000 on what was there.
+        let mut state = MetaState {
+            titled: vec![(t.session, 1)],
+            labeled_at: vec![(t.session, first[1].print())],
+            summarized_at: vec![(t.session, first[2].print())],
+            ..Default::default()
+        };
+        for j in &first {
+            state.ran(j.key(), 1_000, j.print());
+        }
+        assert!(
+            meta_jobs(&board, &state, jobs(every(5_000))).is_empty(),
+            "unchanged"
+        );
+        // It changes while working: nothing before the interval, all three after.
+        say(
+            &mut board,
+            &t,
+            "b",
+            "Lazy-loading the plugin registry.",
+            Status::Running,
+        );
+        assert!(meta_jobs(&board, &state, jobs(every(1_899))).is_empty());
+        assert_eq!(
+            kinds(&meta_jobs(&board, &state, jobs(every(1_900)))),
+            [0, 3, 4]
+        );
+        // Turn ends only: a working session is left alone.
+        assert!(meta_jobs(&board, &state, jobs(None)).is_empty());
+
+        // A model-named swarm follows a new goal; a person's name never moves.
+        let s = board.create_swarm("swarm-1");
+        board.update_loop(s, &crate::loops::LoopChange::Goal("Cut cold start".into()));
+        let named = meta_jobs(&board, &MetaState::default(), jobs(None));
+        let swarm_job = named.iter().find(|j| j.key().0 == 2).unwrap().clone();
+        board.rename_swarm(s, "cold-start");
+        let mut state = MetaState {
+            named_swarms: vec![s],
+            ..Default::default()
+        };
+        state.ran(swarm_job.key(), 1_000, swarm_job.print());
+        let swarm_jobs = |b: &Board, st: &MetaState, now| {
+            meta_jobs(b, st, jobs(every(now)))
+                .into_iter()
+                .filter(|j| j.key().0 == 2)
+                .count()
+        };
+        assert_eq!(swarm_jobs(&board, &state, 9_000), 0, "same goal");
+        board.update_loop(s, &crate::loops::LoopChange::Goal("Cut memory use".into()));
+        assert_eq!(swarm_jobs(&board, &state, 1_100), 0, "too soon");
+        assert_eq!(swarm_jobs(&board, &state, 9_000), 1);
+        state.human_named.push(Subject::Swarm(s));
+        assert_eq!(swarm_jobs(&board, &state, 9_000), 0, "a person's name");
+    }
+
+    #[test]
+    fn refresh_starts_from_what_is_there_when_turned_on() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "Fix the flaky test", "m");
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("a".into()),
+            text: "Fixed the race.".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        let jobs = Jobs {
+            names: true,
+            labels: false,
+            summary: false,
+            refresh: Some(Refresh {
+                now: 50_000,
+                every: 60,
+            }),
+        };
+        // Titled by an older version: no record of when.
+        let mut state = MetaState {
+            titled: vec![(t.session, 1)],
+            ..Default::default()
+        };
+        assert!(track_existing(&board, &mut state, 50_000));
+        assert!(!track_existing(&board, &mut state, 50_100), "once");
+        assert!(
+            meta_jobs(&board, &state, jobs).is_empty(),
+            "nothing changed"
+        );
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: Some("b".into()),
+            text: "Also the timeout.".into(),
+        });
+        let later = Jobs {
+            refresh: Some(Refresh {
+                now: 50_060,
+                every: 60,
+            }),
+            ..jobs
+        };
+        assert!(
+            meta_jobs(&board, &state, later)
+                .iter()
+                .any(|j| matches!(j, Job::Title { .. }))
+        );
     }
 }
