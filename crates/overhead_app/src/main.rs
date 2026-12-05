@@ -209,6 +209,13 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         bridge::run_client();
     }
+    // `overhead demo-shell <name> <dir>`: the demo's stand-in for a shell.
+    if std::env::args().nth(1).as_deref() == Some("demo-shell") {
+        let mut args = std::env::args().skip(2);
+        let name = args.next().unwrap_or_default();
+        let dir = args.next().unwrap_or_else(|| "~".into());
+        mock::demo_shell(&name, &dir);
+    }
     let launch = parse_args();
     Application::new()
         .with_assets(assets::Assets)

@@ -646,3 +646,64 @@ mod stress_tests {
         assert!(none.is_empty(), "live=0 streams nothing");
     }
 }
+
+/// The demo's terminals: canned output under a generic prompt, then
+/// anything typed is answered, not run. Runs as `overhead demo-shell`
+/// inside the terminal's PTY (which echoes and edits the line), so the
+/// demo never starts your shell or shows your user@host.
+pub fn demo_shell(name: &str, dir: &str) -> ! {
+    use std::io::{BufRead, Write};
+    let prompt = format!("\x1b[32mdemo@overhead\x1b[0m \x1b[34m{dir}\x1b[0m % ");
+    let mut out = std::io::stdout();
+    let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    // What it's "running", as a shell's title would say.
+    if name == "bench" {
+        let _ = write!(out, "\x1b]0;cargo bench\x07");
+    }
+    let lines: &[&str] = if name == "bench" {
+        &[
+            "cargo bench --bench startup",
+            "   \x1b[32mCompiling\x1b[0m overhead v0.1.0",
+            "    \x1b[32mFinished\x1b[0m `bench` profile [optimized] in 41.2s",
+            "     \x1b[32mRunning\x1b[0m benches/startup.rs",
+            "cold start              time:   [418.2 ms \x1b[1m420.6 ms\x1b[0m 423.1 ms]",
+            "                        change: [\x1b[32m-43.9% -43.2% -42.4%\x1b[0m] (p = 0.00 < 0.05)",
+            "                        Performance has \x1b[32mimproved\x1b[0m.",
+        ]
+    } else {
+        &[]
+    };
+    if let Some((command, rest)) = lines.split_first() {
+        let _ = write!(out, "{prompt}");
+        let _ = out.flush();
+        pause(400);
+        let _ = writeln!(out, "{command}");
+        for line in rest {
+            pause(150);
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\x1b[2mThis is the demo: nothing you type here runs. Open a repository for a real shell.\x1b[0m"
+    );
+    let stdin = std::io::stdin();
+    loop {
+        let _ = write!(out, "{prompt}");
+        let _ = out.flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) | Err(_) => std::process::exit(0),
+            Ok(_) => {}
+        }
+        let command = line.trim();
+        match command {
+            "" => {}
+            "exit" | "logout" => std::process::exit(0),
+            _ => {
+                let word = command.split_whitespace().next().unwrap_or(command);
+                let _ = writeln!(out, "{word}: not run (this is the demo)");
+            }
+        }
+    }
+}

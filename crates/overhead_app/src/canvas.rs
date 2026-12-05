@@ -2937,6 +2937,7 @@ fn push_session(
             annotation,
             paint.keys.palette.as_deref(),
             paint.card_header,
+            paint.stars,
         ));
     }
 
@@ -3781,6 +3782,7 @@ fn render_card(
     annotation: Option<&crate::model::Annotation>,
     palette_keys: Option<&str>,
     card_header: f32,
+    stars: &[(f32, f32)],
 ) -> AnyElement {
     let z = cam.zoom;
     let (detail, cost) = match &session.body {
@@ -3906,7 +3908,10 @@ fn render_card(
                 })
                 .unwrap_or_default();
             let line_h = LOD_TEXT + 4.;
-            let width = r.w.max(60.);
+            // As wide as its card at most, and never past halfway to the
+            // star beside it: a long last line ran into the next caption.
+            let width =
+                caption_width(Rect::new(sx - 30., sy - 10., 60., 20.), stars).min(r.w.max(60.));
             div()
                 .absolute()
                 .left(px(sx - width / 2.))

@@ -2441,18 +2441,35 @@ impl Workspace {
 
     /// Start (or restart) the shell behind terminal session `id`.
     fn start_terminal(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        let Some((cwd, size)) = self.board.read(cx).session(id).and_then(|s| match &s.body {
-            SessionBody::Terminal(t) => Some((
-                t.cwd.clone(),
-                GridSize {
-                    cols: t.cols,
-                    rows: t.rows,
-                },
-            )),
-            SessionBody::Agent(_) => None,
-        }) else {
+        let Some((cwd, size, title)) =
+            self.board.read(cx).session(id).and_then(|s| match &s.body {
+                SessionBody::Terminal(t) => Some((
+                    t.cwd.clone(),
+                    GridSize {
+                        cols: t.cols,
+                        rows: t.rows,
+                    },
+                    s.title.clone(),
+                )),
+                SessionBody::Agent(_) => None,
+            })
+        else {
             return;
         };
+        // The demo never starts your shell: a scripted stand-in plays its
+        // part (a real login shell showed your user@host, in your home).
+        let demo = cx
+            .try_global::<crate::settings::AgentInfo>()
+            .is_some_and(|i| i.demo);
+        let program = demo
+            .then(|| std::env::current_exe().ok())
+            .flatten()
+            .map(|exe| {
+                (
+                    exe.to_string_lossy().into_owned(),
+                    vec!["demo-shell".to_string(), title.to_string(), cwd.clone()],
+                )
+            });
         // A restart keeps what the old shell showed; a relaunch what was
         // saved last time.
         let history = self
@@ -2467,7 +2484,7 @@ impl Workspace {
                     .and_then(|p| crate::persist::load_scrollback(&p.path, id.0))
             });
         let started = self.terminals.update(cx, |t, cx| {
-            t.open(id, None, &cwd, size, history.as_deref(), cx)
+            t.open(id, program.as_ref(), &cwd, size, history.as_deref(), cx)
         });
         self.board.update(cx, |board, cx| {
             let changed = match started {
