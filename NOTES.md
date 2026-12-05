@@ -935,6 +935,12 @@ project.
       (xclip), htop mouse click (F10 Quit), restore after relaunch, palette
       resize to 80×24 + restart, Super+E/Super+N, box drawing.
       Not covered: Wayland, real IME (fcitx/ibus), HiDPI scale, OSC 52 copy.
+- [ ] [P1] Linux shortcuts use Super (shown ❖): gpui's "cmd" is the logo
+      key there. Desktops claim many of these (GNOME: Super+L locks the
+      screen, Super+V opens notifications, Super alone opens Activities), so
+      "❖L to type" would lock the screen. Needs a decision: Ctrl-based
+      defaults on Linux (conflicts with terminal Ctrl keys; most Linux
+      terminals use Ctrl+Shift) or keep Super and document it.
 - [x] [P1] Linux shortcuts used Super (shown ❖): gpui's "cmd" is the logo
       key there, and desktops claim many (GNOME: Super+L locks the screen).
       User's call (2026-12-05): Ctrl+Shift by default. `feat/linux-ctrl-shift`
