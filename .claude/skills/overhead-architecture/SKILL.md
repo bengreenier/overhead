@@ -134,7 +134,7 @@ The canvas draws the same scene at three levels of detail (`canvas.rs`):
 - **zoom ≥ `LOD_ZOOM` (0.45):** full cards: entries, markdown, terminals.
 - **`FAR_ZOOM` (0.22) ≤ zoom < 0.45:** branches as dots with labels under
   them; cluster titles at a fixed screen size (`LOD_TEXT`).
-- **zoom < `FAR_ZOOM`:** stars only.
+- **zoom < `FAR_ZOOM`:** branch dots only.
 
 Below `LOD_ZOOM` the board is laid out *again* in compact mode
 (`LayoutConfig::compact`, setting "Compact when zoomed out"): node heights

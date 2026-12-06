@@ -1288,6 +1288,28 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Redesign: Graphite, the category standard (2026-12-06)
+
+- Asked for a cybercore redesign; the direction round (The Cyber Homepage /
+  Net Void / Circuit Transit) ended with the user taking the category
+  standard, craft bar Zed and Raycast. Recorded as a brand commitment in
+  PRODUCT.md; direction contract in `.impeccable/surfaces/`.
+- Built: graphite palette in `theme.rs` (blue = running and accent, amber =
+  needs you, red = failed, done neutral; notices no longer amber). The
+  starfield became a world-space dot grid (`paint_grid`, 24-unit lattice
+  doubling as you zoom out). Swarm nebulae became flat, rounded section
+  tints. Status dots, card halos, terminal dots and spark heads no longer
+  glow; the card's border is its one elevation (radius 12). Settings: "Canvas
+  grid", "Swarm areas"; the black-hole intro is off by default.
+- Card header actions (ask, changes, note) float over the header's right end
+  as a raised toolbar on hover; an always-laid-out hidden row had truncated
+  every branch name.
+- DESIGN.md rewritten ("Graphite", with tokens). README media in `docs/media/`
+  recaptured (6 stills, 2 GIFs, keybindings) and alt text updated.
+- Review: no shipped finish-reviewer agent exists in this harness, so the
+  review was an in-thread pass over the captures (near / fit / far, palette,
+  find, help, plan, settings).
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).

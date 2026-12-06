@@ -1,54 +1,67 @@
-# Design: Long Exposure
+# Design: Graphite
 
-The board is the night sky photographed over time: agents are stars, and
-what they just did is the light they leave behind. Chosen 2026-11-25 from the
-user's "galaxy of thoughts / neurons" brief (see PRODUCT.md). Tokens live in
-`crates/overhead_app/src/theme.rs`; canvas rendering in `canvas.rs`.
+overhead looks like a first-party dark developer tool: a calm graphite
+workspace where only state carries colour. Chosen 2026-12-05 as the category
+standard, played straight (over three cybercore renditions); the craft bar is
+Zed and Raycast. It replaced "Long Exposure" (the board as a night sky).
+Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
+`canvas.rs`.
+
+## Tokens
+
+| Token | Value | Use |
+|---|---|---|
+| `background` | `#16171a` | canvas and window ground |
+| `surface` | `#1f2024` | cards, panels, composer |
+| `surface_raised` | `#27292e` | user messages, chips, palette, hover toolbars |
+| `border` | `#303238` | card and panel hairlines |
+| `border_strong` | `#3e4148` | controls, toolbar outlines |
+| `text` | `#e8e9eb` | primary text |
+| `text_muted` | `#a9adb4` | secondary text, done state, notices |
+| `text_faint` | `#8c9098` | hints, idle state (≥4.5:1 on `surface`) |
+| `accent` | `#5b9cff` | focus, links, and the running state |
+| `selection` | `#e8e9eb` | the selected card's outline (neutral) |
+| `grid` | white at 9% | canvas dots |
+| running | `#5b9cff` | working |
+| needs you | `#f5a524` (blocked `#f59324`) | the only warm colour |
+| failed | `#f26b6b` | the only red |
+| done | `#a9adb4` | quiet: not a hue |
+| diff added | `#6fcf8f` | added lines (diffs only) |
+| swarm areas | blue / violet / teal / rose at 4–4.5% | section tints, cycled per swarm |
 
 ## Rules
 
-- **One warm colour.** Amber (`#ffb547`, blocked `#ffa04d`) means "needs
-  you" and nothing else is warm. Running is cyan `#7fd4ff`, failed is red
-  `#ff6b6b`, done is quiet starlight `#cdd6f0`, idle is faint.
-- **Only change moves.** New output sends one spark down the branch's
-  connection (`SPARK_SECS`); needs-you pulses. A still sky means nothing is
-  happening. No ambient animation.
+- **Only state is coloured.** Blue means working, amber means "needs you",
+  red means failed. Everything else (done, idle, chrome, notices) is a
+  neutral. Labels keep their own chip colours.
+- **One elevation per element.** Cards are a 1px hairline (state-coloured
+  when working or needing you; 2px neutral when selected), radius 12, no
+  shadow and no glow. Overlays that float (palette, review, asides) take the
+  raised surface. No zero-offset coloured halos anywhere.
+- **The canvas.** A world-space dot grid (1.5px dots on a 24-unit lattice,
+  doubling as you zoom out so dots stay 16–32px apart); Settings → Canvas
+  "Canvas grid". Each outermost swarm sits on a flat, rounded section area
+  of its tint ("Swarm areas").
 - **Three honest zoom bands**, never a blurry miniature between them:
-  - *Far* (< `FAR_ZOOM` 22%): swarm names, nebulae, branches as stars
-    (size = output, colour = state) joined by constellation lines; terminals
-    are single stars.
-  - *Middle* (< `LOD_ZOOM` 45%): stars gain name, state and latest line;
-    session titles float with a glowing dot. Screen-size text (`LOD_TEXT`).
-  - *Near*: full cards on the sky. Agent sessions are a floating title over
-    their branch cards (no box); terminals keep a solid card.
-- **Cards stay crisp.** Solid `surface` cards; no glow or haze over text.
-  Working and waiting cards give off a soft light of their status colour;
-  finished cards are quiet. Selection is a neutral light outline.
-- **The galaxy is always findable.** Off-screen branches that need you are
-  amber beacons pinned to the screen edge; click to fly there.
-- **Background.** `#070a14` sky, a two-layer parallax starfield (the
-  "Background stars" setting), a soft nebula per swarm (blurred shadow; gpui
-  has no radial gradient).
-- **Type.** System UI sans; roles at 100%: group 16 medium, session 14
-  medium, branch 12, status/meta 11, nothing under 10. Every text colour is
-  ≥ 5.6:1 on every surface.
-
-- **Opening: released from a black hole.** On launch a black circle inside
-  a soft, breathing ring of light (an Einstein ring; a blurred shadow, no
-  gradients in gpui) holds at the middle of the view while the agent
-  starts (at least 0.8s). Then the galaxy is released over 1.6s: stars
-  leave the ring as short lensed arcs, become themselves and unwind to
-  where they live (decelerating, nearer stars first), the hole shrinks
-  away, connection lines draw in, then swarm areas and titles. The demo
-  board (nothing to wait for) gets a 0.7s quarter-turn unwind with no hole.
-  Every star finishes exactly where it lives; any key, click or scroll
-  skips; Settings → Canvas → "Intro animation" turns it off. The black
-  hole's look was chosen by the user ("omniscient circle") over a
-  realistic edge-on accretion disk — keep it a circle.
-
-- **Long exposure.** A working branch lights its connection from itself
-  back toward its parent: a fifth at once, all of it after five minutes of
-  running, so how long it has worked shows as trail length. Its header
-  says so too ("running · 4m", from a minute in).
-- **Ages.** "done · 4m ago" comes from when the agent last wrote on that
-  branch, saved with the board, so ages outlast a restart.
+  far (< `FAR_ZOOM` 22%) branches are dots joined by lines, sized by output;
+  middle (< `LOD_ZOOM` 45%) dots gain name, state and latest line; near
+  shows full cards.
+- **Hover actions float.** A card header's actions (ask, changes, note)
+  appear on hover as a small raised toolbar over the header's right end;
+  hidden, they take no room from the branch's name.
+- **Only change moves.** New output sends one small dot down the branch's
+  connection; a branch that needs you pulses its ring. A still board means
+  nothing is happening. The launch intro is off by default (Settings →
+  Canvas → "Intro animation").
+- **Working time shows.** A working branch lights its connection back
+  toward its parent, a fifth at once and all of it after five minutes; its
+  header says "running · 4m" from a minute in. "done · 4m ago" comes from
+  when the agent last wrote, saved with the board.
+- **Findable.** Off-screen branches that need you are amber markers pinned
+  to the screen edge; click to fly there.
+- **Type.** UI face Helvetica Neue (no optical sizing, so layout's wrapping
+  is exact); the mono face is picked from the installed monospace families.
+  Roles at 100%: group 16 medium, session 14 medium, branch 12, status and
+  meta 11, nothing under 10.
+- **Diffs.** Review diffs colour code by file type (`syntax.rs`) on a
+  tinted line background for added and removed lines.

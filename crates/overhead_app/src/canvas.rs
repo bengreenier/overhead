@@ -3703,10 +3703,9 @@ fn render_cluster(
         .into_any_element()
 }
 
-/// A swarm's nebula: a soft glow of its colour behind its sessions (only
-/// on outermost clusters; inner ones are just their label). gpui has no
-/// radial gradient, so it's a blurred shadow of an ellipse at the cluster's
-/// centre; the cluster doesn't clip, so it fades out naturally.
+/// A swarm's section area: a faint tint of its colour over the cluster's
+/// whole rect, rounded, behind its sessions (outermost clusters only; inner
+/// ones are just their label).
 fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Option<gpui::Div> {
     if frame.path.len() != 1 {
         return None;
@@ -3717,65 +3716,25 @@ fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Opt
         .bytes()
         .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
     let color = theme.cluster_fill(hue);
-    // A small ellipse at the centre whose wide blur is the whole glow: no
-    // solid core, so it never reads as a shape.
-    let inset_x = r.w * 0.32;
-    let inset_y = r.h * 0.34;
-    let blur = (r.w.min(r.h) * 0.42).max(8.);
-    // At its colour's own strength: doubled, its bright core took faint
-    // captions and the "failed" red under 4.5:1 (as low as 2.8 on teal);
-    // as is, the worst text in it is 4.85:1.
-    let glow = color;
     Some(
         div()
             .absolute()
-            .left(px(inset_x))
-            .top(px(inset_y))
-            .w(px((r.w - 2. * inset_x).max(1.)))
-            .h(px((r.h - 2. * inset_y).max(1.)))
-            .rounded_full()
-            .shadow(vec![gpui::BoxShadow {
-                color: glow,
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(blur),
-                spread_radius: px(blur * 0.35),
-            }]),
+            .left_0()
+            .top_0()
+            .w(px(r.w.max(1.)))
+            .h(px(r.h.max(1.)))
+            .rounded(px((16. * cam.zoom).max(4.)))
+            .bg(color),
     )
 }
 
-/// A status dot that glows like a star: the dot plus a soft halo of its
-/// colour (stronger for states that deserve a look).
+/// A status dot: a solid dot of its state's colour.
 fn star_dot(status: Status, size: f32, theme: &Theme) -> impl IntoElement {
-    let color = theme.status(status);
-    let bright = matches!(
-        status,
-        Status::Running | Status::Waiting | Status::Blocked | Status::Failed
-    );
-    let mut halo = color;
-    halo.a = if bright { 0.75 } else { 0.35 };
     div()
         .flex_none()
         .size(px(size))
         .rounded_full()
-        .bg(color)
-        .shadow(vec![gpui::BoxShadow {
-            color: halo,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(size * if bright { 1.6 } else { 0.9 }),
-            spread_radius: px(0.),
-        }])
-}
-
-/// The soft light a card gives off when it deserves a look.
-fn card_glow(color: Hsla, z: f32) -> Vec<gpui::BoxShadow> {
-    let mut c = color;
-    c.a = 0.28;
-    vec![gpui::BoxShadow {
-        color: c,
-        offset: point(px(0.), px(0.)),
-        blur_radius: px((18. * z).max(4.)),
-        spread_radius: px(0.),
-    }]
+        .bg(theme.status(status))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3880,21 +3839,13 @@ fn render_card(
             (r.x + r.w / 2., r.y + r.h / 2.)
         };
         let core = 3.;
-        let mut halo = color;
-        halo.a = if alive { 0.7 } else { 0.35 };
         let star = div()
             .absolute()
             .left(px(sx - core))
             .top(px(sy - core))
             .size(px(core * 2.))
             .rounded_full()
-            .bg(color)
-            .shadow(vec![gpui::BoxShadow {
-                color: halo,
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(core * 5.),
-                spread_radius: px(core * 0.6),
-            }]);
+            .bg(color);
         let label = (middle && r.w >= 48.).then(|| {
             let word = match exit {
                 None => "running".to_string(),
@@ -4600,9 +4551,6 @@ fn render_star(
     let r = paint.cam.to_screen(a.rect);
     let (sx, sy) = star_point(r);
     let core = star_core(frame);
-    let bright = waiting || frame.status.is_live() || frame.status == Status::Failed;
-    let mut halo = color;
-    halo.a = 0.8;
     let opacity = a.opacity * if frame.collapsed { 0.4 } else { 1.0 };
 
     // Middle band: name, state and the latest line, centred under the star.
@@ -4813,14 +4761,7 @@ fn render_star(
         // yet a board of waiting stars at fit spent half its GPU time on
         // them (p95 7.5 → 3.4 ms a frame without). Colour and the waiting
         // ring still mark them.
-        .when(bright && paint.cam.zoom >= FAR_ZOOM, |d| {
-            d.shadow(vec![gpui::BoxShadow {
-                color: halo,
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(core * 6.),
-                spread_radius: px(core * 0.8),
-            }])
-        });
+;
     let ring = selected.then(|| {
         div()
             .absolute()
@@ -4893,16 +4834,13 @@ fn render_node(
         },
         &paint.cam,
     )
-    .rounded(px(8. * z))
+    .rounded(px(12. * z))
     // Borders scale with zoom so they never eat into the text width layout
-    // measured (see `layout::BORDER_ALLOWANCE`).
+    // measured (see `layout::BORDER_ALLOWANCE`). The border is the card's
+    // one elevation: its state's colour when it's working or needs you.
     .border(px((if selected || waiting { 2. } else { 1. } * z).max(0.5)))
     .border_color(border)
     .bg(theme.surface)
-    // Working and waiting cards give off light; finished ones are quiet.
-    .when((live || waiting) && !paint.lod, |d| {
-        d.shadow(card_glow(status_color, z))
-    })
     .overflow_hidden()
     .font_family(UI_FONT);
 
@@ -4934,10 +4872,21 @@ fn render_node(
                 .tooltip(crate::tooltip::tip(tip))
                 .child(label)
         };
+        // Floating over the header's right end (its status), so hidden
+        // buttons never take room from the branch's name.
         div()
+            .absolute()
+            .right(px(6. * z))
+            .top(px(4. * z))
+            .bottom(px(4. * z))
             .flex()
-            .flex_none()
+            .items_center()
             .gap(px(2. * z))
+            .px(px(3. * z))
+            .rounded(px(6. * z))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
             .opacity(0.)
             .group_hover(header_group.clone(), |s| s.opacity(1.))
             .child(button(
@@ -4961,6 +4910,7 @@ fn render_node(
     });
     let header = div()
         .group(header_group.clone())
+        .relative()
         .flex()
         .items_center()
         .gap(px(6. * z))
@@ -5007,7 +4957,6 @@ fn render_node(
                     None => d,
                 }),
         )
-        .children(header_actions)
         .children(
             paint
                 .annotation(crate::model::Subject::Branch(session, frame.id))
@@ -5119,6 +5068,8 @@ fn render_node(
                 }),
         );
 
+    // Last, so it paints over the header's status.
+    let header = header.children(header_actions);
     let line_h = config.line_height * z;
     let target = Target {
         session,
@@ -5870,64 +5821,43 @@ fn render_rich_line(
     .children(copy)
 }
 
-/// The night sky behind the board: two parallax layers of fixed stars,
-/// deterministic per screen tile so they never shimmer. They drift slower
-/// than the board when you pan (far layer slowest), and keep a constant
-/// density at every zoom.
+/// The canvas's dot grid: dots on a world-space lattice, so it moves with
+/// the board. The spacing doubles as you zoom out so dots stay 16–32 px
+/// apart on screen (never a haze), and they're 1 px at every zoom.
 fn paint_grid(bounds: Bounds<Pixels>, cam: &Camera, color: Hsla, window: &mut Window) {
-    const TILE: f32 = 180.0;
+    const BASE: f32 = 24.0;
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    for (layer, (parallax, per_tile, max_size, max_alpha)) in
-        [(0.06f32, 4u32, 1.1f32, 0.45f32), (0.18, 2, 1.7, 0.8)]
-            .into_iter()
-            .enumerate()
-    {
-        // Screen-space offset of this layer: a fraction of the camera pan.
-        let ox = -cam.x * cam.zoom * parallax;
-        let oy = -cam.y * cam.zoom * parallax;
-        let tx0 = ((-ox) / TILE).floor() as i64;
-        let ty0 = ((-oy) / TILE).floor() as i64;
-        let tx1 = ((w - ox) / TILE).ceil() as i64;
-        let ty1 = ((h - oy) / TILE).ceil() as i64;
-        for ty in ty0..ty1 {
-            for tx in tx0..tx1 {
-                for i in 0..per_tile {
-                    let r = |salt: u32| star_hash(tx, ty, layer as u32 * 97 + i * 13 + salt);
-                    let x = ox + (tx as f32 + r(1)) * TILE;
-                    let y = oy + (ty as f32 + r(2)) * TILE;
-                    if x < 0. || y < 0. || x > w || y > h {
-                        continue;
-                    }
-                    let size = 0.5 + r(3) * (max_size - 0.5);
-                    let mut c = color;
-                    c.a = color.a * (0.15 + r(4) * (max_alpha - 0.15));
-                    window.paint_quad(quad(
-                        Bounds::new(
-                            bounds.origin + point(px(x), px(y)),
-                            gpui::size(px(size), px(size)),
-                        ),
-                        px(size / 2.0),
-                        c,
-                        px(0.),
-                        gpui::transparent_black(),
-                        Default::default(),
-                    ));
-                }
-            }
-        }
+    let mut step = BASE;
+    while step * cam.zoom < 16.0 {
+        step *= 2.0;
     }
-}
-
-/// A stable pseudo-random number in [0, 1) for a star slot.
-fn star_hash(x: i64, y: i64, salt: u32) -> f32 {
-    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ (salt as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    h ^= h >> 33;
-    (h >> 40) as f32 / (1u64 << 24) as f32
+    let screen = step * cam.zoom;
+    // World x/y of the screen's top-left, and the first lattice dot on it.
+    let x0 = cam.x - w / (2.0 * cam.zoom);
+    let y0 = cam.y - h / (2.0 * cam.zoom);
+    let fx = ((x0 / step).ceil() * step - x0) * cam.zoom;
+    let fy = ((y0 / step).ceil() * step - y0) * cam.zoom;
+    let size = 1.5;
+    let mut y = fy;
+    while y < h {
+        let mut x = fx;
+        while x < w {
+            window.paint_quad(quad(
+                Bounds::new(
+                    bounds.origin + point(px(x - size / 2.), px(y - size / 2.)),
+                    gpui::size(px(size), px(size)),
+                ),
+                px(size / 2.0),
+                color,
+                px(0.),
+                gpui::transparent_black(),
+                Default::default(),
+            ));
+            x += screen;
+        }
+        y += screen;
+    }
 }
 
 /// An outcome port being dragged onto the step it should lead to.
@@ -6500,18 +6430,6 @@ fn paint_spark(
         dot(x, y, 0.6 + 1.2 * k, 0.55 * k * k * fade, window);
     }
     let (x, y) = at(t);
-    let mut glow = color;
-    glow.a = 0.55 * fade;
-    window.paint_shadows(
-        Bounds::new(point(px(x - 2.), px(y - 2.)), gpui::size(px(4.), px(4.))),
-        gpui::Corners::all(px(2.)),
-        &[gpui::BoxShadow {
-            color: glow,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(6.),
-            spread_radius: px(1.),
-        }],
-    );
     dot(x, y, 2.2, fade, window);
 }
 
