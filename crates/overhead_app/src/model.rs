@@ -963,6 +963,15 @@ pub enum AgentUpdate {
         target: Target,
         id: String,
     },
+    /// The answer to an aside (`AgentCommand::AskAside`): the copy's reply,
+    /// or why there isn't one. `session` is the copy's agent session (kept
+    /// until `AgentCommand::EndAside`).
+    AsideAnswered {
+        target: Target,
+        ask: u64,
+        session: Option<String>,
+        answer: Result<String, String>,
+    },
     /// The agent took in the oldest message queued on `target` (v1: the
     /// prompt before it ended early, see `acp::Shared::prompting`). It goes
     /// into the conversation here, after what the agent wrote so far.
@@ -2381,6 +2390,33 @@ impl Board {
         Some(target.clone())
     }
 
+    /// Keep an aside (`AgentCommand::AskAside`) as a branch under `target`:
+    /// the question and answer, on the copy's agent session. Unlike a fork
+    /// the human starts, the parent carries on as it was (it never paused).
+    pub fn adopt_aside(
+        &mut self,
+        target: &Target,
+        question: &str,
+        answer: &str,
+        session: &str,
+    ) -> Option<Target> {
+        self.node(target)?;
+        let id = self.alloc_node();
+        let node = self.node_mut(target)?;
+        let mut fork = ReasoningNode::new(title_from(question), Status::Waiting).with_entries([
+            Entry::new(EntryKind::User, question),
+            Entry::new(EntryKind::Message, answer),
+        ]);
+        fork.id = id;
+        fork.agent_session = Some(session.to_string());
+        node.forks.push(fork);
+        self.refresh_status(target.session);
+        Some(Target {
+            session: target.session,
+            node: id,
+        })
+    }
+
     /// Stopping `target`'s turn: its queued messages go too.
     pub fn drop_queued(&mut self, target: &Target) -> usize {
         self.node_mut(target).map_or(0, ReasoningNode::drop_queued)
@@ -2992,6 +3028,8 @@ impl Board {
                 entry.id = Some(id);
                 true
             }
+            // The workspace's (it shows them over the canvas).
+            AgentUpdate::AsideAnswered { .. } => false,
             AgentUpdate::QueuedTaken { target } => {
                 let Some(node) = self.node_mut(&target) else {
                     return false;
@@ -3507,6 +3545,23 @@ mod tests {
             (last.text.as_str(), last.id.as_deref()),
             ("and that", Some("u-that"))
         );
+    }
+
+    /// Keeping an aside: a branch with the question and answer on the copy's
+    /// session, waiting; the asked branch keeps running.
+    #[test]
+    fn a_kept_aside_is_a_waiting_branch_and_the_parent_runs_on() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        let kept = board
+            .adopt_aside(&t, "How's it going?", "Halfway.", "copy-1")
+            .unwrap();
+        assert_eq!(board.node(&t).unwrap().status, Status::Running);
+        let node = board.node(&kept).unwrap();
+        assert_eq!(node.status, Status::Waiting);
+        assert_eq!(node.agent_session.as_deref(), Some("copy-1"));
+        let texts: Vec<_> = node.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["How's it going?", "Halfway."]);
     }
 
     /// Steering puts the message into the running turn at once, tagged; a

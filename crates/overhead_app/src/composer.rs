@@ -46,7 +46,13 @@ pub enum ComposerMode {
     Rename(crate::model::Subject),
     /// Name a swarm's loop to save it (yours or the repo's).
     SaveLoop(crate::model::SwarmId, crate::loop_library::Source),
+    /// Ask a branch's agent something on the side (a copy answers).
+    Aside(Target),
 }
+
+/// What "Ask aside" starts with (↵ asks it as is).
+pub const DEFAULT_ASIDE: &str =
+    "What are you doing right now, what's left, and is anything blocking you?";
 
 pub enum ComposerEvent {
     /// Escape: hand focus back to the canvas.
@@ -530,6 +536,7 @@ impl Composer {
             ComposerMode::Note(subject) => Some(self.board.read(cx).note(*subject).to_string()),
             ComposerMode::Rename(subject) => Some(current_name(self.board.read(cx), *subject)),
             ComposerMode::SaveLoop(id, _) => self.board.read(cx).swarm(*id).map(|s| s.name.clone()),
+            ComposerMode::Aside(_) => Some(DEFAULT_ASIDE.to_string()),
             _ => None,
         };
         if let Some(text) = prefill {
@@ -663,6 +670,7 @@ impl Composer {
             ComposerMode::SaveLoop(id, source) => {
                 Box::new(crate::commands::SaveLoop(id, source, text))
             }
+            ComposerMode::Aside(target) => Box::new(crate::commands::AskAside(target, text)),
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
@@ -756,6 +764,13 @@ impl Render for Composer {
                 format!(
                     "Rename {} · names you give aren't changed by the metadata model",
                     subject_name(board, subject)
+                ),
+                true,
+            ),
+            (ComposerMode::Aside(target), _) => (
+                format!(
+                    "Ask {} on the side · a copy of the agent answers; this branch isn't interrupted",
+                    crate::commands::target_label(board, &target)
                 ),
                 true,
             ),
@@ -903,6 +918,7 @@ impl Render for Composer {
             ComposerMode::Rename(_) => "A short name",
             ComposerMode::SaveLoop(..) => "A name for the loop",
             ComposerMode::Note(_) => "What you want to remember about this work…",
+            ComposerMode::Aside(_) => "What do you want to know?",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
             ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {
                 "What should this swarm achieve?"

@@ -1118,17 +1118,22 @@ Ollama.
       applies. Dropped from the plan: a palette item, since steering needs
       typed text and the composer is where that happens. Checked live
       (Ollama, v1).
-- [ ] S4. Ask aside ("How's it going?" without disturbing it). A palette
-      action and a card button on a running or idle branch open a small
-      input. It forks the live session at its current cursor, asks the
-      question there with "answer briefly, don't act" in plan/read-only
-      mode, and shows the reply in a popover on the original card. Then it
-      closes the fork's session; the fork never becomes a branch on the
-      board. You can keep it as a real branch with "Keep as branch".
-      Cost: one extra turn, which mostly hits the prompt cache. Default
-      question: "What are you doing right now, what's left, and is
-      anything blocking you?". Tests: model never gets a node; mock
-      answers; cancel cleans up.
+- [x] S4. Ask aside (2026-12-05, `feat/ask-aside`). Palette item "Ask
+      aside: how's it going?…" on any branch that isn't a subagent opens
+      `ComposerMode::Aside`, prefilled with `DEFAULT_ASIDE` (↵ asks it as
+      is). `AgentCommand::AskAside` forks the branch's session as it stands
+      (v1 `session/fork`), keeps the copy in `Shared::asides` (its message
+      chunks go into a buffer; with no branch, its permission requests are
+      refused), and prompts it with the question plus "answer briefly, don't
+      act". The answer comes back as `AgentUpdate::AsideAnswered`, which the
+      workspace shows in a panel at the bottom right (`render_asides`):
+      "Keep as branch" (`Board::adopt_aside` + `EndAside { keep }` binds the
+      copy; the parent isn't paused) or "Dismiss" (closes the copy). Plan
+      mode was tried first and dropped: its instructions took over the
+      answer ("I am currently in Plan Mode…"). The copy runs in "default"
+      (ask-first) mode, where every ask is refused. v2 says "not available
+      with ACP v2 yet". Checked live (Ollama, v1): the answer described the
+      branch's real state. "Keep" was checked in the demo.
 - [ ] S5. Loop notes. On a running loop: "Add a note for the next
       round" (palette, planning inspector, loop rail). Notes are stored on
       `LoopRun`, show as chips in the rail, and are added to the next

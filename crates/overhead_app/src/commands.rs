@@ -179,6 +179,27 @@ pub struct ComposeRename(pub crate::model::Subject);
 #[action(namespace = overhead, no_json)]
 pub struct RenameSubject(pub crate::model::Subject, pub String);
 
+/// Ask `.0`'s agent something on the side, in the composer (a copy of it
+/// answers; the branch carries on undisturbed).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeAside(pub Target);
+
+/// Ask `.0`'s agent `.1` on the side (see [`ComposeAside`]).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct AskAside(pub Target, pub String);
+
+/// Keep aside `.0`'s copy as a branch.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct KeepAside(pub u64);
+
+/// Close aside `.0` (its copy goes away).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct DismissAside(pub u64);
+
 /// Write `.0`'s note in the composer (starts from the current one).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -1085,6 +1106,16 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 items.push(
                     PaletteItem::run("Agent", "Interrupt selected branch", InterruptSelected)
                         .detail(label.clone()),
+                );
+            }
+            if node.subagent.is_none() {
+                items.push(
+                    PaletteItem::run(
+                        "Agent",
+                        "Ask aside: how's it going?…",
+                        ComposeAside(target.clone()),
+                    )
+                    .detail(format!("{label} · a copy answers; it isn't interrupted")),
                 );
             }
             if cx.board.root_target(target.session).as_ref() != Some(target) {

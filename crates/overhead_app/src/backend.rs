@@ -144,6 +144,22 @@ pub enum AgentCommand {
         text: String,
         attachments: Vec<Attachment>,
     },
+    /// Ask `target`'s agent a question on the side: a throwaway copy of its
+    /// session (forked as it stands, unable to act) answers, and the branch
+    /// itself never sees it. Answered with `AgentUpdate::AsideAnswered`.
+    AskAside {
+        target: Target,
+        ask: u64,
+        question: String,
+        cwd: PathBuf,
+        defaults: AgentDefaults,
+    },
+    /// Done with an aside's session (`AsideAnswered::session`): close it, or
+    /// with `keep`, carry on with it as that (new) branch.
+    EndAside {
+        session: String,
+        keep: Option<(Target, AgentDefaults)>,
+    },
     /// Stop work on a branch and hand control back to the human.
     Interrupt { target: Target },
     /// Silently drop work on a branch (e.g. it lost to a chosen sibling).
@@ -533,6 +549,26 @@ impl AgentBackend for MockBackend {
                 ],
                 Status::Done,
             ),
+            // A demo answer, as a copy of the agent would give.
+            AgentCommand::AskAside {
+                target,
+                ask,
+                question,
+                ..
+            } => {
+                self.next_message += 1;
+                self.queued.push(AgentUpdate::AsideAnswered {
+                    target,
+                    ask,
+                    session: Some(format!("mock-aside-{}", self.next_message)),
+                    answer: Ok(format!(
+                        "On “{}”: I'm partway through. I've read the code and I'm making the \
+                         change now; next I'll run the tests. Nothing is blocking me.",
+                        excerpt(&question)
+                    )),
+                });
+            }
+            AgentCommand::EndAside { .. } => {}
             // Like a steered Claude: it reads the message at once and turns
             // to it, dropping what it was about to write.
             AgentCommand::Steer { target, text, .. } => {
@@ -803,6 +839,34 @@ mod tests {
         assert!(node.entries[at + 1].text.contains("use tabs"));
         assert_eq!(node.status, Status::Waiting);
         assert!(backend.can_steer());
+    }
+
+    #[test]
+    fn an_aside_gets_a_demo_answer() {
+        let mut backend = MockBackend::default();
+        let target = Target {
+            session: crate::model::SessionId(1),
+            node: crate::model::NodeId(0),
+        };
+        backend.submit(AgentCommand::AskAside {
+            target: target.clone(),
+            ask: 7,
+            question: "How's it going?".into(),
+            cwd: PathBuf::new(),
+            defaults: test_defaults(),
+        });
+        let answered = backend.poll().into_iter().any(|u| {
+            matches!(
+                u,
+                AgentUpdate::AsideAnswered {
+                    ask: 7,
+                    session: Some(_),
+                    answer: Ok(_),
+                    ..
+                }
+            )
+        });
+        assert!(answered);
     }
 
     #[test]
