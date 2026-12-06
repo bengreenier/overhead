@@ -5124,7 +5124,18 @@ fn render_node(
         session,
         node: frame.id,
     };
-    let top = scroll_top(frame, paint.scroll.get(&target).copied());
+    let stored = paint.scroll.get(&target).copied();
+    // Following the newest entry (not scrolled up by hand): while the box
+    // grows toward its new height (a spring), it's shorter than layout
+    // says, so the bottom would be cut off (a queued message, the live
+    // line). Scroll down by what the spring hasn't caught up yet.
+    let following = stored.is_none_or(|s| s >= frame.scroll_range() - 0.5);
+    let catching_up = if following {
+        (frame.rect.h - a.rect.h).max(0.0)
+    } else {
+        0.0
+    };
+    let top = scroll_top(frame, stored) + catching_up;
     let entries = div()
         .flex()
         .flex_col()

@@ -201,6 +201,100 @@ fn answer_text(value: &Value) -> Option<String> {
 
 /// A conversation as compact text for a prompt: the newest turns that fit
 /// in `max` characters, oldest first.
+/// A whole conversation as text (user, replies, tool calls; no thinking),
+/// newest kept past `max` characters. A fresh aside session reads this
+/// instead of a mid-run copy of the agent's session.
+pub fn conversation_text(entries: &[&crate::model::Entry], max: usize) -> String {
+    let lines: Vec<String> = entries
+        .iter()
+        .filter_map(|e| {
+            let text = e.text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            Some(match e.kind {
+                EntryKind::User => format!("User: {}", clip(text, 2000)),
+                EntryKind::Message => format!("Agent: {}", clip(text, 2000)),
+                EntryKind::Tool => format!("Tool: {}", text.lines().next().unwrap_or("")),
+                EntryKind::Thought | EntryKind::Notice => return None,
+            })
+        })
+        .collect();
+    keep_newest(lines, max)
+}
+
+/// The newest `lines` that fit in `max` characters, oldest first.
+fn keep_newest(lines: Vec<String>, max: usize) -> String {
+    let mut total = 0;
+    let mut keep = Vec::new();
+    for line in lines.into_iter().rev() {
+        if total + line.len() > max && !keep.is_empty() {
+            break;
+        }
+        total += line.len() + 1;
+        keep.push(line);
+    }
+    keep.reverse();
+    keep.join("\n")
+}
+
+/// Everything a branch shows of its current turn, from the message that
+/// started it: replies, thinking, tool calls with how they went, and
+/// messages still queued. An aside's copy gets this, since the session it
+/// forks from may not have saved the running turn yet; the board has every
+/// chunk the agent sent. Past `max` characters the oldest lines go.
+pub fn turn_so_far(node: &ReasoningNode, max: usize) -> String {
+    use crate::model::ToolStatus;
+    let start = node
+        .entries
+        .iter()
+        .rposition(|e| e.kind == EntryKind::User)
+        .unwrap_or(0);
+    let mut lines: Vec<String> = Vec::new();
+    for e in &node.entries[start..] {
+        let text = e.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        lines.push(match e.kind {
+            EntryKind::User => format!("User: {}", clip(text, 2000)),
+            EntryKind::Message => format!("You said: {}", clip(text, 2000)),
+            EntryKind::Thought => format!("You thought: {}", clip(text, 1200)),
+            EntryKind::Notice => format!("Note: {}", clip(text, 400)),
+            EntryKind::Tool => {
+                let how = match e.tool {
+                    Some(ToolStatus::Pending) => "waiting",
+                    Some(ToolStatus::Running) => "running",
+                    Some(ToolStatus::Done) => "done",
+                    Some(ToolStatus::Failed) => "failed",
+                    None => "ran",
+                };
+                format!("Tool ({how}): {}", text.lines().next().unwrap_or(""))
+            }
+        });
+    }
+    // What it's waiting on the human for, right now.
+    if let Some(p) = &node.permission {
+        lines.push(format!(
+            "Waiting for the human to approve: {}",
+            clip(p.title.trim(), 400)
+        ));
+    }
+    if let Some(q) = &node.question {
+        lines.push(format!(
+            "Waiting for the human to answer: {}",
+            clip(q.message.trim(), 400)
+        ));
+    }
+    for q in &node.queued {
+        lines.push(format!(
+            "Queued for your next step: {}",
+            clip(q.trim(), 1000)
+        ));
+    }
+    keep_newest(lines, max)
+}
+
 pub fn transcript(nodes: &[&ReasoningNode], max: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     for node in nodes {
@@ -940,6 +1034,53 @@ mod tests {
         ));
         board.set_note(Subject::Session(t.session), "mine");
         assert!(jobs_now(&board, &state, t.session, false).is_err());
+    }
+
+    /// An aside's copy gets the whole current turn as the board has it.
+    #[test]
+    fn the_turn_so_far_has_thinking_tools_and_queued_messages() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "earlier ask", "m");
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: None,
+            text: "earlier answer".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        board.send(&t, "fix the parser");
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Thought,
+            id: None,
+            text: "It's the tokenizer.".into(),
+        });
+        board.apply(AgentUpdate::ToolCall {
+            target: t.clone(),
+            id: "t1".into(),
+            title: Some("cargo test\nmore".into()),
+            status: Some(crate::model::ToolStatus::Running),
+            detail: None,
+        });
+        board.send(&t, "and add a test");
+        board.apply(AgentUpdate::PermissionRequested {
+            target: t.clone(),
+            request: crate::model::PermissionRequest {
+                title: "cargo test".into(),
+                options: Vec::new(),
+            },
+        });
+        let text = turn_so_far(board.node(&t).unwrap(), 10_000);
+        assert_eq!(
+            text,
+            "User: fix the parser\nYou thought: It's the tokenizer.\nTool (running): cargo test\n\
+             Waiting for the human to approve: cargo test\nQueued for your next step: and add a test"
+        );
+        // Over the limit, the newest lines stay.
+        assert!(turn_so_far(board.node(&t).unwrap(), 50).starts_with("Queued"));
     }
 
     #[test]
