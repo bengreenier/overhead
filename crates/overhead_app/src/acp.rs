@@ -215,10 +215,10 @@ struct Shared {
     prompting: Mutex<HashMap<Target, usize>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
-    /// v1: throwaway copies of a session answering an aside
-    /// (`AgentCommand::AskAside`), by session id, with their reply so far.
-    /// They have no branch; their permission requests are refused.
-    asides: Mutex<HashMap<String, String>>,
+    /// Throwaway copies of a session answering an aside
+    /// (`AgentCommand::AskAside`), by session id. They have no branch; their
+    /// permission requests are refused.
+    asides: Mutex<HashMap<String, AsideState>>,
     /// A message can go into a running turn: v1 agents that advertise
     /// `_meta.steering.supported` on initialize, and every v2 agent (a
     /// prompt sent mid-turn steers there).
@@ -742,11 +742,11 @@ impl Shared {
             return;
         }
         // An aside's copy: keep its reply, show nothing.
-        if let Some(reply) = self.asides.lock().unwrap().get_mut(&*n.session_id.0) {
+        if let Some(aside) = self.asides.lock().unwrap().get_mut(&*n.session_id.0) {
             if let SessionUpdate::AgentMessageChunk(chunk) = n.update
                 && let ContentBlock::Text(t) = chunk.content
             {
-                reply.push_str(&t.text);
+                aside.reply.push_str(&t.text);
             }
             return;
         }
@@ -1879,6 +1879,19 @@ async fn run_prompt(
     }
 }
 
+/// An aside's copy, while it answers.
+#[derive(Default)]
+struct AsideState {
+    reply: String,
+    /// v2: its turn started (an `Idle` before that is stale).
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    running: bool,
+    /// v2: told when its turn ends (a v2 prompt answers when it goes in,
+    /// not when the agent is done).
+    #[cfg_attr(not(feature = "acp-v2"), allow(dead_code))]
+    done: Option<futures::channel::oneshot::Sender<()>>,
+}
+
 /// What an aside asks the copy, around the human's question.
 fn aside_prompt(question: &str) -> String {
     format!(
@@ -1916,7 +1929,7 @@ async fn ask_aside(
         .asides
         .lock()
         .unwrap()
-        .insert(key.clone(), String::new());
+        .insert(key.clone(), AsideState::default());
     // "Ask first": anything it asks to run or change is refused, since an
     // aside has no branch to ask on (`on_permission`). Not plan mode: its
     // instructions took over the answer ("I am currently in Plan Mode…").
@@ -1936,10 +1949,20 @@ async fn ask_aside(
         .lock()
         .unwrap()
         .remove(&key)
+        .map(|a| a.reply)
         .unwrap_or_default();
+    aside_outcome(key, result.map(|_| ()).map_err(|e| e.to_string()), reply)
+}
+
+/// An aside's answer from how its prompt went and what the copy wrote.
+fn aside_outcome(
+    key: String,
+    result: Result<(), String>,
+    reply: String,
+) -> Result<(String, String), (Option<String>, String)> {
     match result {
-        Ok(_) if !reply.trim().is_empty() => Ok((key, reply.trim().to_string())),
-        Ok(_) => Err((Some(key), "The agent didn't answer.".into())),
+        Ok(()) if !reply.trim().is_empty() => Ok((key, reply.trim().to_string())),
+        Ok(()) => Err((Some(key), "The agent didn't answer.".into())),
         Err(e) => Err((Some(key), format!("Couldn't ask: {e}"))),
     }
 }
@@ -2079,6 +2102,26 @@ mod v2 {
                     .take(600)
                     .collect::<String>()
             );
+        }
+        // An aside's copy: keep its reply; say when its turn ends.
+        if let Some(aside) = shared.asides.lock().unwrap().get_mut(&*n.session_id.0) {
+            use s2::SessionUpdate as U;
+            match n.update {
+                U::AgentMessageChunk(chunk) => {
+                    if let s2::ContentBlock::Text(t) = chunk.content {
+                        aside.reply.push_str(&t.text);
+                    }
+                }
+                U::StateUpdate(s2::StateUpdate::Idle(_)) if aside.running => {
+                    if let Some(done) = aside.done.take() {
+                        let _ = done.send(());
+                    }
+                }
+                U::StateUpdate(s2::StateUpdate::Idle(_)) => {}
+                U::StateUpdate(_) => aside.running = true,
+                _ => {}
+            }
+            return;
         }
         let Some(target) = shared.target_of(&v1_sid(&n.session_id)) else {
             return;
@@ -2561,6 +2604,70 @@ mod v2 {
     }
 
     /// Apply permission mode and model (both are config options in v2).
+    /// v2's aside (see the v1 `ask_aside`): the prompt answers when it goes
+    /// in, so the reply is complete when the copy's turn goes idle.
+    async fn ask_aside(
+        cx: &ConnectionTo<Agent>,
+        shared: &Shared,
+        target: &Target,
+        question: &str,
+        dir: std::path::PathBuf,
+        defaults: &AgentDefaults,
+    ) -> Result<(String, String), (Option<String>, String)> {
+        let (parent, cursor) = shared
+            .fork_source(target, None)
+            .ok_or((None, "This branch has no agent session to ask.".to_string()))?;
+        let mut request =
+            s2::ForkSessionRequest::new(sid(&parent), cwd(dir)).meta(session_meta(defaults));
+        if let Some(cursor) = cursor {
+            request = request.cursor_id(s2::CursorId::new(cursor));
+        }
+        let fork = cx
+            .send_request(request)
+            .block_task()
+            .await
+            .map_err(|e| (None, format!("Couldn't copy the session: {e}")))?;
+        let id = v1_sid(&fork.session_id);
+        let key = id.to_string();
+        let (done, ended) = futures::channel::oneshot::channel();
+        shared.asides.lock().unwrap().insert(
+            key.clone(),
+            super::AsideState {
+                done: Some(done),
+                ..Default::default()
+            },
+        );
+        // "Ask first": its asks are refused (no branch to ask on).
+        let _ = cx
+            .send_request(s2::SetSessionConfigOptionRequest::new(
+                sid(&id),
+                "mode",
+                s2::SessionConfigValueId::new("default"),
+            ))
+            .block_task()
+            .await;
+        let sent = cx
+            .send_request(s2::PromptRequest::new(
+                sid(&id),
+                blocks(&super::aside_prompt(question), Vec::new()),
+            ))
+            .block_task()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        if sent.is_ok() {
+            let _ = ended.await;
+        }
+        let reply = shared
+            .asides
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .map(|a| a.reply)
+            .unwrap_or_default();
+        super::aside_outcome(key, sent, reply)
+    }
+
     async fn configure(
         cx: &ConnectionTo<Agent>,
         shared: &Shared,
@@ -2760,17 +2867,48 @@ mod v2 {
             }
             // Turned into `Send` above.
             AgentCommand::Steer { .. } => Ok(()),
-            // Not built for v2 yet: say so on the panel.
-            AgentCommand::AskAside { target, ask, .. } => {
+            AgentCommand::AskAside {
+                target,
+                ask,
+                question,
+                cwd: dir,
+                defaults,
+            } => cx.spawn(async move {
+                let answer = ask_aside(&cx2, &shared, &target, &question, dir, &defaults).await;
+                let (session, answer) = match answer {
+                    Ok((session, reply)) => (Some(session), Ok(reply)),
+                    Err((session, why)) => (session, Err(why)),
+                };
                 shared.send(AgentUpdate::AsideAnswered {
                     target,
                     ask,
-                    session: None,
-                    answer: Err("Asking aside isn't available with ACP v2 yet.".into()),
+                    session,
+                    answer,
                 });
                 Ok(())
+            }),
+            AgentCommand::EndAside { session, keep } => {
+                let id = AcpSessionId::new(session);
+                match keep {
+                    Some((target, defaults)) => {
+                        shared.bind(&target, id.clone());
+                        cx.spawn(async move {
+                            configure(&cx2, &shared, &target, &id, &defaults).await;
+                            Ok(())
+                        })?;
+                    }
+                    None => {
+                        cx.spawn(async move {
+                            let _ = cx2
+                                .send_request(s2::CloseSessionRequest::new(sid(&id)))
+                                .block_task()
+                                .await;
+                            Ok(())
+                        })?;
+                    }
+                }
+                Ok(())
             }
-            AgentCommand::EndAside { .. } => Ok(()),
             AgentCommand::Close { session } => {
                 shared
                     .dormant
@@ -3096,7 +3234,7 @@ mod tool_tests {
             .asides
             .lock()
             .unwrap()
-            .insert("a1".into(), String::new());
+            .insert("a1".into(), AsideState::default());
         let chunk = |text: &str| {
             serde_json::from_value::<SessionNotification>(serde_json::json!({
                 "sessionId": "a1",
@@ -3109,7 +3247,10 @@ mod tool_tests {
         };
         shared.on_notification(chunk("Halfway; "));
         shared.on_notification(chunk("tests next."));
-        assert_eq!(shared.asides.lock().unwrap()["a1"], "Halfway; tests next.");
+        assert_eq!(
+            shared.asides.lock().unwrap()["a1"].reply,
+            "Halfway; tests next."
+        );
         assert!(rx.try_recv().is_err());
         assert!(aside_prompt("How's it going?").starts_with("How's it going?\n\n"));
     }
@@ -3158,6 +3299,43 @@ mod tool_tests {
     /// The v2 sequence logged live (adapter v0.110.0) for a background
     /// `sleep 30`: the agent's list drives the count, and the turn it starts
     /// on its own shows as running.
+    /// v2 aside: the copy's reply is kept off the board, and its end is the
+    /// turn going idle after it ran (an idle before that is stale).
+    #[cfg(feature = "acp-v2")]
+    #[test]
+    fn v2_asides_end_when_the_copys_turn_goes_idle() {
+        use agent_client_protocol::v2::schema as s2;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Shared::new(tx);
+        let (done, mut ended) = futures::channel::oneshot::channel();
+        shared.asides.lock().unwrap().insert(
+            "c1".into(),
+            AsideState {
+                done: Some(done),
+                ..Default::default()
+            },
+        );
+        let send = |update: serde_json::Value| {
+            let n: s2::UpdateSessionNotification =
+                serde_json::from_value(serde_json::json!({"sessionId": "c1", "update": update}))
+                    .unwrap();
+            v2::on_notification(&shared, n);
+        };
+        let state = |s: &str| serde_json::json!({"sessionUpdate": "state_update", "state": s});
+        send(state("idle"));
+        assert!(matches!(ended.try_recv(), Ok(None)), "stale idle");
+        send(state("running"));
+        send(serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m1",
+            "content": {"type": "text", "text": "Halfway."}
+        }));
+        send(state("idle"));
+        assert!(matches!(ended.try_recv(), Ok(Some(()))));
+        assert_eq!(shared.asides.lock().unwrap()["c1"].reply, "Halfway.");
+        assert!(rx.try_recv().is_err());
+    }
+
     #[cfg(feature = "acp-v2")]
     #[test]
     fn v2_background_lists_and_self_started_turns() {

@@ -36,6 +36,7 @@ mod perf_smoke;
 mod persist;
 mod repo;
 mod settings;
+mod syntax;
 mod terminal;
 mod text;
 mod theme;
