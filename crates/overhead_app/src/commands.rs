@@ -200,6 +200,22 @@ pub struct KeepAside(pub u64);
 #[action(namespace = overhead, no_json)]
 pub struct DismissAside(pub u64);
 
+/// Write a note for swarm `.0`'s running loop in the composer: for every
+/// round when `.1`, else the next one.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ComposeLoopNote(pub crate::model::SwarmId, pub bool);
+
+/// Add note `.1` to swarm `.0`'s running loop (every round when `.2`).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct AddLoopNote(pub crate::model::SwarmId, pub String, pub bool);
+
+/// Remove swarm `.0`'s loop note number `.1`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RemoveLoopNote(pub crate::model::SwarmId, pub usize);
+
 /// Write `.0`'s note in the composer (starts from the current one).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -1515,6 +1531,40 @@ fn loop_items(
         Some(RunState::Paused) => {
             control("Resume loop", LoopControl::Resume);
             control("Stop loop", LoopControl::Stop);
+        }
+    }
+    // Notes for its agents, while it runs (no plan edit, no restart).
+    if let Some(run) = swarm
+        .run
+        .as_ref()
+        .filter(|r| matches!(r.state, RunState::Running | RunState::Paused))
+    {
+        items.push(
+            PaletteItem::run(
+                "Loop",
+                "Add a note for the next round…",
+                ComposeLoopNote(id, false),
+            )
+            .detail("Its agent steps read it in their prompt next round"),
+        );
+        items.push(
+            PaletteItem::run(
+                "Loop",
+                "Add a note for every round…",
+                ComposeLoopNote(id, true),
+            )
+            .detail("Every agent step from now on reads it"),
+        );
+        if !run.notes.is_empty() {
+            items.push(PaletteItem::page(
+                "Loop",
+                "Remove loop note…",
+                run.notes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| PaletteItem::run("Loop", n.text.clone(), RemoveLoopNote(id, i)))
+                    .collect(),
+            ));
         }
     }
     if let Some(command) = swarm
