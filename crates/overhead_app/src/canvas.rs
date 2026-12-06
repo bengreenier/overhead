@@ -5053,6 +5053,13 @@ fn render_node(
                     } else {
                         status.label().to_string()
                     };
+                    // Messages waiting for the agent's next step.
+                    let queued = frame.entries.iter().filter(|e| e.queued).count();
+                    let word = if queued > 0 && !frame.collapsed {
+                        format!("{word} · {queued} queued")
+                    } else {
+                        word
+                    };
                     match (since, running_for) {
                         (Some(d), _) => format!("{word} · {}", ago(d)),
                         (None, Some(d)) => format!("{word} · {}", duration_short(d)),
