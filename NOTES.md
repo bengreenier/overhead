@@ -1147,10 +1147,16 @@ Ollama.
       goal). Dropped from the plan: "send to the running steps now". Steer
       the step's branch with ⌘↩ (S3) instead. Test:
       `notes_reach_the_next_rounds_prompt_without_a_restart`.
-- [ ] S6. "Update this note now": run the summary (and labels) job for
-      one session right away, skipping the interval, when a metadata
-      provider is set. Otherwise it suggests S4. Palette plus a card
-      action.
+- [x] S6. Update this note now (2026-12-05, `feat/refresh-note`). Palette
+      "Update session note now" (`RefreshNote`) builds the session's
+      summary job (plus labels when they're on) with `meta::jobs_now` and
+      starts it right away (`Workspace::start_meta_job`, pulled out of
+      `run_meta`). It ignores the refresh interval, the summary toggle and
+      an earlier failure's rest. It refuses, saying why, when there's no
+      reply yet, when a person wrote the note, or when the metadata model is
+      off; that last message points to Ask aside. Dropped from the plan: a
+      card action, since the palette item is enough. Checked live (Ollama as
+      the metadata model, automatic notes off).
 - [ ] S7. Review a branch's changes before merging: a read-only diff
       panel for a branch's worktree against where it started (file list +
       unified diff, mono font, no syntax colours at first). It opens from

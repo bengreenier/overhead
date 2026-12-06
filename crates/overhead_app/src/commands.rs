@@ -216,6 +216,11 @@ pub struct AddLoopNote(pub crate::model::SwarmId, pub String, pub bool);
 #[action(namespace = overhead, no_json)]
 pub struct RemoveLoopNote(pub crate::model::SwarmId, pub usize);
 
+/// Have the metadata model write session `.0`'s note (and labels) now.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RefreshNote(pub crate::model::SessionId);
+
 /// Write `.0`'s note in the composer (starts from the current one).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -1236,6 +1241,12 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 );
             }
             let note = cx.board.note(subject);
+            if let crate::model::Subject::Session(session) = subject {
+                items.push(
+                    PaletteItem::run(category, "Update session note now", RefreshNote(session))
+                        .detail(format!("{name} · the metadata model sums it up again")),
+                );
+            }
             let verb = if note.is_empty() { "Add" } else { "Edit" };
             items.push(
                 PaletteItem::run(

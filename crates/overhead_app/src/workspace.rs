@@ -3503,72 +3503,136 @@ impl Workspace {
             if !self.meta_in_flight.insert(job.key()) {
                 continue;
             }
-            let config = config.clone();
-            let picker = settings.label_picker;
-            let vocabulary = settings.label_vocabulary.clone();
-            let jev = crate::jev::JevConfig::resolve(
-                settings.jev_provider,
-                &settings.jev_endpoint,
-                &settings.jev_model,
-            );
-            let ask_job = job.clone();
-            let task = cx.background_executor().spawn(async move {
-                use meta::Job;
-                let named = |a: String, words: usize| {
-                    meta::clean_name(&a, words).ok_or_else(|| "no usable name".to_string())
-                };
-                match ask_job {
-                    Job::Title { transcript, .. } => {
-                        meta::ask(&config, meta::TITLE_SYSTEM, &transcript, 60)
-                            .and_then(|a| named(a, 6))
-                            .map(MetaOut::Text)
-                    }
-                    Job::BranchName { transcript, .. } => {
-                        meta::ask(&config, meta::BRANCH_SYSTEM, &transcript, 40)
-                            .and_then(|a| named(a, 5))
-                            .map(MetaOut::Text)
-                    }
-                    Job::SwarmName { goal, .. } => {
-                        meta::ask(&config, meta::SWARM_SYSTEM, &goal, 30)
-                            .and_then(|a| {
-                                meta::clean_swarm_name(&a)
-                                    .ok_or_else(|| "no usable name".to_string())
-                            })
-                            .map(MetaOut::Text)
-                    }
-                    Job::Labels { transcript, .. } => match picker {
-                        meta::LabelPicker::Jev => {
-                            if let Some(why) = jev.missing() {
-                                return Err(format!(
-                                    "status labels by the yes/no judge (Jev): {why} Or pick the metadata \
-                                     model in Settings → Names & labels."
-                                ));
-                            }
-                            let body =
-                                meta::jev_labels_request(&transcript, &vocabulary, &jev.model);
-                            let response = crate::jev::ask(&jev, &body)?;
-                            meta::jev_labels(&response, &vocabulary, 0.7).map(MetaOut::Labels)
-                        }
-                        meta::LabelPicker::MetadataModel => {
-                            meta::ask(&config, &meta::labels_system(&vocabulary), &transcript, 40)
-                                .map(|a| MetaOut::Labels(meta::parse_labels(&a, &vocabulary)))
-                        }
-                    },
-                    Job::Summary { transcript, .. } => {
-                        meta::ask(&config, meta::SUMMARY_SYSTEM, &transcript, 220)
-                            .and_then(|a| {
-                                meta::clean_summary(&a).ok_or_else(|| "empty summary".to_string())
-                            })
-                            .map(MetaOut::Text)
-                    }
-                }
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |this, cx| this.on_meta_done(job, result, cx));
-            })
-            .detach();
+            self.start_meta_job(job, &config, &settings, cx);
         }
+    }
+
+    /// Ask the metadata model for one job (already marked in flight).
+    fn start_meta_job(
+        &mut self,
+        job: crate::meta::Job,
+        config: &crate::meta::MetaConfig,
+        settings: &Settings,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::meta;
+        let config = config.clone();
+        let picker = settings.label_picker;
+        let vocabulary = settings.label_vocabulary.clone();
+        let jev = crate::jev::JevConfig::resolve(
+            settings.jev_provider,
+            &settings.jev_endpoint,
+            &settings.jev_model,
+        );
+        let ask_job = job.clone();
+        let task = cx.background_executor().spawn(async move {
+            use meta::Job;
+            let named = |a: String, words: usize| {
+                meta::clean_name(&a, words).ok_or_else(|| "no usable name".to_string())
+            };
+            match ask_job {
+                Job::Title { transcript, .. } => {
+                    meta::ask(&config, meta::TITLE_SYSTEM, &transcript, 60)
+                        .and_then(|a| named(a, 6))
+                        .map(MetaOut::Text)
+                }
+                Job::BranchName { transcript, .. } => {
+                    meta::ask(&config, meta::BRANCH_SYSTEM, &transcript, 40)
+                        .and_then(|a| named(a, 5))
+                        .map(MetaOut::Text)
+                }
+                Job::SwarmName { goal, .. } => {
+                    meta::ask(&config, meta::SWARM_SYSTEM, &goal, 30)
+                        .and_then(|a| {
+                            meta::clean_swarm_name(&a)
+                                .ok_or_else(|| "no usable name".to_string())
+                        })
+                        .map(MetaOut::Text)
+                }
+                Job::Labels { transcript, .. } => match picker {
+                    meta::LabelPicker::Jev => {
+                        if let Some(why) = jev.missing() {
+                            return Err(format!(
+                                "status labels by the yes/no judge (Jev): {why} Or pick the metadata \
+                                 model in Settings → Names & labels."
+                            ));
+                        }
+                        let body =
+                            meta::jev_labels_request(&transcript, &vocabulary, &jev.model);
+                        let response = crate::jev::ask(&jev, &body)?;
+                        meta::jev_labels(&response, &vocabulary, 0.7).map(MetaOut::Labels)
+                    }
+                    meta::LabelPicker::MetadataModel => {
+                        meta::ask(&config, &meta::labels_system(&vocabulary), &transcript, 40)
+                            .map(|a| MetaOut::Labels(meta::parse_labels(&a, &vocabulary)))
+                    }
+                },
+                Job::Summary { transcript, .. } => {
+                    meta::ask(&config, meta::SUMMARY_SYSTEM, &transcript, 220)
+                        .and_then(|a| {
+                            meta::clean_summary(&a).ok_or_else(|| "empty summary".to_string())
+                        })
+                        .map(MetaOut::Text)
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| this.on_meta_done(job, result, cx));
+        })
+        .detach();
+    }
+
+    /// "Update this note now": summarize (and label) one session right away,
+    /// whatever the refresh interval says.
+    fn refresh_note(
+        &mut self,
+        action: &crate::commands::RefreshNote,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::meta;
+        let settings = cx.global::<Settings>().clone();
+        let Some(config) = meta::MetaConfig::resolve(
+            settings.meta_provider,
+            &settings.meta_endpoint,
+            &settings.meta_model,
+        ) else {
+            let aside = crate::keymap::keys(cx, &crate::commands::ToggleCommandPalette)
+                .map(|k| format!(" ({k}, “Ask aside”)"))
+                .unwrap_or_default();
+            self.flash(
+                format!(
+                    "Notes come from the metadata model, which is off (Settings → Names & labels). \
+                     To ask the agent itself, ask aside{aside}."
+                ),
+                cx,
+            );
+            return;
+        };
+        let labels = settings.meta_labels && !settings.label_vocabulary.is_empty();
+        let board = self.board.read(cx);
+        let jobs = match meta::jobs_now(board, &board.meta, action.0, labels) {
+            Ok(jobs) => jobs,
+            Err(why) => return self.flash(why, cx),
+        };
+        // Asked for: don't wait out an earlier failure's rest.
+        self.meta_resting = None;
+        let mut started = false;
+        for job in jobs {
+            if self.meta_in_flight.insert(job.key()) {
+                self.start_meta_job(job, &config, &settings, cx);
+                started = true;
+            }
+        }
+        self.flash(
+            if started {
+                "Updating the note…"
+            } else {
+                "The note is already being updated."
+            },
+            cx,
+        );
     }
 
     /// Apply what the metadata model said, unless a person got there first.
@@ -6081,6 +6145,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::send_message))
             .on_action(cx.listener(Self::steer_message))
             .on_action(cx.listener(Self::ask_aside))
+            .on_action(cx.listener(Self::refresh_note))
             .on_action(
                 cx.listener(|this, a: &crate::commands::ComposeLoopNote, window, cx| {
                     this.compose(ComposerMode::LoopNote(a.0, a.1), window, cx)
