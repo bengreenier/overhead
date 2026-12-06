@@ -3782,6 +3782,12 @@ impl Workspace {
         match kept {
             // Restored: the branch resumes the saved session when used.
             Some(branch) if aside.restored => {
+                self.backend.submit(AgentCommand::Attach {
+                    target: branch.clone(),
+                    agent_session: session,
+                    cwd: self.cwd_for(branch.session, cx),
+                    defaults: Self::agent_defaults(cx),
+                });
                 self.with_canvas(cx, |c, cx| c.focus(branch, cx));
             }
             Some(branch) => {
