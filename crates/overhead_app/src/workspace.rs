@@ -224,6 +224,18 @@ impl AppWarnings {
     }
 }
 
+/// A question asked on the side of a branch: a copy of its agent answers
+/// (`AgentCommand::AskAside`) and the branch carries on undisturbed.
+struct Aside {
+    id: u64,
+    target: Target,
+    question: String,
+    /// The copy's agent session, once there is one.
+    session: Option<String>,
+    /// `None` while the copy is thinking.
+    answer: Option<Result<String, String>>,
+}
+
 /// How long a warning stays (longer than a flash: it explains a surprise).
 const WARN_FOR: Duration = Duration::from_secs(15);
 
@@ -232,6 +244,10 @@ pub struct Workspace {
     /// A short message in the status bar (e.g. why a loop couldn't start),
     /// when it was shown, and for how long.
     flash: Option<(SharedString, std::time::Instant, Duration)>,
+    /// Questions asked on the side (`AskAside`), newest last, shown over the
+    /// canvas until dismissed or kept.
+    asides: Vec<Aside>,
+    next_aside: u64,
     /// Check approvals already announced (once each).
     announced_approvals: std::collections::HashSet<(SwarmId, String)>,
     /// Held while keystrokes go to a terminal (`active_terminal`).
@@ -498,7 +514,13 @@ impl Workspace {
                         .filter(|u| {
                             own_titles || !matches!(u, crate::model::AgentUpdate::Title { .. })
                         })
-                        .partition(|u| matches!(u, crate::model::AgentUpdate::BoardRequest { .. }));
+                        .partition(|u| {
+                            matches!(
+                                u,
+                                crate::model::AgentUpdate::BoardRequest { .. }
+                                    | crate::model::AgentUpdate::AsideAnswered { .. }
+                            )
+                        });
                     if !updates.is_empty() {
                         let binds = this.board.update(cx, |board, cx| {
                             let mut changed = false;
@@ -517,14 +539,20 @@ impl Workspace {
                         }
                     }
                     for request in requests {
-                        if let crate::model::AgentUpdate::BoardRequest {
-                            id,
-                            caller,
-                            tool,
-                            args,
-                        } = request
-                        {
-                            this.board_request(id, &caller, &tool, &args, cx);
+                        match request {
+                            crate::model::AgentUpdate::BoardRequest {
+                                id,
+                                caller,
+                                tool,
+                                args,
+                            } => this.board_request(id, &caller, &tool, &args, cx),
+                            crate::model::AgentUpdate::AsideAnswered {
+                                ask,
+                                session,
+                                answer,
+                                ..
+                            } => this.aside_answered(ask, session, answer, cx),
+                            _ => {}
                         }
                     }
                     // Finished helpers report to their agent (also ones loaded
@@ -616,6 +644,8 @@ impl Workspace {
         let mut this = Self {
             focus_handle,
             flash: None,
+            asides: Vec::new(),
+            next_aside: 0,
             announced_approvals: Default::default(),
             terminal_focus,
             terminal_preedit: None,
@@ -3098,6 +3128,244 @@ impl Workspace {
             return;
         }
         self.send_text(target, text, attachments, cx);
+    }
+
+    // --- asides (a copy of a branch's agent answers a side question) -------
+
+    fn ask_aside(
+        &mut self,
+        action: &crate::commands::AskAside,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let crate::commands::AskAside(target, question) = action;
+        let question = match question.trim() {
+            "" => crate::composer::DEFAULT_ASIDE.to_string(),
+            q => q.to_string(),
+        };
+        self.next_aside += 1;
+        let id = self.next_aside;
+        self.asides.push(Aside {
+            id,
+            target: target.clone(),
+            question: question.clone(),
+            session: None,
+            answer: None,
+        });
+        self.backend.submit(AgentCommand::AskAside {
+            target: target.clone(),
+            ask: id,
+            question,
+            cwd: self.cwd_for(target.session, cx),
+            defaults: Self::agent_defaults(cx),
+        });
+        self.compose(ComposerMode::Reply, window, cx);
+        cx.notify();
+    }
+
+    fn aside_answered(
+        &mut self,
+        ask: u64,
+        session: Option<String>,
+        answer: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.asides.iter_mut().find(|a| a.id == ask) {
+            Some(aside) => {
+                aside.session = session;
+                aside.answer = Some(answer);
+            }
+            // Dismissed while it was thinking: nothing wants the copy.
+            None => {
+                if let Some(session) = session {
+                    self.backend.submit(AgentCommand::EndAside {
+                        session,
+                        keep: None,
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn dismiss_aside(
+        &mut self,
+        action: &crate::commands::DismissAside,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.asides.iter().position(|a| a.id == action.0) else {
+            return;
+        };
+        let aside = self.asides.remove(at);
+        if let Some(session) = aside.session {
+            self.backend.submit(AgentCommand::EndAside {
+                session,
+                keep: None,
+            });
+        }
+        cx.notify();
+    }
+
+    fn keep_aside(
+        &mut self,
+        action: &crate::commands::KeepAside,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.asides.iter().position(|a| a.id == action.0) else {
+            return;
+        };
+        let (Some(session), Some(Ok(answer))) = (&self.asides[at].session, &self.asides[at].answer)
+        else {
+            return;
+        };
+        let (session, answer) = (session.clone(), answer.clone());
+        let aside = self.asides.remove(at);
+        let kept = self.board.update(cx, |board, cx| {
+            let kept = board.adopt_aside(&aside.target, &aside.question, &answer, &session);
+            cx.notify();
+            kept
+        });
+        match kept {
+            Some(branch) => {
+                self.backend.submit(AgentCommand::EndAside {
+                    session,
+                    keep: Some((branch.clone(), Self::agent_defaults(cx))),
+                });
+                self.with_canvas(cx, |c, cx| c.focus(branch, cx));
+            }
+            None => self.backend.submit(AgentCommand::EndAside {
+                session,
+                keep: None,
+            }),
+        }
+        cx.notify();
+    }
+
+    /// Side questions and their answers, over the canvas's bottom right.
+    fn render_asides(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        if self.asides.is_empty() {
+            return None;
+        }
+        let theme = cx.global::<Theme>();
+        let board = self.board.read(cx);
+        Some(
+            div()
+                .absolute()
+                .bottom(px(12.))
+                .right(px(12.))
+                .w(px(400.))
+                .max_w(gpui::relative(0.9))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(self.asides.iter().map(|aside| {
+                    let id = aside.id;
+                    let name = crate::commands::target_label(board, &aside.target);
+                    let (body, faint) = match &aside.answer {
+                        None => ("Asking a copy of this agent…".to_string(), true),
+                        // Plain text here: emphasis markers would show raw.
+                        Some(Ok(text)) => (text.replace("**", "").replace("__", ""), false),
+                        Some(Err(why)) => (why.clone(), true),
+                    };
+                    let keepable = matches!(aside.answer, Some(Ok(_))) && aside.session.is_some();
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.surface_raised)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("Aside · {name}")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("aside-close", id as usize))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_color(theme.text_faint)
+                                        .hover(|d| d.text_color(theme.text))
+                                        .on_click(move |_, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(crate::commands::DismissAside(id)),
+                                                cx,
+                                            )
+                                        })
+                                        .child("×"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_faint)
+                                .child(aside.question.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("aside-body", id as usize))
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .text_sm()
+                                .text_color(if faint { theme.text_muted } else { theme.text })
+                                .when(faint, |d| d.italic())
+                                .child(body),
+                        )
+                        .when(keepable, |d| {
+                            d.child(
+                                div()
+                                    .pt_1()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        crate::settings::chip(
+                                            ("aside-keep", id as usize),
+                                            "Keep as branch",
+                                            false,
+                                            theme,
+                                            move |_, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(crate::commands::KeepAside(id)),
+                                                    cx,
+                                                )
+                                            },
+                                        )
+                                        .tooltip(crate::tooltip::tip(
+                                            "Carry on with this copy as a branch under the one you asked",
+                                        )),
+                                    )
+                                    .child(crate::settings::chip(
+                                        ("aside-dismiss", id as usize),
+                                        "Dismiss",
+                                        false,
+                                        theme,
+                                        move |_, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(crate::commands::DismissAside(id)),
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                            )
+                        })
+                })),
+        )
     }
 
     /// Put a message into a branch's running turn (⌘↩ in the composer).
@@ -5812,6 +6080,14 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::send_message))
             .on_action(cx.listener(Self::steer_message))
+            .on_action(cx.listener(Self::ask_aside))
+            .on_action(cx.listener(Self::keep_aside))
+            .on_action(cx.listener(Self::dismiss_aside))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ComposeAside, window, cx| {
+                    this.compose(ComposerMode::Aside(a.0.clone()), window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::fork_with_prompt))
             .on_action(cx.listener(Self::start_session))
             .on_action(cx.listener(Self::explore_alternatives))
@@ -6066,6 +6342,7 @@ impl Render for Workspace {
                                 )
                             })
                             .children(self.render_first_run(window, cx))
+                            .children(self.render_asides(cx))
                             .children(self.terminal_input_layer(window, cx))
                             .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
                             .when(cx.global::<Settings>().show_fps, |d| {

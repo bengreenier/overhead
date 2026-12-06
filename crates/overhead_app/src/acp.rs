@@ -215,6 +215,10 @@ struct Shared {
     prompting: Mutex<HashMap<Target, usize>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
+    /// v1: throwaway copies of a session answering an aside
+    /// (`AgentCommand::AskAside`), by session id, with their reply so far.
+    /// They have no branch; their permission requests are refused.
+    asides: Mutex<HashMap<String, String>>,
     /// A message can go into a running turn: v1 agents that advertise
     /// `_meta.steering.supported` on initialize, and every v2 agent (a
     /// prompt sent mid-turn steers there).
@@ -506,6 +510,7 @@ impl Shared {
             children: Mutex::default(),
             prompting: Mutex::default(),
             steering: Arc::default(),
+            asides: Mutex::default(),
         }
     }
 
@@ -734,6 +739,15 @@ impl Shared {
             .get_mut(&*n.session_id.0)
         {
             pending.notifications.push(n);
+            return;
+        }
+        // An aside's copy: keep its reply, show nothing.
+        if let Some(reply) = self.asides.lock().unwrap().get_mut(&*n.session_id.0) {
+            if let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                && let ContentBlock::Text(t) = chunk.content
+            {
+                reply.push_str(&t.text);
+            }
             return;
         }
         // Unknown sessions are ignored.
@@ -1630,6 +1644,49 @@ fn dispatch(
             }
             Ok(())
         }),
+        AgentCommand::AskAside {
+            target,
+            ask,
+            question,
+            cwd,
+            defaults,
+        } => cx.spawn(async move {
+            let answer = ask_aside(&cx2, &shared, &target, &question, cwd, &defaults).await;
+            let (session, answer) = match answer {
+                Ok((session, reply)) => (Some(session), Ok(reply)),
+                Err((session, why)) => (session, Err(why)),
+            };
+            shared.send(AgentUpdate::AsideAnswered {
+                target,
+                ask,
+                session,
+                answer,
+            });
+            Ok(())
+        }),
+        AgentCommand::EndAside { session, keep } => {
+            let id = AcpSessionId::new(session);
+            match keep {
+                // It carries on as a branch of its own, in the branch's mode.
+                Some((target, defaults)) => {
+                    shared.bind(&target, id.clone());
+                    cx.spawn(async move {
+                        configure(&cx2, &shared, &target, &id, &defaults).await;
+                        Ok(())
+                    })?;
+                }
+                None => {
+                    cx.spawn(async move {
+                        let _ = cx2
+                            .send_request(CloseSessionRequest::new(id))
+                            .block_task()
+                            .await;
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        }
         AgentCommand::Interrupt { target } | AgentCommand::Cancel { target } => {
             shared.withdraw(&target);
             if let Some(id) = shared.session_of(&target) {
@@ -1819,6 +1876,71 @@ async fn run_prompt(
             }
             shared.error(&target, e)
         }
+    }
+}
+
+/// What an aside asks the copy, around the human's question.
+fn aside_prompt(question: &str) -> String {
+    format!(
+        "{question}\n\n(A side question from the human watching you. Answer briefly from what you \
+         know so far; don't run tools or change anything. Your main work carries on elsewhere.)"
+    )
+}
+
+/// Ask a throwaway copy of `target`'s session (forked as it stands, unable to
+/// act) `question`; its reply, with the copy's session id. On failure, why
+/// (and the copy's id, if one was made, so it can be closed).
+async fn ask_aside(
+    cx: &ConnectionTo<Agent>,
+    shared: &Shared,
+    target: &Target,
+    question: &str,
+    cwd: PathBuf,
+    defaults: &AgentDefaults,
+) -> Result<(String, String), (Option<String>, String)> {
+    let (parent, cursor) = shared
+        .fork_source(target, None)
+        .ok_or((None, "This branch has no agent session to ask.".to_string()))?;
+    let mut request = ForkSessionRequest::new(parent, cwd).meta(session_meta(defaults));
+    if let Some(cursor) = cursor {
+        request = request.cursor_id(CursorId::new(cursor));
+    }
+    let fork = cx
+        .send_request(request)
+        .block_task()
+        .await
+        .map_err(|e| (None, format!("Couldn't copy the session: {e}")))?;
+    let id = fork.session_id;
+    let key = id.to_string();
+    shared
+        .asides
+        .lock()
+        .unwrap()
+        .insert(key.clone(), String::new());
+    // "Ask first": anything it asks to run or change is refused, since an
+    // aside has no branch to ask on (`on_permission`). Not plan mode: its
+    // instructions took over the answer ("I am currently in Plan Mode…").
+    let _ = cx
+        .send_request(SetSessionModeRequest::new(id.clone(), "default"))
+        .block_task()
+        .await;
+    let result = cx
+        .send_request(PromptRequest::new(
+            id.clone(),
+            blocks(&aside_prompt(question), Vec::new()),
+        ))
+        .block_task()
+        .await;
+    let reply = shared
+        .asides
+        .lock()
+        .unwrap()
+        .remove(&key)
+        .unwrap_or_default();
+    match result {
+        Ok(_) if !reply.trim().is_empty() => Ok((key, reply.trim().to_string())),
+        Ok(_) => Err((Some(key), "The agent didn't answer.".into())),
+        Err(e) => Err((Some(key), format!("Couldn't ask: {e}"))),
     }
 }
 
@@ -2638,6 +2760,17 @@ mod v2 {
             }
             // Turned into `Send` above.
             AgentCommand::Steer { .. } => Ok(()),
+            // Not built for v2 yet: say so on the panel.
+            AgentCommand::AskAside { target, ask, .. } => {
+                shared.send(AgentUpdate::AsideAnswered {
+                    target,
+                    ask,
+                    session: None,
+                    answer: Err("Asking aside isn't available with ACP v2 yet.".into()),
+                });
+                Ok(())
+            }
+            AgentCommand::EndAside { .. } => Ok(()),
             AgentCommand::Close { session } => {
                 shared
                     .dormant
@@ -2951,6 +3084,34 @@ mod tool_tests {
             blocks.as_slice(),
             [ContentBlock::Text(_), ContentBlock::ResourceLink(_)]
         ));
+    }
+
+    /// An aside's copy has no branch: its reply is collected for the panel
+    /// and nothing reaches the board.
+    #[test]
+    fn an_asides_reply_is_kept_off_the_board() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Shared::new(tx);
+        shared
+            .asides
+            .lock()
+            .unwrap()
+            .insert("a1".into(), String::new());
+        let chunk = |text: &str| {
+            serde_json::from_value::<SessionNotification>(serde_json::json!({
+                "sessionId": "a1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            }))
+            .unwrap()
+        };
+        shared.on_notification(chunk("Halfway; "));
+        shared.on_notification(chunk("tests next."));
+        assert_eq!(shared.asides.lock().unwrap()["a1"], "Halfway; tests next.");
+        assert!(rx.try_recv().is_err());
+        assert!(aside_prompt("How's it going?").starts_with("How's it going?\n\n"));
     }
 
     /// Live (adapter v0.115.0): initialize says `_meta.steering.supported`,
