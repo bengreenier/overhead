@@ -5226,6 +5226,26 @@ fn render_node(
                             ))
                         }),
                 );
+                // Where a steered message went into the running turn.
+                let base = base.when(entry.steered, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("{group}-steered")))
+                            .absolute()
+                            .top(px(-9. * z))
+                            .left(px(6. * z))
+                            .px(px(5. * z))
+                            .rounded(px(3. * z))
+                            .bg(theme.surface_raised)
+                            .text_size(px(11. * z))
+                            .line_height(px(16. * z))
+                            .text_color(theme.accent)
+                            .tooltip(crate::tooltip::tip(
+                                "Sent into the running turn: the agent read it here, mid-work.",
+                            ))
+                            .child("steered"),
+                    )
+                });
                 if let Some(rich) = &entry.rich {
                     let key = format!("md-{session}-{}-{}", frame.id, entry.index);
                     return base

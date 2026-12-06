@@ -40,6 +40,9 @@ actions!(
         End,
         Newline,
         Submit,
+        /// ⌘↩: the owner's other way to send (the composer steers a running
+        /// turn with it).
+        SubmitAlt,
         Cancel,
         Paste,
         Copy,
@@ -56,6 +59,7 @@ pub const KEY_CONTEXT: &str = "TextInput";
 pub enum InputEvent {
     Changed,
     Submit,
+    SubmitAlt,
     Cancel,
     /// Backspace pressed with nothing to delete (e.g. palette "go back").
     BackspaceAtStart,
@@ -319,6 +323,10 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submit);
+    }
+
+    fn submit_alt(&mut self, _: &SubmitAlt, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::SubmitAlt);
     }
 
     fn complete(&mut self, _: &Complete, _: &mut Window, cx: &mut Context<Self>) {
@@ -986,6 +994,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::submit_alt))
             .on_action(cx.listener(Self::complete))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::show_character_palette))
@@ -1039,6 +1048,7 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
         KeyBinding::new("enter", Submit, c),
+        KeyBinding::new(&text_key("cmd-enter"), SubmitAlt, c),
         KeyBinding::new("tab", Complete, c),
         KeyBinding::new("shift-enter", Newline, c),
         KeyBinding::new("escape", Cancel, c),

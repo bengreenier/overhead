@@ -80,6 +80,10 @@ pub struct Composer {
     /// A reply set aside while the bar edits the plan: (mode, text,
     /// attachments), back when planning ends.
     parked: Option<(ComposerMode, String, Vec<Attachment>)>,
+    /// The agent can take a message into a running turn (`_session/steering`
+    /// on v1, any prompt on v2): ⌘↩ steers instead of queueing. Set by the
+    /// workspace from the backend.
+    pub can_steer: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -206,6 +210,7 @@ impl Composer {
                         this.take_suggestion(true, window, cx)
                     }
                     InputEvent::Submit => this.submit(window, cx),
+                    InputEvent::SubmitAlt => this.submit_as(true, window, cx),
                     InputEvent::Complete => this.take_suggestion(false, window, cx),
                     InputEvent::Navigate(step) => {
                         let n = this.suggestions.len().max(1) as i32;
@@ -247,6 +252,7 @@ impl Composer {
             suggested: 0,
             files: None,
             following: None,
+            can_steer: false,
             parked: None,
             _subscriptions: subscriptions,
         }
@@ -561,6 +567,23 @@ impl Composer {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_as(false, window, cx)
+    }
+
+    /// Replying to `target` now would steer its running turn (⌘↩).
+    fn steerable(&self, target: &crate::model::Target, cx: &App) -> bool {
+        self.can_steer
+            && matches!(self.mode, ComposerMode::Reply)
+            && self
+                .board
+                .read(cx)
+                .node(target)
+                .is_some_and(|n| n.status.is_live() && n.forks.is_empty())
+    }
+
+    /// Send what's typed; `steer` (⌘↩) puts a reply into the running turn
+    /// instead of queueing it.
+    fn submit_as(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().trim().to_string();
         let attachments = self.attachments.clone();
         if text.is_empty() && attachments.is_empty() {
@@ -611,6 +634,9 @@ impl Composer {
                 }
                 // Subagents only take instructions from their agent.
                 Some(target) if self.board.read(cx).is_subagent(&target) => return,
+                Some(target) if steer && self.steerable(&target, cx) => {
+                    Box::new(crate::commands::SteerMessage(target, text, attachments))
+                }
                 Some(target) => Box::new(SendMessage(target, text, attachments)),
                 None => return,
             },
@@ -1019,8 +1045,14 @@ impl Render for Composer {
                 // (set_mode turns replying into editing) and goes into a
                 // selected terminal.
                 let reply = keys(cx, &commands::ComposeReply);
+                let steerable = self.target(cx).is_some_and(|t| self.steerable(&t, cx));
                 match (focused, on_plan, reply) {
                     (true, true, _) => "↵ apply · ⇧↵ newline · esc canvas".to_string(),
+                    // Mid-turn: ↵ waits for the agent's next step.
+                    (true, false, _) if steerable => format!(
+                        "↵ queue · {} steer now · ⇧↵ newline · esc canvas",
+                        crate::keymap::display(&crate::keymap::text_key("cmd-enter"))
+                    ),
                     (true, false, _) => "↵ send · ⇧↵ newline · esc canvas".to_string(),
                     (false, _, None) => String::new(),
                     // A plan open: the keyboard way round it, which nothing

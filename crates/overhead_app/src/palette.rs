@@ -60,7 +60,7 @@ impl CommandPalette {
                 this.refilter(cx);
                 cx.notify();
             }
-            InputEvent::Submit => this.confirm(this.selected, cx),
+            InputEvent::Submit | InputEvent::SubmitAlt => this.confirm(this.selected, cx),
             InputEvent::Cancel => cx.emit(PaletteEvent::Dismiss),
             InputEvent::BackspaceAtStart => this.back(cx),
             InputEvent::PastedImage(_) | InputEvent::Navigate(_) | InputEvent::Complete => {}

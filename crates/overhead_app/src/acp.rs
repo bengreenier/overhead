@@ -215,6 +215,10 @@ struct Shared {
     prompting: Mutex<HashMap<Target, usize>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
+    /// A message can go into a running turn: v1 agents that advertise
+    /// `_meta.steering.supported` on initialize, and every v2 agent (a
+    /// prompt sent mid-turn steers there).
+    steering: Arc<AtomicBool>,
     /// The agent takes images in prompts (`prompt_capabilities.image`).
     images: AtomicBool,
     /// v2: the agent lists its background work on state updates, so counting
@@ -501,6 +505,7 @@ impl Shared {
             pending_children: Mutex::default(),
             children: Mutex::default(),
             prompting: Mutex::default(),
+            steering: Arc::default(),
         }
     }
 
@@ -1151,7 +1156,7 @@ fn tool_status(status: ToolCallStatus) -> ToolStatus {
 }
 
 /// An attachment as the prompt carries it (either protocol version).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Part {
     Image { data: String, mime: String },
     Link { name: String, uri: String },
@@ -1234,6 +1239,8 @@ pub struct AcpBackend {
     commands: fmpsc::UnboundedSender<AgentCommand>,
     updates: mpsc::Receiver<AgentUpdate>,
     status: Arc<Mutex<BackendStatus>>,
+    /// See [`Shared::steering`].
+    steering: Arc<AtomicBool>,
 }
 
 /// A `with_debug` hook that keeps the agent's last few stderr lines.
@@ -1275,6 +1282,7 @@ impl AcpBackend {
         let (upd_tx, upd_rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(BackendStatus::Starting));
         let shared = Arc::new(Shared::new(upd_tx));
+        let steering = shared.steering.clone();
         if let Ok(config) = &config {
             let (status, shared) = (status.clone(), shared.clone());
             let program = config.command.display().to_string();
@@ -1358,6 +1366,7 @@ impl AcpBackend {
             commands: cmd_tx,
             updates: upd_rx,
             status,
+            steering,
         }
     }
 }
@@ -1477,6 +1486,9 @@ fn run(
                     init.agent_capabilities.mcp_capabilities.acp,
                     Ordering::Relaxed,
                 );
+                shared
+                    .steering
+                    .store(advertises_steering(init.meta.as_ref()), Ordering::Relaxed);
                 shared.images.store(
                     init.agent_capabilities.prompt_capabilities.image,
                     Ordering::Relaxed,
@@ -1565,6 +1577,22 @@ fn dispatch(
                         shared.error(&target, "This branch has no agent session to continue.");
                     }
                 }
+            }
+            Ok(())
+        }),
+        AgentCommand::Steer {
+            target,
+            text,
+            attachments,
+        } => cx.spawn(async move {
+            let Some(id) = shared.live_session(&cx2, &target).await else {
+                shared.error(&target, "This branch has no agent session to steer.");
+                return Ok(());
+            };
+            let parts = shared.parts_for(&target, &attachments);
+            if !steer(&cx2, &id, &text, parts.clone()).await {
+                // No turn to steer (it just ended) or no steering: a prompt.
+                run_prompt(&cx2, &shared, target, id, &text, parts).await;
             }
             Ok(())
         }),
@@ -1794,6 +1822,40 @@ async fn run_prompt(
     }
 }
 
+/// Put a message into the running turn of `id` (Claude's `_session/steering`
+/// extension). False when it didn't go in: no turn running
+/// (`promptRequired`, as we ask for) or the agent can't steer.
+async fn steer(cx: &ConnectionTo<Agent>, id: &AcpSessionId, text: &str, parts: Vec<Part>) -> bool {
+    let params = serde_json::json!({
+        "sessionId": id.to_string(),
+        "prompt": blocks(text, parts),
+        "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+    });
+    let Ok(request) = agent_client_protocol::UntypedMessage::new(STEER_METHOD, params) else {
+        return false;
+    };
+    match cx.send_request(request).block_task().await {
+        Ok(result) => steered(&result),
+        Err(_) => false,
+    }
+}
+
+/// `InitializeResponse._meta.steering.supported` (the Claude adapter's
+/// steering extension).
+fn advertises_steering(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
+    meta.and_then(|m| m.get("steering"))
+        .and_then(|s| s["supported"].as_bool())
+        .unwrap_or(false)
+}
+
+/// The steering request (v1, Claude adapter ≥ 0.110).
+const STEER_METHOD: &str = "_session/steering";
+
+/// Whether a steering result says the message went into the running turn.
+fn steered(result: &serde_json::Value) -> bool {
+    result["outcome"].as_str() == Some("injected")
+}
+
 impl AgentBackend for AcpBackend {
     fn submit(&mut self, command: AgentCommand) {
         let _ = self.commands.unbounded_send(command);
@@ -1805,6 +1867,10 @@ impl AgentBackend for AcpBackend {
 
     fn status(&self) -> BackendStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    fn can_steer(&self) -> bool {
+        self.steering.load(Ordering::Relaxed)
     }
 }
 
@@ -2308,6 +2374,7 @@ mod v2 {
                                 .data("agent does not support ACP v2"));
                         }
                     };
+                    shared.steering.store(true, Ordering::Relaxed);
                     shared.mcp_over_acp.store(
                         init.capabilities
                             .session
@@ -2467,6 +2534,20 @@ mod v2 {
     ) -> Result<(), agent_client_protocol::Error> {
         let cx2 = cx.clone();
         let shared = shared.clone();
+        // v2 steers any prompt sent while a turn runs (the adapter gives it
+        // priority "now"), so steering is a plain prompt.
+        let command = match command {
+            AgentCommand::Steer {
+                target,
+                text,
+                attachments,
+            } => AgentCommand::Send {
+                target,
+                text,
+                attachments,
+            },
+            command => command,
+        };
         match command {
             AgentCommand::Start {
                 target,
@@ -2555,6 +2636,8 @@ mod v2 {
                 }
                 Ok(())
             }
+            // Turned into `Send` above.
+            AgentCommand::Steer { .. } => Ok(()),
             AgentCommand::Close { session } => {
                 shared
                     .dormant
@@ -2868,6 +2951,26 @@ mod tool_tests {
             blocks.as_slice(),
             [ContentBlock::Text(_), ContentBlock::ResourceLink(_)]
         ));
+    }
+
+    /// Live (adapter v0.115.0): initialize says `_meta.steering.supported`,
+    /// and `_session/steering` answers `injected` mid-turn or, as we ask,
+    /// `promptRequired` when no turn runs (then it's sent as a prompt).
+    #[test]
+    fn steering_is_read_from_initialize_and_its_outcome() {
+        let meta = |v: serde_json::Value| v.as_object().cloned();
+        assert!(advertises_steering(
+            meta(serde_json::json!({"steering": {"supported": true}})).as_ref()
+        ));
+        assert!(!advertises_steering(
+            meta(serde_json::json!({"sessionRead": {}})).as_ref()
+        ));
+        assert!(!advertises_steering(None));
+        assert!(steered(&serde_json::json!({"outcome": "injected"})));
+        assert!(!steered(
+            &serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
+        ));
+        assert!(!steered(&serde_json::json!({"outcome": "startedNewTurn"})));
     }
 
     /// Live (adapter v0.115.0, v1): a prompt sent while a turn runs is queued
