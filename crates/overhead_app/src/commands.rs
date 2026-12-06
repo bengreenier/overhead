@@ -351,6 +351,21 @@ pub struct ComposeNewWorktree;
 #[action(namespace = overhead, no_json)]
 pub struct CreateWorktree(pub String);
 
+/// Review session `.0`'s changes: a diff of its worktree since it branched.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ReviewChanges(pub crate::model::SessionId);
+
+/// Merge the reviewed worktree's branch into the repository's branch.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct MergeReviewed;
+
+/// Close the review panel.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CloseReview;
+
 /// Remove worktree `.0` from git (refused with uncommitted changes).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -1241,6 +1256,14 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 );
             }
             let note = cx.board.note(subject);
+            if let crate::model::Subject::Session(session) = subject
+                && !cx.demo
+            {
+                items.push(
+                    PaletteItem::run(category, "Review session's changes", ReviewChanges(session))
+                        .detail(format!("{name} · a diff of its worktree since it branched")),
+                );
+            }
             if let crate::model::Subject::Session(session) = subject {
                 items.push(
                     PaletteItem::run(category, "Update session note now", RefreshNote(session))
