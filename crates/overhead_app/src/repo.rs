@@ -303,8 +303,9 @@ pub struct DiffLine {
     pub text: String,
 }
 
-/// Most diff lines a review shows (the panel draws each one).
-pub const REVIEW_LINES: usize = 4_000;
+/// Most diff lines a review reads. The panel only draws the lines on screen,
+/// so this only bounds memory for huge diffs (generated files, vendored code).
+pub const REVIEW_LINES: usize = 100_000;
 
 /// `git diff --numstat` output.
 pub fn parse_numstat(text: &str) -> Vec<FileStat> {
@@ -415,6 +416,11 @@ pub fn current_branch(dir: &Path) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|b| !b.is_empty())
+}
+
+/// Delete `branch` only if it's merged (`git branch -d`): unmerged work stays.
+pub fn delete_merged_branch(repo: &Path, branch: &str) -> Result<(), String> {
+    git(repo, &["branch", "-d", branch])
 }
 
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
@@ -657,6 +663,41 @@ mod tests {
         );
         assert_eq!(cut, 1);
         assert_eq!(parse_numstat("-\t-\tlogo.png")[0].added, None);
+    }
+
+    /// "…and branch" deletes a merged branch and keeps unmerged work.
+    #[test]
+    fn only_merged_branches_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("overhead-delbr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "a"]);
+        git(&["branch", "merged"]);
+        git(&["checkout", "-qb", "work"]);
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        git(&["commit", "-qam", "b"]);
+        git(&["checkout", "-q", "main"]);
+        assert!(
+            delete_merged_branch(&dir, "work").is_err(),
+            "unmerged work stays"
+        );
+        assert!(delete_merged_branch(&dir, "merged").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

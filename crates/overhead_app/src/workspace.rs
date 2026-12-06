@@ -286,6 +286,11 @@ struct ReviewPanel {
     langs: std::sync::Arc<Vec<Option<crate::syntax::Lang>>>,
     /// The diff's scroll position (clicking a file jumps there).
     scroll: gpui::UniformListScrollHandle,
+    /// The longest diff line (sizes the diff's width; it scrolls sideways).
+    widest: Option<usize>,
+    /// Checkouts it can merge into (branch, path), and the chosen one.
+    targets: Vec<(String, std::path::PathBuf)>,
+    into: usize,
 }
 
 /// How long a warning stays (longer than a flash: it explains a surprise).
@@ -3226,6 +3231,19 @@ impl Workspace {
         // checkout's branch. Otherwise: what isn't committed.
         let own = worktree.is_some() && dir != repo;
         let base = own.then(|| crate::repo::current_branch(&repo)).flatten();
+        // Every other checkout it could merge into; the main one first.
+        let mut targets: Vec<(String, std::path::PathBuf)> = Vec::new();
+        if own {
+            if let Some(b) = &base {
+                targets.push((b.clone(), repo.clone()));
+            }
+            for wt in crate::repo::worktrees(&repo) {
+                let path = std::path::PathBuf::from(&wt.path);
+                if path != repo && path != dir && wt.branch != "(detached)" {
+                    targets.push((wt.branch, path));
+                }
+            }
+        }
         self.review = Some(ReviewPanel {
             session,
             title,
@@ -3235,6 +3253,9 @@ impl Workspace {
             starts: Vec::new(),
             langs: Default::default(),
             scroll: gpui::UniformListScrollHandle::new(),
+            widest: None,
+            targets,
+            into: 0,
         });
         self.review_focus.focus(window);
         cx.notify();
@@ -3249,6 +3270,13 @@ impl Workspace {
                         Ok(review) => file_starts(review),
                         Err(_) => Vec::new(),
                     };
+                    panel.widest = result.as_ref().ok().and_then(|r| {
+                        r.lines
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, l)| l.text.chars().count())
+                            .map(|(i, _)| i)
+                    });
                     panel.langs = std::sync::Arc::new(match &result {
                         Ok(review) => line_langs(review),
                         Err(_) => Vec::new(),
@@ -3273,11 +3301,15 @@ impl Workspace {
         ) else {
             return;
         };
-        let (Some((_, branch)), Some(into)) = (panel.worktree.clone(), panel.base.clone()) else {
+        let Some((_, branch)) = panel.worktree.clone() else {
             return;
         };
+        let Some((into, path)) = panel.targets.get(panel.into).cloned() else {
+            return;
+        };
+        let _ = repo;
         let session = panel.session;
-        match crate::repo::merge_branch(&repo, &branch, &format!("Merge {branch}")) {
+        match crate::repo::merge_branch(&path, &branch, &format!("Merge {branch}")) {
             Ok(()) => {
                 self.flash(format!("Merged {branch} into {into}"), cx);
                 // Show what's left (nothing, if it was all committed).
@@ -3285,6 +3317,35 @@ impl Workspace {
             }
             Err(e) => self.flash(format!("Didn't merge {branch}: {e}"), cx),
         }
+    }
+
+    fn remove_reviewed_worktree(
+        &mut self,
+        action: &crate::commands::RemoveReviewedWorktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, branch)) = self.review.as_ref().and_then(|p| p.worktree.clone()) else {
+            return;
+        };
+        let mut message = match self.try_remove_worktree(id, cx) {
+            Ok(m) => m,
+            Err(e) => return self.flash(e, cx),
+        };
+        if action.0
+            && let Some(repo) = self.persistence.as_ref().map(|p| p.repo.clone())
+        {
+            message = match crate::repo::delete_merged_branch(&repo, &branch) {
+                Ok(()) => format!("Removed worktree and branch {branch}"),
+                Err(_) => format!(
+                    "Removed the worktree; kept {branch}: it isn't merged (git branch -D deletes it)"
+                ),
+            };
+        }
+        self.flash(message, cx);
+        self.review = None;
+        self.focus_handle.focus(window);
+        cx.notify();
     }
 
     /// The review panel, over the canvas.
@@ -3473,6 +3534,9 @@ impl Workspace {
                         .collect()
                 })
                 .track_scroll(panel.scroll.clone())
+                // Long lines scroll sideways instead of being cut off.
+                .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(panel.widest)
                 .flex_1()
                 .h_full()
                 .font_family(crate::text::mono_font())
@@ -3491,8 +3555,15 @@ impl Workspace {
             Some(Ok(r)) if r.uncommitted > 0 && panel.worktree.is_some() => Some(r.uncommitted),
             _ => None,
         };
-        let footer = panel.worktree.as_ref().zip(panel.base.as_ref()).map(|((id, branch), base)| {
-            let id = *id;
+        let target = panel.targets.get(panel.into).map(|(b, _)| b.clone());
+        let more_targets = panel.targets.len() > 1;
+        let footer = panel.worktree.as_ref().zip(target).map(|((_, branch), into)| {
+            let button = |id: &'static str, label: String, tip: &'static str, action: Box<dyn Action>| {
+                crate::settings::chip(id, label, false, &theme, move |_, window, cx| {
+                    window.dispatch_action(action.boxed_clone(), cx)
+                })
+                .tooltip(crate::tooltip::tip(tip))
+            };
             div()
                 .flex()
                 .items_center()
@@ -3503,6 +3574,7 @@ impl Workspace {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .text_color(if uncommitted.is_some() {
                             theme.status(crate::model::Status::Blocked)
@@ -3514,35 +3586,35 @@ impl Workspace {
                                 "{n} changed {} not committed: merging takes {branch}'s commits only.",
                                 if n == 1 { "file is" } else { "files are" }
                             ),
-                            None => format!("Merge makes a merge commit on {base}."),
+                            None => format!("Merge makes a merge commit on {into}."),
                         }),
                 )
-                .child(crate::settings::chip(
+                .when(more_targets, |d| {
+                    d.child(button(
+                        "review-target",
+                        format!("into {into} ⇄"),
+                        "Merge into another checkout's branch (click to cycle)",
+                        Box::new(crate::commands::CycleMergeTarget),
+                    ))
+                })
+                .child(button(
                     "review-merge",
-                    format!("Merge into {base}"),
-                    false,
-                    &theme,
-                    |_, window, cx| {
-                        window.dispatch_action(Box::new(crate::commands::MergeReviewed), cx)
-                    },
+                    format!("Merge into {into}"),
+                    "Merge this branch's commits with a merge commit (aborted on conflicts)",
+                    Box::new(crate::commands::MergeReviewed),
                 ))
-                .child(
-                    crate::settings::chip(
-                        "review-remove",
-                        "Remove worktree",
-                        false,
-                        &theme,
-                        move |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(crate::commands::RemoveWorktree(id)),
-                                cx,
-                            )
-                        },
-                    )
-                    .tooltip(crate::tooltip::tip(
-                        "Remove the worktree folder (refused while it has uncommitted changes); the branch stays",
-                    )),
-                )
+                .child(button(
+                    "review-remove",
+                    "Remove worktree".into(),
+                    "Remove the worktree folder (refused while it has uncommitted changes); the branch stays",
+                    Box::new(crate::commands::RemoveReviewedWorktree(false)),
+                ))
+                .child(button(
+                    "review-remove-branch",
+                    "…and branch".into(),
+                    "Remove the worktree and its branch, if the branch is merged (unmerged work is kept)",
+                    Box::new(crate::commands::RemoveReviewedWorktree(true)),
+                ))
         });
         Some(
             div()
@@ -6633,6 +6705,15 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::refresh_note))
             .on_action(cx.listener(Self::review_changes))
             .on_action(cx.listener(Self::merge_reviewed))
+            .on_action(cx.listener(Self::remove_reviewed_worktree))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::CycleMergeTarget, _, cx| {
+                    if let Some(p) = this.review.as_mut().filter(|p| !p.targets.is_empty()) {
+                        p.into = (p.into + 1) % p.targets.len();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &crate::commands::CloseReview, _, cx| {
                     this.review = None;
