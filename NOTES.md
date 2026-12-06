@@ -1200,6 +1200,15 @@ Ollama.
       edit against text from before `cargo fmt` missed silently (the ⎋
       binding wasn't added); the live check caught it.
 
+## Steering follow-ups (2026-12-05, after #180)
+
+- [x] Findability (`docs/steering-features`): README "Steer agents while they
+      work" and "Review before you merge" features, plus a ↵ / ⌘↩ row in
+      Keys. Help has Queued / Steered / Aside / Loop note terms and rows
+      for ⌘↩ and ⎋. Settings → Keybindings has a fixed "While typing a
+      reply" block (↵, ⌘↩, ⇧↵, ⎋). Card headers show "ask", "changes" and
+      "note" on hover (not on subagents or folded branches).
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).

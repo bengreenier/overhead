@@ -1286,6 +1286,47 @@ impl SettingsOverlay {
                 )
             })
             .children(rows)
+            .child({
+                // Keys of the composer itself (not changeable here).
+                let fixed = |label: &'static str, keys: String| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_sm()
+                        .child(div().flex_1().text_color(theme.text).child(label))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_2()
+                                .rounded_sm()
+                                .bg(theme.surface_raised)
+                                .text_color(theme.text_faint)
+                                .child(keys),
+                        )
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child("While typing a reply (fixed)"),
+                    )
+                    .child(fixed(
+                        "Send (queued while the agent works)",
+                        keymap::display("enter"),
+                    ))
+                    .child(fixed(
+                        "Steer the running turn",
+                        keymap::display(&keymap::text_key("cmd-enter")),
+                    ))
+                    .child(fixed("New line", keymap::display("shift-enter")))
+                    .child(fixed("Back to the canvas", keymap::display("escape")))
+            })
             .child(
                 div()
                     .flex()

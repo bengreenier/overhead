@@ -4910,7 +4910,57 @@ fn render_node(
         return render_star(session, frame, a, selected, waiting, status_color, paint);
     }
 
+    let header_group = SharedString::from(format!("hdr-{session}-{}", frame.id));
+    // Actions on the branch, shown while its header is hovered (also in ⌘K).
+    let header_actions = (!frame.collapsed && frame.subagent.is_none()).then(|| {
+        let target = Target {
+            session,
+            node: frame.id,
+        };
+        let button = |id: &str, label: &'static str, tip: &'static str, action: Box<dyn Action>| {
+            div()
+                .id(SharedString::from(format!("{header_group}-{id}")))
+                .flex_none()
+                .px(px(5. * z))
+                .rounded(px(3. * z))
+                .text_size(px(10. * z))
+                .text_color(theme.accent)
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.surface_raised))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(action.boxed_clone(), cx)
+                })
+                .tooltip(crate::tooltip::tip(tip))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(2. * z))
+            .opacity(0.)
+            .group_hover(header_group.clone(), |s| s.opacity(1.))
+            .child(button(
+                "aside",
+                "ask",
+                "Ask aside: a copy of this agent answers; the branch isn't interrupted",
+                Box::new(crate::commands::ComposeAside(target.clone())),
+            ))
+            .child(button(
+                "review",
+                "changes",
+                "Review this session's changes (a diff, with Merge)",
+                Box::new(crate::commands::ReviewChanges(session)),
+            ))
+            .child(button(
+                "note",
+                "note",
+                "Update this session's note now (the metadata model)",
+                Box::new(crate::commands::RefreshNote(session)),
+            ))
+    });
     let header = div()
+        .group(header_group.clone())
         .flex()
         .items_center()
         .gap(px(6. * z))
@@ -4957,6 +5007,7 @@ fn render_node(
                     None => d,
                 }),
         )
+        .children(header_actions)
         .children(
             paint
                 .annotation(crate::model::Subject::Branch(session, frame.id))
