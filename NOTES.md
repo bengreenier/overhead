@@ -1176,6 +1176,15 @@ Ollama.
       with a worktree: commit + staged change + untracked file; merge made
       the merge commit).
 
+- [x] Steering polish (2026-12-05, `feat/steering-polish`): the review
+      panel takes focus with its own key context (`ReviewOverlay`): ⎋
+      closes it and arrow keys stop moving the canvas selection behind it.
+      Clicking a file jumps the diff to its section (`file_starts` +
+      `UniformListScrollHandle`). A card with queued messages says "running
+      · N queued". The loop page has "Review the winner's changes" (the
+      run's head session) before Merge. Still open: Esc for aside panels,
+      syntax colours, ask aside on ACP v2.
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).

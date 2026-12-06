@@ -236,6 +236,19 @@ struct Aside {
     answer: Option<Result<String, String>>,
 }
 
+/// Per file in `review`, the diff line where its section starts
+/// (`diff --git a/<path> …`); `None` past the cap.
+fn file_starts(review: &crate::repo::Review) -> Vec<Option<usize>> {
+    review
+        .files
+        .iter()
+        .map(|f| {
+            let head = format!("diff --git a/{} ", f.path);
+            review.lines.iter().position(|l| l.text.starts_with(&head))
+        })
+        .collect()
+}
+
 /// A session's changes under review (`ReviewChanges`): a diff of its
 /// worktree since it branched, over the canvas.
 struct ReviewPanel {
@@ -247,6 +260,10 @@ struct ReviewPanel {
     base: Option<String>,
     /// `None` while git works.
     result: Option<Result<std::sync::Arc<crate::repo::Review>, String>>,
+    /// Per file in `result`: the diff line where its section starts.
+    starts: Vec<Option<usize>>,
+    /// The diff's scroll position (clicking a file jumps there).
+    scroll: gpui::UniformListScrollHandle,
 }
 
 /// How long a warning stays (longer than a flash: it explains a surprise).
@@ -266,6 +283,8 @@ pub struct Workspace {
     announced_approvals: std::collections::HashSet<(SwarmId, String)>,
     /// Held while keystrokes go to a terminal (`active_terminal`).
     terminal_focus: FocusHandle,
+    /// The review panel takes the keyboard while open (⎋ closes it).
+    review_focus: FocusHandle,
     active_terminal: Option<SessionId>,
     /// Text the input method is composing for the active terminal (dead
     /// key, IME), drawn at its cursor until committed.
@@ -663,6 +682,7 @@ impl Workspace {
             review: None,
             announced_approvals: Default::default(),
             terminal_focus,
+            review_focus: cx.focus_handle(),
             terminal_preedit: None,
             scrollback_written: Default::default(),
             scrollback_checked: std::time::Instant::now(),
@@ -3150,7 +3170,7 @@ impl Workspace {
     fn review_changes(
         &mut self,
         action: &crate::commands::ReviewChanges,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session = action.0;
@@ -3176,7 +3196,10 @@ impl Workspace {
             worktree: worktree.filter(|_| own),
             base: base.clone(),
             result: None,
+            starts: Vec::new(),
+            scroll: gpui::UniformListScrollHandle::new(),
         });
+        self.review_focus.focus(window);
         cx.notify();
         let task = cx
             .background_executor()
@@ -3185,6 +3208,10 @@ impl Workspace {
             let result = task.await.map(std::sync::Arc::new);
             let _ = this.update(cx, |this, cx| {
                 if let Some(panel) = this.review.as_mut().filter(|p| p.session == session) {
+                    panel.starts = match &result {
+                        Ok(review) => file_starts(review),
+                        Err(_) => Vec::new(),
+                    };
                     panel.result = Some(result);
                     cx.notify();
                 }
@@ -3292,14 +3319,26 @@ impl Workspace {
                             "files"
                         }
                     )))
-                    .children(review.files.iter().map(|f| {
+                    .children(review.files.iter().enumerate().map(|(i, f)| {
                         let counts = match (f.added, f.removed) {
                             (Some(a), Some(r)) => format!("+{a} −{r}"),
                             _ => "binary".into(),
                         };
+                        let start = panel.starts.get(i).copied().flatten();
+                        let scroll = panel.scroll.clone();
                         div()
+                            .id(("review-file", i))
                             .flex()
                             .gap_2()
+                            .px_1()
+                            .rounded_sm()
+                            .when_some(start, |d, line| {
+                                d.cursor_pointer().hover(|d| d.bg(theme.surface)).on_click(
+                                    move |_, _, _| {
+                                        scroll.scroll_to_item(line, gpui::ScrollStrategy::Top)
+                                    },
+                                )
+                            })
                             .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
                             .child(div().flex_none().text_color(theme.text_faint).child(counts))
                     }))
@@ -3352,6 +3391,7 @@ impl Workspace {
                         })
                         .collect()
                 })
+                .track_scroll(panel.scroll.clone())
                 .flex_1()
                 .h_full()
                 .font_family(crate::text::mono_font())
@@ -3441,6 +3481,8 @@ impl Workspace {
                 .gap_2()
                 .text_color(theme.text)
                 .occlude()
+                .track_focus(&self.review_focus)
+                .key_context("ReviewOverlay")
                 .child(header)
                 .child(body)
                 .children(footer)
@@ -7054,6 +7096,27 @@ fn reveal_file(path: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    /// Clicking a file in the review jumps to its section of the diff.
+    #[test]
+    fn each_reviewed_file_knows_where_its_diff_starts() {
+        use crate::repo::{FileStat, Review, parse_diff};
+        let (lines, _) = parse_diff(
+            "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/b.rs b/b.rs\n@@ -1 +1 @@\n+z\n",
+            100,
+        );
+        let file = |path: &str| FileStat {
+            path: path.into(),
+            added: Some(1),
+            removed: Some(0),
+        };
+        let review = Review {
+            files: vec![file("a.rs"), file("b.rs"), file("cut.rs")],
+            lines,
+            ..Review::default()
+        };
+        assert_eq!(super::file_starts(&review), [Some(0), Some(4), None]);
+    }
+
     #[test]
     fn a_repository_goes_by_its_folder_name() {
         use std::path::Path;

@@ -204,7 +204,7 @@ pub fn shortcuts() -> Vec<Shortcut> {
 
 /// Where plain keys belong to the canvas: the workspace, but not a
 /// terminal or the Settings overlay.
-const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay";
+const CANVAS_KEYS: &str = "Workspace && !Terminal && !SettingsOverlay && !ReviewOverlay";
 
 /// Bindings nobody can change: plain keys that only mean something in one
 /// place.
@@ -217,6 +217,11 @@ fn fixed() -> Vec<KeyBinding> {
             Some("SettingsOverlay"),
         ),
         KeyBinding::new("escape", crate::help::CloseHelp, Some("HelpOverlay")),
+        KeyBinding::new(
+            "escape",
+            crate::commands::CloseReview,
+            Some("ReviewOverlay"),
+        ),
         KeyBinding::new("backspace", DeletePlanStep, Some("Workspace")),
         KeyBinding::new("delete", DeletePlanStep, Some("Workspace")),
         // Arrow keys move between branches on the canvas; not while typing

@@ -1567,6 +1567,19 @@ fn loop_items(
             control("Stop loop", LoopControl::Stop);
         }
     }
+    // The winner's work, before merging it.
+    if let Some(run) = swarm.run.as_ref().filter(|r| r.merged.is_none())
+        && let Some(head) = &run.head
+    {
+        items.push(
+            PaletteItem::run(
+                "Loop",
+                "Review the winner's changes",
+                ReviewChanges(head.session),
+            )
+            .detail("A diff of its worktree since it branched, with Merge"),
+        );
+    }
     // Notes for its agents, while it runs (no plan edit, no restart).
     if let Some(run) = swarm
         .run
