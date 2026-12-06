@@ -49,6 +49,22 @@ pub const TERMS: &[(&str, &str)] = &[
         "How long a branch has worked: its line lights a fifth at once, all of it after five minutes.",
     ),
     (
+        "Queued",
+        "A message you sent while the agent worked. It goes in when the agent reaches its next step; stopping the turn drops it.",
+    ),
+    (
+        "Steered",
+        "A message put into the running turn at once (⌘↩ in the composer), where the agent read it mid-work.",
+    ),
+    (
+        "Aside",
+        "A side question: a copy of the agent answers and the branch isn't interrupted. Keep the copy as a branch, or dismiss it.",
+    ),
+    (
+        "Loop note",
+        "A note for a running loop's agents and judges, for the next round or every round. Nothing restarts.",
+    ),
+    (
         "$goal · $round · $limit",
         "In a prompt: the goal, this round's number, the most rounds. $step.reply is an earlier step's reply.",
     ),
@@ -188,6 +204,14 @@ impl Render for HelpOverlay {
             .child(row(
                 "Move between branches (plan steps, in a plan)".into(),
                 "← ↑ → ↓".into(),
+            ))
+            .child(row(
+                "Steer the running turn (typing a reply)".into(),
+                crate::keymap::display(&crate::keymap::text_key("cmd-enter")),
+            ))
+            .child(row(
+                "Close the review or the newest aside".into(),
+                "⎋".into(),
             ))
             .child(row(
                 "Zoom at the pointer / pan".into(),

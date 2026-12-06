@@ -137,6 +137,21 @@ card each match is in, and ↵ flies to the next.
   requests and agent questions (AskUserQuestion, MCP forms) as inline cards;
   hook output shown inline; a "needs input" queue (⌘J), and "Allow all
   waiting requests" in ⌘K when several approvals wait (it asks first).
+- **Steer agents while they work.** Reply while an agent is mid-turn and
+  the message waits under the turn as **queued**, going in at the agent's
+  next step (stopping the turn drops it). **⌘↩** instead puts it into the
+  running turn at once, marked **steered**. **Ask aside** (hover a branch's
+  header → "ask", or ⌘K) has a throwaway copy of the agent answer "what are
+  you doing, what's left, anything blocking?" without interrupting the
+  branch; keep the copy as a branch or dismiss it (⎋). A running loop takes
+  **loop notes** ("stop touching the tests") for the next round or every
+  round, without editing its plan or restarting anyone. **Update note now**
+  has the metadata model sum up a session on demand.
+- **Review before you merge.** "changes" on a branch's header (or ⌘K →
+  Review session's changes) shows its worktree since it branched: files,
+  untracked files and a coloured, scrollable diff; click a file to jump to
+  it. Merge into the branch you pick, or remove the worktree (and its branch).
+  A loop's page offers "Review the winner's changes".
 - **Branching conversations.** Each agent session is a tree. Fork with a
   prompt, let the agent explore alternatives in parallel, branch from any
   earlier message, choose a winner and fold the rest.
@@ -237,6 +252,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 |---|---|
 | ⌘K | command palette (everything is in here) |
 | ⌘N / ⌘L / ⌘⇧D | composer: new session / reply / fork with prompt |
+| ↵ / ⌘↩ | while an agent works: queue a reply for its next step / steer the running turn now |
 | ⌘J | next branch needing input |
 | ⌘Y / ⌘⇧Y | allow / reject the selected permission request (submit / skip a question) |
 | ⌘D | let the agent explore alternatives |
