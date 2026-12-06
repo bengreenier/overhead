@@ -6081,6 +6081,44 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::send_message))
             .on_action(cx.listener(Self::steer_message))
             .on_action(cx.listener(Self::ask_aside))
+            .on_action(
+                cx.listener(|this, a: &crate::commands::ComposeLoopNote, window, cx| {
+                    this.compose(ComposerMode::LoopNote(a.0, a.1), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::AddLoopNote, window, cx| {
+                    let crate::commands::AddLoopNote(swarm, text, every) = a;
+                    let added = this.board.update(cx, |board, cx| {
+                        let added = crate::loops::add_note(board, *swarm, text, *every);
+                        cx.notify();
+                        added
+                    });
+                    if added {
+                        this.flash(
+                            if *every {
+                                "Noted: every agent step reads it from now on."
+                            } else {
+                                "Noted: its agent steps read it next round."
+                            },
+                            cx,
+                        );
+                    }
+                    this.compose(ComposerMode::Reply, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands::RemoveLoopNote, _, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if let Some(run) = board.swarm_mut(a.0).and_then(|s| s.run.as_mut())
+                            && a.1 < run.notes.len()
+                        {
+                            run.notes.remove(a.1);
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
             .on_action(cx.listener(Self::keep_aside))
             .on_action(cx.listener(Self::dismiss_aside))
             .on_action(

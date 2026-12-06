@@ -2061,6 +2061,51 @@ pub struct LoopRun {
     /// Worktrees the run made (branches, candidates, joins), for cleanup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<crate::model::WorktreeId>,
+    /// What the human added while it ran ("stop touching the tests"): each
+    /// agent step's prompt gets them, without editing the plan or restarting
+    /// anyone (see [`LoopRun::notes_for`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<LoopNote>,
+}
+
+/// Add a note to `swarm`'s running (or paused) loop; false when it has no
+/// such run or the text is empty.
+pub fn add_note(
+    board: &mut crate::model::Board,
+    swarm: SwarmId,
+    text: &str,
+    every_round: bool,
+) -> bool {
+    let text = text.trim();
+    let Some(run) = board
+        .swarm_mut(swarm)
+        .and_then(|s| s.run.as_mut())
+        .filter(|r| matches!(r.state, RunState::Running | RunState::Paused))
+    else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    run.notes.push(LoopNote {
+        text: text.to_string(),
+        every_round,
+        used_in: None,
+    });
+    true
+}
+
+/// A note for a running loop's agents.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoopNote {
+    pub text: String,
+    /// Every round from now on; otherwise only the next one.
+    #[serde(default)]
+    pub every_round: bool,
+    /// A one-round note: the round that used it (every agent step started
+    /// in that round gets it; later rounds don't).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_in: Option<u32>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -2106,6 +2151,7 @@ impl Default for LoopRun {
             resume_step: false,
             splits: 0,
             made: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -2257,6 +2303,28 @@ impl Token {
 }
 
 impl LoopRun {
+    /// The notes an agent step started in `iteration` gets: every-round
+    /// ones, and one-round ones not used by an earlier round.
+    pub fn notes_for(&self, iteration: u32) -> Vec<&str> {
+        self.notes
+            .iter()
+            .filter(|n| n.every_round || n.used_in.is_none_or(|i| i == iteration))
+            .map(|n| n.text.as_str())
+            .collect()
+    }
+
+    /// An agent step started in `iteration` with the notes: one-round notes
+    /// now belong to it, and ones from earlier rounds go.
+    pub fn notes_used(&mut self, iteration: u32) {
+        self.notes
+            .retain(|n| n.every_round || n.used_in.is_none_or(|i| i >= iteration));
+        for note in &mut self.notes {
+            if !note.every_round && note.used_in.is_none() {
+                note.used_in = Some(iteration);
+            }
+        }
+    }
+
     /// The main line's token (the only one outside parallel branches).
     pub fn token(&self) -> Option<&Token> {
         self.tokens.first()
@@ -3883,6 +3951,13 @@ fn enter(
                      your changes so they can be merged."
                 ));
             }
+            let notes = run.notes_for(iteration);
+            if !notes.is_empty() {
+                prompt.push_str("\n\nNotes from the human watching this loop:");
+                for note in notes {
+                    prompt.push_str(&format!("\n- {note}"));
+                }
+            }
             let started = if *workers > 1 {
                 start_candidates(
                     board, swarm, tid, &plan, &name, &goal, &run, *workers, &prompt, env, out,
@@ -3897,6 +3972,7 @@ fn enter(
                 run.iteration_targets
                     .extend(started.iter().map(|a| a.target.clone()));
                 run.at(tid, step_id).active = started;
+                run.notes_used(iteration);
             }
         }
         StepWork::Judge { prompt, options } => {
@@ -7014,6 +7090,53 @@ mod tests {
             .collect();
         assert!(modes.contains(&(plain, "auto".to_string())));
         assert!(modes.contains(&(looped, "plan".to_string())));
+    }
+
+    /// A note added while the loop runs reaches the next round's agent
+    /// prompt and nothing restarts; a one-round note is gone the round
+    /// after, an every-round one stays.
+    #[test]
+    fn notes_reach_the_next_rounds_prompt_without_a_restart() {
+        let (mut board, swarm) = board_with_swarm();
+        let (defaults, cwd) = env(0);
+        let e = LoopEnv {
+            defaults: &defaults,
+            model_label: "claude",
+            now: 0,
+            cwd_for: &cwd,
+            make_worktree: &fake_worktree,
+        };
+        control(&mut board, swarm, LoopControl::Start, &e).unwrap();
+        let first = active(&board, swarm).unwrap();
+        assert!(add_note(
+            &mut board,
+            swarm,
+            "stop touching the tests",
+            false
+        ));
+        assert!(add_note(&mut board, swarm, "the API is frozen", true));
+        assert!(!add_note(&mut board, swarm, "  ", true));
+        // Nothing restarts: the running agent keeps going.
+        assert!(agent_cmds(tick(&mut board, &e)).is_empty());
+        assert_eq!(active(&board, swarm), Some(first.clone()));
+
+        let prompt_of = |cmds: Vec<AgentCommand>| match &cmds[..] {
+            [AgentCommand::Start { prompt, .. }] => prompt.clone(),
+            other => panic!("expected a start, got {other:?}"),
+        };
+        reply(&mut board, &first, "Round one done.");
+        let second = prompt_of(agent_cmds(tick(&mut board, &e)));
+        assert!(second.contains("Notes from the human watching this loop:"));
+        assert!(second.contains("- stop touching the tests"));
+        assert!(second.contains("- the API is frozen"));
+
+        let next = active(&board, swarm).unwrap();
+        reply(&mut board, &next, "Round two done.");
+        let third = prompt_of(agent_cmds(tick(&mut board, &e)));
+        assert!(!third.contains("stop touching the tests"));
+        assert!(third.contains("- the API is frozen"));
+        let notes = &board.swarm(swarm).unwrap().run.as_ref().unwrap().notes;
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub enum ComposerMode {
     SaveLoop(crate::model::SwarmId, crate::loop_library::Source),
     /// Ask a branch's agent something on the side (a copy answers).
     Aside(Target),
+    /// A note for a running loop's agents (every round when true).
+    LoopNote(crate::model::SwarmId, bool),
 }
 
 /// What "Ask aside" starts with (↵ asks it as is).
@@ -671,6 +673,9 @@ impl Composer {
                 Box::new(crate::commands::SaveLoop(id, source, text))
             }
             ComposerMode::Aside(target) => Box::new(crate::commands::AskAside(target, text)),
+            ComposerMode::LoopNote(id, every) => {
+                Box::new(crate::commands::AddLoopNote(id, text, every))
+            }
         };
         if !rejected {
             self.input.update(cx, |input, cx| input.clear(cx));
@@ -764,6 +769,18 @@ impl Render for Composer {
                 format!(
                     "Rename {} · names you give aren't changed by the metadata model",
                     subject_name(board, subject)
+                ),
+                true,
+            ),
+            (ComposerMode::LoopNote(id, every), _) => (
+                format!(
+                    "Note for {}'s agents · {} · nothing restarts",
+                    board.swarm(id).map_or("the loop", |s| s.name.as_str()),
+                    if every {
+                        "every agent step from now on reads it"
+                    } else {
+                        "read by its agent steps next round"
+                    }
                 ),
                 true,
             ),
@@ -919,6 +936,7 @@ impl Render for Composer {
             ComposerMode::SaveLoop(..) => "A name for the loop",
             ComposerMode::Note(_) => "What you want to remember about this work…",
             ComposerMode::Aside(_) => "What do you want to know?",
+            ComposerMode::LoopNote(..) => "Stop touching the tests; the API is frozen…",
             ComposerMode::BranchAt(..) => "What should happen instead, from this point?",
             ComposerMode::LoopText(_, crate::loops::TextField::Goal) => {
                 "What should this swarm achieve?"

@@ -1134,13 +1134,19 @@ Ollama.
       (ask-first) mode, where every ask is refused. v2 says "not available
       with ACP v2 yet". Checked live (Ollama, v1): the answer described the
       branch's real state. "Keep" was checked in the demo.
-- [ ] S5. Loop notes. On a running loop: "Add a note for the next
-      round" (palette, planning inspector, loop rail). Notes are stored on
-      `LoopRun`, show as chips in the rail, and are added to the next
-      agent prompt each step gets as "Notes from the human: …". Each note
-      is either kept for every round after or used once. Adding one
-      doesn't pause or restart anything. Optional "send to the running
-      steps now" goes through S3. Tests in the loop engine.
+- [x] S5. Loop notes (2026-12-05, `feat/loop-notes`). `LoopRun::notes`
+      (persisted `LoopNote { text, every_round, used_in }`). The palette's
+      "Loop · <swarm>…" page has "Add a note for the next round…", "Add a
+      note for every round…" and "Remove loop note…" while the loop runs or
+      is paused (`ComposerMode::LoopNote`, `loops::add_note`). Each Agent
+      step's prompt gets "Notes from the human watching this loop:" with a
+      bullet per note (`notes_for`). A one-round note belongs to the round
+      that first used it, so every worker in that round sees it, and is
+      dropped after (`notes_used`). Nothing pauses or restarts. The rail
+      shows "· N notes". Judges don't get notes (they judge against the
+      goal). Dropped from the plan: "send to the running steps now". Steer
+      the step's branch with ⌘↩ (S3) instead. Test:
+      `notes_reach_the_next_rounds_prompt_without_a_restart`.
 - [ ] S6. "Update this note now": run the summary (and labels) job for
       one session right away, skipping the interval, when a metadata
       provider is set. Otherwise it suggests S4. Palette plus a card

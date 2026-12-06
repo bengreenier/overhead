@@ -2048,7 +2048,15 @@ impl Render for CanvasView {
                             .as_ref()
                             .and_then(|r| r.awaiting_approval().map(str::to_string))
                             .map(Into::into),
-                        status: crate::commands::loop_status(board, s).into(),
+                        status: {
+                            let status = crate::commands::loop_status(board, s);
+                            match s.run.as_ref().map_or(0, |r| r.notes.len()) {
+                                0 => status,
+                                1 => format!("{status} · 1 note"),
+                                n => format!("{status} · {n} notes"),
+                            }
+                        }
+                        .into(),
                         state: s.run.as_ref().map(|r| r.state.clone()),
                         planning: self.layout_config.planning == Some(s.id),
                     },
