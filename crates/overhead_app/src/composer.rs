@@ -777,9 +777,9 @@ impl Render for Composer {
                     "Note for {}'s agents · {} · nothing restarts",
                     board.swarm(id).map_or("the loop", |s| s.name.as_str()),
                     if every {
-                        "every agent step from now on reads it"
+                        "its agents and judges read it every round"
                     } else {
-                        "read by its agent steps next round"
+                        "its agents and judges read it next round"
                     }
                 ),
                 true,

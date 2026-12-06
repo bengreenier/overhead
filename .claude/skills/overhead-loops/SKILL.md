@@ -193,6 +193,21 @@ or `Jev { candidates, pass_at, … }`. Results come back with the same
   empty = the provider's default; `JevConfig::missing()` says why it can't
   ask. Test runs: `jev_provider = "Ollama"` in the scratch settings.toml.
 
+## Loop notes (steering a loop without restarting it)
+
+Editing a running loop's plan pauses it and restarts every mid-step agent,
+so the human steers with notes instead. `LoopNote { text, every_round,
+used_in }` lives on `LoopRun::notes` while a run is going, or on
+`Swarm::loop_notes` before one starts (Start moves them into the run).
+`loops::notes`/`notes_mut` pick whichever applies, and `add_note` adds one.
+Every Agent step's prompt gets "Notes from the human watching this loop:"
+with one bullet per note (`LoopRun::notes_for`). Judges get them with "weigh
+them in your verdict" (`start_judge`). A one-round note belongs to the round
+that first used it, so every worker in that round sees it, and is dropped
+after (`notes_used`). Nothing pauses or restarts. The palette's "Loop ·
+<swarm>…" page adds and removes notes, and the rail shows "· N notes".
+Test: `notes_reach_the_next_rounds_prompt_without_a_restart`.
+
 ## Saved loops (`loop_library.rs`)
 
 - Files: `<data dir>/loops/<slug>.toml` (yours, every board) and

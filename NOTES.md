@@ -1278,6 +1278,13 @@ Ollama.
         This works the same after a restart (no Attach needed). Checked
         live: the agent quoted the side question back.
 
+- [x] Docs match the final behavior (`docs/steering-final`): README (ask
+      aside: no-tools copy, keeping continues from the agent, survives a
+      restart; loop notes before a run and for judges), help terms, the
+      Keep tooltip, loop-note copy ("its agents and judges read it"). Agent
+      guides: overhead-acp-agents "Mid-turn messages, steering and asides";
+      overhead-loops "Loop notes".
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).

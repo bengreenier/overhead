@@ -193,6 +193,48 @@ never overwritten.
   for a background sleep: running [] → running [term] → idle [term] →
   idle [] → running [] → idle [].
 
+## Mid-turn messages, steering and asides
+
+Probed live (adapter 0.113–0.115, Ollama); details in NOTES ("Daily-driver
+gaps"):
+
+- **v1 queues** a `session/prompt` sent while a turn runs
+  (`agentCapabilities._meta.claudeCode.promptQueueing`). Claude Code takes
+  it in at the next step and the earlier prompt ends at once with an empty
+  `end_turn`. `Shared::prompting` counts prompts per branch, and only the
+  last one to end settles the branch. An early end sends
+  `AgentUpdate::QueuedTaken`, which moves the board's oldest
+  `ReasoningNode::queued` message into the conversation there. A reply
+  while the turn runs, or waits on an approval, is queued on the board
+  (drawn dimmed, "queued"). Interrupt and Error drop the queue with a
+  notice.
+- **v1 steering** is `_session/steering` (advertised as
+  `InitializeResponse._meta.steering.supported`). We send it with
+  `idleBehavior: promptRequired` and fall back to a prompt unless the
+  outcome is `injected`. Claude Code moves a running Bash call to the
+  background so the model sees the message at once. ⌘↩ in the composer →
+  `SteerMessage` → `Board::steer` (`Entry::steered`) → `AgentCommand::Steer`.
+- **v2 steers** any prompt sent while busy (priority `now`, or `later` while
+  an input request is open), and echoes `user_message` where it went in.
+  `UserMessageId` places a queued message there, with its id.
+- **Asides** (`AgentCommand::AskAside`, `AsideAsk::source`):
+  - At rest: a fork of the branch as it stands.
+  - Mid-turn with a cursor before the turn (v2): a fork there. A copy taken
+    mid-run sees the running tool call as interrupted and tries to finish
+    it.
+  - Otherwise (v1 mid-turn): a fresh session that reads
+    `meta::conversation_text`.
+
+  The copy is always given `meta::turn_so_far` (thinking, tools and their
+  status, pending approval or question, queued messages). It has no tools
+  (`aside_meta`: `claudeCode.options.tools = []`), since a model told
+  "don't run tools" still tried. Its chunks go to `Shared::asides`, never
+  the board; its permission requests are refused (no branch). On v2 its
+  reply is done when its turn goes `Idle` after `Running`. Keeping an aside
+  makes a branch with a `seed`: its first reply forks the parent (with
+  tools) and sends the seed before the message. Answered asides are saved
+  in `Board::asides`.
+
 ## Adding agent capabilities
 
 1. Probe first: extend `examples/acp_probe.rs`, run it in a temp dir with
