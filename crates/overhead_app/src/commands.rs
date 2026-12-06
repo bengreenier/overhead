@@ -195,6 +195,11 @@ pub struct AskAside(pub Target, pub String);
 #[action(namespace = overhead, no_json)]
 pub struct KeepAside(pub u64);
 
+/// Close the newest aside (⎋ on the canvas).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct DismissLatestAside;
+
 /// Close aside `.0` (its copy goes away).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

@@ -84,6 +84,17 @@ impl Theme {
         rgb(0x7ee0a1).into()
     }
 
+    /// Code colours (the review panel's diff).
+    pub fn syntax(&self, token: crate::syntax::Token) -> Hsla {
+        use crate::syntax::Token;
+        match token {
+            Token::Keyword => rgb(0xc3a6ff).into(),
+            Token::String => rgb(0xe8c58a).into(),
+            Token::Comment => self.text_faint,
+            Token::Number => rgb(0xf0a07a).into(),
+        }
+    }
+
     pub fn entry_text(&self, kind: EntryKind) -> Hsla {
         match kind {
             EntryKind::User => self.text,

@@ -249,6 +249,23 @@ fn file_starts(review: &crate::repo::Review) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// Per diff line in `review`: the language of the file whose section it's in
+/// (from each `diff --git a/<path> b/<path>` line).
+fn line_langs(review: &crate::repo::Review) -> Vec<Option<crate::syntax::Lang>> {
+    let mut lang = None;
+    review
+        .lines
+        .iter()
+        .map(|l| {
+            if let Some(rest) = l.text.strip_prefix("diff --git a/") {
+                let path = rest.split(" b/").next().unwrap_or(rest);
+                lang = crate::syntax::lang_for(path);
+            }
+            lang
+        })
+        .collect()
+}
+
 /// A session's changes under review (`ReviewChanges`): a diff of its
 /// worktree since it branched, over the canvas.
 struct ReviewPanel {
@@ -262,6 +279,8 @@ struct ReviewPanel {
     result: Option<Result<std::sync::Arc<crate::repo::Review>, String>>,
     /// Per file in `result`: the diff line where its section starts.
     starts: Vec<Option<usize>>,
+    /// Per diff line: the language of the file it belongs to (code colours).
+    langs: std::sync::Arc<Vec<Option<crate::syntax::Lang>>>,
     /// The diff's scroll position (clicking a file jumps there).
     scroll: gpui::UniformListScrollHandle,
 }
@@ -3197,6 +3216,7 @@ impl Workspace {
             base: base.clone(),
             result: None,
             starts: Vec::new(),
+            langs: Default::default(),
             scroll: gpui::UniformListScrollHandle::new(),
         });
         self.review_focus.focus(window);
@@ -3212,6 +3232,10 @@ impl Workspace {
                         Ok(review) => file_starts(review),
                         Err(_) => Vec::new(),
                     };
+                    panel.langs = std::sync::Arc::new(match &result {
+                        Ok(review) => line_langs(review),
+                        Err(_) => Vec::new(),
+                    });
                     panel.result = Some(result);
                     cx.notify();
                 }
@@ -3359,35 +3383,75 @@ impl Workspace {
                 let lines = review.clone();
                 let tones = theme.clone();
                 let count = lines.lines.len() + usize::from(lines.cut > 0);
+                let langs = panel.langs.clone();
                 let diff = gpui::uniform_list("review-diff", count, move |range, _, _| {
+                    use crate::repo::DiffKind;
                     range
                         .map(|i| {
-                            let (text, color) = match lines.lines.get(i) {
-                                Some(line) => (
-                                    if line.text.is_empty() {
-                                        " ".to_string()
-                                    } else {
-                                        line.text.clone()
-                                    },
-                                    match line.kind {
-                                        crate::repo::DiffKind::Added => tones.diff_added(),
-                                        crate::repo::DiffKind::Removed => {
-                                            tones.status(crate::model::Status::Failed)
-                                        }
-                                        crate::repo::DiffKind::Hunk => tones.accent,
-                                        crate::repo::DiffKind::File => tones.text,
-                                        crate::repo::DiffKind::Context => tones.text_muted,
-                                    },
-                                ),
-                                None => (format!("… {} more lines", lines.cut), tones.text_faint),
-                            };
-                            div()
+                            let row = div()
                                 .h(px(18.))
                                 .px_2()
                                 .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_color(color)
-                                .child(text)
+                                .overflow_hidden();
+                            let Some(line) = lines.lines.get(i) else {
+                                return row
+                                    .text_color(tones.text_faint)
+                                    .child(format!("… {} more lines", lines.cut))
+                                    .into_any_element();
+                            };
+                            let text: SharedString = if line.text.is_empty() {
+                                " ".into()
+                            } else {
+                                line.text.clone().into()
+                            };
+                            let red = tones.status(crate::model::Status::Failed);
+                            let lang = langs.get(i).copied().flatten();
+                            // Added/removed lines: a tint, so code colours show
+                            // on top; without a language, coloured text.
+                            let (base, tint) = match (line.kind, lang.is_some()) {
+                                (DiffKind::Added, true) => (tones.text, Some(tones.diff_added())),
+                                (DiffKind::Removed, true) => (tones.text, Some(red)),
+                                (DiffKind::Added, false) => {
+                                    (tones.diff_added(), Some(tones.diff_added()))
+                                }
+                                (DiffKind::Removed, false) => (red, Some(red)),
+                                (DiffKind::Hunk, _) => (tones.accent, None),
+                                (DiffKind::File, _) => (tones.text, None),
+                                (DiffKind::Context, _) => (tones.text_muted, None),
+                            };
+                            let code = matches!(
+                                line.kind,
+                                DiffKind::Added | DiffKind::Removed | DiffKind::Context
+                            );
+                            let mut highlights = Vec::new();
+                            if let (Some(lang), true) = (lang, code && text.len() > 1) {
+                                // Past the +/−/space marker.
+                                for (r, token) in crate::syntax::spans(&text[1..], &lang) {
+                                    highlights.push((
+                                        r.start + 1..r.end + 1,
+                                        gpui::HighlightStyle {
+                                            color: Some(tones.syntax(token)),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
+                            }
+                            if let Some(tint) = tint {
+                                highlights.insert(
+                                    0,
+                                    (
+                                        0..1,
+                                        gpui::HighlightStyle {
+                                            color: Some(tint),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                );
+                            }
+                            row.text_color(base)
+                                .when_some(tint, |d, t| d.bg(t.opacity(0.08)))
+                                .child(gpui::StyledText::new(text).with_highlights(highlights))
+                                .into_any_element()
                         })
                         .collect()
                 })
@@ -3668,6 +3732,7 @@ impl Workspace {
                                                 cx,
                                             )
                                         })
+                                        .tooltip(crate::tooltip::tip("Dismiss (⎋ on the canvas)"))
                                         .child("×"),
                                 ),
                         )
@@ -6554,6 +6619,16 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::keep_aside))
             .on_action(cx.listener(Self::dismiss_aside))
+            .on_action(cx.listener(
+                |this, _: &crate::commands::DismissLatestAside, window, cx| {
+                    match this.asides.last().map(|a| a.id) {
+                        Some(id) => {
+                            this.dismiss_aside(&crate::commands::DismissAside(id), window, cx)
+                        }
+                        None => cx.propagate(),
+                    }
+                },
+            ))
             .on_action(
                 cx.listener(|this, a: &crate::commands::ComposeAside, window, cx| {
                     this.compose(ComposerMode::Aside(a.0.clone()), window, cx)

@@ -1182,8 +1182,23 @@ Ollama.
       Clicking a file jumps the diff to its section (`file_starts` +
       `UniformListScrollHandle`). A card with queued messages says "running
       · N queued". The loop page has "Review the winner's changes" (the
-      run's head session) before Merge. Still open: Esc for aside panels,
-      syntax colours, ask aside on ACP v2.
+      run's head session) before Merge. Esc for asides, syntax colours and v2
+      asides: done in the next entry.
+
+- [x] Asides on v2, ⎋ for asides, code colours (2026-12-05,
+      `feat/aside-esc-syntax-v2`). v2 asides: the fork is configured with
+      mode "default"; because a v2 prompt answers when it goes in, the reply
+      counts as done when the copy's turn goes `Idle` after `Running`
+      (`AsideState { reply, running, done }`, a oneshot; an idle before it
+      ran is stale). Checked live on v2 (Ollama). ⎋ on the canvas dismisses
+      the newest aside (`DismissLatestAside`, `CANVAS_KEYS`; with no aside
+      it passes the key on). Code colours in the review diff: `syntax.rs`, a
+      line scanner (keywords, strings, comments, numbers) picked by file
+      extension (Rust, JS/TS, Go, C-family, Python, shell, Ruby,
+      TOML/YAML, SQL; none for Markdown or text). Added and removed lines
+      get a tinted background so the colours show. Gotcha hit: a scripted
+      edit against text from before `cargo fmt` missed silently (the ⎋
+      binding wasn't added); the live check caught it.
 
 ## Reddit-style review, round 3 (2026-12-05)
 

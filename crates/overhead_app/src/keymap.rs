@@ -222,6 +222,12 @@ fn fixed() -> Vec<KeyBinding> {
             crate::commands::CloseReview,
             Some("ReviewOverlay"),
         ),
+        // On the canvas, ⎋ closes the newest aside (typing keeps its own ⎋).
+        KeyBinding::new(
+            "escape",
+            crate::commands::DismissLatestAside,
+            Some(CANVAS_KEYS),
+        ),
         KeyBinding::new("backspace", DeletePlanStep, Some("Workspace")),
         KeyBinding::new("delete", DeletePlanStep, Some("Workspace")),
         // Arrow keys move between branches on the canvas; not while typing
