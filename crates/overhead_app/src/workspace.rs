@@ -236,6 +236,19 @@ struct Aside {
     answer: Option<Result<String, String>>,
 }
 
+/// A session's changes under review (`ReviewChanges`): a diff of its
+/// worktree since it branched, over the canvas.
+struct ReviewPanel {
+    session: crate::model::SessionId,
+    title: String,
+    /// Its worktree and that worktree's branch, when it has its own.
+    worktree: Option<(crate::model::WorktreeId, String)>,
+    /// The branch it branched from (the repository's checkout).
+    base: Option<String>,
+    /// `None` while git works.
+    result: Option<Result<std::sync::Arc<crate::repo::Review>, String>>,
+}
+
 /// How long a warning stays (longer than a flash: it explains a surprise).
 const WARN_FOR: Duration = Duration::from_secs(15);
 
@@ -248,6 +261,7 @@ pub struct Workspace {
     /// canvas until dismissed or kept.
     asides: Vec<Aside>,
     next_aside: u64,
+    review: Option<ReviewPanel>,
     /// Check approvals already announced (once each).
     announced_approvals: std::collections::HashSet<(SwarmId, String)>,
     /// Held while keystrokes go to a terminal (`active_terminal`).
@@ -646,6 +660,7 @@ impl Workspace {
             flash: None,
             asides: Vec::new(),
             next_aside: 0,
+            review: None,
             announced_approvals: Default::default(),
             terminal_focus,
             terminal_preedit: None,
@@ -3128,6 +3143,309 @@ impl Workspace {
             return;
         }
         self.send_text(target, text, attachments, cx);
+    }
+
+    // --- reviewing a session's changes ----------------------------------------
+
+    fn review_changes(
+        &mut self,
+        action: &crate::commands::ReviewChanges,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = action.0;
+        let Some(repo) = self.persistence.as_ref().map(|p| p.repo.clone()) else {
+            return self.flash("The demo has no repository to review.", cx);
+        };
+        let board = self.board.read(cx);
+        let Some(s) = board.session(session) else {
+            return;
+        };
+        let title = s.title.clone();
+        let worktree = s
+            .worktree
+            .and_then(|id| board.worktree(id).map(|w| (id, w.branch.clone())));
+        let dir = self.cwd_for(session, cx);
+        // Its own worktree: everything since it branched from the main
+        // checkout's branch. Otherwise: what isn't committed.
+        let own = worktree.is_some() && dir != repo;
+        let base = own.then(|| crate::repo::current_branch(&repo)).flatten();
+        self.review = Some(ReviewPanel {
+            session,
+            title,
+            worktree: worktree.filter(|_| own),
+            base: base.clone(),
+            result: None,
+        });
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::repo::review(&dir, base.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map(std::sync::Arc::new);
+            let _ = this.update(cx, |this, cx| {
+                if let Some(panel) = this.review.as_mut().filter(|p| p.session == session) {
+                    panel.result = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn merge_reviewed(
+        &mut self,
+        _: &crate::commands::MergeReviewed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(panel), Some(repo)) = (
+            self.review.as_ref(),
+            self.persistence.as_ref().map(|p| p.repo.clone()),
+        ) else {
+            return;
+        };
+        let (Some((_, branch)), Some(into)) = (panel.worktree.clone(), panel.base.clone()) else {
+            return;
+        };
+        let session = panel.session;
+        match crate::repo::merge_branch(&repo, &branch, &format!("Merge {branch}")) {
+            Ok(()) => {
+                self.flash(format!("Merged {branch} into {into}"), cx);
+                // Show what's left (nothing, if it was all committed).
+                self.review_changes(&crate::commands::ReviewChanges(session), window, cx);
+            }
+            Err(e) => self.flash(format!("Didn't merge {branch}: {e}"), cx),
+        }
+    }
+
+    /// The review panel, over the canvas.
+    fn render_review(&self, cx: &App) -> Option<gpui::AnyElement> {
+        let panel = self.review.as_ref()?;
+        let theme = cx.global::<Theme>().clone();
+        let close = |id: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(theme.text_faint)
+                .hover(|d| d.text_color(theme.text))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::commands::CloseReview), cx)
+                })
+                .child("×")
+        };
+        let what = match (&panel.worktree, &panel.base) {
+            (Some((_, branch)), Some(base)) => format!("{branch} · since it branched from {base}"),
+            _ => "uncommitted changes".to_string(),
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("Changes · {} · {what}", panel.title)),
+            )
+            .child(close("review-close"));
+        let body: gpui::AnyElement = match &panel.result {
+            None => div()
+                .p_4()
+                .text_color(theme.text_muted)
+                .child("Reading the changes…")
+                .into_any_element(),
+            Some(Err(e)) => div()
+                .p_4()
+                .text_color(theme.status(crate::model::Status::Failed))
+                .child(format!("Couldn't read the changes: {e}"))
+                .into_any_element(),
+            Some(Ok(review)) if review.files.is_empty() && review.untracked.is_empty() => div()
+                .p_4()
+                .text_color(theme.text_muted)
+                .child("No changes.")
+                .into_any_element(),
+            Some(Ok(review)) => {
+                let added: u32 = review.files.iter().filter_map(|f| f.added).sum();
+                let removed: u32 = review.files.iter().filter_map(|f| f.removed).sum();
+                let files = div()
+                    .id("review-files")
+                    .w(px(260.))
+                    .flex_none()
+                    .overflow_y_scroll()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(div().text_color(theme.text_muted).child(format!(
+                        "{} {} · +{added} −{removed}",
+                        review.files.len(),
+                        if review.files.len() == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    )))
+                    .children(review.files.iter().map(|f| {
+                        let counts = match (f.added, f.removed) {
+                            (Some(a), Some(r)) => format!("+{a} −{r}"),
+                            _ => "binary".into(),
+                        };
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
+                            .child(div().flex_none().text_color(theme.text_faint).child(counts))
+                    }))
+                    .when(!review.untracked.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .pt_2()
+                                .text_color(theme.text_muted)
+                                .child("New, not added to git"),
+                        )
+                        .children(review.untracked.iter().map(|p| {
+                            div()
+                                .truncate()
+                                .text_color(theme.text_faint)
+                                .child(p.clone())
+                        }))
+                    });
+                let lines = review.clone();
+                let tones = theme.clone();
+                let count = lines.lines.len() + usize::from(lines.cut > 0);
+                let diff = gpui::uniform_list("review-diff", count, move |range, _, _| {
+                    range
+                        .map(|i| {
+                            let (text, color) = match lines.lines.get(i) {
+                                Some(line) => (
+                                    if line.text.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        line.text.clone()
+                                    },
+                                    match line.kind {
+                                        crate::repo::DiffKind::Added => tones.diff_added(),
+                                        crate::repo::DiffKind::Removed => {
+                                            tones.status(crate::model::Status::Failed)
+                                        }
+                                        crate::repo::DiffKind::Hunk => tones.accent,
+                                        crate::repo::DiffKind::File => tones.text,
+                                        crate::repo::DiffKind::Context => tones.text_muted,
+                                    },
+                                ),
+                                None => (format!("… {} more lines", lines.cut), tones.text_faint),
+                            };
+                            div()
+                                .h(px(18.))
+                                .px_2()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_color(color)
+                                .child(text)
+                        })
+                        .collect()
+                })
+                .flex_1()
+                .h_full()
+                .font_family(crate::text::mono_font())
+                .text_size(px(12.))
+                .line_height(px(18.));
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(files)
+                    .child(div().flex_1().min_w_0().h_full().py_1().child(diff))
+                    .into_any_element()
+            }
+        };
+        let uncommitted = match &panel.result {
+            Some(Ok(r)) if r.uncommitted > 0 && panel.worktree.is_some() => Some(r.uncommitted),
+            _ => None,
+        };
+        let footer = panel.worktree.as_ref().zip(panel.base.as_ref()).map(|((id, branch), base)| {
+            let id = *id;
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(if uncommitted.is_some() {
+                            theme.status(crate::model::Status::Blocked)
+                        } else {
+                            theme.text_faint
+                        })
+                        .child(match uncommitted {
+                            Some(n) => format!(
+                                "{n} changed {} not committed: merging takes {branch}'s commits only.",
+                                if n == 1 { "file is" } else { "files are" }
+                            ),
+                            None => format!("Merge makes a merge commit on {base}."),
+                        }),
+                )
+                .child(crate::settings::chip(
+                    "review-merge",
+                    format!("Merge into {base}"),
+                    false,
+                    &theme,
+                    |_, window, cx| {
+                        window.dispatch_action(Box::new(crate::commands::MergeReviewed), cx)
+                    },
+                ))
+                .child(
+                    crate::settings::chip(
+                        "review-remove",
+                        "Remove worktree",
+                        false,
+                        &theme,
+                        move |_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::commands::RemoveWorktree(id)),
+                                cx,
+                            )
+                        },
+                    )
+                    .tooltip(crate::tooltip::tip(
+                        "Remove the worktree folder (refused while it has uncommitted changes); the branch stays",
+                    )),
+                )
+        });
+        Some(
+            div()
+                .absolute()
+                .top(px(16.))
+                .left(px(16.))
+                .right(px(16.))
+                .bottom(px(16.))
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.surface_raised)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_color(theme.text)
+                .occlude()
+                .child(header)
+                .child(body)
+                .children(footer)
+                .into_any_element(),
+        )
     }
 
     // --- asides (a copy of a branch's agent answers a side question) -------
@@ -6146,6 +6464,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::steer_message))
             .on_action(cx.listener(Self::ask_aside))
             .on_action(cx.listener(Self::refresh_note))
+            .on_action(cx.listener(Self::review_changes))
+            .on_action(cx.listener(Self::merge_reviewed))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::CloseReview, _, cx| {
+                    this.review = None;
+                    cx.notify();
+                }),
+            )
             .on_action(
                 cx.listener(|this, a: &crate::commands::ComposeLoopNote, window, cx| {
                     this.compose(ComposerMode::LoopNote(a.0, a.1), window, cx)
@@ -6446,6 +6772,7 @@ impl Render for Workspace {
                             })
                             .children(self.render_first_run(window, cx))
                             .children(self.render_asides(cx))
+                            .children(self.render_review(cx))
                             .children(self.terminal_input_layer(window, cx))
                             .children(self.find.as_ref().map(|(bar, _)| bar.clone()))
                             .when(cx.global::<Settings>().show_fps, |d| {

@@ -1157,11 +1157,24 @@ Ollama.
       off; that last message points to Ask aside. Dropped from the plan: a
       card action, since the palette item is enough. Checked live (Ollama as
       the metadata model, automatic notes off).
-- [ ] S7. Review a branch's changes before merging: a read-only diff
-      panel for a branch's worktree against where it started (file list +
-      unified diff, mono font, no syntax colours at first). It opens from
-      the card, the loop's merge step and the palette. Merge and discard
-      buttons live there.
+- [x] S7. Review a branch's changes (2026-12-05, `feat/review-changes`).
+      Palette "Review session's changes" (`ReviewChanges`; hidden in the
+      demo) opens a panel over the canvas (`render_review`): a file list
+      with +/− counts, files not yet added to git, and the unified diff
+      (`gpui::uniform_list`, so only visible lines render; capped at
+      `repo::REVIEW_LINES`). It's gathered off the UI thread by
+      `repo::review`. A session in its own worktree is compared with the
+      merge-base of the main checkout's branch (`repo::current_branch`), so
+      it covers commits and uncommitted work; any other session shows its
+      uncommitted changes. The footer has "Merge into <base>"
+      (`repo::merge_branch` on the repo root, then the panel reloads) and
+      "Remove worktree" (the existing action, never forced). It warns when
+      files aren't committed, since a merge takes commits only. Added lines
+      are now green (`Theme::diff_added`), in cards too: Done's starlight
+      couldn't mark them. Not done: Esc to close (× only), per-file
+      jumping, syntax colours, and a card button. Checked live (scratch repo
+      with a worktree: commit + staged change + untracked file; merge made
+      the merge commit).
 
 ## Reddit-style review, round 3 (2026-12-05)
 

@@ -262,6 +262,161 @@ pub fn changes(dir: &Path) -> String {
     out
 }
 
+/// A branch's changes for review: everything in `dir` (commits and
+/// uncommitted work) since it forked from the base branch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Review {
+    /// "since it branched from main", or "uncommitted changes".
+    pub against: String,
+    pub files: Vec<FileStat>,
+    pub lines: Vec<DiffLine>,
+    /// Diff lines left out past the cap.
+    pub cut: usize,
+    /// New files git doesn't track yet (not in the diff).
+    pub untracked: Vec<String>,
+    /// Changed files not committed yet (a merge takes commits only).
+    pub uncommitted: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileStat {
+    pub path: String,
+    /// `None` for binary files.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    /// `diff --git …`, `+++`/`---`, `index …`.
+    File,
+    /// `@@ … @@`.
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    pub text: String,
+}
+
+/// Most diff lines a review shows (the panel draws each one).
+pub const REVIEW_LINES: usize = 4_000;
+
+/// `git diff --numstat` output.
+pub fn parse_numstat(text: &str) -> Vec<FileStat> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (a, r, path) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(FileStat {
+                path: path.to_string(),
+                added: a.parse().ok(),
+                removed: r.parse().ok(),
+            })
+        })
+        .collect()
+}
+
+/// A unified diff as tagged lines, at most `max`; the second value counts
+/// the lines left out.
+pub fn parse_diff(text: &str, max: usize) -> (Vec<DiffLine>, usize) {
+    let mut lines = Vec::new();
+    let mut cut = 0;
+    let mut in_header = false;
+    for line in text.lines() {
+        if lines.len() >= max {
+            cut += 1;
+            continue;
+        }
+        let kind = if line.starts_with("diff --git ") {
+            in_header = true;
+            DiffKind::File
+        } else if line.starts_with("@@") {
+            in_header = false;
+            DiffKind::Hunk
+        } else if in_header {
+            DiffKind::File
+        } else if line.starts_with('+') {
+            DiffKind::Added
+        } else if line.starts_with('-') {
+            DiffKind::Removed
+        } else {
+            DiffKind::Context
+        };
+        lines.push(DiffLine {
+            kind,
+            text: line.to_string(),
+        });
+    }
+    (lines, cut)
+}
+
+/// Gather the review of `dir`: against where it forked from `base` (a
+/// branch), or against `HEAD` (uncommitted work) without one.
+pub fn review(dir: &Path, base: Option<&str>) -> Result<Review, String> {
+    let out = |args: &[&str]| -> Result<String, String> {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
+        if o.status.success() {
+            Ok(String::from_utf8_lossy(&o.stdout).to_string())
+        } else {
+            Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+        }
+    };
+    let fork = base.and_then(|b| {
+        out(&["merge-base", "HEAD", b])
+            .ok()
+            .map(|r| (b, r.trim().to_string()))
+    });
+    let (rev, against) = match &fork {
+        Some((b, rev)) => (rev.as_str(), format!("since it branched from {b}")),
+        None => ("HEAD", "uncommitted changes".to_string()),
+    };
+    let files = parse_numstat(&out(&["diff", "--numstat", rev])?);
+    let (lines, cut) = parse_diff(&out(&["diff", rev])?, REVIEW_LINES);
+    let untracked = out(&["ls-files", "--others", "--exclude-standard"])?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let uncommitted = out(&["status", "--porcelain", "--untracked-files=no"])?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .count();
+    Ok(Review {
+        against,
+        files,
+        lines,
+        cut,
+        untracked,
+        uncommitted,
+    })
+}
+
+/// The branch checked out at `dir` (`None` when detached or not a repo).
+pub fn current_branch(dir: &Path) -> Option<String> {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty())
+}
+
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
     git(repo, &["branch", "-D", branch])
 }
@@ -427,6 +582,81 @@ mod tests {
         assert!(text.contains("add a"), "{text}");
         assert!(text.contains("--- new file hello.txt ---\nhi"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A branch's review: its commits and uncommitted work since it forked,
+    /// new files listed apart, and how much isn't committed yet.
+    #[test]
+    fn a_review_covers_commits_and_work_since_the_fork() {
+        let dir = std::env::temp_dir().join(format!("overhead-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "add a"]);
+        git(&["checkout", "-qb", "feat"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&["commit", "-qam", "two"]);
+        std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+        git(&["add", "b.txt"]);
+        std::fs::write(dir.join("new.txt"), "?\n").unwrap();
+        assert_eq!(current_branch(&dir).as_deref(), Some("feat"));
+
+        let r = review(&dir, Some("main")).unwrap();
+        assert_eq!(r.against, "since it branched from main");
+        let files: Vec<_> = r
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.added, f.removed))
+            .collect();
+        assert_eq!(
+            files,
+            [("a.txt", Some(1), Some(0)), ("b.txt", Some(1), Some(0))]
+        );
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.kind == DiffKind::Added && l.text == "+two")
+        );
+        assert!(r.lines.iter().any(|l| l.kind == DiffKind::Hunk));
+        assert_eq!(r.untracked, ["new.txt"]);
+        assert_eq!(r.uncommitted, 1);
+        // No base: just what isn't committed.
+        let r = review(&dir, None).unwrap();
+        assert_eq!(r.against, "uncommitted changes");
+        assert_eq!(r.files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (lines, cut) = parse_diff(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+            5,
+        );
+        let kinds: Vec<_> = lines.iter().map(|l| l.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                DiffKind::File,
+                DiffKind::File,
+                DiffKind::File,
+                DiffKind::Hunk,
+                DiffKind::Removed
+            ]
+        );
+        assert_eq!(cut, 1);
+        assert_eq!(parse_numstat("-\t-\tlogo.png")[0].added, None);
     }
 
     #[test]

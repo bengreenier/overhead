@@ -78,6 +78,12 @@ impl Theme {
         }
     }
 
+    /// Added lines in a diff. Done is colourless starlight, so it can't mark
+    /// them; removed lines use the failed red.
+    pub fn diff_added(&self) -> Hsla {
+        rgb(0x7ee0a1).into()
+    }
+
     pub fn entry_text(&self, kind: EntryKind) -> Hsla {
         match kind {
             EntryKind::User => self.text,

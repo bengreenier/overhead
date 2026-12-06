@@ -5306,7 +5306,7 @@ fn render_node(
                                     .text_size(px(TextStyle::Mono.size() * z))
                                     .text_color(match tone {
                                         Tone::Output => theme.text_muted,
-                                        Tone::Added => theme.status(Status::Done),
+                                        Tone::Added => theme.diff_added(),
                                         Tone::Removed => theme.status(Status::Failed),
                                         Tone::Faint => theme.text_faint,
                                     }),
