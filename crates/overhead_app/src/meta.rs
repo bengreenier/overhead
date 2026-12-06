@@ -537,6 +537,53 @@ pub fn next_jobs(
     out
 }
 
+/// "Update this note now" for `session`: its summary (and labels, with
+/// `labels`) jobs, ready to send, whatever the interval says. Why not, when
+/// there's nothing to do.
+pub fn jobs_now(
+    board: &Board,
+    state: &MetaState,
+    session: SessionId,
+    labels: bool,
+) -> Result<Vec<Job>, &'static str> {
+    let Some(SessionBody::Agent(agent)) = board.session(session).map(|s| &s.body) else {
+        return Err("Only agent sessions have notes.");
+    };
+    let path = active_path(&agent.root);
+    let replied = path
+        .iter()
+        .flat_map(|n| &n.entries)
+        .any(|e| e.kind == EntryKind::Message && !e.text.trim().is_empty());
+    if !replied {
+        return Err("Nothing to sum up yet: the agent hasn't replied.");
+    }
+    // A note a person wrote stays theirs (the model only replaces its own).
+    let written = board
+        .annotations
+        .iter()
+        .any(|a| a.subject == Subject::Session(session) && !a.note.is_empty());
+    if written && !state.summarized.contains(&session) {
+        return Err("You wrote this note, so the metadata model leaves it. Remove it to get one.");
+    }
+    let print = output_print(&path);
+    let mut jobs = vec![Job::Summary {
+        session,
+        print,
+        transcript: String::new(),
+    }];
+    if labels {
+        jobs.push(Job::Labels {
+            session,
+            print,
+            transcript: String::new(),
+        });
+    }
+    for job in &mut jobs {
+        fill_transcript(board, job);
+    }
+    Ok(jobs)
+}
+
 /// The transcript a job sends (left empty while finding work).
 fn fill_transcript(board: &Board, job: &mut Job) {
     let root = |session: SessionId| match &board.session(session)?.body {
@@ -871,6 +918,29 @@ fn clip(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::model::{AgentUpdate, Entry, Placement, Status};
+
+    /// "Update this note now": a summary job (and labels) with the
+    /// transcript, unless there's no reply yet or a person wrote the note.
+    #[test]
+    fn a_note_can_be_redone_on_demand_unless_a_person_wrote_it() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "fix the bug", "m");
+        let state = MetaState::default();
+        assert!(jobs_now(&board, &state, t.session, false).is_err());
+        board.apply(AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Message,
+            id: None,
+            text: "Found it in the parser.".into(),
+        });
+        let jobs = jobs_now(&board, &state, t.session, true).unwrap();
+        assert!(matches!(
+            &jobs[..],
+            [Job::Summary { transcript, .. }, Job::Labels { .. }] if transcript.contains("Found it")
+        ));
+        board.set_note(Subject::Session(t.session), "mine");
+        assert!(jobs_now(&board, &state, t.session, false).is_err());
+    }
 
     #[test]
     fn names_come_out_clean() {
