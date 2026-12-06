@@ -1094,15 +1094,18 @@ Ollama.
         the branch stays running until the queued reply is done.
       - The probe script is in the session scratchpad (`probe/probe.py`);
         it isn't worth keeping in the repo.
-- [ ] S2. Queued messages (the default for a mid-turn send). The board
-      model holds "pending" user messages per branch (transient, shown
-      dimmed under the running turn as "queued, runs when this turn
-      ends"). The running turn's chunks keep going to the turn they belong
-      to. A queued message turns into a real entry when its turn starts,
-      and status stays Running until the queue is empty. Interrupt (Esc)
-      drops queued messages too and says so; you can also remove a queued
-      message before it runs. v2 is the same in the UI unless S3 applies.
-      Tests: model ordering and status; MockBackend emits a queued turn.
+- [x] S2. Queued messages (2026-12-05, `feat/queued-messages`). A send
+      while the branch runs goes to `ReasoningNode::queued` (runtime),
+      drawn after the entries dimmed with a dashed border and a "queued"
+      tag. It goes into `entries` when the agent takes it: on v1 that's
+      `AgentUpdate::QueuedTaken` (sent when a prompt ends while another is
+      still in flight); on v2 it's the `UserMessageId` echo, which places it
+      with its id. If the turn ends first (`SetStatus` Waiting/Done), the
+      queue is flushed into entries and the branch stays Running, since the
+      adapter runs them next. Interrupt and Error drop the queue with a
+      notice. The mock queues like v1. Dropped from the plan: removing a
+      queued message. Neither protocol can take back a prompt once it's
+      sent, so the button would lie. Checked live (Ollama, v1).
 - [ ] S3. "Steer now". A second send action (⌘↩ in the composer while the
       branch runs; palette "Steer this turn") sends `_session/steering` on
       v1 or a plain prompt on v2. The message shows inline at the point it

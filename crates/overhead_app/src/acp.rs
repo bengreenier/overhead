@@ -1773,8 +1773,9 @@ async fn run_prompt(
         .await;
     let last = shared.end_prompt(&target);
     match result {
-        // A prompt sent while another ran: the turn goes on (see `prompting`).
-        Ok(_) if !last => {}
+        // A prompt sent while another ran: the turn goes on with the queued
+        // message, which goes into the conversation here (see `prompting`).
+        Ok(_) if !last => shared.send(AgentUpdate::QueuedTaken { target }),
         Ok(response) => {
             // Whatever happened, nothing is waiting on an approval anymore.
             shared.withdraw(&target);

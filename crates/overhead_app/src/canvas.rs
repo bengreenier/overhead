@@ -5094,6 +5094,44 @@ fn render_node(
                         .children(entry.lines.iter().cloned())
                         .into_any_element();
                 }
+                // A message sent mid-turn the agent hasn't read yet: dimmed,
+                // tagged, no actions (it isn't part of the conversation yet).
+                if entry.queued {
+                    return div()
+                        .relative()
+                        .p(px(config.entry_padding * z))
+                        .rounded(px(5. * z))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme.border)
+                        .font_family(entry.style.family())
+                        .text_size(px(entry.style.size() * z))
+                        .line_height(px(line_h))
+                        .text_color(theme.text_faint)
+                        .children(entry.lines.iter().cloned())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "queued-{session}-{}-{}",
+                                    frame.id,
+                                    entry.lines.first().map_or("", |l| l.as_ref())
+                                )))
+                                .absolute()
+                                .top(px(-9. * z))
+                                .right(px(6. * z))
+                                .px(px(5. * z))
+                                .rounded(px(3. * z))
+                                .bg(theme.surface_raised)
+                                .text_size(px(11. * z))
+                                .line_height(px(16. * z))
+                                .text_color(theme.text_muted)
+                                .tooltip(crate::tooltip::tip(
+                                    "Sent while the agent was working. It reads this at its next step; stopping the turn drops it.",
+                                ))
+                                .child("queued"),
+                        )
+                        .into_any_element();
+                }
                 // Lines were broken by layout with gpui's line wrapper; draw them
                 // exactly, without re-wrapping, so heights match layout.
                 let base = div()

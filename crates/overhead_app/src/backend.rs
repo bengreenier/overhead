@@ -215,6 +215,9 @@ struct Script {
     end: Status,
     /// Ask this instead of ending with `end`.
     ask: Option<QuestionForm>,
+    /// Replies to messages sent mid-turn, in order: like Claude Code, each
+    /// is taken in when the running script ends (`QueuedTaken`).
+    then: VecDeque<Vec<Entry>>,
 }
 
 #[derive(Default)]
@@ -260,6 +263,7 @@ impl MockBackend {
             started_entry: false,
             end,
             ask: None,
+            then: VecDeque::new(),
         });
     }
 }
@@ -463,19 +467,21 @@ impl AgentBackend for MockBackend {
             );
             }
             AgentCommand::Send { target, text, .. } => {
+                let reply = vec![
+                    Entry::new(
+                        Thought,
+                        format!("Taking that into account: “{}”", excerpt(&text)),
+                    ),
+                    Entry::new(Tool, "read_file src/lib.rs"),
+                    Entry::new(Message, "Updated the approach accordingly. What next?"),
+                ];
+                // Mid-turn: queued behind the running script.
+                if let Some(running) = self.scripts.iter_mut().find(|s| s.target == target) {
+                    running.then.push_back(reply);
+                    return;
+                }
                 self.acknowledge_message(&target, true);
-                self.script(
-                    target,
-                    [
-                        Entry::new(
-                            Thought,
-                            format!("Taking that into account: “{}”", excerpt(&text)),
-                        ),
-                        Entry::new(Tool, "read_file src/lib.rs"),
-                        Entry::new(Message, "Updated the approach accordingly. What next?"),
-                    ],
-                    Status::Waiting,
-                );
+                self.script(target, reply, Status::Waiting);
             }
             AgentCommand::Fork {
                 target,
@@ -577,8 +583,23 @@ impl AgentBackend for MockBackend {
 
     fn poll(&mut self) -> Vec<AgentUpdate> {
         let mut out = std::mem::take(&mut self.queued);
-
+        let next_message = &mut self.next_message;
         self.scripts.retain_mut(|script| {
+            if script.entries.is_empty()
+                && let Some(next) = script.then.pop_front()
+            {
+                out.push(AgentUpdate::QueuedTaken {
+                    target: script.target.clone(),
+                });
+                *next_message += 1;
+                out.push(AgentUpdate::UserMessageId {
+                    target: script.target.clone(),
+                    id: format!("mock-u{next_message}"),
+                });
+                script.entries = next.into();
+                script.started_entry = false;
+                return true;
+            }
             let Some(entry) = script.entries.front_mut() else {
                 out.push(match script.ask.take() {
                     Some(form) => AgentUpdate::QuestionAsked {
@@ -685,6 +706,45 @@ mod tests {
         assert_eq!(node.entries.len(), 5);
         assert!(node.entries[1].text.contains("Refactor auth"));
         assert_eq!(board.waiting_targets(), vec![trunk]);
+    }
+
+    /// Like Claude Code: a message sent while a reply streams is taken in
+    /// when that reply ends, and answered after it.
+    #[test]
+    fn a_message_sent_mid_reply_is_answered_after_it() {
+        let mut board = Board::default();
+        let mut backend = MockBackend::default();
+        let trunk = board.create_agent_session(Placement::default(), "x", "m");
+        backend.submit(AgentCommand::Start {
+            target: trunk.clone(),
+            prompt: "x".into(),
+            attachments: Vec::new(),
+            cwd: PathBuf::new(),
+            defaults: test_defaults(),
+        });
+        for u in backend.poll() {
+            board.apply(u);
+        }
+        board.send(&trunk, "also y");
+        backend.submit(AgentCommand::Send {
+            target: trunk.clone(),
+            text: "also y".into(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(board.node(&trunk).unwrap().queued, ["also y"]);
+        drain(&mut backend, &mut board);
+        let node = board.node(&trunk).unwrap();
+        assert!(node.queued.is_empty());
+        assert_eq!(node.status, Status::Waiting);
+        let at = node
+            .entries
+            .iter()
+            .position(|e| e.text == "also y")
+            .expect("taken in");
+        // The first reply finished before it; the second answers it.
+        assert_eq!(at, 5);
+        assert!(node.entries[at + 1].text.contains("also y"));
+        assert!(node.entries[at].id.is_some());
     }
 
     #[test]

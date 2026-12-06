@@ -206,6 +206,13 @@ pub struct ReasoningNode {
     /// the agent process.
     #[serde(skip)]
     pub background: Vec<String>,
+    /// Messages the human sent while a turn was running, oldest first: the
+    /// agent reads them at its next step, so they stay out of `entries`
+    /// until it does (`AgentUpdate::QueuedTaken`, or a v2 message echo).
+    /// Otherwise the rest of the running reply would land after them and
+    /// read as an answer. Runtime: they die with the agent process.
+    #[serde(skip)]
+    pub queued: Vec<String>,
     /// Showing all its turns, not just the latest few (runtime).
     #[serde(skip)]
     pub history_open: bool,
@@ -235,10 +242,27 @@ impl ReasoningNode {
             agent_cursor: None,
             subagent: None,
             background: Vec::new(),
+            queued: Vec::new(),
             history_open: false,
             tools_toggled: Default::default(),
             output_at: None,
         }
+    }
+
+    /// Forget the messages queued mid-turn (the turn was stopped or failed,
+    /// and the agent drops them too), saying so on the branch.
+    pub fn drop_queued(&mut self) -> usize {
+        let n = self.queued.len();
+        if n > 0 {
+            self.queued.clear();
+            let what = if n == 1 {
+                "The message queued for this turn wasn't sent.".to_string()
+            } else {
+                format!("The {n} messages queued for this turn weren't sent.")
+            };
+            self.entries.push(Entry::new(EntryKind::Notice, what));
+        }
+        n
     }
 
     /// Waiting on the human, unless the turn only ended while background
@@ -933,6 +957,12 @@ pub enum AgentUpdate {
     UserMessageId {
         target: Target,
         id: String,
+    },
+    /// The agent took in the oldest message queued on `target` (v1: the
+    /// prompt before it ended early, see `acp::Shared::prompting`). It goes
+    /// into the conversation here, after what the agent wrote so far.
+    QueuedTaken {
+        target: Target,
     },
     /// A fork point just before the user message `message_id`.
     Cursor {
@@ -2315,6 +2345,11 @@ impl Board {
     /// intact. Returns the branch that will receive the agent's response.
     pub fn send(&mut self, target: &Target, text: &str) -> Option<Target> {
         let node = self.node_mut(target)?;
+        // Mid-turn: queued until the agent takes it in (see `queued`).
+        if node.forks.is_empty() && node.status.is_live() {
+            node.queued.push(text.to_string());
+            return Some(target.clone());
+        }
         let target = if node.forks.is_empty() {
             node.entries.push(Entry::new(EntryKind::User, text));
             node.status = Status::Running;
@@ -2325,6 +2360,11 @@ impl Board {
         };
         self.refresh_status(target.session);
         Some(target)
+    }
+
+    /// Stopping `target`'s turn: its queued messages go too.
+    pub fn drop_queued(&mut self, target: &Target) -> usize {
+        self.node_mut(target).map_or(0, ReasoningNode::drop_queued)
     }
 
     /// Start a new branch off `target` that begins with `prompt`.
@@ -2425,6 +2465,7 @@ impl Board {
             subagent: node.subagent.clone(),
             // The live agent session (and its tasks) continue there.
             background: std::mem::take(&mut node.background),
+            queued: std::mem::take(&mut node.queued),
             history_open: node.history_open,
             // Indexes are per node; the split's tail starts over.
             tools_toggled: Default::default(),
@@ -2596,6 +2637,16 @@ impl Board {
                 let Some(node) = self.node_mut(&target) else {
                     return false;
                 };
+                // The turn ended before the agent took queued messages in:
+                // they start the next turn, so the branch keeps running.
+                if matches!(status, Status::Waiting | Status::Done) && !node.queued.is_empty() {
+                    for text in std::mem::take(&mut node.queued) {
+                        node.entries.push(Entry::new(EntryKind::User, text));
+                    }
+                    node.status = Status::Running;
+                    self.refresh_status(target.session);
+                    return true;
+                }
                 node.status = status;
                 self.refresh_status(target.session);
                 true
@@ -2888,6 +2939,7 @@ impl Board {
                 };
                 node.entries
                     .push(Entry::new(EntryKind::Message, format!("⚠ {message}")));
+                node.drop_queued();
                 node.permission = None;
                 node.status = Status::Failed;
                 self.refresh_status(target.session);
@@ -2906,9 +2958,30 @@ impl Board {
                     .rev()
                     .find(|e| e.kind == EntryKind::User && e.id.is_none())
                 else {
-                    return false;
+                    // v2 echoes a queued message where it went in.
+                    if node.queued.is_empty() {
+                        return false;
+                    }
+                    let text = node.queued.remove(0);
+                    let mut entry = Entry::new(EntryKind::User, text);
+                    entry.id = Some(id);
+                    node.entries.push(entry);
+                    return true;
                 };
                 entry.id = Some(id);
+                true
+            }
+            AgentUpdate::QueuedTaken { target } => {
+                let Some(node) = self.node_mut(&target) else {
+                    return false;
+                };
+                if node.queued.is_empty() {
+                    return false;
+                }
+                let text = node.queued.remove(0);
+                node.entries.push(Entry::new(EntryKind::User, text));
+                node.status = Status::Running;
+                self.refresh_status(target.session);
                 true
             }
             AgentUpdate::Cursor {
@@ -3289,6 +3362,10 @@ mod tests {
     fn send_to_leaf_continues_in_place() {
         let mut board = Board::default();
         let trunk = board.create_agent_session(Placement::default(), "hi", "m");
+        board.apply(AgentUpdate::SetStatus {
+            target: trunk.clone(),
+            status: Status::Waiting,
+        });
         let reply = board.send(&trunk, "more detail please").unwrap();
         assert_eq!(reply, trunk);
         assert_eq!(board.node(&trunk).unwrap().entries.len(), 2);
@@ -3356,6 +3433,93 @@ mod tests {
         let mut board = board;
         let fresh = board.alloc_node();
         assert!(!ids.contains(&fresh));
+    }
+
+    /// A message sent mid-turn waits outside the conversation, so the rest
+    /// of the running reply stays with its own turn; it goes in where the
+    /// agent took it (v1: `QueuedTaken`; v2: the message echo).
+    #[test]
+    fn mid_turn_messages_queue_until_the_agent_takes_them() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u1".into(),
+        });
+        let chunk = |text: &str| AgentUpdate::Chunk {
+            target: t.clone(),
+            kind: EntryKind::Thought,
+            id: None,
+            text: text.into(),
+        };
+        board.apply(chunk("thinking about it. Finally"));
+        assert_eq!(board.send(&t, "also this"), Some(t.clone()));
+        board.apply(chunk(", I'll report."));
+        let node = board.node(&t).unwrap();
+        assert_eq!(node.queued, ["also this"]);
+        assert_eq!(
+            node.entries.last().unwrap().text,
+            "thinking about it. Finally, I'll report."
+        );
+        // v1: the agent takes it in; its reply follows it.
+        board.apply(AgentUpdate::QueuedTaken { target: t.clone() });
+        board.apply(chunk("On it."));
+        let node = board.node(&t).unwrap();
+        assert!(node.queued.is_empty());
+        let texts: Vec<_> = node.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts[texts.len() - 2..], ["also this", "On it."]);
+        assert_eq!(node.status, Status::Running);
+
+        // v2: the echo of a queued message places it, with its id.
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u-later".into(),
+        });
+        board.send(&t, "and that");
+        board.apply(AgentUpdate::UserMessageId {
+            target: t.clone(),
+            id: "u-that".into(),
+        });
+        let last = board.node(&t).unwrap().entries.last().unwrap().clone();
+        assert_eq!(
+            (last.text.as_str(), last.id.as_deref()),
+            ("and that", Some("u-that"))
+        );
+    }
+
+    /// The turn ended before the agent took a queued message (it starts the
+    /// next turn): it goes in and the branch keeps running. Stopping or
+    /// failing drops it, and the branch says so.
+    #[test]
+    fn queued_messages_start_the_next_turn_or_drop_on_stop() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        board.send(&t, "next");
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        let node = board.node(&t).unwrap();
+        assert_eq!(node.status, Status::Running);
+        assert_eq!(node.entries.last().unwrap().text, "next");
+
+        board.send(&t, "one");
+        board.send(&t, "two");
+        assert_eq!(board.drop_queued(&t), 2);
+        let node = board.node(&t).unwrap();
+        assert!(node.queued.is_empty());
+        assert_eq!(
+            node.entries.last().unwrap().text,
+            "The 2 messages queued for this turn weren't sent."
+        );
+        board.send(&t, "three");
+        board.apply(AgentUpdate::Error {
+            target: t.clone(),
+            message: "boom".into(),
+        });
+        let node = board.node(&t).unwrap();
+        assert!(node.queued.is_empty());
+        assert_eq!(node.status, Status::Failed);
     }
 
     #[test]
@@ -4111,6 +4275,10 @@ mod tests {
         board.apply(AgentUpdate::Bound {
             target: t.clone(),
             agent_session: "s1".into(),
+        });
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
         });
         board.send(&t, "second").unwrap();
         board.apply(AgentUpdate::UserMessageId {
