@@ -376,6 +376,7 @@ pub fn board() -> Board {
             goal: "Replace session cookies with short-lived tokens".into(),
             plan: Default::default(),
             run: None,
+            loop_notes: Vec::new(),
         },
         Swarm {
             id: SwarmId(2),
@@ -383,6 +384,7 @@ pub fn board() -> Board {
             goal: "Cut cold start below 300ms".into(),
             plan: perf_plan(),
             run: None,
+            loop_notes: Vec::new(),
         },
     ];
     let worktrees = vec![

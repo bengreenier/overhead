@@ -1209,6 +1209,26 @@ Ollama.
       reply" block (↵, ⌘↩, ⇧↵, ⎋). Card headers show "ask", "changes" and
       "note" on hover (not on subagents or folded branches).
 
+- [x] Rough edges (`fix/steering-rough-edges`):
+      - The queued box's 1px dashed border now comes out of its padding, so
+        it's exactly as tall as layout says. The remaining cut-off while
+        streaming is the card's height spring catching up; it's gone once
+        the reply settles.
+      - Asides send `recent` (the branch's latest work as the board shows
+        it, `meta::transcript(.., 2000)`) inside the prompt, since the
+        forked session may not have saved the running turn yet.
+      - A reply while the turn waits on an approval (Blocked) is queued
+        like one mid-turn, instead of being appended and flipping the
+        branch to Running.
+      - Loop notes can be added before a run (`Swarm::loop_notes`; Start
+        moves them into the run). Judges get them too ("weigh them in your
+        verdict"). `loops::notes`/`notes_mut` pick the run's notes or the
+        pending ones.
+      - Answered asides are saved with the board (`Board::asides`, in the
+        board file) and come back after a restart. A restored one has no
+        live copy: keeping it adds the branch with the saved session id,
+        which resumes on use; dismissing it closes nothing.
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).

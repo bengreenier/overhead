@@ -1648,10 +1648,12 @@ fn dispatch(
             target,
             ask,
             question,
+            recent,
             cwd,
             defaults,
         } => cx.spawn(async move {
-            let answer = ask_aside(&cx2, &shared, &target, &question, cwd, &defaults).await;
+            let answer =
+                ask_aside(&cx2, &shared, &target, &question, &recent, cwd, &defaults).await;
             let (session, answer) = match answer {
                 Ok((session, reply)) => (Some(session), Ok(reply)),
                 Err((session, why)) => (session, Err(why)),
@@ -1892,12 +1894,20 @@ struct AsideState {
     done: Option<futures::channel::oneshot::Sender<()>>,
 }
 
-/// What an aside asks the copy, around the human's question.
-fn aside_prompt(question: &str) -> String {
-    format!(
+/// What an aside asks the copy, around the human's question, with what the
+/// branch shows of its latest work (the copy's session may lag behind it).
+fn aside_prompt(question: &str, recent: &str) -> String {
+    let mut prompt = format!(
         "{question}\n\n(A side question from the human watching you. Answer briefly from what you \
          know so far; don't run tools or change anything. Your main work carries on elsewhere.)"
-    )
+    );
+    if !recent.trim().is_empty() {
+        prompt.push_str(&format!(
+            "\n\nWhat the human sees on your branch right now (newer than your copy may be):\n{}",
+            recent.trim()
+        ));
+    }
+    prompt
 }
 
 /// Ask a throwaway copy of `target`'s session (forked as it stands, unable to
@@ -1908,6 +1918,7 @@ async fn ask_aside(
     shared: &Shared,
     target: &Target,
     question: &str,
+    recent: &str,
     cwd: PathBuf,
     defaults: &AgentDefaults,
 ) -> Result<(String, String), (Option<String>, String)> {
@@ -1940,7 +1951,7 @@ async fn ask_aside(
     let result = cx
         .send_request(PromptRequest::new(
             id.clone(),
-            blocks(&aside_prompt(question), Vec::new()),
+            blocks(&aside_prompt(question, recent), Vec::new()),
         ))
         .block_task()
         .await;
@@ -2611,6 +2622,7 @@ mod v2 {
         shared: &Shared,
         target: &Target,
         question: &str,
+        recent: &str,
         dir: std::path::PathBuf,
         defaults: &AgentDefaults,
     ) -> Result<(String, String), (Option<String>, String)> {
@@ -2649,7 +2661,7 @@ mod v2 {
         let sent = cx
             .send_request(s2::PromptRequest::new(
                 sid(&id),
-                blocks(&super::aside_prompt(question), Vec::new()),
+                blocks(&super::aside_prompt(question, recent), Vec::new()),
             ))
             .block_task()
             .await
@@ -2871,10 +2883,12 @@ mod v2 {
                 target,
                 ask,
                 question,
+                recent,
                 cwd: dir,
                 defaults,
             } => cx.spawn(async move {
-                let answer = ask_aside(&cx2, &shared, &target, &question, dir, &defaults).await;
+                let answer =
+                    ask_aside(&cx2, &shared, &target, &question, &recent, dir, &defaults).await;
                 let (session, answer) = match answer {
                     Ok((session, reply)) => (Some(session), Ok(reply)),
                     Err((session, why)) => (session, Err(why)),
@@ -3252,7 +3266,8 @@ mod tool_tests {
             "Halfway; tests next."
         );
         assert!(rx.try_recv().is_err());
-        assert!(aside_prompt("How's it going?").starts_with("How's it going?\n\n"));
+        assert!(aside_prompt("How's it going?", "").starts_with("How's it going?\n\n"));
+        assert!(aside_prompt("How's it going?", "Tool: cargo test").ends_with("Tool: cargo test"));
     }
 
     /// Live (adapter v0.115.0): initialize says `_meta.steering.supported`,
