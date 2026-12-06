@@ -3666,18 +3666,30 @@ impl Workspace {
             answer: None,
             restored: false,
         });
-        // The branch's latest work as it shows here, newest kept.
-        let recent = self
-            .board
-            .read(cx)
-            .node(target)
-            .map(|n| crate::meta::transcript(&[n], 2_000))
+        // The branch's current turn and whole conversation as they show
+        // here; mid-turn, where the turn started (to fork before it).
+        let board = self.board.read(cx);
+        let node = board.node(target);
+        let recent = node
+            .map(|n| crate::meta::turn_so_far(n, 12_000))
             .unwrap_or_default();
+        let history = crate::meta::conversation_text(&board.branch_entries(target), 30_000);
+        let fork_at = node
+            .filter(|n| n.status.is_live() || n.status == crate::model::Status::Blocked)
+            .and_then(|n| {
+                n.entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == crate::model::EntryKind::User)
+            })
+            .and_then(|e| e.cursor.clone());
         self.backend.submit(AgentCommand::AskAside {
             target: target.clone(),
             ask: id,
             question,
             recent,
+            history,
+            fork_at,
             cwd: self.cwd_for(target.session, cx),
             defaults: Self::agent_defaults(cx),
         });
@@ -3767,40 +3779,26 @@ impl Workspace {
         let Some(at) = self.asides.iter().position(|a| a.id == action.0) else {
             return;
         };
-        let (Some(session), Some(Ok(answer))) = (&self.asides[at].session, &self.asides[at].answer)
-        else {
+        let Some(Ok(answer)) = self.asides[at].answer.clone() else {
             return;
         };
-        let (session, answer) = (session.clone(), answer.clone());
         let aside = self.asides.remove(at);
         self.forget_aside(&aside, cx);
         let kept = self.board.update(cx, |board, cx| {
-            let kept = board.adopt_aside(&aside.target, &aside.question, &answer, &session);
+            let kept = board.adopt_aside(&aside.target, &aside.question, &answer);
             cx.notify();
             kept
         });
-        match kept {
-            // Restored: the branch resumes the saved session when used.
-            Some(branch) if aside.restored => {
-                self.backend.submit(AgentCommand::Attach {
-                    target: branch.clone(),
-                    agent_session: session,
-                    cwd: self.cwd_for(branch.session, cx),
-                    defaults: Self::agent_defaults(cx),
-                });
-                self.with_canvas(cx, |c, cx| c.focus(branch, cx));
-            }
-            Some(branch) => {
-                self.backend.submit(AgentCommand::EndAside {
-                    session,
-                    keep: Some((branch.clone(), Self::agent_defaults(cx))),
-                });
-                self.with_canvas(cx, |c, cx| c.focus(branch, cx));
-            }
-            None => self.backend.submit(AgentCommand::EndAside {
+        // The copy had no tools, so the branch doesn't continue it (its first
+        // reply forks the parent instead): close it.
+        if let Some(session) = aside.session.filter(|_| !aside.restored) {
+            self.backend.submit(AgentCommand::EndAside {
                 session,
                 keep: None,
-            }),
+            });
+        }
+        if let Some(branch) = kept {
+            self.with_canvas(cx, |c, cx| c.focus(branch, cx));
         }
         cx.notify();
     }
@@ -3972,6 +3970,33 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let shown = Attachment::annotate(text, attachments);
+        // A kept aside's first reply: fork the parent's session (with its
+        // tools) and say the aside's exchange before the message.
+        let seeded = self.board.update(cx, |board, cx| {
+            let seed = board
+                .node(target)
+                .filter(|n| n.agent_session.is_none())
+                .and_then(|_| board.parent_target(target))
+                .and_then(|parent| board.take_seed(target).map(|seed| (parent, seed)));
+            if seed.is_some() {
+                board.send(target, &shown);
+                cx.notify();
+            }
+            seed
+        });
+        if let Some((parent, seed)) = seeded {
+            self.attach_images(target, attachments, cx);
+            self.backend.submit(AgentCommand::Fork {
+                source: self.board.read(cx).fork_source(&parent),
+                parent: parent.clone(),
+                target: target.clone(),
+                prompt: Some(format!("{seed}\n\n{text}")),
+                attachments: attachments.to_vec(),
+                cwd: self.cwd_for(target.session, cx),
+                defaults: Self::agent_defaults(cx),
+            });
+            return;
+        }
         let Some(reply_on) = self.board.update(cx, |board, cx| {
             let t = board.send(target, &shown);
             cx.notify();

@@ -151,9 +151,16 @@ pub enum AgentCommand {
         target: Target,
         ask: u64,
         question: String,
-        /// What the branch shows of its latest work, for the copy: the
-        /// session it forks may not have saved the running turn yet.
+        /// The branch's current turn as the board shows it
+        /// (`meta::turn_so_far`).
         recent: String,
+        /// The branch's whole conversation as the board shows it, for a
+        /// fresh session (asked mid-turn with no fork point before it).
+        history: String,
+        /// Fork just before the current turn (its first message's cursor),
+        /// asked mid-turn: a copy taken mid-run has a half-finished tool
+        /// call it tries to finish.
+        fork_at: Option<String>,
         cwd: PathBuf,
         defaults: AgentDefaults,
     },
@@ -856,6 +863,8 @@ mod tests {
             ask: 7,
             question: "How's it going?".into(),
             recent: String::new(),
+            history: String::new(),
+            fork_at: None,
             cwd: PathBuf::new(),
             defaults: test_defaults(),
         });

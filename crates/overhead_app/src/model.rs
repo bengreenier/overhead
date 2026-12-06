@@ -209,6 +209,12 @@ pub struct ReasoningNode {
     /// the agent process.
     #[serde(skip)]
     pub background: Vec<String>,
+    /// Said ahead of the first message the human sends here: a kept aside's
+    /// exchange ("earlier you were asked … and answered …"). Its first
+    /// reply forks the parent's session, with the agent's tools, and sends
+    /// this before the message; then it's cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
     /// Messages the human sent while a turn was running, oldest first: the
     /// agent reads them at its next step, so they stay out of `entries`
     /// until it does (`AgentUpdate::QueuedTaken`, or a v2 message echo).
@@ -245,6 +251,7 @@ impl ReasoningNode {
             agent_cursor: None,
             subagent: None,
             background: Vec::new(),
+            seed: None,
             queued: Vec::new(),
             history_open: false,
             tools_toggled: Default::default(),
@@ -2412,15 +2419,11 @@ impl Board {
     }
 
     /// Keep an aside (`AgentCommand::AskAside`) as a branch under `target`:
-    /// the question and answer, on the copy's agent session. Unlike a fork
-    /// the human starts, the parent carries on as it was (it never paused).
-    pub fn adopt_aside(
-        &mut self,
-        target: &Target,
-        question: &str,
-        answer: &str,
-        session: &str,
-    ) -> Option<Target> {
+    /// the question and answer, waiting. The copy that answered had no
+    /// tools, so the branch doesn't use its session: its first reply forks
+    /// `target`'s session (tools and all) and says the exchange first
+    /// (`seed`). The parent carries on as it was (it never paused).
+    pub fn adopt_aside(&mut self, target: &Target, question: &str, answer: &str) -> Option<Target> {
         self.node(target)?;
         let id = self.alloc_node();
         let node = self.node_mut(target)?;
@@ -2429,13 +2432,23 @@ impl Board {
             Entry::new(EntryKind::Message, answer),
         ]);
         fork.id = id;
-        fork.agent_session = Some(session.to_string());
+        fork.seed = Some(format!(
+            "(Earlier, the human asked a copy of you on the side: “{}”. It answered: “{}”. \
+             This branch carries on from that exchange.)",
+            question.trim(),
+            answer.trim()
+        ));
         node.forks.push(fork);
         self.refresh_status(target.session);
         Some(Target {
             session: target.session,
             node: id,
         })
+    }
+
+    /// A kept aside's first reply: the exchange to say first, taken.
+    pub fn take_seed(&mut self, target: &Target) -> Option<String> {
+        self.node_mut(target)?.seed.take()
     }
 
     /// Stopping `target`'s turn: its queued messages go too.
@@ -2541,6 +2554,7 @@ impl Board {
             subagent: node.subagent.clone(),
             // The live agent session (and its tasks) continue there.
             background: std::mem::take(&mut node.background),
+            seed: node.seed.take(),
             queued: std::mem::take(&mut node.queued),
             history_open: node.history_open,
             // Indexes are per node; the split's tail starts over.
@@ -3575,12 +3589,18 @@ mod tests {
         let mut board = Board::default();
         let t = board.create_agent_session(Placement::default(), "first", "m");
         let kept = board
-            .adopt_aside(&t, "How's it going?", "Halfway.", "copy-1")
+            .adopt_aside(&t, "How's it going?", "Halfway.")
             .unwrap();
         assert_eq!(board.node(&t).unwrap().status, Status::Running);
         let node = board.node(&kept).unwrap();
         assert_eq!(node.status, Status::Waiting);
-        assert_eq!(node.agent_session.as_deref(), Some("copy-1"));
+        assert_eq!(node.agent_session, None);
+        assert!(
+            node.seed
+                .as_deref()
+                .unwrap()
+                .contains("It answered: “Halfway.”")
+        );
         let texts: Vec<_> = node.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["How's it going?", "Halfway."]);
     }

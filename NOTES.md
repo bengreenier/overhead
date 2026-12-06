@@ -1256,6 +1256,28 @@ Ollama.
         saved session ("last planet" → Earth, correct).
       - Review merge conflict: covered in the review PR.
 
+- [x] Fully fixed (`fix/steering-fully`):
+      - Cut-off while streaming: a card that follows its newest entry
+        scrolls by what its height spring hasn't caught up yet
+        (`frame.rect.h - a.rect.h`), so the live line and queued messages
+        stay visible while it grows. Checked in the demo mid-stream.
+      - Asides see the real state and can't act. The copy's source
+        (`AsideAsk::source`): at rest, a fork as it stands; mid-turn with a
+        cursor before the turn (v2), a fork there; otherwise (v1 mid-turn),
+        a fresh session in the same folder that reads the conversation as
+        the board shows it (`meta::conversation_text`). It's always told the
+        whole current turn (`meta::turn_so_far`: thinking, tool calls and
+        their status, pending approval or question, queued messages). It
+        gets no tools (`aside_meta`: `claudeCode.options.tools = []`): the
+        local model told "don't run tools" had tried to redo the work. A
+        mid-run fork had shown it a half-finished tool call it tried to
+        finish ("interrupted, re-running").
+      - Keep as branch no longer continues the tools-less copy: the kept
+        branch holds a `seed` (the exchange), and its first reply forks the
+        parent's session (with tools) and says the seed before the message.
+        This works the same after a restart (no Attach needed). Checked
+        live: the agent quoted the side question back.
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).

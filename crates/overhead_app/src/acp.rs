@@ -272,6 +272,15 @@ fn session_meta(defaults: &AgentDefaults) -> Option<serde_json::Map<String, serd
     (!meta.is_empty()).then_some(meta)
 }
 
+/// Session options for an aside's copy: no tools at all, so it can only
+/// answer (a small model told "don't run tools" still tried to redo the
+/// work). The app's MCP servers aren't given to it either.
+fn aside_meta() -> Option<serde_json::Map<String, serde_json::Value>> {
+    serde_json::json!({"claudeCode": {"options": {"tools": []}}})
+        .as_object()
+        .cloned()
+}
+
 /// A subagent's traffic from before its branch exists.
 #[derive(Default)]
 struct PendingChild {
@@ -1649,11 +1658,18 @@ fn dispatch(
             ask,
             question,
             recent,
+            history,
+            fork_at,
             cwd,
-            defaults,
+            defaults: _,
         } => cx.spawn(async move {
-            let answer =
-                ask_aside(&cx2, &shared, &target, &question, &recent, cwd, &defaults).await;
+            let asked = AsideAsk {
+                question,
+                recent,
+                history,
+                fork_at,
+            };
+            let answer = ask_aside(&cx2, &shared, &target, &asked, cwd).await;
             let (session, answer) = match answer {
                 Ok((session, reply)) => (Some(session), Ok(reply)),
                 Err((session, why)) => (session, Err(why)),
@@ -1894,20 +1910,63 @@ struct AsideState {
     done: Option<futures::channel::oneshot::Sender<()>>,
 }
 
-/// What an aside asks the copy, around the human's question, with what the
-/// branch shows of its latest work (the copy's session may lag behind it).
-fn aside_prompt(question: &str, recent: &str) -> String {
-    let mut prompt = format!(
-        "{question}\n\n(A side question from the human watching you. Answer briefly from what you \
-         know so far; don't run tools or change anything. Your main work carries on elsewhere.)"
-    );
-    if !recent.trim().is_empty() {
-        prompt.push_str(&format!(
-            "\n\nWhat the human sees on your branch right now (newer than your copy may be):\n{}",
-            recent.trim()
-        ));
+/// What an aside asks about, as the board shows the branch.
+struct AsideAsk {
+    question: String,
+    /// The current turn (`meta::turn_so_far`).
+    recent: String,
+    /// The whole conversation (`meta::conversation_text`).
+    history: String,
+    /// The cursor just before the current turn, if the agent gave one.
+    fork_at: Option<String>,
+}
+
+/// Where an aside's copy comes from.
+#[derive(Debug, PartialEq)]
+enum AsideSource {
+    /// The branch is at rest: its session, as it stands, is complete.
+    Live,
+    /// Mid-turn: the session just before the current turn (a copy taken
+    /// mid-run has a half-finished tool call it tries to finish).
+    Before(String),
+    /// Mid-turn with no such point: a fresh session that reads the
+    /// conversation as the board shows it.
+    Fresh,
+}
+
+impl AsideAsk {
+    fn source(&self, working: bool) -> AsideSource {
+        match (&self.fork_at, working) {
+            (_, false) => AsideSource::Live,
+            (Some(cursor), true) => AsideSource::Before(cursor.clone()),
+            (None, true) => AsideSource::Fresh,
+        }
     }
-    prompt
+
+    /// The prompt for a copy from `source`.
+    fn prompt(&self, source: &AsideSource) -> String {
+        let ask = format!(
+            "{}\n\n(A side question from the human watching. Answer briefly, as the agent, \
+             about where its work stands. Don't run tools or change anything: the real agent \
+             carries on elsewhere.)",
+            self.question
+        );
+        match source {
+            AsideSource::Live => ask,
+            AsideSource::Before(_) => format!(
+                "You are a copy of an agent that is still working, made just before its current \
+                 turn. This is that turn so far, exactly as the human sees it:\n\n{}\n\n{ask}",
+                self.recent.trim()
+            ),
+            AsideSource::Fresh => format!(
+                "You are answering for a coding agent that is still working in this folder. Its \
+                 conversation so far, as the human sees it:\n\n{}\n\nIts current turn right \
+                 now:\n\n{}\n\n{ask}",
+                self.history.trim(),
+                self.recent.trim()
+            ),
+        }
+    }
 }
 
 /// Ask a throwaway copy of `target`'s session (forked as it stands, unable to
@@ -1917,24 +1976,38 @@ async fn ask_aside(
     cx: &ConnectionTo<Agent>,
     shared: &Shared,
     target: &Target,
-    question: &str,
-    recent: &str,
+    ask: &AsideAsk,
     cwd: PathBuf,
-    defaults: &AgentDefaults,
 ) -> Result<(String, String), (Option<String>, String)> {
-    let (parent, cursor) = shared
-        .fork_source(target, None)
-        .ok_or((None, "This branch has no agent session to ask.".to_string()))?;
-    let mut request = ForkSessionRequest::new(parent, cwd).meta(session_meta(defaults));
-    if let Some(cursor) = cursor {
-        request = request.cursor_id(CursorId::new(cursor));
-    }
-    let fork = cx
-        .send_request(request)
-        .block_task()
-        .await
-        .map_err(|e| (None, format!("Couldn't copy the session: {e}")))?;
-    let id = fork.session_id;
+    let working = shared.prompting.lock().unwrap().contains_key(target);
+    let source = ask.source(working);
+    let id = match &source {
+        AsideSource::Fresh => {
+            cx.send_request(NewSessionRequest::new(cwd).meta(aside_meta()))
+                .block_task()
+                .await
+                .map_err(|e| (None, format!("Couldn't start a session: {e}")))?
+                .session_id
+        }
+        AsideSource::Live | AsideSource::Before(_) => {
+            let (parent, cursor) = match &source {
+                AsideSource::Before(cursor) => shared
+                    .session_of(target)
+                    .map(|id| (id, Some(cursor.clone()))),
+                _ => shared.fork_source(target, None),
+            }
+            .ok_or((None, "This branch has no agent session to ask.".to_string()))?;
+            let mut request = ForkSessionRequest::new(parent, cwd).meta(aside_meta());
+            if let Some(cursor) = cursor {
+                request = request.cursor_id(CursorId::new(cursor));
+            }
+            cx.send_request(request)
+                .block_task()
+                .await
+                .map_err(|e| (None, format!("Couldn't copy the session: {e}")))?
+                .session_id
+        }
+    };
     let key = id.to_string();
     shared
         .asides
@@ -1951,7 +2024,7 @@ async fn ask_aside(
     let result = cx
         .send_request(PromptRequest::new(
             id.clone(),
-            blocks(&aside_prompt(question, recent), Vec::new()),
+            blocks(&ask.prompt(&source), Vec::new()),
         ))
         .block_task()
         .await;
@@ -2621,25 +2694,42 @@ mod v2 {
         cx: &ConnectionTo<Agent>,
         shared: &Shared,
         target: &Target,
-        question: &str,
-        recent: &str,
+        ask: &super::AsideAsk,
         dir: std::path::PathBuf,
-        defaults: &AgentDefaults,
     ) -> Result<(String, String), (Option<String>, String)> {
-        let (parent, cursor) = shared
-            .fork_source(target, None)
-            .ok_or((None, "This branch has no agent session to ask.".to_string()))?;
-        let mut request =
-            s2::ForkSessionRequest::new(sid(&parent), cwd(dir)).meta(session_meta(defaults));
-        if let Some(cursor) = cursor {
-            request = request.cursor_id(s2::CursorId::new(cursor));
-        }
-        let fork = cx
-            .send_request(request)
-            .block_task()
-            .await
-            .map_err(|e| (None, format!("Couldn't copy the session: {e}")))?;
-        let id = v1_sid(&fork.session_id);
+        use super::AsideSource;
+        let working = shared.active.lock().unwrap().contains(target);
+        let source = ask.source(working);
+        let id = match &source {
+            AsideSource::Fresh => v1_sid(
+                &cx.send_request(s2::NewSessionRequest::new(cwd(dir)).meta(super::aside_meta()))
+                    .block_task()
+                    .await
+                    .map_err(|e| (None, format!("Couldn't start a session: {e}")))?
+                    .session_id,
+            ),
+            AsideSource::Live | AsideSource::Before(_) => {
+                let (parent, cursor) = match &source {
+                    AsideSource::Before(cursor) => shared
+                        .session_of(target)
+                        .map(|id| (id, Some(cursor.clone()))),
+                    _ => shared.fork_source(target, None),
+                }
+                .ok_or((None, "This branch has no agent session to ask.".to_string()))?;
+                let mut request =
+                    s2::ForkSessionRequest::new(sid(&parent), cwd(dir)).meta(super::aside_meta());
+                if let Some(cursor) = cursor {
+                    request = request.cursor_id(s2::CursorId::new(cursor));
+                }
+                v1_sid(
+                    &cx.send_request(request)
+                        .block_task()
+                        .await
+                        .map_err(|e| (None, format!("Couldn't copy the session: {e}")))?
+                        .session_id,
+                )
+            }
+        };
         let key = id.to_string();
         let (done, ended) = futures::channel::oneshot::channel();
         shared.asides.lock().unwrap().insert(
@@ -2661,7 +2751,7 @@ mod v2 {
         let sent = cx
             .send_request(s2::PromptRequest::new(
                 sid(&id),
-                blocks(&super::aside_prompt(question, recent), Vec::new()),
+                blocks(&ask.prompt(&source), Vec::new()),
             ))
             .block_task()
             .await
@@ -2884,11 +2974,18 @@ mod v2 {
                 ask,
                 question,
                 recent,
+                history,
+                fork_at,
                 cwd: dir,
-                defaults,
+                defaults: _,
             } => cx.spawn(async move {
-                let answer =
-                    ask_aside(&cx2, &shared, &target, &question, &recent, dir, &defaults).await;
+                let asked = super::AsideAsk {
+                    question,
+                    recent,
+                    history,
+                    fork_at,
+                };
+                let answer = ask_aside(&cx2, &shared, &target, &asked, dir).await;
                 let (session, answer) = match answer {
                     Ok((session, reply)) => (Some(session), Ok(reply)),
                     Err((session, why)) => (session, Err(why)),
@@ -3266,8 +3363,26 @@ mod tool_tests {
             "Halfway; tests next."
         );
         assert!(rx.try_recv().is_err());
-        assert!(aside_prompt("How's it going?", "").starts_with("How's it going?\n\n"));
-        assert!(aside_prompt("How's it going?", "Tool: cargo test").ends_with("Tool: cargo test"));
+        // Where the copy comes from, and what it's told.
+        let ask = |fork_at: Option<&str>| AsideAsk {
+            question: "How's it going?".into(),
+            recent: "Tool (running): cargo test".into(),
+            history: "User: fix it\nAgent: on it".into(),
+            fork_at: fork_at.map(String::from),
+        };
+        assert_eq!(ask(Some("c1")).source(false), AsideSource::Live);
+        assert_eq!(
+            ask(Some("c1")).source(true),
+            AsideSource::Before("c1".into())
+        );
+        assert_eq!(ask(None).source(true), AsideSource::Fresh);
+        let live = ask(None).prompt(&AsideSource::Live);
+        assert!(live.starts_with("How's it going?\n\n") && !live.contains("cargo test"));
+        let before = ask(Some("c1")).prompt(&AsideSource::Before("c1".into()));
+        assert!(before.contains("made just before its current turn"));
+        assert!(before.contains("Tool (running): cargo test") && !before.contains("on it"));
+        let fresh = ask(None).prompt(&AsideSource::Fresh);
+        assert!(fresh.contains("Agent: on it") && fresh.contains("Tool (running): cargo test"));
     }
 
     /// Live (adapter v0.115.0): initialize says `_meta.steering.supported`,
