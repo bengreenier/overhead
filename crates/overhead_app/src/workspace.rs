@@ -4590,6 +4590,12 @@ impl Workspace {
             if self.board_approvals.contains_key(&target) {
                 self.resolve(target.clone(), BOARD_DENY.into(), cx);
             }
+            // So do messages queued for it (the agent drops them on cancel).
+            self.board.update(cx, |board, cx| {
+                if board.drop_queued(&target) > 0 {
+                    cx.notify();
+                }
+            });
             self.backend.submit(AgentCommand::Interrupt { target });
         }
     }

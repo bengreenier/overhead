@@ -477,6 +477,9 @@ pub struct EntryFrame {
     pub images: Arc<[std::path::PathBuf]>,
     /// A tool entry with output: whether it's showing (click toggles).
     pub output_open: Option<bool>,
+    /// Not an entry yet: a message sent mid-turn that the agent hasn't
+    /// taken in (`ReasoningNode::queued`). Drawn dimmed, after the entries.
+    pub queued: bool,
 }
 
 impl EntryFrame {
@@ -1681,9 +1684,10 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             fold: Some(fold),
             images: Arc::from([]),
             output_open: None,
+            queued: false,
         }
     });
-    fold_row
+    let mut frames: Vec<EntryFrame> = fold_row
         .into_iter()
         .chain(
             node.entries
@@ -1708,7 +1712,25 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                     frame
                 }),
         )
-        .collect()
+        .collect();
+    frames.extend(node.queued.iter().map(|text| {
+        let style = EntryKind::User.text_style();
+        let lines = cx.measure.wrap(text, style, width).to_vec();
+        EntryFrame {
+            index: usize::MAX,
+            branchable: false,
+            kind: EntryKind::User,
+            style,
+            tones: vec![None; lines.len()].into(),
+            lines: lines.into(),
+            rich: None,
+            fold: None,
+            images: Arc::from([]),
+            output_open: None,
+            queued: true,
+        }
+    }));
+    frames
 }
 
 /// What decides how entry `i` measures, hashed (see `SessionCache::entries`).
@@ -1779,6 +1801,7 @@ fn measure_entry(
             fold: None,
             images: entry.images.clone().into(),
             output_open: None,
+            queued: false,
         };
     }
     let head = cx.measure.wrap(&text, style, width);
@@ -1828,6 +1851,7 @@ fn measure_entry(
         fold: None,
         images: entry.images.clone().into(),
         output_open,
+        queued: false,
     }
 }
 
@@ -2567,6 +2591,7 @@ mod tests {
             fold: None,
             output_open: None,
             images: Arc::from([]),
+            queued: false,
         };
         let plain = frame.height(&config);
         frame.images = vec![std::path::PathBuf::from("/a.png")].into();
