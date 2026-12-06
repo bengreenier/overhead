@@ -2068,8 +2068,31 @@ pub struct LoopRun {
     pub notes: Vec<LoopNote>,
 }
 
-/// Add a note to `swarm`'s running (or paused) loop; false when it has no
-/// such run or the text is empty.
+/// The notes `swarm`'s agents get: its running (or paused) run's, or, with
+/// none going, the ones its next run starts with.
+pub fn notes_mut(board: &mut crate::model::Board, swarm: SwarmId) -> Option<&mut Vec<LoopNote>> {
+    let s = board.swarm_mut(swarm)?;
+    let active = s
+        .run
+        .as_ref()
+        .is_some_and(|r| matches!(r.state, RunState::Running | RunState::Paused));
+    Some(if active {
+        &mut s.run.as_mut()?.notes
+    } else {
+        &mut s.loop_notes
+    })
+}
+
+/// [`notes_mut`], read-only.
+pub fn notes(swarm: &crate::model::Swarm) -> &[LoopNote] {
+    match &swarm.run {
+        Some(r) if matches!(r.state, RunState::Running | RunState::Paused) => &r.notes,
+        _ => &swarm.loop_notes,
+    }
+}
+
+/// Add a note for `swarm`'s loop: its running run, or the next one. False
+/// when the text is empty or there's no such swarm.
 pub fn add_note(
     board: &mut crate::model::Board,
     swarm: SwarmId,
@@ -2077,17 +2100,13 @@ pub fn add_note(
     every_round: bool,
 ) -> bool {
     let text = text.trim();
-    let Some(run) = board
-        .swarm_mut(swarm)
-        .and_then(|s| s.run.as_mut())
-        .filter(|r| matches!(r.state, RunState::Running | RunState::Paused))
-    else {
-        return false;
-    };
     if text.is_empty() {
         return false;
     }
-    run.notes.push(LoopNote {
+    let Some(notes) = notes_mut(board, swarm) else {
+        return false;
+    };
+    notes.push(LoopNote {
         text: text.to_string(),
         every_round,
         used_in: None,
@@ -2681,9 +2700,11 @@ pub fn control(
             };
             let placement = placement_for(board, swarm);
             withdraw_question(board, swarm);
-            board.swarm_mut(swarm).expect("checked").run = Some(LoopRun {
+            let s = board.swarm_mut(swarm).expect("checked");
+            s.run = Some(LoopRun {
                 placement,
                 started_at: env.now,
+                notes: std::mem::take(&mut s.loop_notes),
                 ..LoopRun::default()
             });
             advance(board, swarm, 0, first, true, env, &mut out);
@@ -4909,6 +4930,18 @@ fn start_judge(
             "\n\nBesides pass and fail, your verdict can be one of these outcomes: {names}. \
              Use one when it fits better than fail (as the tool's verdict, or `VERDICT: <outcome>`)."
         ));
+    }
+    // The human's notes count for the verdict too.
+    let notes = run.notes_for(iteration);
+    if !notes.is_empty() {
+        prompt
+            .push_str("\n\nNotes from the human watching this loop (weigh them in your verdict):");
+        for note in notes {
+            prompt.push_str(&format!("\n- {note}"));
+        }
+        if let Some(r) = run_mut(board, swarm) {
+            r.notes_used(iteration);
+        }
     }
     // Many candidates: judge from the main worktree (paths are in the
     // prompt). One: review where it worked.
@@ -7754,12 +7787,15 @@ mod tests {
             cwd_for: &cwd,
             make_worktree: &make,
         };
+        // A note added before the run starts goes to its candidates and judge.
+        assert!(add_note(&mut board, swarm, "keep the public API", true));
 
         let cmds = agent_cmds(control(&mut board, swarm, LoopControl::Start, &e).unwrap());
         assert_eq!(cmds.len(), 3);
         assert!(cmds.iter().all(
-            |c| matches!(c, AgentCommand::Start { prompt, .. } if prompt.contains("candidate"))
+            |c| matches!(c, AgentCommand::Start { prompt, .. } if prompt.contains("candidate") && prompt.contains("- keep the public API"))
         ));
+        assert!(board.swarm(swarm).unwrap().loop_notes.is_empty());
         assert_eq!(
             made.borrow()
                 .iter()
@@ -7792,6 +7828,10 @@ mod tests {
         assert!(judge_prompt.contains("Candidate 2: branch `overhead/loop-1-2`"));
         assert!(judge_prompt.contains("> two"));
         assert!(judge_prompt.contains("WINNER:"));
+        assert!(
+            judge_prompt.contains("weigh them in your verdict):\n- keep the public API"),
+            "{judge_prompt}"
+        );
         assert_eq!(commands_status(&board, swarm), "judging");
 
         // Judge: not yet, candidate 2 is best.

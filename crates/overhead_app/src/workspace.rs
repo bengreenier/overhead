@@ -234,6 +234,9 @@ struct Aside {
     session: Option<String>,
     /// `None` while the copy is thinking.
     answer: Option<Result<String, String>>,
+    /// From a saved board: its copy isn't running in this agent process
+    /// (keeping it resumes the session like any branch's; nothing to close).
+    restored: bool,
 }
 
 /// Per file in `review`, the diff line where its section starts
@@ -696,8 +699,22 @@ impl Workspace {
         let mut this = Self {
             focus_handle,
             flash: None,
-            asides: Vec::new(),
-            next_aside: 0,
+            // Answered asides saved with the board come back.
+            asides: board
+                .read(cx)
+                .asides
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Aside {
+                    id: i as u64 + 1,
+                    target: a.target.clone(),
+                    question: a.question.clone(),
+                    session: a.session.clone(),
+                    answer: Some(Ok(a.answer.clone())),
+                    restored: true,
+                })
+                .collect(),
+            next_aside: board.read(cx).asides.len() as u64,
             review: None,
             announced_approvals: Default::default(),
             terminal_focus,
@@ -3575,11 +3592,20 @@ impl Workspace {
             question: question.clone(),
             session: None,
             answer: None,
+            restored: false,
         });
+        // The branch's latest work as it shows here, newest kept.
+        let recent = self
+            .board
+            .read(cx)
+            .node(target)
+            .map(|n| crate::meta::transcript(&[n], 2_000))
+            .unwrap_or_default();
         self.backend.submit(AgentCommand::AskAside {
             target: target.clone(),
             ask: id,
             question,
+            recent,
             cwd: self.cwd_for(target.session, cx),
             defaults: Self::agent_defaults(cx),
         });
@@ -3598,6 +3624,19 @@ impl Workspace {
             Some(aside) => {
                 aside.session = session;
                 aside.answer = Some(answer);
+                // Kept across restarts until dismissed or kept.
+                if let Some(Ok(text)) = &aside.answer {
+                    let saved = crate::model::SavedAside {
+                        target: aside.target.clone(),
+                        question: aside.question.clone(),
+                        answer: text.clone(),
+                        session: aside.session.clone(),
+                    };
+                    self.board.update(cx, |board, cx| {
+                        board.asides.push(saved);
+                        cx.notify();
+                    });
+                }
             }
             // Dismissed while it was thinking: nothing wants the copy.
             None => {
@@ -3612,6 +3651,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Take `aside` off the saved board too.
+    fn forget_aside(&mut self, aside: &Aside, cx: &mut Context<Self>) {
+        self.board.update(cx, |board, cx| {
+            let before = board.asides.len();
+            board.asides.retain(|a| {
+                !(a.target == aside.target
+                    && a.question == aside.question
+                    && a.session == aside.session)
+            });
+            if board.asides.len() != before {
+                cx.notify();
+            }
+        });
+    }
+
     fn dismiss_aside(
         &mut self,
         action: &crate::commands::DismissAside,
@@ -3622,7 +3676,8 @@ impl Workspace {
             return;
         };
         let aside = self.asides.remove(at);
-        if let Some(session) = aside.session {
+        self.forget_aside(&aside, cx);
+        if let Some(session) = aside.session.filter(|_| !aside.restored) {
             self.backend.submit(AgentCommand::EndAside {
                 session,
                 keep: None,
@@ -3646,12 +3701,17 @@ impl Workspace {
         };
         let (session, answer) = (session.clone(), answer.clone());
         let aside = self.asides.remove(at);
+        self.forget_aside(&aside, cx);
         let kept = self.board.update(cx, |board, cx| {
             let kept = board.adopt_aside(&aside.target, &aside.question, &answer, &session);
             cx.notify();
             kept
         });
         match kept {
+            // Restored: the branch resumes the saved session when used.
+            Some(branch) if aside.restored => {
+                self.with_canvas(cx, |c, cx| c.focus(branch, cx));
+            }
             Some(branch) => {
                 self.backend.submit(AgentCommand::EndAside {
                     session,
@@ -6608,10 +6668,10 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, a: &crate::commands::RemoveLoopNote, _, cx| {
                     this.board.update(cx, |board, cx| {
-                        if let Some(run) = board.swarm_mut(a.0).and_then(|s| s.run.as_mut())
-                            && a.1 < run.notes.len()
+                        if let Some(notes) = crate::loops::notes_mut(board, a.0)
+                            && a.1 < notes.len()
                         {
-                            run.notes.remove(a.1);
+                            notes.remove(a.1);
                             cx.notify();
                         }
                     });

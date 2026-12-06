@@ -56,6 +56,9 @@ pub struct Swarm {
     /// The current or last run of the loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<crate::loops::LoopRun>,
+    /// Notes added while no run is going: the next run starts with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_notes: Vec<crate::loops::LoopNote>,
 }
 
 /// A git worktree a session operates in.
@@ -1203,6 +1206,21 @@ pub struct Board {
     /// What the metadata model has named and labeled (saved with the board).
     #[serde(default)]
     pub meta: crate::meta::MetaState,
+    /// Answered side questions still on screen (saved with the board).
+    #[serde(default)]
+    pub asides: Vec<SavedAside>,
+}
+
+/// An answered aside (`AgentCommand::AskAside`), kept across restarts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedAside {
+    pub target: Target,
+    pub question: String,
+    pub answer: String,
+    /// The copy's agent session, so it can still be kept as a branch (the
+    /// app resumes it like any branch's session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// What a label or note is on.
@@ -1363,6 +1381,7 @@ impl Board {
             lineage: Lineage::default(),
             annotations: Vec::new(),
             meta: Default::default(),
+            asides: Vec::new(),
         };
         board.assign_ids();
         board
@@ -2350,6 +2369,7 @@ impl Board {
             goal: String::new(),
             plan: Default::default(),
             run: None,
+            loop_notes: Vec::new(),
         });
         id
     }
@@ -2359,8 +2379,9 @@ impl Board {
     /// intact. Returns the branch that will receive the agent's response.
     pub fn send(&mut self, target: &Target, text: &str) -> Option<Target> {
         let node = self.node_mut(target)?;
-        // Mid-turn: queued until the agent takes it in (see `queued`).
-        if node.forks.is_empty() && node.status.is_live() {
+        // Mid-turn (working, or waiting on an approval inside its turn):
+        // queued until the agent takes it in (see `queued`).
+        if node.forks.is_empty() && (node.status.is_live() || node.status == Status::Blocked) {
             node.queued.push(text.to_string());
             return Some(target.clone());
         }
@@ -3562,6 +3583,22 @@ mod tests {
         assert_eq!(node.agent_session.as_deref(), Some("copy-1"));
         let texts: Vec<_> = node.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["How's it going?", "Halfway."]);
+    }
+
+    /// A reply while the turn waits on an approval goes behind it too: the
+    /// adapter holds it until the turn moves on.
+    #[test]
+    fn a_reply_during_an_approval_is_queued() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Blocked,
+        });
+        board.send(&t, "and use tabs");
+        let node = board.node(&t).unwrap();
+        assert_eq!(node.queued, ["and use tabs"]);
+        assert_eq!(node.status, Status::Blocked);
     }
 
     /// Steering puts the message into the running turn at once, tagged; a

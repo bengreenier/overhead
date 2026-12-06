@@ -1585,12 +1585,10 @@ fn loop_items(
             .detail("A diff of its worktree since it branched, with Merge"),
         );
     }
-    // Notes for its agents, while it runs (no plan edit, no restart).
-    if let Some(run) = swarm
-        .run
-        .as_ref()
-        .filter(|r| matches!(r.state, RunState::Running | RunState::Paused))
+    // Notes for its agents and judges (no plan edit, no restart); before a
+    // run, for the next one.
     {
+        let notes = crate::loops::notes(swarm);
         items.push(
             PaletteItem::run(
                 "Loop",
@@ -1607,11 +1605,11 @@ fn loop_items(
             )
             .detail("Every agent step from now on reads it"),
         );
-        if !run.notes.is_empty() {
+        if !notes.is_empty() {
             items.push(PaletteItem::page(
                 "Loop",
                 "Remove loop note…",
-                run.notes
+                notes
                     .iter()
                     .enumerate()
                     .map(|(i, n)| PaletteItem::run("Loop", n.text.clone(), RemoveLoopNote(id, i)))

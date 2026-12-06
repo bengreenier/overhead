@@ -151,6 +151,9 @@ pub enum AgentCommand {
         target: Target,
         ask: u64,
         question: String,
+        /// What the branch shows of its latest work, for the copy: the
+        /// session it forks may not have saved the running turn yet.
+        recent: String,
         cwd: PathBuf,
         defaults: AgentDefaults,
     },
@@ -852,6 +855,7 @@ mod tests {
             target: target.clone(),
             ask: 7,
             question: "How's it going?".into(),
+            recent: String::new(),
             cwd: PathBuf::new(),
             defaults: test_defaults(),
         });

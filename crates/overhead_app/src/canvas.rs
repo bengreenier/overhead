@@ -2050,7 +2050,7 @@ impl Render for CanvasView {
                             .map(Into::into),
                         status: {
                             let status = crate::commands::loop_status(board, s);
-                            match s.run.as_ref().map_or(0, |r| r.notes.len()) {
+                            match crate::loops::notes(s).len() {
                                 0 => status,
                                 1 => format!("{status} · 1 note"),
                                 n => format!("{status} · {n} notes"),
@@ -5165,7 +5165,9 @@ fn render_node(
                 if entry.queued {
                     return div()
                         .relative()
-                        .p(px(config.entry_padding * z))
+                        // The 1px border comes out of the padding, so the box
+                        // is as tall as layout measured.
+                        .p(px((config.entry_padding * z - 1.0).max(0.0)))
                         .rounded(px(5. * z))
                         .border_1()
                         .border_dashed()

@@ -167,6 +167,9 @@ struct BoardFile {
     /// What the metadata model has named and labeled.
     #[serde(default, skip_serializing_if = "crate::meta::MetaState::is_empty")]
     meta: crate::meta::MetaState,
+    /// Answered asides still on screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asides: Vec<crate::model::SavedAside>,
 }
 
 /// One session's file.
@@ -223,6 +226,7 @@ pub fn snapshot_board(board: &Board, repo: &Path) -> Result<BoardSnapshot, toml:
         lineage: board.lineage.clone(),
         annotations: board.annotations.clone(),
         meta: board.meta.clone(),
+        asides: board.asides.clone(),
     })?;
     let sessions = board
         .sessions
@@ -275,6 +279,7 @@ pub fn changes_since(board: &Board, repo: &Path, saved: &mut SavedRevisions) -> 
             lineage: board.lineage.clone(),
             annotations: board.annotations.clone(),
             meta: board.meta.clone(),
+            asides: board.asides.clone(),
         },
         live: board.sessions.iter().map(|s| s.id.0).collect(),
         changed,
@@ -429,6 +434,12 @@ pub fn load_board(path: &Path, current: Vec<Worktree>) -> Result<Option<Board>, 
         .annotations
         .into_iter()
         .filter(|a| board.has_subject(a.subject))
+        .collect();
+    // Asides on branches that are gone go with them.
+    board.asides = file
+        .asides
+        .into_iter()
+        .filter(|a| board.node(&a.target).is_some())
         .collect();
     reconcile_worktrees(&mut board, file.worktrees);
     board.settle_after_load();
@@ -659,6 +670,7 @@ mod tests {
             lineage: board.lineage.clone(),
             annotations: board.annotations.clone(),
             meta: board.meta.clone(),
+            asides: board.asides.clone(),
         })
     }
 
@@ -720,6 +732,32 @@ mod tests {
         assert_eq!(loaded.annotation(session).unwrap().auto_labels, ["risky"]);
         assert_eq!(loaded.meta.titled, [(t.session, 2)]);
         assert!(loaded.meta.human_named.contains(&Subject::Swarm(swarm)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Answered asides survive a restart; ones on a branch that's gone don't.
+    #[test]
+    fn asides_survive_a_restart() {
+        use crate::model::{NodeId, SavedAside, Target};
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        let aside = |target: Target| SavedAside {
+            target,
+            question: "How's it going?".into(),
+            answer: "Halfway.".into(),
+            session: Some("copy-1".into()),
+        };
+        board.asides.push(aside(t.clone()));
+        board.asides.push(aside(Target {
+            session: t.session,
+            node: NodeId(99),
+        }));
+        let repo = Path::new("/src/demo");
+        let dir = temp_dir("asides");
+        let path = board_path(&dir, repo);
+        save(&path, &board, repo);
+        let loaded = load_board(&path, Vec::new()).unwrap().unwrap();
+        assert_eq!(loaded.asides, [aside(t)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
