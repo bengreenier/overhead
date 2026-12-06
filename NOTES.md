@@ -1309,6 +1309,8 @@ Ollama.
 - Review: no shipped finish-reviewer agent exists in this harness, so the
   review was an in-thread pass over the captures (near / fit / far, palette,
   find, help, plan, settings).
+- Merged as #188 (2026-12-06): checks pass on main, pr_validation passed,
+  app reinstalled.
 
 ## Reddit-style review, round 3 (2026-12-05)
 
