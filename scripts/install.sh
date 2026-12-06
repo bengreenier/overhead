@@ -101,4 +101,4 @@ if [ -z "${OVERHEAD_AGENT:-}" ] && ! command -v claude-agent-acp >/dev/null; the
   echo "  (https://github.com/agentclientprotocol/claude-agent-acp/releases) on your PATH,"
   echo "  or choose an agent in Settings → Agents."
 fi
-echo "Outside agents: turn on Settings → Agents → \"Let outside agents use the board\", then: claude mcp add overhead -- overhead mcp"
+echo "Outside agents: turn on Settings → Board tools → \"Let outside agents use the board\", then: claude mcp add overhead -- overhead mcp"
