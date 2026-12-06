@@ -366,6 +366,16 @@ pub struct ReviewChanges(pub crate::model::SessionId);
 #[action(namespace = overhead, no_json)]
 pub struct MergeReviewed;
 
+/// Merge the reviewed branch into the next checkout instead (cycles).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct CycleMergeTarget;
+
+/// Remove the reviewed worktree; with `.0`, its branch too if it's merged.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct RemoveReviewedWorktree(pub bool);
+
 /// Close the review panel.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

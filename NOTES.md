@@ -1229,6 +1229,18 @@ Ollama.
         live copy: keeping it adds the branch with the saved session id,
         which resumes on use; dismissing it closes nothing.
 
+- [x] Review panel (`feat/review-merge-targets`): long lines scroll
+      sideways (`ListHorizontalSizingBehavior::Unconstrained` sized from
+      the widest line). The cap is now 100,000 lines, which only bounds
+      memory since the list draws what's on screen. "into <branch> ⇄"
+      cycles the merge target through every other checkout (main first,
+      from `repo::worktrees`). "…and branch" removes the worktree, then
+      deletes its branch only if merged (`git branch -d`, new
+      `repo::delete_merged_branch`), and says when it kept unmerged work.
+      Checked live: a conflicting merge says "Didn't merge overhead/feat:
+      merge conflict" and leaves no MERGE_HEAD; sideways scrolling and
+      target cycling work.
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).
