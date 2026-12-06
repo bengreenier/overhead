@@ -206,9 +206,13 @@ struct Shared {
     pending_children: Mutex<HashMap<String, PendingChild>>,
     /// Agent session ids that are subagents (bound to their branch).
     children: Mutex<std::collections::HashSet<String>>,
-    /// v1: branches with a prompt of ours in flight (so a turn the agent
-    /// started itself can tell whether it ends with the branch idle).
-    prompting: Mutex<std::collections::HashSet<Target>>,
+    /// v1: how many prompts of ours each branch has in flight (so a turn the
+    /// agent started itself can tell whether it ends with the branch idle).
+    /// More than one when the human sends while a turn runs: the adapter
+    /// queues it (`promptQueueing`) and Claude Code takes it in at the next
+    /// step, which ends the first prompt early with an empty result. Only
+    /// the last one to end settles the branch.
+    prompting: Mutex<HashMap<Target, usize>>,
     /// The agent accepts MCP servers over ACP (`mcp_capabilities.acp`).
     mcp_over_acp: AtomicBool,
     /// The agent takes images in prompts (`prompt_capabilities.image`).
@@ -639,6 +643,31 @@ impl Shared {
 
     /// Withdraw anything the agent is waiting on for this branch (turn ended,
     /// interrupted, closed).
+    /// A prompt of ours on `target` is in flight (v1).
+    fn begin_prompt(&self, target: &Target) {
+        *self
+            .prompting
+            .lock()
+            .unwrap()
+            .entry(target.clone())
+            .or_default() += 1;
+    }
+
+    /// A prompt on `target` ended; true when it was the last one in flight.
+    fn end_prompt(&self, target: &Target) -> bool {
+        let mut prompting = self.prompting.lock().unwrap();
+        match prompting.get_mut(target) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                prompting.remove(target);
+                true
+            }
+        }
+    }
+
     fn withdraw(&self, target: &Target) {
         self.resolve(target, None);
         self.answer_form(target, FormResponse::Cancel);
@@ -847,7 +876,7 @@ impl Shared {
                     },
                 });
                 if woken {
-                    let idle = !self.prompting.lock().unwrap().contains(&target);
+                    let idle = !self.prompting.lock().unwrap().contains_key(&target);
                     self.send(AgentUpdate::BackgroundTurnEnded { target, idle });
                 }
             }
@@ -1737,23 +1766,30 @@ async fn run_prompt(
     prompt: &str,
     parts: Vec<Part>,
 ) {
-    shared.prompting.lock().unwrap().insert(target.clone());
+    shared.begin_prompt(&target);
     let result = cx
         .send_request(PromptRequest::new(id, blocks(prompt, parts)))
         .block_task()
         .await;
-    shared.prompting.lock().unwrap().remove(&target);
-    // Whatever happened, nothing is waiting on an approval anymore.
-    shared.withdraw(&target);
+    let last = shared.end_prompt(&target);
     match result {
+        // A prompt sent while another ran: the turn goes on (see `prompting`).
+        Ok(_) if !last => {}
         Ok(response) => {
+            // Whatever happened, nothing is waiting on an approval anymore.
+            shared.withdraw(&target);
             let status = match response.stop_reason {
                 StopReason::Refusal => Status::Failed,
                 _ => Status::Waiting,
             };
             shared.send(AgentUpdate::SetStatus { target, status });
         }
-        Err(e) => shared.error(&target, e),
+        Err(e) => {
+            if last {
+                shared.withdraw(&target);
+            }
+            shared.error(&target, e)
+        }
     }
 }
 
@@ -2831,6 +2867,27 @@ mod tool_tests {
             blocks.as_slice(),
             [ContentBlock::Text(_), ContentBlock::ResourceLink(_)]
         ));
+    }
+
+    /// Live (adapter v0.115.0, v1): a prompt sent while a turn runs is queued
+    /// and taken in at the next step, which ends the first prompt early with
+    /// an empty `end_turn`. Only the last prompt to end settles the branch.
+    #[test]
+    fn a_prompt_sent_mid_turn_keeps_the_branch_running() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let shared = Shared::new(tx);
+        let target = Target {
+            session: crate::model::SessionId(1),
+            node: crate::model::NodeId(0),
+        };
+        shared.begin_prompt(&target);
+        shared.begin_prompt(&target);
+        assert!(!shared.end_prompt(&target), "the queued prompt still runs");
+        assert!(shared.prompting.lock().unwrap().contains_key(&target));
+        assert!(shared.end_prompt(&target));
+        assert!(!shared.prompting.lock().unwrap().contains_key(&target));
+        // Ending with none in flight (e.g. after a reconnect) is harmless.
+        assert!(shared.end_prompt(&target));
     }
 
     /// The v2 sequence logged live (adapter v0.110.0) for a background

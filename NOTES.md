@@ -1033,6 +1033,111 @@ project.
       main don't run release-plz; re-enable `push: main` once a crate is meant
       for crates.io.
 
+## Daily-driver gaps: steering and status (2026-12-05, task list)
+
+Research (adapter v0.115.0 pinned; read in the 0.113.0 package source):
+- v1 advertises `agentCapabilities._meta.claudeCode.promptQueueing`: a
+  `session/prompt` sent while a turn runs waits and becomes the next turn.
+  It also serves `_session/steering` (advertised as
+  `InitializeResponse._meta.steering.supported`): params `{sessionId,
+  prompt, _meta?: {steering: {idleBehavior: "promptRequired"}}}`, result
+  `injected` | `startedNewTurn` | `promptRequired {noRunningTurn}`. The
+  message goes into the running turn. While a permission or question is
+  open, it waits until that's answered (`steeringPriority`).
+- v2 steers automatically: a prompt sent while busy gets priority `now`
+  (or `later` while an input request is open). `session/cancel` also drops
+  queued prompts (`cancelQueued`).
+- The app uses neither on purpose. `Board::send` appends the user entry
+  at the end of the branch and sets Running. Chunks still streaming from
+  the current turn append after it (`AgentUpdate::Chunk` pushes onto the
+  last entry), so the old turn's reply reads as an answer to the new
+  message. When the first turn ends, the status likely flips to Done while
+  the queued turn is still to come.
+- Editing a running loop's plan pauses it and restarts every mid-step
+  agent (`loops.rs` ~6710). Prompts already support `$goal`, `$round`,
+  `$limit`, `$step.reply` and `{{previous}}` (`LoopRun::feedback`).
+- Status: summary notes and labels come from the metadata model
+  (`meta::Job::Summary`), only when a provider other than Agent is set,
+  every 15 min. `session/fork` mid-turn works (see Board tools).
+- Changes: `repo::changes(dir)` (status/stat text for judges) exists.
+  There's no diff view.
+
+Tasks, in order. Each one is a PR that is tested and checked live on
+Ollama.
+
+- [x] S1. Probe mid-turn sends (2026-12-05, `feat/steer-probe`). Raw
+      JSON-RPC probe against v0.115.0 on Ollama (`sleep 20` turn, second
+      message at 12 s), plus the app (which ran PATH's 0.113.0):
+      - v1 `session/prompt` mid-turn: queued until the next step. A running
+        tool finishes first (FIRST-DONE printed). When Claude Code takes the
+        queued message in, the first prompt resolves `end_turn` with zero
+        usage, and everything after belongs to the second prompt (which
+        carries the usage). There is no user-message echo, so the client
+        can't see where it went in.
+      - v1 `_session/steering` mid-turn: `{outcome: "injected"}` at once. A
+        running Bash call is moved to the background ("Command was moved to
+        the background … so that a message that arrived while it was running
+        can reach you"), the model answers right away, and it stays one
+        prompt with one result. `InitializeResponse._meta.steering.supported`
+        = true.
+      - v2 `session/prompt` mid-turn: steers like the v1 steering call (the
+        tool ends early), resolves at insertion with a `messageId`, and
+        echoes `user_message` + `cursor_update` where it went in. v2
+        initialize needs `info`; there's no `session/set_mode`.
+      - App bugs found: (a) the message is appended at once, splicing into
+        the agent's thinking ("…Finally" / message / ", I need to tell the
+        user…"), so S2 has to fix placement. (b) Fixed here: the first
+        prompt's early end withdrew open approvals and set the branch to
+        needs input while the queued turn ran. `Shared::prompting` now
+        counts prompts per branch and only the last one settles it
+        (`a_prompt_sent_mid_turn_keeps_the_branch_running`). Checked live:
+        the branch stays running until the queued reply is done.
+      - The probe script is in the session scratchpad (`probe/probe.py`);
+        it isn't worth keeping in the repo.
+- [ ] S2. Queued messages (the default for a mid-turn send). The board
+      model holds "pending" user messages per branch (transient, shown
+      dimmed under the running turn as "queued, runs when this turn
+      ends"). The running turn's chunks keep going to the turn they belong
+      to. A queued message turns into a real entry when its turn starts,
+      and status stays Running until the queue is empty. Interrupt (Esc)
+      drops queued messages too and says so; you can also remove a queued
+      message before it runs. v2 is the same in the UI unless S3 applies.
+      Tests: model ordering and status; MockBackend emits a queued turn.
+- [ ] S3. "Steer now". A second send action (⌘↩ in the composer while the
+      branch runs; palette "Steer this turn") sends `_session/steering` on
+      v1 or a plain prompt on v2. The message shows inline at the point it
+      was injected, marked "steered". If the result is
+      `startedNewTurn`/`promptRequired`, it falls back to a normal send.
+      If the agent doesn't advertise steering, the action is hidden. Mock
+      backend support plus tests.
+- [ ] S4. Ask aside ("How's it going?" without disturbing it). A palette
+      action and a card button on a running or idle branch open a small
+      input. It forks the live session at its current cursor, asks the
+      question there with "answer briefly, don't act" in plan/read-only
+      mode, and shows the reply in a popover on the original card. Then it
+      closes the fork's session; the fork never becomes a branch on the
+      board. You can keep it as a real branch with "Keep as branch".
+      Cost: one extra turn, which mostly hits the prompt cache. Default
+      question: "What are you doing right now, what's left, and is
+      anything blocking you?". Tests: model never gets a node; mock
+      answers; cancel cleans up.
+- [ ] S5. Loop notes. On a running loop: "Add a note for the next
+      round" (palette, planning inspector, loop rail). Notes are stored on
+      `LoopRun`, show as chips in the rail, and are added to the next
+      agent prompt each step gets as "Notes from the human: …". Each note
+      is either kept for every round after or used once. Adding one
+      doesn't pause or restart anything. Optional "send to the running
+      steps now" goes through S3. Tests in the loop engine.
+- [ ] S6. "Update this note now": run the summary (and labels) job for
+      one session right away, skipping the interval, when a metadata
+      provider is set. Otherwise it suggests S4. Palette plus a card
+      action.
+- [ ] S7. Review a branch's changes before merging: a read-only diff
+      panel for a branch's worktree against where it started (file list +
+      unified diff, mono font, no syntax colours at first). It opens from
+      the card, the loop's merge step and the palette. Merge and discard
+      buttons live there.
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).
