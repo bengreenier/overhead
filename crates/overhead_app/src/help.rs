@@ -58,11 +58,11 @@ pub const TERMS: &[(&str, &str)] = &[
     ),
     (
         "Aside",
-        "A side question: a copy of the agent answers and the branch isn't interrupted. Keep the copy as a branch, or dismiss it.",
+        "A side question a no-tools copy of the agent answers while the branch works. Keep the exchange as a branch, or dismiss it.",
     ),
     (
         "Loop note",
-        "A note for a running loop's agents and judges, for the next round or every round. Nothing restarts.",
+        "A note a loop's agents and judges read, next round or every round, set before or during a run. Nothing restarts.",
     ),
     (
         "$goal · $round · $limit",

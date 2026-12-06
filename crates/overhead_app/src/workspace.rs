@@ -3908,7 +3908,7 @@ impl Workspace {
                                             },
                                         )
                                         .tooltip(crate::tooltip::tip(
-                                            "Carry on with this copy as a branch under the one you asked",
+                                            "A branch under the one you asked, with this exchange; your first reply there continues from the agent (with its tools)",
                                         )),
                                     )
                                     .child(crate::settings::chip(
@@ -6767,9 +6767,9 @@ impl Render for Workspace {
                     if added {
                         this.flash(
                             if *every {
-                                "Noted: every agent step reads it from now on."
+                                "Noted: its agents and judges read it every round."
                             } else {
-                                "Noted: its agent steps read it next round."
+                                "Noted: its agents and judges read it next round."
                             },
                             cx,
                         );

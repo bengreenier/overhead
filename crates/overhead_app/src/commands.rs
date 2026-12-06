@@ -1605,7 +1605,7 @@ fn loop_items(
                 "Add a note for the next round…",
                 ComposeLoopNote(id, false),
             )
-            .detail("Its agent steps read it in their prompt next round"),
+            .detail("Its agents and judges read it next round"),
         );
         items.push(
             PaletteItem::run(
@@ -1613,7 +1613,7 @@ fn loop_items(
                 "Add a note for every round…",
                 ComposeLoopNote(id, true),
             )
-            .detail("Every agent step from now on reads it"),
+            .detail("Its agents and judges read it every round"),
         );
         if !notes.is_empty() {
             items.push(PaletteItem::page(

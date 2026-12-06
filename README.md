@@ -141,12 +141,16 @@ card each match is in, and ↵ flies to the next.
   the message waits under the turn as **queued**, going in at the agent's
   next step (stopping the turn drops it). **⌘↩** instead puts it into the
   running turn at once, marked **steered**. **Ask aside** (hover a branch's
-  header → "ask", or ⌘K) has a throwaway copy of the agent answer "what are
-  you doing, what's left, anything blocking?" without interrupting the
-  branch; keep the copy as a branch or dismiss it (⎋). A running loop takes
-  **loop notes** ("stop touching the tests") for the next round or every
-  round, without editing its plan or restarting anyone. **Update note now**
-  has the metadata model sum up a session on demand.
+  header → "ask", or ⌘K) has a copy of the agent answer "what are you doing,
+  what's left, anything blocking?" without interrupting the branch. The copy
+  is told the whole current turn and has no tools, so it can only answer.
+  Dismiss it (⎋), or keep the exchange as a branch: your first reply there
+  continues from the original agent, tools and all, with the exchange in
+  mind. Answered asides survive a restart. A loop takes **loop notes**
+  ("stop touching the tests"), before it starts or while it runs, for the
+  next round or every round; its agents and judges read them, and nothing
+  restarts. **Update note now** has the metadata model sum up a session on
+  demand.
 - **Review before you merge.** "changes" on a branch's header (or ⌘K →
   Review session's changes) shows its worktree since it branched: files,
   untracked files and a coloured, scrollable diff; click a file to jump to
