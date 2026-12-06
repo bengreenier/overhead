@@ -1285,6 +1285,9 @@ Ollama.
       guides: overhead-acp-agents "Mid-turn messages, steering and asides";
       overhead-loops "Loop notes".
 
+- [x] install.sh's closing hint names Settings → Board tools (the outside
+      agents setting moved there in #171).
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).
