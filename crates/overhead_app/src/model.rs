@@ -452,6 +452,10 @@ pub struct Entry {
     /// drawn as thumbnails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<std::path::PathBuf>,
+    /// A user message put into a running turn (steered), not one that
+    /// started a turn: tagged where it went in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered: bool,
 }
 
 impl Entry {
@@ -484,6 +488,7 @@ impl Entry {
             cursor: None,
             detail: None,
             images: Vec::new(),
+            steered: false,
         }
     }
 }
@@ -2362,6 +2367,20 @@ impl Board {
         Some(target)
     }
 
+    /// Put `text` into `target`'s running turn (steering): it goes in now,
+    /// where the agent is. A branch that isn't running takes it as a plain
+    /// message (see [`Board::send`]).
+    pub fn steer(&mut self, target: &Target, text: &str) -> Option<Target> {
+        let node = self.node_mut(target)?;
+        if !(node.forks.is_empty() && node.status.is_live()) {
+            return self.send(target, text);
+        }
+        let mut entry = Entry::new(EntryKind::User, text);
+        entry.steered = true;
+        node.entries.push(entry);
+        Some(target.clone())
+    }
+
     /// Stopping `target`'s turn: its queued messages go too.
     pub fn drop_queued(&mut self, target: &Target) -> usize {
         self.node_mut(target).map_or(0, ReasoningNode::drop_queued)
@@ -2673,6 +2692,7 @@ impl Board {
                         cursor: None,
                         detail: None,
                         images: Vec::new(),
+                        steered: false,
                     }),
                 }
                 true
@@ -2713,6 +2733,7 @@ impl Board {
                         cursor: None,
                         detail,
                         images: Vec::new(),
+                        steered: false,
                     }),
                 }
                 true
@@ -3023,6 +3044,7 @@ impl Board {
                         cursor: None,
                         detail: None,
                         images: Vec::new(),
+                        steered: false,
                     }),
                 }
                 true
@@ -3485,6 +3507,27 @@ mod tests {
             (last.text.as_str(), last.id.as_deref()),
             ("and that", Some("u-that"))
         );
+    }
+
+    /// Steering puts the message into the running turn at once, tagged; a
+    /// branch with no turn running takes it as a plain message.
+    #[test]
+    fn steering_goes_in_now_and_is_tagged() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "first", "m");
+        assert_eq!(board.steer(&t, "use tabs"), Some(t.clone()));
+        let node = board.node(&t).unwrap();
+        assert!(node.queued.is_empty());
+        let last = node.entries.last().unwrap();
+        assert_eq!((last.text.as_str(), last.steered), ("use tabs", true));
+        assert_eq!(node.status, Status::Running);
+        board.apply(AgentUpdate::SetStatus {
+            target: t.clone(),
+            status: Status::Waiting,
+        });
+        board.steer(&t, "next");
+        let last = board.node(&t).unwrap().entries.last().unwrap();
+        assert_eq!((last.text.as_str(), last.steered), ("next", false));
     }
 
     /// The turn ended before the agent took a queued message (it starts the

@@ -2272,6 +2272,14 @@ impl Workspace {
             // Now its version is known: is it behind the latest release?
             crate::settings::announce_agent_update(cx);
         }
+        // Known once the agent has started (its initialize answer).
+        let can_steer = self.backend.can_steer();
+        if self.composer.read(cx).can_steer != can_steer {
+            self.composer.update(cx, |c, cx| {
+                c.can_steer = can_steer;
+                cx.notify();
+            });
+        }
     }
 
     /// A subagent's branch takes no replies or forks: its agent runs it (the
@@ -3090,6 +3098,38 @@ impl Workspace {
             return;
         }
         self.send_text(target, text, attachments, cx);
+    }
+
+    /// Put a message into a branch's running turn (⌘↩ in the composer).
+    fn steer_message(
+        &mut self,
+        action: &crate::commands::SteerMessage,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let crate::commands::SteerMessage(target, text, attachments) = action;
+        if self.refuse_subagent(target, cx) {
+            return;
+        }
+        let running = self
+            .board
+            .read(cx)
+            .node(target)
+            .is_some_and(|n| n.status.is_live() && n.forks.is_empty());
+        if !running || !self.backend.can_steer() {
+            return self.send_text(target, text, attachments, cx);
+        }
+        let shown = Attachment::annotate(text, attachments);
+        self.board.update(cx, |board, cx| {
+            board.steer(target, &shown);
+            cx.notify();
+        });
+        self.attach_images(target, attachments, cx);
+        self.backend.submit(AgentCommand::Steer {
+            target: target.clone(),
+            text: text.to_string(),
+            attachments: attachments.to_vec(),
+        });
     }
 
     /// Send a message on a branch (forking if it already has forks).
@@ -5771,6 +5811,7 @@ impl Render for Workspace {
                 this.compose(ComposerMode::NewSession(a.0), window, cx)
             }))
             .on_action(cx.listener(Self::send_message))
+            .on_action(cx.listener(Self::steer_message))
             .on_action(cx.listener(Self::fork_with_prompt))
             .on_action(cx.listener(Self::start_session))
             .on_action(cx.listener(Self::explore_alternatives))

@@ -1106,13 +1106,18 @@ Ollama.
       notice. The mock queues like v1. Dropped from the plan: removing a
       queued message. Neither protocol can take back a prompt once it's
       sent, so the button would lie. Checked live (Ollama, v1).
-- [ ] S3. "Steer now". A second send action (⌘↩ in the composer while the
-      branch runs; palette "Steer this turn") sends `_session/steering` on
-      v1 or a plain prompt on v2. The message shows inline at the point it
-      was injected, marked "steered". If the result is
-      `startedNewTurn`/`promptRequired`, it falls back to a normal send.
-      If the agent doesn't advertise steering, the action is hidden. Mock
-      backend support plus tests.
+- [x] S3. Steer now (2026-12-05, `feat/steer-now`). ⌘↩ in the composer
+      (Ctrl+Enter elsewhere; `input::SubmitAlt`) on a running branch
+      dispatches `SteerMessage`. The board puts the message in at once,
+      tagged "steered" (`Entry::steered`, persisted), and the backend sends
+      `AgentCommand::Steer`: on v1 that's `_session/steering` with
+      `idleBehavior: promptRequired`, falling back to a prompt unless the
+      outcome is `injected`; on v2 it's a plain prompt. `can_steer()` comes
+      from initialize `_meta.steering.supported` (v1) or is always true on
+      v2. The composer hint reads "↵ queue · ⌘↩ steer now" only when it
+      applies. Dropped from the plan: a palette item, since steering needs
+      typed text and the composer is where that happens. Checked live
+      (Ollama, v1).
 - [ ] S4. Ask aside ("How's it going?" without disturbing it). A palette
       action and a card button on a running or idle branch open a small
       input. It forks the live session at its current cursor, asks the

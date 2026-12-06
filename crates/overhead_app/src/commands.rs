@@ -355,6 +355,12 @@ pub struct ResolvePermission(pub Target, pub String);
 #[action(namespace = overhead, no_json)]
 pub struct SendMessage(pub Target, pub String, pub Vec<crate::backend::Attachment>);
 
+/// Put a message into `Target`'s running turn now (⌘↩ in the composer),
+/// instead of queueing it for the agent's next step.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct SteerMessage(pub Target, pub String, pub Vec<crate::backend::Attachment>);
+
 /// Start a new branch off `Target` beginning with the given prompt.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]

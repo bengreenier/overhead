@@ -137,6 +137,13 @@ pub enum AgentCommand {
         cwd: PathBuf,
         defaults: AgentDefaults,
     },
+    /// Put a message into `target`'s running turn now (the board already
+    /// shows it, tagged steered). Falls back to `Send` when no turn runs.
+    Steer {
+        target: Target,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// Stop work on a branch and hand control back to the human.
     Interrupt { target: Target },
     /// Silently drop work on a branch (e.g. it lost to a chosen sibling).
@@ -199,6 +206,10 @@ pub trait AgentBackend {
     /// Output produced since the last poll.
     fn poll(&mut self) -> Vec<AgentUpdate>;
     fn status(&self) -> BackendStatus;
+    /// Whether a message can go into a running turn (`AgentCommand::Steer`).
+    fn can_steer(&self) -> bool {
+        false
+    }
     /// A scripted stand-in (the demo), not a real agent. Only its output
     /// pauses when "Animate the demo" is off.
     fn simulated(&self) -> bool {
@@ -409,6 +420,10 @@ impl AgentBackend for MockBackend {
         true
     }
 
+    fn can_steer(&self) -> bool {
+        true
+    }
+
     fn submit(&mut self, command: AgentCommand) {
         use EntryKind::*;
         // Loop iterations (any way they arrive) get a scripted iteration.
@@ -518,6 +533,19 @@ impl AgentBackend for MockBackend {
                 ],
                 Status::Done,
             ),
+            // Like a steered Claude: it reads the message at once and turns
+            // to it, dropping what it was about to write.
+            AgentCommand::Steer { target, text, .. } => {
+                self.acknowledge_message(&target, true);
+                self.script(
+                    target,
+                    [
+                        Entry::new(Thought, format!("Changing course: “{}”", excerpt(&text))),
+                        Entry::new(Message, "Done that way instead. What next?"),
+                    ],
+                    Status::Waiting,
+                );
+            }
             AgentCommand::Interrupt { target } => {
                 let was_running = self.scripts.iter().any(|s| s.target == target);
                 self.scripts.retain(|s| s.target != target);
@@ -745,6 +773,36 @@ mod tests {
         assert_eq!(at, 5);
         assert!(node.entries[at + 1].text.contains("also y"));
         assert!(node.entries[at].id.is_some());
+    }
+
+    /// Steering: the agent turns to the message at once.
+    #[test]
+    fn a_steered_message_is_answered_right_away() {
+        let mut board = Board::default();
+        let mut backend = MockBackend::default();
+        let trunk = board.create_agent_session(Placement::default(), "x", "m");
+        backend.submit(AgentCommand::Start {
+            target: trunk.clone(),
+            prompt: "x".into(),
+            attachments: Vec::new(),
+            cwd: PathBuf::new(),
+            defaults: test_defaults(),
+        });
+        for u in backend.poll() {
+            board.apply(u);
+        }
+        board.steer(&trunk, "use tabs");
+        backend.submit(AgentCommand::Steer {
+            target: trunk.clone(),
+            text: "use tabs".into(),
+            attachments: Vec::new(),
+        });
+        drain(&mut backend, &mut board);
+        let node = board.node(&trunk).unwrap();
+        let at = node.entries.iter().position(|e| e.steered).unwrap();
+        assert!(node.entries[at + 1].text.contains("use tabs"));
+        assert_eq!(node.status, Status::Waiting);
+        assert!(backend.can_steer());
     }
 
     #[test]

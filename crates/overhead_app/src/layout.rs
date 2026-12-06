@@ -480,6 +480,8 @@ pub struct EntryFrame {
     /// Not an entry yet: a message sent mid-turn that the agent hasn't
     /// taken in (`ReasoningNode::queued`). Drawn dimmed, after the entries.
     pub queued: bool,
+    /// A message put into a running turn (`Entry::steered`): tagged.
+    pub steered: bool,
 }
 
 impl EntryFrame {
@@ -1685,6 +1687,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             images: Arc::from([]),
             output_open: None,
             queued: false,
+            steered: false,
         }
     });
     let mut frames: Vec<EntryFrame> = fold_row
@@ -1728,6 +1731,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             images: Arc::from([]),
             output_open: None,
             queued: true,
+            steered: false,
         }
     }));
     frames
@@ -1748,6 +1752,7 @@ fn entry_key(
     entry.tool.as_ref().map(std::mem::discriminant).hash(&mut h);
     entry.text.hash(&mut h);
     entry.cursor.is_some().hash(&mut h);
+    entry.steered.hash(&mut h);
     entry.images.hash(&mut h);
     live.hash(&mut h);
     output_open.hash(&mut h);
@@ -1802,6 +1807,7 @@ fn measure_entry(
             images: entry.images.clone().into(),
             output_open: None,
             queued: false,
+            steered: false,
         };
     }
     let head = cx.measure.wrap(&text, style, width);
@@ -1852,6 +1858,7 @@ fn measure_entry(
         images: entry.images.clone().into(),
         output_open,
         queued: false,
+        steered: entry.steered,
     }
 }
 
@@ -2592,6 +2599,7 @@ mod tests {
             output_open: None,
             images: Arc::from([]),
             queued: false,
+            steered: false,
         };
         let plain = frame.height(&config);
         frame.images = vec![std::path::PathBuf::from("/a.png")].into();
