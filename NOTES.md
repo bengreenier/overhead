@@ -1241,6 +1241,21 @@ Ollama.
       merge conflict" and leaves no MERGE_HEAD; sideways scrolling and
       target cycling work.
 
+- [x] Live checks (`test/steering-live`, Ollama):
+      - v2 steering in the app: ⌘↩ mid-turn shows "steered", the agent
+        answers it, and the saved board holds one entry for it (with the
+        echo's id, `steered = true`), not a duplicate.
+      - v1 stop with a queued message: the tool call is rejected, the
+        branch says "The message queued for this turn wasn't sent.", and
+        no reply to it arrives 30 s later.
+      - Keep as branch (fresh): replying on the kept branch works ("first
+        planet you named" → Mercury).
+      - Keep a restored aside after a restart: this failed ("This branch
+        has no agent session to continue."). Fixed: keeping a restored
+        aside now sends `AgentCommand::Attach` so the branch resumes the
+        saved session ("last planet" → Earth, correct).
+      - Review merge conflict: covered in the review PR.
+
 ## Reddit-style review, round 3 (2026-12-05)
 
 Written as an /r/dev post from fresh screenshots (demo + empty repo).
