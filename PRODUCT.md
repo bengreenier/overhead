@@ -66,8 +66,11 @@ compare, prune, and choose a winner from.
 
 ## Brand Commitments
 
-Name is lowercase "overhead". No logo, mark, or brand palette yet; nothing
-else is binding.
+Name is lowercase "overhead". No logo, mark, or brand palette yet.
+
+Look: the category standard, played straight (chosen 2026-12-05 over
+cybercore renditions). A native, keyboard-first dark developer tool; the
+craft bar is Zed and Raycast. No themed world, no costume.
 
 ## Evidence on Hand
 

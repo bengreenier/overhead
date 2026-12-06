@@ -34,29 +34,31 @@ impl Theme {
             c.a = alpha;
             c
         };
-        // Long Exposure: the board is a night sky. Starlight and cool
-        // tones everywhere; amber is the one warm colour and means "needs
-        // you". Every text colour is ≥5.6:1 on every surface.
+        // The category standard (Zed / Raycast bar): graphite neutrals,
+        // hairline borders, one blue accent that also means "running";
+        // amber only for "needs you", red only for "failed"; finished work
+        // reads neutral. Text colours are ≥4.5:1 on every surface.
         Self {
-            background: rgb(0x070a14).into(),
-            grid: a(0xffffff, 0.55),
-            surface: rgb(0x0c1120).into(),
-            surface_raised: rgb(0x121a30).into(),
-            border: rgb(0x1d2440).into(),
-            border_strong: rgb(0x2a3256).into(),
-            text: rgb(0xeef2ff).into(),
-            text_muted: rgb(0xa3acc9).into(),
-            text_faint: rgb(0x8a93b0).into(),
-            accent: rgb(0x8fb0ff).into(),
-            selection: rgb(0xeef2ff).into(),
-            backdrop: a(0x02030a, 0.6),
-            terminal_bg: rgb(0x05070e).into(),
-            // Swarm nebulae, cycled per swarm: violet, deep blue, teal, rose.
+            background: rgb(0x16171a).into(),
+            grid: a(0xffffff, 0.09),
+            surface: rgb(0x1f2024).into(),
+            surface_raised: rgb(0x27292e).into(),
+            border: rgb(0x303238).into(),
+            border_strong: rgb(0x3e4148).into(),
+            text: rgb(0xe8e9eb).into(),
+            text_muted: rgb(0xa9adb4).into(),
+            text_faint: rgb(0x8c9098).into(),
+            accent: rgb(0x5b9cff).into(),
+            selection: rgb(0xe8e9eb).into(),
+            backdrop: a(0x000000, 0.55),
+            terminal_bg: rgb(0x121316).into(),
+            // Swarm section areas, cycled per swarm: a faint tint, enough to
+            // tell neighbours apart without colouring the board.
             cluster_fills: vec![
-                a(0x5a3fc0, 0.30),
-                a(0x2a63b0, 0.30),
-                a(0x1f8a95, 0.26),
-                a(0x9a3f7a, 0.26),
+                a(0x8ab4ff, 0.045),
+                a(0xb7a2ff, 0.045),
+                a(0x7fd6c2, 0.04),
+                a(0xffb3c7, 0.04),
             ],
         }
     }
@@ -68,20 +70,20 @@ impl Theme {
     pub fn status(&self, status: Status) -> Hsla {
         match status {
             Status::Idle => self.text_faint,
-            Status::Running => rgb(0x7fd4ff).into(),
+            Status::Running => rgb(0x5b9cff).into(),
             // Both mean "needs you": the one warm colour.
-            Status::Waiting => rgb(0xffb547).into(),
-            Status::Blocked => rgb(0xffa04d).into(),
-            // Finished is quiet starlight, not a colour.
-            Status::Done => rgb(0xcdd6f0).into(),
-            Status::Failed => rgb(0xff6b6b).into(),
+            Status::Waiting => rgb(0xf5a524).into(),
+            Status::Blocked => rgb(0xf59324).into(),
+            // Finished is quiet: the muted text colour, not a hue.
+            Status::Done => rgb(0xa9adb4).into(),
+            Status::Failed => rgb(0xf26b6b).into(),
         }
     }
 
     /// Added lines in a diff. Done is colourless starlight, so it can't mark
     /// them; removed lines use the failed red.
     pub fn diff_added(&self) -> Hsla {
-        rgb(0x7ee0a1).into()
+        rgb(0x6fcf8f).into()
     }
 
     /// Code colours (the review panel's diff).
@@ -99,9 +101,10 @@ impl Theme {
         match kind {
             EntryKind::User => self.text,
             EntryKind::Thought => self.text_muted,
-            EntryKind::Tool => rgb(0x9fc4e8).into(),
+            EntryKind::Tool => rgb(0xa7bad3).into(),
             EntryKind::Message => self.text,
-            EntryKind::Notice => rgb(0xffa04d).into(),
+            // Not amber: amber means "needs you".
+            EntryKind::Notice => self.text_muted,
         }
     }
 }

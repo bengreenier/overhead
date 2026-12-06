@@ -11,7 +11,7 @@
 [![ACP](https://img.shields.io/badge/agents-ACP-f97316)](https://agentclientprotocol.com)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
 
-<img src="docs/media/hero.png" alt="overhead: a swarm's branching agent sessions laid out on a dark canvas, one card glowing because it needs input" width="900">
+<img src="docs/media/hero.png" alt="overhead: a swarm's branching agent sessions laid out on a dark graphite canvas, one card outlined amber because it needs input" width="900">
 
 *Native. GPU-drawn. No Electron, no browser tab.*
 
@@ -76,14 +76,14 @@ bar, undo with ⌘Z, and dry-run before spending anything.
 **Everything is a command.** ⌘K reaches every action and setting, and opens
 on what needs you first.
 
-<img src="docs/media/palette.png" alt="The ⌘K command palette over the canvas, its first row the next branch needing input">
+<img src="docs/media/palette.png" alt="The ⌘K command palette over the canvas, its first rows acting on the selected branch: reply, fork, ask aside">
 
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-**The whole board at a glance.** Zoomed out, each session is a star with
+**The whole board at a glance.** Zoomed out, each branch is a dot with
 its status in words, so a failed or waiting branch stands out.
 
 <img src="docs/media/overview.png" alt="The board zoomed out to 25%: swarms as small trees of status dots labelled done, needs input, running and failed">
@@ -94,7 +94,7 @@ its status in words, so a failed or waiting branch stands out.
 **Your keys.** Change any shortcut in Settings (⌘,, its own window) →
 Keybindings: click it, press the new keys. Menus and hints follow.
 
-<img src="docs/media/keybindings.png" alt="Settings → Keybindings after moving ⌘K to Zoom in: a note says ⌘K moved from Command palette">
+<img src="docs/media/keybindings.png" alt="Settings → Keybindings: every shortcut with its keys; click one to change it">
 
 </td>
 </tr>
@@ -202,9 +202,9 @@ card each match is in, and ↵ flies to the next.
 accessibility tree yet, so screen readers (VoiceOver) can't read it. What
 it does: everything has a keyboard path (⌘K for every command, ⌘J to the
 next branch that needs you, arrow keys between branches); text meets WCAG
-AA contrast (4.5:1) on the canvas, swarm glows included; and state is never
-colour alone (status words on cards and stars, and a ring on stars that
-need you when zoomed far out).
+AA contrast (4.5:1) on the canvas, swarm areas included; and state is never
+colour alone (status words on cards and dots, and a ring on dots that need
+you when zoomed far out).
 
 ## Quick start
 

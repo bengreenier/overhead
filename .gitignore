@@ -9,3 +9,9 @@ target/
 
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
+
+# Impeccable working material (the surface briefs are committed)
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/review/
+.impeccable/critique/

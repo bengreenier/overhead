@@ -333,7 +333,7 @@ impl Default for Settings {
             branch_height: crate::layout::LayoutConfig::default().max_entries_height,
             show_fps: false,
             hover_titles: true,
-            intro_animation: true,
+            intro_animation: false,
             agent_tools: AgentTools::OwnSwarm,
             agent_tool_approvals: true,
             agent_bridge: false,
@@ -800,16 +800,16 @@ pub fn definitions() -> Vec<SettingDef> {
         },
         SettingDef {
             section: Section::Canvas,
-            title: "Background stars",
-            description: "Faint stars behind the canvas.",
-            details: "They drift slower than the board as you pan. Turn this and Swarm glow off for a plain background.",
+            title: "Canvas grid",
+            description: "Faint dots behind the canvas.",
+            details: "They move with the board and stay evenly spaced at every zoom. Turn this and Swarm areas off for a plain background.",
             control: Control::Toggle(BoolSetting::ShowGrid),
         },
         SettingDef {
             section: Section::Canvas,
-            title: "Swarm glow",
-            description: "A soft glow behind each swarm.",
-            details: "So groups read at a glance. Turn this and Background stars off for a plain background.",
+            title: "Swarm areas",
+            description: "A faint tinted area behind each swarm.",
+            details: "So groups read at a glance. Turn this and Canvas grid off for a plain background.",
             control: Control::Toggle(BoolSetting::SwarmGlow),
         },
         SettingDef {
@@ -906,7 +906,7 @@ pub fn definitions() -> Vec<SettingDef> {
 fn group_start(title: &str) -> Option<&'static str> {
     match title {
         "Turns shown per branch" => Some("Branches"),
-        "Background stars" => Some("Look"),
+        "Canvas grid" => Some("Look"),
         "Zoom sensitivity" => Some("Zoom"),
         "Intro animation" => Some("Motion"),
         _ => None,
