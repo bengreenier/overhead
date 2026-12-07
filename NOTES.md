@@ -1295,8 +1295,8 @@ the critique fixes (#190): demo at 100/80/48/25%, palette, find, help,
 planning, empty repo. Verdict 8/10 (unchanged; looks better, same gaps).
 Issues: 1 can't arrange the canvas (auto-layout only); 2 empty state's CTA
 panel vs. the composer at the bottom, and a fresh top bar that leads with
-an adapter-update sentence plus "Agent: Claude Agent 0.113.0"; 3 ACP badge
-but Claude-only in practice (one binary path, no agent picker); 4 hover-only
+an adapter-update sentence plus "Agent: Claude Agent 0.113.0"; 3 (withdrawn:
+wrong) "Claude-only in practice"; 4 hover-only
 card actions, "note" means the metadata model; 5 no light theme; 6 vocabulary
 load (Round, Trail, Jev, q3, "Repeat until done · not started"); 7 middle
 zoom repeats the worktree under each session and cuts titles; 8 no
@@ -1324,7 +1324,13 @@ User picked 1, 2, 4+7, 8 (all but 3 and 5). Built (`review/reddit-4`):
 - [x] 7. Zoomed out, a session's worktree name shows once per swarm
       (`repeated_worktree`); full-size cards still each name theirs.
 - Fixed the stale "colourless starlight" comment in `theme.rs`.
-- Not done (not picked): 3 agent picker, 5 light theme.
+- Not done (not picked): 5 light theme.
+- #3 was wrong and is withdrawn: any ACP agent runs (Settings → Agents or
+  `$OVERHEAD_AGENT`; README "Bring any ACP agent"), and other models run
+  through the Claude adapter, e.g. a local Ollama model via
+  `scripts/with-ollama.sh` (how real-agent tests run). The review judged
+  from the UI (Claude model picker, "Agent: Claude Agent") without checking
+  the README or settings; check the docs before claiming a gap.
 
 ## Critique of Graphite (2026-12-07)
 
