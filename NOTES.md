@@ -1288,6 +1288,28 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Zoomed-out truncation: options (2026-12-07, discussion only)
+
+User: truncation across zoom levels still feels weird; wants a balance
+between overload and uselessly cut names. Inventory of what we do now
+(canvas.rs):
+- Five cutters, each with its own guessed glyph width: `fit_words` 0.52em,
+  `shorten`/`text_fits` 0.55em, `wrap_name` 0.58em, session titles
+  0.55×0.92. None measure, so names get cut while there's still room, or
+  run over the edge.
+- Each cuts differently: session titles mid-word ("Review auth/to…"),
+  branch names wrap to 2 lines at words, previews cut at a word, paths cut
+  from the front, cluster/session names hidden (hover) under 10 chars.
+- Room is decided per item (card width / `caption_width` / `title_width`),
+  so the same name flips full → cut → hidden as you zoom, with no
+  hysteresis.
+Options offered: (A) measure with the text system, one `fit_text`;
+(B) one cutting policy; (C) a short-form ladder (full → part before "·" →
+hidden) instead of cutting; (D) map-style labels placed by priority that
+drop instead of shrinking; (E) hysteresis at the zoom thresholds.
+Recommended A + C + D (E is cheap and comes with it). Waiting on the
+user's pick.
+
 ## Critique #2 fixes (2026-12-07)
 
 Merged as #193 (2026-12-06); main checks green (368/370 tests), CI validation passed, app reinstalled.
