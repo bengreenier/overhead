@@ -1336,6 +1336,21 @@ critique. Built on `feat/arrange-anywhere`:
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
 
+## Reddit-style review, round 5 (2026-12-06)
+
+Fresh shots after #193 (demo at 100/38/25%, ⌘K, ⌘J, empty repo). Verdict
+8.5/10. Issues: 1 launch/⌘J camera centres the card and clips the swarm
+title (first line read is "Repeat until done · not started"); 2 hover
+toolbar butts into the card name ("silent refre|ask"); 3 a session's dot is
+amber at 38% (a fork needs you) but grey at 100%, unexplained; 4 at 25%
+content spills out of swarm areas (bench's terminal lines past perf-sweep's
+bottom, Profile cold start's dot left of its area); 5 empty board's composer
+says "click a branch to reply" with no branches; 6 vocabulary carried over
+(loop row, "q3", unlabeled dashed "started" line when zoomed out); 7 demo
+has no costs so the board-spend total never shows in the demo or README
+shots; 8 no light theme (carried). Praise: neutral accent makes amber pop,
+⌘K context-first, first-run panel, zoom bands. Awaiting the user's picks.
+
 ## Reddit-style review, round 4 (2026-12-07)
 
 Written as an /r/dev post from fresh screenshots after Graphite (#188) and
