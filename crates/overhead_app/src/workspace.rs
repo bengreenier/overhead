@@ -440,7 +440,16 @@ impl Workspace {
             }
         }
         let board = cx.new(|_| board);
-        let terminals = cx.new(|_| Terminals::new());
+        let palette = cx.global::<Theme>().terminal_palette();
+        let terminals = cx.new(|_| {
+            let mut terminals = Terminals::new();
+            terminals.set_palette(palette);
+            terminals
+        });
+        // "Match system": follow macOS switching between light and dark.
+        window
+            .observe_window_appearance(|_, cx| crate::apply_theme(cx))
+            .detach();
         let canvas = cx.new(|cx| CanvasView::new(board.clone(), terminals.clone(), cx));
         let frame_log = crate::fps::SharedFrameLog::default();
         canvas.update(cx, |c, _| c.set_frame_log(frame_log.clone()));
@@ -450,6 +459,18 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.observe_global::<AppWarnings>(|this, cx| this.take_warnings(cx)),
+            // Light or dark: terminals take the matching palette, and the
+            // canvas (a cached view) redraws in the new colours.
+            cx.observe_global::<Theme>(|this, cx| {
+                let palette = cx.global::<Theme>().terminal_palette();
+                this.terminals.update(cx, |t, cx| {
+                    t.set_palette(palette);
+                    cx.notify();
+                });
+                this.canvas.update(cx, |_, cx| cx.notify());
+                this.composer.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            }),
             // Choosing another agent in Settings restarts the backend.
             cx.observe_global::<Settings>(|this, cx| {
                 let wanted = cx.global::<Settings>().agent_command.clone();
@@ -7551,7 +7572,17 @@ fn reveal_file(path: &std::path::Path) {
 mod tests {
     #[test]
     fn board_spend_adds_up_by_swarm() {
+        // The demo reports spend; start from none.
+        fn clear(n: &mut crate::model::ReasoningNode) {
+            n.usage = None;
+            n.forks.iter_mut().for_each(clear);
+        }
         let mut board = crate::mock::board();
+        for s in &mut board.sessions {
+            if let crate::model::SessionBody::Agent(agent) = &mut s.body {
+                clear(&mut agent.root);
+            }
+        }
         assert!(super::board_spend(&board).is_none(), "nothing spent yet");
         let mut spent = Vec::new();
         for (i, s) in board.sessions.iter_mut().enumerate() {

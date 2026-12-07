@@ -222,7 +222,6 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             text::init_fonts(cx.text_system());
-            cx.set_global(Theme::dark());
             let data_dir = persist::data_dir();
             cx.set_global(
                 data_dir
@@ -230,6 +229,7 @@ fn main() {
                     .map(persist::load_settings)
                     .unwrap_or_default(),
             );
+            apply_theme(cx);
 
             // App-level handlers: settings changes from anywhere (overlay, palette,
             // menus) land here, and are saved immediately (they're tiny).
@@ -243,6 +243,7 @@ fn main() {
                 if cx.global::<Settings>().keybindings != keys_before {
                     rebind_keys(cx);
                 }
+                apply_theme(cx);
                 if let Some(dir) = &settings_dir
                     && let Err(e) = persist::save_settings(dir, cx.global::<Settings>())
                 {
@@ -334,4 +335,19 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// Set the theme the appearance setting asks for (with "Match system", the
+/// system's light or dark mode right now); a no-op when it's already set.
+pub(crate) fn apply_theme(cx: &mut App) {
+    let system_light = matches!(
+        cx.window_appearance(),
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+    );
+    let light = cx.global::<Settings>().appearance.is_light(system_light);
+    if cx.try_global::<Theme>().is_some_and(|t| t.light == light) {
+        return;
+    }
+    cx.set_global(Theme::for_light(light));
+    cx.refresh_windows();
 }

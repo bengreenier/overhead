@@ -29,12 +29,26 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
 | diff added | `#6fcf8f` | added lines (diffs only) |
 | swarm areas | blue / violet / teal / rose at 4–4.5% | section tints, cycled per swarm |
 
+### Light (Settings → General → Appearance)
+
+The same rules in daylight (`Theme::light`): `background` `#edeef0`,
+`surface` `#ffffff`, `surface_raised` `#f2f3f5`, `border` `#dcdee2`,
+`border_strong` `#c4c7cd`, `text` `#1b1c20`, `text_muted` `#555a63`,
+`text_faint` `#666b74`, `accent` `#33363c`, grid black at 10%. State hues
+go deeper to read on white: running `#2563d9`, needs you `#a86400` (ochre:
+amber can't be bright and legible), failed `#c42a31`, diff added
+`#1a7f45`. Swarm areas at 4.5–5%. Terminals switch to a light ANSI palette.
+A test holds every text and state colour to 4.5:1 (amber 3:1) on every
+surface in both themes. "Match system" follows macOS as it changes; the
+window's title bar is macOS's own and follows the system.
+
 ## Rules
 
 - **Only state is coloured.** Blue means working (and nothing else: buttons,
   links and focus use the neutral accent), amber means "needs you", red
   means failed. Everything else (done, idle, chrome, notices, status-bar
-  messages, label chips, the "started" arcs between sessions) is a neutral.
+  messages, label chips, the "started →" arcs between sessions, named at
+  every zoom) is a neutral. A swarm's loop row says "↺ Loop: …".
 - **One elevation per element.** Cards are a 1px hairline (state-coloured
   when working or needing you; 2px neutral when selected), radius 12, no
   shadow and no glow. Overlays that float (palette, review, asides) take the
@@ -43,6 +57,10 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
   doubling as you zoom out so dots stay 16–32px apart); Settings → Canvas
   "Canvas grid". Each outermost swarm sits on a flat, rounded section area
   of its tint ("Swarm areas").
+- **Jumps land in context.** ⌘J (or any jump to a branch) frames the
+  branch together with as much of its swarm's top-left as fits, its name
+  and loop row first, near the top of the window; never mid-board under a
+  loop row nobody can place.
 - **Headers name themselves.** A swarm has one title row (name, labels,
   goal) and its loop row; a worktree inside it is a small muted label (⎇
   name, count; the path on hover). Each session's first card carries the
@@ -52,12 +70,18 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
   neutral line on the canvas; a working branch lights its own in blue.
 - **Three honest zoom bands**, never a blurry miniature between them:
   far (< `FAR_ZOOM` 22%) branches are dots joined by lines, sized by output;
-  middle (< `LOD_ZOOM` 65%) dots gain name (two lines when it's long and
-  there's room), state and latest line; near
+  middle (< `LOD_ZOOM` 65%) dots gain name (two lines, broken between
+  words, when it's long and there's room), state and latest line; a
+  session's title dot is its first branch's own state, as up close; a
+  swarm's area grows to hold its titles, and a terminal gets room for its
+  three-line caption; near
   shows full cards. Card headers never draw text under 9px on screen.
 - **Hover actions float.** A card header's actions (ask, changes,
   summarize) appear on hover as a small raised toolbar over the header's
-  right end; hidden, they take no room from the branch's name.
+  right end; hidden, they take no room from the branch's name. Shown, they
+  sit on the header's own ground behind a short fade, so a long name fades
+  out rather than running into "ask". A fork's title row is its name's: its
+  context meter shows there only once it's filling (80%+).
 - **Headers are handles.** A session's header (its first card's, or a
   terminal's) shows the open hand; dragging it moves the session within its
   group or into another swarm (or ⌘⌥↑/↓ for the selected one; ⌘Z takes a

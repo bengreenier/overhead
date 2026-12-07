@@ -141,6 +141,23 @@ impl Palette {
     }
 }
 
+impl Palette {
+    /// For the light appearance: dark text on a near-white ground, ANSI
+    /// hues deep enough to read on it.
+    pub fn light() -> Self {
+        Palette {
+            ansi: [
+                0x24292f, 0xcf222e, 0x116329, 0x7d4e00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781,
+                0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f,
+            ],
+            foreground: 0x24292f,
+            background: 0xfbfbfc,
+            cursor: 0x0969da,
+            selection: 0xc8dcf5,
+        }
+    }
+}
+
 /// What's visible in a terminal right now, ready to draw.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Screen {
@@ -867,6 +884,11 @@ impl Terminals {
 
     pub fn palette(&self) -> &Palette {
         &self.palette
+    }
+
+    /// The colours terminals draw with (the app's appearance changed).
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
     }
 
     pub fn get(&self, id: SessionId) -> Option<&Terminal> {

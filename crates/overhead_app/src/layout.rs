@@ -271,6 +271,12 @@ pub struct LayoutConfig {
 /// the row below.
 pub const COMPACT_HEIGHT: f32 = 200.0;
 
+/// A terminal's room in the compact layout: its caption is three lines
+/// (state and the screen's last two), about 60px under its star, which at
+/// 22% is 280 canvas units. At `COMPACT_HEIGHT` it ran out of its swarm's
+/// area into the group below.
+pub const COMPACT_TERMINAL_HEIGHT: f32 = 280.0;
+
 /// A card's title band in the compact layout. The zoomed-out title is about
 /// 20px tall; at 22% that's 92 canvas units. With the full-size band (44)
 /// it rose out of the card into the swarm's own title above it.
@@ -1680,8 +1686,11 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             let w = f32::from(term.cols) * cell_width + inset;
             let h =
                 f32::from(term.rows) * crate::terminal::line_height(config.terminal_font) + inset;
-            // Compact: every grid takes the same room (see COMPACT_HEIGHT).
-            let h = config.compact.unwrap_or(h);
+            // Compact: every grid takes the same room, a little more than a
+            // branch for its longer caption (see COMPACT_TERMINAL_HEIGHT).
+            let h = config
+                .compact
+                .map_or(h, |c| c * COMPACT_TERMINAL_HEIGHT / COMPACT_HEIGHT);
             SessionFrame {
                 id,
                 rect: Rect::new(0.0, 0.0, w, config.card_header() + h),
@@ -2198,7 +2207,7 @@ mod tests {
             if s.nodes.is_empty() {
                 assert_eq!(
                     s.rect.h,
-                    config.card_header() + COMPACT_HEIGHT,
+                    config.card_header() + COMPACT_TERMINAL_HEIGHT,
                     "{:?}",
                     s.rect
                 );
