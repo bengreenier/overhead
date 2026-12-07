@@ -3437,3 +3437,12 @@ Landing notes:
 - Verified live (scratch data dirs, PATH=/usr/bin:/bin): fresh download →
   v0.114.0 running; a downloaded v0.113.0 in use → top-bar notice, Update →
   v0.114.0 running, v0.113.0 removed; present but unchosen → Use button.
+
+## Critique after #193-#195 (2026-12-07): 32/40, up from 31
+
+Native, design review only (demo at 35/23/15%, ⌘J at 100%, palette, ⌘/,
+light). P2: light theme keeps a dark window title bar; the root header clips
+the model name ("claude-op") with no ellipsis; 23% leaves an orphan "done"
+beside a neighbour's name. P3: unlabeled "20%" context meter; 15% shows
+"needs input" without the session name. Snapshot in `.impeccable/critique/`.
+Awaiting the user's pick of what to fix.
