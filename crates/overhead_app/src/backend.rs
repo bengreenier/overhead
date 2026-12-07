@@ -42,6 +42,18 @@ pub struct AgentDefaults {
 /// via `ANTHROPIC_BASE_URL`, e.g. Ollama): the dollar figures Claude Code
 /// reports are list-price estimates, not what anything costs, so they're
 /// not shown.
+/// The model server agents talk to when it isn't Anthropic's (Ollama, a
+/// proxy): its host, for saying so ("localhost:11434").
+pub fn model_server() -> Option<String> {
+    let url = std::env::var("ANTHROPIC_BASE_URL").ok()?;
+    let url = url.trim();
+    if url.is_empty() || url.contains("anthropic.com") {
+        return None;
+    }
+    let host = url.split("://").nth(1).unwrap_or(url);
+    Some(host.trim_end_matches('/').to_string())
+}
+
 pub fn costs_are_estimates() -> bool {
     static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LOCAL.get_or_init(|| {

@@ -21,6 +21,7 @@ actions!(
     overhead,
     [
         ToggleSettings,
+        OpenAgentSettings,
         /// Open the sheet of shortcuts and terms.
         ToggleHelp,
         // The planning inspector's "How it runs" fields (model, limits).
@@ -864,6 +865,8 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
     let mut items = vec![
         PaletteItem::run("View", "Open settings", ToggleSettings),
         PaletteItem::run("Help", "Shortcuts and terms", ToggleHelp),
+        PaletteItem::run("View", "Change agent or model…", OpenAgentSettings)
+            .detail("Settings → Agents: the Claude adapter, any ACP agent, or a local model"),
         PaletteItem::run("View", "Zoom in", ZoomIn),
         PaletteItem::run("View", "Zoom out", ZoomOut),
         PaletteItem::run("View", "Zoom to fit", ZoomToFit),

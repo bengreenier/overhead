@@ -197,6 +197,11 @@ impl Focusable for Composer {
 }
 
 impl Composer {
+    /// Writing the first message of a new session (⌘N).
+    pub fn is_new_session(&self) -> bool {
+        matches!(self.mode, ComposerMode::NewSession(_))
+    }
+
     pub fn new(
         board: Entity<Board>,
         canvas: Entity<CanvasView>,

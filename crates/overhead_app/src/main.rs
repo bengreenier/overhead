@@ -254,6 +254,9 @@ fn main() {
             });
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &ToggleSettings, cx| settings::open_window(cx));
+            cx.on_action(|_: &crate::commands::OpenAgentSettings, cx| {
+                settings::open_window_at(cx, settings::Section::Agents)
+            });
 
             rebind_keys(cx);
 

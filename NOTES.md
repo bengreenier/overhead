@@ -1288,6 +1288,58 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Reddit-style review, round 4 (2026-12-07)
+
+Written as an /r/dev post from fresh screenshots after Graphite (#188) and
+the critique fixes (#190): demo at 100/80/48/25%, palette, find, help,
+planning, empty repo. Verdict 8/10 (unchanged; looks better, same gaps).
+Issues: 1 can't arrange the canvas (auto-layout only); 2 empty state's CTA
+panel vs. the composer at the bottom, and a fresh top bar that leads with
+an adapter-update sentence plus "Agent: Claude Agent 0.113.0"; 3 (withdrawn:
+wrong) "Claude-only in practice"; 4 hover-only
+card actions, "note" means the metadata model; 5 no light theme; 6 vocabulary
+load (Round, Trail, Jev, q3, "Repeat until done · not started"); 7 middle
+zoom repeats the worktree under each session and cuts titles; 8 no
+board-wide spend (per session and per loop run only). Praise: ⌘J, honest
+accessibility section, the zoom bands, demo terminals.
+User picked 1, 2, 4+7, 8 (all but 3 and 5). Built (`review/reddit-4`):
+- [x] 1. Drag a session by its header (first card's or a terminal's; open
+      hand cursor) to reorder it in its group or move it into another swarm
+      (`SessionDrag`, `drop_slot`, `Board::move_session`; order = the
+      board's session order, which layout and grouping follow). A 3px
+      accent line shows the slot (pinned to the window edge when the
+      sibling's tree is off screen) and a chip says "Move X here / to
+      swarm" or why not (other worktree, kind, status grouping). Full-size
+      zoom only. Tests: `sessions_move_before_after_or_to_the_end`,
+      `dragged_sessions_land_between_siblings_and_stay_in_their_worktree`.
+      Verified by driving real drags (scratchpad `drag` helper).
+- [x] 2. The adapter-update sentence left the top bar: the agent label
+      gains an accent "update" link (tooltip says versions; click opens
+      Settings → Agents via `OpenAgentSettings` / `open_window_at`). The
+      first-run panel follows ⌘N: its three options become "↓ Type what you
+      want in the bar below, then ↵" (`Composer::is_new_session`).
+- [x] 8. Board-wide spend in the top bar (`board_spend`, by swarm in the
+      tooltip; none for local-model estimates or before any cost).
+- [x] 4. Hover toolbar: "note" → "summarize", plainer tooltips.
+- [x] 7. Zoomed out, a session's worktree name shows once per swarm
+      (`repeated_worktree`); full-size cards still each name theirs.
+- Fixed the stale "colourless starlight" comment in `theme.rs`.
+- Not done (not picked): 5 light theme.
+- #3 was wrong and is withdrawn: any ACP agent runs (Settings → Agents or
+  `$OVERHEAD_AGENT`; README "Bring any ACP agent"), and other models run
+  through the Claude adapter, e.g. a local Ollama model via
+  `scripts/with-ollama.sh` (how real-agent tests run). The review judged
+  from the UI (Claude model picker, "Agent: Claude Agent") without checking
+  the README or settings; check the docs before claiming a gap.
+- The fair part (discoverability) fixed in-app, at the user's ask: Settings
+  → Agents says "the Claude adapter by default, or any ACP agent
+  (Choose…)" and has a visible line on local models (or, when
+  ANTHROPIC_BASE_URL points elsewhere, which server models come from);
+  Model says it's the Claude adapter's list (local servers map the names;
+  other agents pick their own). The top bar says "Agent: … via <host>"
+  (`backend::model_server`) and clicking it opens Settings → Agents. ⌘K
+  "Change agent or model…"; ⌘/ gained an "Agent" term.
+
 ## Critique of Graphite (2026-12-07)
 
 - `$impeccable critique` (native: design review only): 30/40. P1: header

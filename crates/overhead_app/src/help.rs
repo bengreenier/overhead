@@ -18,7 +18,11 @@ actions!(help, [CloseHelp]);
 pub const TERMS: &[(&str, &str)] = &[
     (
         "Session",
-        "One agent conversation (or one terminal) on the canvas.",
+        "One agent conversation (or one terminal) on the canvas. Drag its header to move it.",
+    ),
+    (
+        "Agent",
+        "The program a session talks to: the Claude adapter, any ACP agent, or a local model (Settings → Agents).",
     ),
     (
         "Branch",

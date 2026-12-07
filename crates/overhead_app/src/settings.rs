@@ -646,8 +646,8 @@ pub fn definitions() -> Vec<SettingDef> {
         SettingDef {
             section: Section::Agents,
             title: "Model",
-            description: "The model agent sessions use.",
-            details: "Applies to running sessions too; a loop with its own setting keeps it.",
+            description: "The model the Claude adapter's sessions use.",
+            details: "Applies to running sessions too; a loop with its own setting keeps it. With a local model server (Agent → More), these names all map to your local model. Other ACP agents pick their own model.",
             control: Control::Choice(|| {
                 AGENT_MODELS
                     .iter()
@@ -958,7 +958,7 @@ pub struct More {
 }
 
 const AGENT_TITLE: &str = "Agent";
-const AGENT_DETAILS: &str = "Any ACP (Agent Client Protocol) agent works; overhead doesn't ship one. It looks in this order: $OVERHEAD_AGENT if it's set, your choice here, then claude-agent-acp on your PATH (or in /opt/homebrew/bin, /usr/local/bin or ~/.local/bin).";
+const AGENT_DETAILS: &str = "Any ACP (Agent Client Protocol) agent works: Choose… its program. overhead looks in this order: $OVERHEAD_AGENT if it's set, your choice here, then claude-agent-acp on your PATH (or in /opt/homebrew/bin, /usr/local/bin or ~/.local/bin).\n\nLocal models: the Claude adapter talks to any Anthropic-compatible server, such as Ollama 0.14 or later. Start overhead with ANTHROPIC_BASE_URL set to it (the repository's scripts/with-ollama.sh does this and maps every model name to your local model). The top bar then says \"via\" that server, and costs, being list-price guesses, are hidden.";
 
 impl SettingsOverlay {
     /// The "More" disclosure for setting `title`.
@@ -1434,11 +1434,32 @@ pub fn announce_agent_update(cx: &mut App) {
     if cx.default_global::<AgentUpdates>().announced.as_deref() == Some(&latest) {
         return;
     }
-    cx.global_mut::<AgentUpdates>().announced = Some(latest.clone());
-    crate::workspace::AppWarnings::push(
-        format!("Claude adapter {latest} is out (you have {current}): Settings → Agents → {how}"),
-        cx,
-    );
+    // Not a sentence across the top bar (on a fresh install it was the
+    // first thing anyone read): the agent's name there gains a quiet
+    // "update" link (`available_update`). Just let windows redraw.
+    let _ = (current, how);
+    cx.global_mut::<AgentUpdates>().announced = Some(latest);
+    cx.refresh_windows();
+}
+
+/// A newer Claude adapter than the one in use: (current, latest, what the
+/// Settings → Agents button does: "Update" or "Download").
+pub fn available_update(cx: &App) -> Option<(String, String, &'static str)> {
+    agent_update(cx)
+        .map(|(c, l)| (c, l, "Update"))
+        .or_else(|| outside_update(cx).map(|(c, l)| (c, l, "Download")))
+}
+
+/// Open Settings on one section (the window if it's closed, else that
+/// section in it).
+pub fn open_window_at(cx: &mut App, section: Section) {
+    open_window(cx);
+    if let Some(handle) = cx.try_global::<SettingsWindow>().map(|w| w.0) {
+        let _ = handle.update(cx, |view, _, cx| {
+            view.section = section;
+            cx.notify();
+        });
+    }
 }
 
 /// At startup (real repos): drop downloaded adapter versions the agent no
@@ -1638,7 +1659,7 @@ fn render_agent_choice(
                 .flex_col()
                 .child(label_block(
                     AGENT_TITLE,
-                    "The coding agent overhead runs. Switching restarts it; saved branches pick up where they were.",
+                    "The coding agent overhead runs: the Claude adapter by default, or any ACP agent (Choose…). Switching restarts it; saved branches pick up where they were.",
                     theme,
                 ))
                 .child(more_block(more, theme)),
@@ -1728,6 +1749,23 @@ fn render_agent_choice(
             )
             .children(download_note(settings, theme, cx))
         })
+        // Local models, said where people look for "which model": the
+        // Claude adapter works with any Anthropic-compatible server.
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(match crate::backend::model_server() {
+                    Some(host) => format!(
+                        "Models come from the server at {host} (ANTHROPIC_BASE_URL), not \
+                         Anthropic's; costs are hidden since they'd be guesses."
+                    ),
+                    None => "Local model? Start overhead with ANTHROPIC_BASE_URL set to an \
+                             Anthropic-compatible server, such as Ollama 0.14+ \
+                             (scripts/with-ollama.sh in the repository does this)."
+                        .to_string(),
+                }),
+        )
         .into_any_element()
 }
 

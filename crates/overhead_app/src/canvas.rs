@@ -33,7 +33,7 @@ use crate::commands::{
 };
 use crate::grouping::{ClusterKey, build_clusters};
 use crate::layout::{
-    ClusterFrame, EntryFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame,
+    Axis, ClusterFrame, EntryFrame, FieldRow, LayoutConfig, NodeFrame, Rect, Scene, SessionFrame,
 };
 use crate::loops::{LoopControl, RunState};
 use crate::model::SwarmId;
@@ -397,6 +397,128 @@ fn render_far_dots(dots: Vec<FarDot>) -> impl IntoElement {
     .size_full()
 }
 
+/// Whether the canvas draws branches as dots at this zoom (no cards).
+fn settings_lod(cx: &gpui::App, zoom: f32) -> bool {
+    cx.global::<Settings>().level_of_detail && zoom < LOD_ZOOM
+}
+
+/// Dragging a session by its header (its first card's, or a terminal's).
+#[derive(Clone, Copy, Debug)]
+struct SessionDrag {
+    id: SessionId,
+    start: Point<Pixels>,
+    at: Point<Pixels>,
+    /// Past a few pixels: a press that never moves stays a click.
+    moving: bool,
+}
+
+/// Where a dragged session would land: before or after a sibling in the
+/// group under the pointer, and the line that shows it (world).
+#[derive(Clone, Debug, PartialEq)]
+struct DropSlot {
+    before: Option<SessionId>,
+    after: Option<SessionId>,
+    /// Dropped in another swarm's group: it joins that swarm.
+    swarm: Option<Option<SwarmId>>,
+    /// Why it can't go there (another worktree, say), instead of a move.
+    blocked: Option<&'static str>,
+    line: Rect,
+}
+
+/// Where `dragged` would land with the pointer at world `(wx, wy)`: in the
+/// innermost group there, ordered along that group's flow. `None` outside
+/// every group.
+fn drop_slot(
+    scene: &Scene,
+    config: &LayoutConfig,
+    board: &Board,
+    dragged: SessionId,
+    (wx, wy): (f32, f32),
+) -> Option<DropSlot> {
+    let session = board.session(dragged)?;
+    let deepest = |x: f32, y: f32| {
+        scene
+            .clusters
+            .iter()
+            .filter(|c| c.rect.contains_point(x, y))
+            .max_by_key(|c| c.path.len())
+    };
+    let target = deepest(wx, wy)?;
+    let center = |r: Rect| (r.x + r.w / 2., r.y + r.h / 2.);
+    let siblings: Vec<&SessionFrame> = scene
+        .sessions
+        .iter()
+        .filter(|f| f.id != dragged)
+        .filter(|f| {
+            let (cx, cy) = center(f.rect);
+            deepest(cx, cy).is_some_and(|c| c.path == target.path)
+        })
+        .collect();
+    let mut swarm = None;
+    let mut blocked = None;
+    for key in &target.path {
+        match *key {
+            ClusterKey::Swarm(id) if session.swarm != id => swarm = Some(id),
+            ClusterKey::Worktree(id) if session.worktree != id => {
+                blocked = Some("A session stays in its worktree (its own checkout)");
+            }
+            ClusterKey::Kind(kind) if session.kind() != kind => {
+                blocked = Some("Agents and terminals keep their own groups");
+            }
+            ClusterKey::Status(status) if session.status != status => {
+                blocked = Some("Grouped by state: a session moves when its state does");
+            }
+            _ => {}
+        }
+    }
+    let horizontal = config.axis(target.path.len()) == Axis::Horizontal;
+    let along = |x: f32, y: f32| if horizontal { x } else { y };
+    let mut ordered = siblings.clone();
+    ordered.sort_by(|a, b| {
+        let (ax, ay) = center(a.rect);
+        let (bx, by) = center(b.rect);
+        along(ax, ay).total_cmp(&along(bx, by))
+    });
+    let before = ordered
+        .iter()
+        .find(|f| {
+            let (cx, cy) = center(f.rect);
+            along(cx, cy) > along(wx, wy)
+        })
+        .copied();
+    let after = if before.is_none() {
+        ordered.last().copied()
+    } else {
+        None
+    };
+    let half = config.gap / 2.;
+    let line = match (before, after) {
+        (Some(b), _) if horizontal => Rect::new(b.rect.x - half - 1.5, b.rect.y, 3., b.rect.h),
+        (Some(b), _) => Rect::new(b.rect.x, b.rect.y - half - 1.5, b.rect.w, 3.),
+        (None, Some(a)) if horizontal => {
+            Rect::new(a.rect.right() + half - 1.5, a.rect.y, 3., a.rect.h)
+        }
+        (None, Some(a)) => Rect::new(a.rect.x, a.rect.bottom() + half - 1.5, a.rect.w, 3.),
+        (None, None) => {
+            let r = target.rect;
+            let pad = config.cluster_padding;
+            Rect::new(
+                r.x + pad,
+                r.y + config.cluster_header,
+                (r.w - 2. * pad).max(3.),
+                3.,
+            )
+        }
+    };
+    Some(DropSlot {
+        before: before.map(|f| f.id),
+        after: after.map(|f| f.id),
+        swarm,
+        blocked,
+        line,
+    })
+}
+
 struct Paint<'a> {
     cam: Camera,
     /// The card's title band in the current layout (canvas units).
@@ -425,6 +547,9 @@ struct Paint<'a> {
     /// Sessions are grouped by worktree, so a group header already names
     /// each one's worktree.
     worktree_grouped: bool,
+    /// First branches whose worktree an earlier session in the same swarm
+    /// already names: theirs would say it again (node ids are board-wide).
+    repeated_worktree: &'a std::collections::HashSet<NodeId>,
     /// Shortcuts the canvas's hints name, from the live keymap.
     keys: &'a HintKeys,
     /// Zoomed out: every star's screen point (`caption_width`).
@@ -473,7 +598,8 @@ impl Paint<'_> {
     /// A branch's name, or `None` for a first branch named for a worktree
     /// the group header above it already names (it would say it twice).
     fn branch_name<'f>(&self, frame: &'f NodeFrame) -> Option<&'f SharedString> {
-        (!(frame.worktree && self.worktree_grouped)).then_some(&frame.label)
+        (!(frame.worktree && (self.worktree_grouped || self.repeated_worktree.contains(&frame.id))))
+            .then_some(&frame.label)
     }
 
     fn annotation(&self, subject: crate::model::Subject) -> Option<&crate::model::Annotation> {
@@ -593,6 +719,8 @@ pub struct CanvasView {
     /// Branches that left a live session (e.g. folded away); rect relative
     /// to the card.
     ghost_nodes: HashMap<(SessionId, NodeId), NodeFrame>,
+    /// A session being dragged by its header to a new place in its group.
+    session_drag: Option<SessionDrag>,
     /// Where cards and branches were drawn last frame (world), for hit testing.
     hit_cards: Vec<(SessionId, Rect)>,
     hit_nodes: Vec<(Target, Rect)>,
@@ -754,6 +882,7 @@ impl CanvasView {
             ghost_clusters: HashMap::new(),
             ghost_nodes: HashMap::new(),
             hit_cards: Vec::new(),
+            session_drag: None,
             hit_nodes: Vec::new(),
             open_note: None,
             label_filter: None,
@@ -1554,12 +1683,42 @@ impl CanvasView {
             self.drag_last = None;
             return;
         }
+        // A press on a session's header (its first card's, or a terminal's)
+        // picks the session up to move it; anywhere else pans.
+        let lod = settings_lod(cx, self.current_camera().zoom);
+        let header_of = |f: &SessionFrame| match f.nodes.first() {
+            Some(root) => Rect::new(root.rect.x, root.rect.y, root.rect.w, root.header),
+            None => Rect::new(
+                f.rect.x,
+                f.rect.y,
+                f.rect.w,
+                self.layout_config.card_header(),
+            ),
+        };
+        let grabbed = (!lod && event.click_count == 1)
+            .then(|| {
+                self.scene
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find(|f| header_of(f).contains_point(wx, wy))
+                    .map(|f| f.id)
+            })
+            .flatten();
         let node = self
             .hit_nodes
             .iter()
             .rev()
             .find(|(_, r)| r.contains_point(wx, wy))
             .map(|(t, _)| t.clone());
+        if let Some(id) = grabbed {
+            self.session_drag = Some(SessionDrag {
+                id,
+                start: event.position,
+                at: event.position,
+                moving: false,
+            });
+        }
         self.selected = node.or_else(|| {
             let (id, _) = self
                 .hit_cards
@@ -1568,7 +1727,7 @@ impl CanvasView {
                 .find(|(_, r)| r.contains_point(wx, wy))?;
             self.board.read(cx).active_target(*id)
         });
-        self.drag_last = Some(event.position);
+        self.drag_last = grabbed.is_none().then_some(event.position);
         cx.notify();
     }
 
@@ -1652,6 +1811,20 @@ impl CanvasView {
             }
             return;
         }
+        if let Some(drag) = self.session_drag.as_mut() {
+            if event.pressed_button.is_none() {
+                self.session_drag = None;
+                cx.notify();
+                return;
+            }
+            drag.at = event.position;
+            let d = event.position - drag.start;
+            if f32::from(d.x).hypot(f32::from(d.y)) > 4. {
+                drag.moving = true;
+            }
+            cx.notify();
+            return;
+        }
         self.track_hover(event.position, cx);
         let Some(last) = self.drag_last else { return };
         if event.pressed_button.is_none() {
@@ -1670,6 +1843,32 @@ impl CanvasView {
     }
 
     fn end_drag(&mut self, event: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = self.session_drag.take()
+            && drag.moving
+        {
+            let (x, y) = self.local(event.position);
+            let world = self.current_camera().to_world(x, y);
+            let slot = drop_slot(
+                &self.scene,
+                &self.layout_config,
+                self.board.read(cx),
+                drag.id,
+                world,
+            );
+            if let Some(slot) = slot.filter(|s| s.blocked.is_none()) {
+                self.board.update(cx, |board, cx| {
+                    let mut moved = false;
+                    if let Some(swarm) = slot.swarm {
+                        moved |= board.reswarm(drag.id, swarm);
+                    }
+                    moved |= board.move_session(drag.id, slot.before, slot.after);
+                    if moved {
+                        cx.notify();
+                    }
+                });
+            }
+            cx.notify();
+        }
         self.drag_last = None;
         self.selecting = None;
         self.resizing = None;
@@ -2220,6 +2419,24 @@ impl Render for CanvasView {
         let find_query = self.find_query.clone();
         let hint_keys = HintKeys::read(cx);
         let far_dots = std::cell::RefCell::new(Vec::new());
+        // Zoomed out, the worktree under a session's star once per swarm:
+        // the second session in the same worktree doesn't repeat it. (Full
+        // size, each card's details line names its own.)
+        let repeated_worktree: std::collections::HashSet<NodeId> = if !lod_now {
+            Default::default()
+        } else {
+            let board = self.board.read(cx);
+            let mut seen = std::collections::HashSet::new();
+            self.scene
+                .sessions
+                .iter()
+                .filter_map(|f| {
+                    let root = f.nodes.first().filter(|n| n.worktree)?;
+                    let s = board.session(f.id)?;
+                    (!seen.insert((s.swarm, s.worktree))).then_some(root.id)
+                })
+                .collect()
+        };
         let paint = Paint {
             keys: &hint_keys,
             stars: &stars,
@@ -2242,6 +2459,7 @@ impl Render for CanvasView {
             // Only while the worktree's header is drawn: zoomed out, an
             // inner group drops its name when its band is too short, and
             // then the first branch is the one place that names it.
+            repeated_worktree: &repeated_worktree,
             worktree_grouped: {
                 let levels = settings.grouping_levels();
                 let named = match levels
@@ -2765,6 +2983,75 @@ impl Render for CanvasView {
         }
         // The open note, over everything (not zoomed out, not once empty).
         let mut popovers: Vec<AnyElement> = Vec::new();
+        // A session being moved: where it would land, and what happens.
+        if let Some(drag) = self.session_drag.filter(|d| d.moving) {
+            let (px_, py_) = self.local(drag.at);
+            let slot = drop_slot(
+                &self.scene,
+                &self.layout_config,
+                board,
+                drag.id,
+                cam.to_world(px_, py_),
+            );
+            let title = board
+                .session(drag.id)
+                .map(|s| s.title.clone())
+                .unwrap_or_default();
+            let swarm_name = |id: Option<SwarmId>| {
+                id.and_then(|id| board.swarm(id))
+                    .map_or(crate::grouping::OUTSIDE_SWARMS.to_string(), |s| {
+                        s.name.clone()
+                    })
+            };
+            let (words, ok) = match &slot {
+                None => (format!("Move {title}: drop it in a group"), false),
+                Some(DropSlot {
+                    blocked: Some(why), ..
+                }) => (why.to_string(), false),
+                Some(DropSlot {
+                    swarm: Some(id), ..
+                }) => (format!("Move {title} to {}", swarm_name(*id)), true),
+                Some(_) => (format!("Move {title} here"), true),
+            };
+            if let Some(slot) = slot.as_ref().filter(|_| ok) {
+                // A wide tree's edge can be off screen: keep the line at the
+                // window's edge then, so it still says which side.
+                let mut r = cam.to_screen(slot.line);
+                r.x = r.x.clamp(2., (vw - 5.).max(2.));
+                r.y = r.y.clamp(2., (vh - 5.).max(2.));
+                r.w = r.w.min(vw - r.x - 2.);
+                r.h = r.h.min(vh - r.y - 2.);
+                popovers.push(
+                    div()
+                        .absolute()
+                        .left(px(r.x))
+                        .top(px(r.y))
+                        .w(px(r.w.max(3.)))
+                        .h(px(r.h.max(3.)))
+                        .rounded(px(2.))
+                        .bg(theme.accent)
+                        .into_any_element(),
+                );
+            }
+            popovers.push(
+                div()
+                    .absolute()
+                    .left(px(px_ + 14.))
+                    .top(px(py_ + 12.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.surface_raised)
+                    .text_size(px(12.))
+                    .font_family(UI_FONT)
+                    .text_color(if ok { theme.text } else { theme.text_muted })
+                    .whitespace_nowrap()
+                    .child(words)
+                    .into_any_element(),
+            );
+        }
         for (x, y) in lineage_labels {
             let size = (10. * z).max(10.);
             popovers.push(
@@ -4009,6 +4296,7 @@ fn render_card(
             d.border_b_1()
                 .border_color(theme.border)
                 .bg(theme.surface_raised)
+                .cursor(gpui::CursorStyle::OpenHand)
         })
         .whitespace_nowrap()
         .overflow_hidden()
@@ -4992,19 +5280,20 @@ fn render_node(
             .child(button(
                 "aside",
                 "ask",
-                "Ask aside: a copy of this agent answers; the branch isn't interrupted",
+                "Ask a copy of this agent a question; the branch keeps working",
                 Box::new(crate::commands::ComposeAside(target.clone())),
             ))
             .child(button(
                 "review",
                 "changes",
-                "Review this session's changes (a diff, with Merge)",
+                "See what this session changed: a diff, with Merge",
                 Box::new(crate::commands::ReviewChanges(session)),
             ))
             .child(button(
                 "note",
-                "note",
-                "Update this session's note now (the metadata model)",
+                "summarize",
+                "Have the small model rewrite this session's note now: what it's \
+                 doing and what's left (✎ on the card opens it)",
                 Box::new(crate::commands::RefreshNote(session)),
             ))
     });
@@ -5224,6 +5513,8 @@ fn render_node(
         .gap(px(3. * z))
         .h(px(frame.header * z))
         .px(px(10. * z))
+        // The session's handle: drag it to move the session in its group.
+        .when(root.is_some(), |d| d.cursor(gpui::CursorStyle::OpenHand))
         .when(!frame.collapsed, |d| d.border_b_1())
         .border_color(theme.border)
         .overflow_hidden()
@@ -7148,6 +7439,69 @@ fn entry_rect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dragged_sessions_land_between_siblings_and_stay_in_their_worktree() {
+        use crate::grouping::{GroupKey, build_clusters};
+        let board = crate::mock::board();
+        let config = LayoutConfig::default();
+        let scene = crate::layout::layout(
+            &board,
+            &build_clusters(&board, &[GroupKey::Swarm, GroupKey::Worktree]),
+            &config,
+            &mut crate::text::FixedTextMeasure { advance: 6.5 },
+        );
+        // Two sessions sharing a worktree group, and one in another.
+        let group_of = |id: SessionId| {
+            let f = scene.sessions.iter().find(|f| f.id == id).unwrap();
+            let (x, y) = (f.rect.x + f.rect.w / 2., f.rect.y + f.rect.h / 2.);
+            scene
+                .clusters
+                .iter()
+                .filter(|c| c.rect.contains_point(x, y))
+                .max_by_key(|c| c.path.len())
+                .map(|c| c.path.clone())
+        };
+        let ids: Vec<SessionId> = board.sessions.iter().map(|s| s.id).collect();
+        let (a, b) = ids
+            .iter()
+            .flat_map(|a| ids.iter().map(move |b| (*a, *b)))
+            .find(|(a, b)| {
+                a != b
+                    && group_of(*a) == group_of(*b)
+                    && board.session(*a).unwrap().worktree.is_some()
+            })
+            .expect("two sessions share a worktree");
+        let rect = |id: SessionId| scene.sessions.iter().find(|f| f.id == id).unwrap().rect;
+        let (first, second) = if rect(a).x < rect(b).x {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        // The second, dropped left of the first: lands before it.
+        let r = rect(first);
+        let slot = super::drop_slot(&scene, &config, &board, second, (r.x + 5., r.y + 20.))
+            .expect("in a group");
+        assert_eq!(slot.before, Some(first));
+        assert_eq!(slot.blocked, None);
+        // Dropped in another worktree's group: refused, with why.
+        let other = ids
+            .iter()
+            .copied()
+            .find(|id| {
+                group_of(*id) != group_of(first)
+                    && board.session(*id).unwrap().worktree.is_some()
+                    && board.session(*id).unwrap().worktree
+                        != board.session(first).unwrap().worktree
+            })
+            .expect("a session in another worktree");
+        let o = rect(other);
+        let slot = super::drop_slot(&scene, &config, &board, first, (o.x + 5., o.y + 20.))
+            .expect("in a group");
+        assert!(slot.blocked.is_some());
+        // Outside every group: nowhere to land.
+        assert!(super::drop_slot(&scene, &config, &board, first, (-1e6, -1e6)).is_none());
+    }
+
     #[test]
     fn far_captions_use_the_gap_but_never_meet() {
         use crate::layout::Rect;

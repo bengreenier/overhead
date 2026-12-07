@@ -224,6 +224,33 @@ impl AppWarnings {
     }
 }
 
+/// What the board's agent sessions have cost in all: the total and each
+/// swarm's share (most first). `None` when nothing has cost anything yet or
+/// costs are list-price guesses for a local model.
+type SwarmSpend = Vec<(Option<crate::model::SwarmId>, f64)>;
+
+fn board_spend(board: &Board) -> Option<(f64, SwarmSpend)> {
+    if crate::backend::costs_are_estimates() {
+        return None;
+    }
+    let mut by: SwarmSpend = Vec::new();
+    for s in &board.sessions {
+        let SessionBody::Agent(agent) = &s.body else {
+            continue;
+        };
+        let Some(cost) = agent.root.total_cost() else {
+            continue;
+        };
+        match by.iter_mut().find(|(k, _)| *k == s.swarm) {
+            Some((_, c)) => *c += cost,
+            None => by.push((s.swarm, cost)),
+        }
+    }
+    let total: f64 = by.iter().map(|(_, c)| c).sum();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    (total > 0.0).then_some((total, by))
+}
+
 /// A question asked on the side of a branch: a copy of its agent answers
 /// (`AgentCommand::AskAside`) and the branch carries on undisturbed.
 struct Aside {
@@ -6125,6 +6152,7 @@ impl Workspace {
             return None;
         }
         let theme = cx.global::<Theme>().clone();
+        let composing = self.composer.read(cx).is_new_session();
         let option = |id: &'static str,
                       title: &'static str,
                       what: &'static str,
@@ -6198,24 +6226,51 @@ impl Workspace {
                                      you can fork, compare, and pick a winner from.",
                                 ),
                         )
-                        .child(option(
-                            "first-agent",
-                            "Ask an agent",
-                            "Type what you want; the conversation appears as a box here.",
-                            Box::new(ComposeNewSession),
-                        ))
-                        .child(option(
-                            "first-loop",
-                            "Set up a loop (guided)",
-                            "Three questions pick a loop that works toward a goal, with limits.",
-                            Box::new(SetUpLoopGuided),
-                        ))
-                        .child(option(
-                            "first-terminal",
-                            "Open a terminal",
-                            "A real shell in this repository, on the canvas.",
-                            Box::new(NewTerminalSession),
-                        ))
+                        // ⌘N (or "Ask an agent"): the bar below is where to
+                        // type now, so say that instead of offering it again.
+                        .when(composing, |d| {
+                            d.child(
+                                div()
+                                    .mx_3()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme.accent.opacity(0.5))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.text)
+                                            .child("↓ Type what you want in the bar below, then ↵"),
+                                    )
+                                    .child(div().text_xs().text_color(theme.text_muted).child(
+                                        "The conversation appears here as a box.",
+                                    )),
+                            )
+                        })
+                        .when(!composing, |d| {
+                            d.child(option(
+                                "first-agent",
+                                "Ask an agent",
+                                "Type what you want; the conversation appears as a box here.",
+                                Box::new(ComposeNewSession),
+                            ))
+                            .child(option(
+                                "first-loop",
+                                "Set up a loop (guided)",
+                                "Three questions pick a loop that works toward a goal, with limits.",
+                                Box::new(SetUpLoopGuided),
+                            ))
+                            .child(option(
+                                "first-terminal",
+                                "Open a terminal",
+                                "A real shell in this repository, on the canvas.",
+                                Box::new(NewTerminalSession),
+                            ))
+                        })
                         .child(self.first_run_permissions(cx)),
                 )
                 .into_any_element(),
@@ -6358,6 +6413,30 @@ impl Workspace {
                 "{} · {live} live",
                 crate::model::plural(board.sessions.len(), "session")
             )))
+            // What the board's agents have cost (everything on it, saved
+            // with it), by swarm on hover. Not when it's a list-price guess
+            // for a local model.
+            .children(board_spend(board).map(|(total, by_swarm)| {
+                let lines: Vec<String> = by_swarm
+                    .iter()
+                    .map(|(swarm, cost)| {
+                        let name = swarm
+                            .and_then(|id| board.swarm(id))
+                            .map_or(crate::grouping::OUTSIDE_SWARMS.to_string(), |s| {
+                                s.name.clone()
+                            });
+                        format!("{name}: ${cost:.2}")
+                    })
+                    .collect();
+                div()
+                    .id("spend")
+                    .text_color(theme.text_faint)
+                    .tooltip(crate::tooltip::tip(format!(
+                        "Spent by this board's agents\n{}",
+                        lines.join("\n")
+                    )))
+                    .child(format!("${total:.2}"))
+            }))
             .when(waiting > 0, |d| {
                 let color = theme.status(crate::model::Status::Waiting);
                 d.child(
@@ -6470,14 +6549,60 @@ impl Workspace {
                     .text_color(theme.text_faint)
                     .child("Demo · not saved")
                     .into_any_element(),
-                BackendStatus::Ready { name } => div()
-                    .id("agent")
-                    .tooltip(crate::tooltip::tip(
-                        "The agent new sessions run (Settings → Agents)",
-                    ))
-                    .text_color(theme.text_faint)
-                    .child(format!("Agent: {name}"))
-                    .into_any_element(),
+                BackendStatus::Ready { name } => match crate::settings::available_update(cx) {
+                    // A newer adapter: a quiet link beside the name, not a
+                    // sentence across the bar.
+                    Some((current, latest, how)) => div()
+                        .id("agent")
+                        .flex()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .tooltip(crate::tooltip::tip(format!(
+                            "Claude adapter {latest} is out (you have {current}). \
+                             Click for Settings → Agents → {how}."
+                        )))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::commands::OpenAgentSettings), cx)
+                        })
+                        .child(div().text_color(theme.text_faint).child(
+                            match crate::backend::model_server() {
+                                Some(host) => format!("Agent: {name} via {host}"),
+                                None => format!("Agent: {name}"),
+                            },
+                        ))
+                        .child(div().text_color(theme.accent).child("update"))
+                        .into_any_element(),
+                    // Which agent, and the model server when it isn't
+                    // Anthropic's (Ollama, say): click to change either.
+                    None => {
+                        let server = crate::backend::model_server();
+                        let tip = match &server {
+                            Some(host) => format!(
+                                "The agent new sessions run, using the model server at {host} \
+                                 (ANTHROPIC_BASE_URL). Click to change the agent or model."
+                            ),
+                            None => "The agent new sessions run: the Claude adapter or any ACP \
+                                     agent. Click to change the agent or model."
+                                .to_string(),
+                        };
+                        div()
+                            .id("agent")
+                            .cursor_pointer()
+                            .tooltip(crate::tooltip::tip(tip))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::commands::OpenAgentSettings),
+                                    cx,
+                                )
+                            })
+                            .text_color(theme.text_faint)
+                            .child(match server {
+                                Some(host) => format!("Agent: {name} via {host}"),
+                                None => format!("Agent: {name}"),
+                            })
+                            .into_any_element()
+                    }
+                },
                 BackendStatus::Failed(e) => div()
                     .max_w(px(420.))
                     .truncate()
@@ -7344,6 +7469,28 @@ fn reveal_file(path: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn board_spend_adds_up_by_swarm() {
+        let mut board = crate::mock::board();
+        assert!(super::board_spend(&board).is_none(), "nothing spent yet");
+        let mut spent = Vec::new();
+        for (i, s) in board.sessions.iter_mut().enumerate() {
+            if let crate::model::SessionBody::Agent(agent) = &mut s.body {
+                let cost = 0.5 * (i + 1) as f64;
+                agent.root.usage = Some(crate::model::Usage {
+                    cost_usd: Some(cost),
+                    ..Default::default()
+                });
+                spent.push((s.swarm, cost));
+            }
+        }
+        let (total, by) = super::board_spend(&board).unwrap();
+        let want: f64 = spent.iter().map(|(_, c)| c).sum();
+        assert!((total - want).abs() < 1e-9);
+        assert!((by.iter().map(|(_, c)| c).sum::<f64>() - total).abs() < 1e-9);
+        assert!(by.windows(2).all(|w| w[0].1 >= w[1].1), "most first");
+    }
+
     /// Clicking a file in the review jumps to its section of the diff.
     #[test]
     fn each_reviewed_file_knows_where_its_diff_starts() {

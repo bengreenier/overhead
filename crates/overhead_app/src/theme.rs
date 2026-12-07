@@ -80,8 +80,8 @@ impl Theme {
         }
     }
 
-    /// Added lines in a diff. Done is colourless starlight, so it can't mark
-    /// them; removed lines use the failed red.
+    /// Added lines in a diff. Done is neutral grey, so it can't mark them;
+    /// removed lines use the failed red.
     pub fn diff_added(&self) -> Hsla {
         rgb(0x6fcf8f).into()
     }
