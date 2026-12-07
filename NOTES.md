@@ -1290,6 +1290,8 @@ Ollama.
 
 ## Critique #2 fixes (2026-12-07)
 
+Merged as #193 (2026-12-06); main checks green (368/370 tests), CI validation passed, app reinstalled.
+
 User: fix all four groups; #192 merged first. Built on `design/critique-2`:
 - Blue means working only: `accent` is now a light neutral (#cfd2d7) for
   controls, links and focus (▶ Start, toolbar buttons, "update", drop line,
