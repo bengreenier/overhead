@@ -214,6 +214,8 @@ pub struct LayoutConfig {
     pub gap: f32,
     pub cluster_padding: f32,
     pub cluster_header: f32,
+    /// Header band of a group nested in another (full-size layout).
+    pub inner_cluster_header: f32,
     /// Extra header row on swarm clusters for the loop's run rail.
     pub rail_row: f32,
     /// Size of a cluster with nothing in it yet (an empty swarm): room for
@@ -225,6 +227,11 @@ pub struct LayoutConfig {
 
     pub card_header: f32,
     pub card_padding: f32,
+    /// An agent session's first branch carries the session's title: its
+    /// header is this tall (a title line over a line of details) instead
+    /// of `node_header`. Full-size layout only; zoomed out the title floats
+    /// over the stars in the session's `card_header` band.
+    pub root_header: f32,
 
     pub node_width: f32,
     pub node_header: f32,
@@ -276,11 +283,13 @@ impl Default for LayoutConfig {
             gap: 32.0,
             cluster_padding: 14.0,
             cluster_header: 38.0,
+            inner_cluster_header: 26.0,
             rail_row: 24.0,
             empty_cluster: (460.0, 40.0),
             planning: None,
             card_header: 44.0,
             card_padding: 10.0,
+            root_header: 46.0,
             node_width: 300.0,
             node_header: 26.0,
             node_padding: 10.0,
@@ -302,6 +311,27 @@ impl Default for LayoutConfig {
 }
 
 impl LayoutConfig {
+    /// The band above an agent session's branches: none at full size (the
+    /// title is in the first branch's header), the floating title's band
+    /// zoomed out.
+    pub fn agent_header(&self) -> f32 {
+        if self.compact.is_some() {
+            self.card_header()
+        } else {
+            0.0
+        }
+    }
+
+    /// The header of a branch: the first one's carries the session title at
+    /// full size (see `root_header`).
+    pub fn branch_header(&self, first: bool) -> f32 {
+        if first && self.compact.is_none() {
+            self.root_header
+        } else {
+            self.node_header
+        }
+    }
+
     /// The card's title band, taller in the compact layout (see
     /// [`COMPACT_CARD_HEADER`]).
     pub fn card_header(&self) -> f32 {
@@ -350,6 +380,8 @@ pub struct NodeFrame {
     /// Index (into the same `nodes` vec) of the node this one forked from.
     pub parent: Option<usize>,
     pub label: SharedString,
+    /// Height of its header band (see `LayoutConfig::branch_header`).
+    pub header: f32,
     /// The label is the session's worktree branch (its first branch):
     /// drawn after the Git logo.
     pub worktree: bool,
@@ -1465,7 +1497,14 @@ fn layout_cluster(
             Some(ClusterKey::Swarm(Some(_))) => config.rail_row,
             _ => 0.0,
         };
-        (config.cluster_padding, config.cluster_header + rail)
+        // A group inside a group (a worktree in a swarm) has a small label,
+        // not a second title row; zoomed out its band holds the name.
+        let header = if depth >= 2 && config.compact.is_none() {
+            config.inner_cluster_header
+        } else {
+            config.cluster_header
+        };
+        (config.cluster_padding, header + rail)
     } else {
         (0.0, 0.0)
     };
@@ -1614,7 +1653,8 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
     let frame = match &session.body {
         SessionBody::Agent(agent) => {
             let mut nodes = Vec::new();
-            let (w, h) = layout_node(cx, &agent.root, pad, config.card_header(), None, &mut nodes);
+            let top = config.agent_header();
+            let (w, h) = layout_node(cx, &agent.root, pad, top, None, &mut nodes);
             // The first branch is named for the worktree it works in (the
             // Git logo, then "auth/tokens"), not a generic "main line" (kept
             // when it has none). Long names truncate where they're drawn.
@@ -1627,7 +1667,7 @@ fn layout_session_fresh(cx: &mut LayoutCx, id: SessionId) -> Option<SessionFrame
             }
             SessionFrame {
                 id,
-                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, config.card_header() + h + pad),
+                rect: Rect::new(0.0, 0.0, w + 2.0 * pad, top + h + pad),
                 nodes,
                 cell_width: 0.0,
             }
@@ -1967,12 +2007,13 @@ fn visible_forks(node: &ReasoningNode) -> impl Iterator<Item = &ReasoningNode> {
 
 fn node_height(
     config: &LayoutConfig,
+    header: f32,
     collapsed: bool,
     entries: &[EntryFrame],
     cards: &[f32],
 ) -> f32 {
     if collapsed {
-        return config.node_header;
+        return header;
     }
     // Cards render below the entries block (which keeps its own bottom
     // padding), each with a 1px border and a bottom margin of `node_padding`.
@@ -1981,7 +2022,7 @@ fn node_height(
         .map(|h| h + CARD_BORDER + config.node_padding)
         .sum();
     let entries_h = entries_height(config, entries).min(config.max_entries_height);
-    config.node_header + entries_h + cards_h + 2.0 * config.node_padding
+    header + entries_h + cards_h + 2.0 * config.node_padding
 }
 
 /// Height of a branch's entries stacked with their gaps (uncapped).
@@ -2004,8 +2045,10 @@ fn layout_node(
     let entries = measure_entries(cx, node);
     let permission = measure_permission(cx, node);
     let question = measure_question(cx, node);
+    let header = config.branch_header(parent.is_none());
     let node_h = node_height(
         config,
+        header,
         node.collapsed,
         &entries,
         &card_heights(config, permission.as_ref(), question.as_ref()),
@@ -2028,6 +2071,7 @@ fn layout_node(
         rect: Rect::new(0.0, y, config.node_width, node_h),
         parent,
         label: crate::model::shown_label(&node.label).to_string().into(),
+        header,
         worktree: false,
         status: node.status,
         collapsed: node.collapsed,
@@ -2368,7 +2412,7 @@ mod tests {
                     + node.entries.len() as f32 * 2.0 * config.entry_padding
                     + config.entry_gap * node.entries.len().saturating_sub(1) as f32;
                 assert!((node.entries_h - entries).abs() < 1e-3);
-                let expected = config.node_header
+                let expected = node.header
                     + 2.0 * config.node_padding
                     + entries.min(config.max_entries_height);
                 assert!((node.rect.h - expected).abs() < 1e-3);
@@ -2731,7 +2775,7 @@ mod tests {
         let long = frame(&board);
         assert_eq!(long.entries_view, config.max_entries_height);
         assert!(long.scroll_range() > 1000.0);
-        let cap = config.node_header + 2.0 * config.node_padding + config.max_entries_height;
+        let cap = long.header + 2.0 * config.node_padding + config.max_entries_height;
         assert!((long.rect.h - cap).abs() < 1e-3, "the box stops growing");
     }
 

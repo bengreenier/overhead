@@ -32,8 +32,8 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
 ## Rules
 
 - **Only state is coloured.** Blue means working, amber means "needs you",
-  red means failed. Everything else (done, idle, chrome, notices) is a
-  neutral. Labels keep their own chip colours.
+  red means failed. Everything else (done, idle, chrome, notices, status-bar
+  messages, label chips, the "started" arcs between sessions) is a neutral.
 - **One elevation per element.** Cards are a 1px hairline (state-coloured
   when working or needing you; 2px neutral when selected), radius 12, no
   shadow and no glow. Overlays that float (palette, review, asides) take the
@@ -42,10 +42,17 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
   doubling as you zoom out so dots stay 16–32px apart); Settings → Canvas
   "Canvas grid". Each outermost swarm sits on a flat, rounded section area
   of its tint ("Swarm areas").
+- **Headers name themselves.** A swarm has one title row (name, labels,
+  goal) and its loop row; a worktree inside it is a small muted label (⎇
+  name, count; the path on hover). Each session's first card carries the
+  session: its title, with the worktree, labels, model, context and cost on
+  a second line. No card header is ever blank.
+- **The tree is legible.** Parent-to-fork connectors are the brightest
+  neutral line on the canvas; a working branch lights its own in blue.
 - **Three honest zoom bands**, never a blurry miniature between them:
   far (< `FAR_ZOOM` 22%) branches are dots joined by lines, sized by output;
-  middle (< `LOD_ZOOM` 45%) dots gain name, state and latest line; near
-  shows full cards.
+  middle (< `LOD_ZOOM` 60%) dots gain name, state and latest line; near
+  shows full cards. Card headers never draw text under 9px on screen.
 - **Hover actions float.** A card header's actions (ask, changes, note)
   appear on hover as a small raised toolbar over the header's right end;
   hidden, they take no room from the branch's name.

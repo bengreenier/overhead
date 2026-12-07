@@ -1271,12 +1271,17 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 );
             }
             let note = cx.board.note(subject);
-            if let crate::model::Subject::Session(session) = subject
-                && !cx.demo
-            {
+            // Listed in the demo too (it says why it can't), so searching
+            // "review" never ends at "No matching commands".
+            if let crate::model::Subject::Session(session) = subject {
+                let detail = if cx.demo {
+                    format!("{name} · needs a real repository (not the demo)")
+                } else {
+                    format!("{name} · a diff of its worktree since it branched")
+                };
                 items.push(
                     PaletteItem::run(category, "Review session's changes", ReviewChanges(session))
-                        .detail(format!("{name} · a diff of its worktree since it branched")),
+                        .detail(detail),
                 );
             }
             if let crate::model::Subject::Session(session) = subject {
