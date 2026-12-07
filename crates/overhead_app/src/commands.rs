@@ -22,6 +22,8 @@ actions!(
     [
         ToggleSettings,
         OpenAgentSettings,
+        MoveSessionEarlier,
+        MoveSessionLater,
         /// Open the sheet of shortcuts and terms.
         ToggleHelp,
         // The planning inspector's "How it runs" fields (model, limits).
@@ -1293,6 +1295,14 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 );
             }
             if let crate::model::Subject::Session(session) = subject {
+                items.push(
+                    PaletteItem::run(category, "Move session earlier", MoveSessionEarlier)
+                        .detail(format!("{name} · one place back in its group")),
+                );
+                items.push(
+                    PaletteItem::run(category, "Move session later", MoveSessionLater)
+                        .detail(format!("{name} · one place on in its group")),
+                );
                 let pinned = cx.board.session(session).is_some_and(|s| s.pinned);
                 items.push(
                     PaletteItem::run(

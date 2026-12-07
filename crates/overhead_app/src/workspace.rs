@@ -470,6 +470,22 @@ impl Workspace {
             }),
             cx.observe(&board, |this, board, cx| {
                 this.board_dirty = true;
+                // Once a real board has two sessions, say once (ever) that
+                // they can be arranged: the handle is otherwise only a
+                // cursor change.
+                if this.persistence.is_some()
+                    && board.read(cx).sessions.len() >= 2
+                    && !cx.global::<Settings>().seen_drag_hint
+                {
+                    this.flash_for(
+                        "Tip: drag a session by its header to arrange the canvas; ⌘K → Pin session keeps one first",
+                        WARN_FOR,
+                        cx,
+                    );
+                    cx.dispatch_action(&crate::commands::UpdateSetting(
+                        crate::settings::SettingChange::SeenDragHint,
+                    ));
+                }
                 // A branch that newly needs input starts the pulse (and may
                 // send a notification).
                 let waiting = board.read(cx).waiting_targets();
@@ -2053,8 +2069,9 @@ impl Workspace {
                         div()
                             .p_2()
                             .rounded_md()
-                            .bg(theme.status(crate::model::Status::Waiting).opacity(0.12))
-                            .text_color(theme.status(crate::model::Status::Waiting))
+                            // A fact, not a request: neutral.
+                            .bg(theme.surface_raised)
+                            .text_color(theme.text_muted)
                             .child("Edits apply from the next round."),
                     )
                 })
@@ -4205,9 +4222,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let pinned = self.board.update(cx, |board, cx| {
+            board.remember_arrangement();
             let pinned = board.toggle_pin(action.0);
-            if pinned.is_some() {
-                cx.notify();
+            match pinned {
+                Some(_) => cx.notify(),
+                None => board.forget_arrangement(),
             }
             pinned
         });
@@ -5748,6 +5767,17 @@ impl Workspace {
         if self.step_plan_history(false, cx) {
             return;
         }
+        // The newer of the last delete and the last move or pin.
+        let moved_at = self.board.read(cx).last_arrangement_at();
+        let deleted_at = self.recently_deleted.as_ref().map(|d| d.at);
+        if moved_at.is_some() && (deleted_at.is_none() || moved_at > deleted_at) {
+            self.board.update(cx, |board, cx| {
+                board.undo_arrangement();
+                cx.notify();
+            });
+            self.flash("Undid the last move", cx);
+            return;
+        }
         let Some(d) = self.recently_deleted.take() else {
             self.flash("Nothing to undo", cx);
             return;
@@ -5774,10 +5804,29 @@ impl Workspace {
             return;
         };
         self.board.update(cx, |board, cx| {
+            board.remember_arrangement();
             if board.reswarm(id, action.0) {
                 cx.notify();
+            } else {
+                board.forget_arrangement();
             }
         });
+    }
+
+    fn move_session_by_key(&mut self, later: bool, cx: &mut Context<Self>) {
+        let moved = self
+            .canvas
+            .update(cx, |c, cx| c.move_selected_session(later, cx));
+        if !moved {
+            self.flash(
+                if later {
+                    "Already last in its group"
+                } else {
+                    "Already first in its group"
+                },
+                cx,
+            );
+        }
     }
 
     fn move_to_new_swarm(
@@ -6881,6 +6930,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::ask_aside))
             .on_action(cx.listener(Self::refresh_note))
             .on_action(cx.listener(Self::toggle_pin))
+            .on_action(
+                cx.listener(|this, _: &crate::commands::MoveSessionEarlier, _, cx| {
+                    this.move_session_by_key(false, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::MoveSessionLater, _, cx| {
+                    this.move_session_by_key(true, cx)
+                }),
+            )
             .on_action(cx.listener(Self::review_changes))
             .on_action(cx.listener(Self::merge_reviewed))
             .on_action(cx.listener(Self::remove_reviewed_worktree))

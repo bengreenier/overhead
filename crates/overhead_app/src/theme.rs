@@ -35,9 +35,11 @@ impl Theme {
             c
         };
         // The category standard (Zed / Raycast bar): graphite neutrals,
-        // hairline borders, one blue accent that also means "running";
-        // amber only for "needs you", red only for "failed"; finished work
-        // reads neutral. Text colours are ≥4.5:1 on every surface.
+        // hairline borders; blue only for "running", amber only for "needs
+        // you", red only for "failed"; finished work reads neutral. The
+        // accent (controls, links, focus) is a light neutral: when it was
+        // the running blue, a ▶ Start beside a swarm read as a loop already
+        // working. Text colours are ≥4.5:1 on every surface.
         Self {
             background: rgb(0x16171a).into(),
             grid: a(0xffffff, 0.09),
@@ -48,7 +50,7 @@ impl Theme {
             text: rgb(0xe8e9eb).into(),
             text_muted: rgb(0xa9adb4).into(),
             text_faint: rgb(0x8c9098).into(),
-            accent: rgb(0x5b9cff).into(),
+            accent: rgb(0xcfd2d7).into(),
             selection: rgb(0xe8e9eb).into(),
             backdrop: a(0x000000, 0.55),
             terminal_bg: rgb(0x121316).into(),

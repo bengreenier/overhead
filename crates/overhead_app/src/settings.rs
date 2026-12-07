@@ -182,6 +182,8 @@ pub enum BoolSetting {
 /// A single change to [`Settings`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingChange {
+    /// The one-time "drag a header to arrange" tip has been shown.
+    SeenDragHint,
     Toggle(BoolSetting),
     Grouping(usize),
     Flow(ClusterFlow),
@@ -242,6 +244,10 @@ pub struct Settings {
     /// the bundled copy. `$OVERHEAD_AGENT` still wins over this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_command: Option<String>,
+    /// The one-time tip about arranging (dragging headers, pinning) was
+    /// shown; not a setting anyone picks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seen_drag_hint: bool,
     /// OS notifications when a branch needs input or a loop finishes, while
     /// the window isn't active.
     pub notifications: bool,
@@ -328,6 +334,7 @@ impl Default for Settings {
             cleanup_worktrees: true,
             merge_winner: false,
             agent_command: None,
+            seen_drag_hint: false,
             notifications: true,
             visible_turns: 3,
             branch_height: crate::layout::LayoutConfig::default().max_entries_height,
@@ -467,6 +474,7 @@ impl Settings {
             SettingChange::AgentCommand(c) => {
                 self.agent_command = c.filter(|c| !c.trim().is_empty());
             }
+            SettingChange::SeenDragHint => self.seen_drag_hint = true,
             SettingChange::Shortcut(id, change) => {
                 crate::keymap::change(&mut self.keybindings, id, &change);
             }
@@ -496,6 +504,7 @@ impl Settings {
             SettingChange::JevProvider(p) => self.jev_provider == p,
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
+            SettingChange::SeenDragHint => self.seen_drag_hint,
             SettingChange::Shortcut(..) | SettingChange::ResetShortcuts => false,
         }
     }
@@ -1886,7 +1895,8 @@ fn download_note(settings: &Settings, theme: &Theme, cx: &App) -> Option<gpui::A
             None => match outside_update(cx) {
                 Some((current, new)) => Some(note(
                     format!("This Claude adapter is {current}; {new} is out. Downloading puts {new} in overhead's data folder and switches to it; the one you have now is left where it is."),
-                    theme.status(crate::model::Status::Waiting),
+                    // Neutral: amber means an agent is waiting on you.
+                    theme.text,
                 )),
                 None => crate::agent_download::downloaded(&data_dir).is_empty().then(|| {
                     note(

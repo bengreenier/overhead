@@ -131,7 +131,7 @@ keys in a focused terminal ──► Workspace::terminal_key ──► key_bytes
 
 The canvas draws the same scene at three levels of detail (`canvas.rs`):
 
-- **zoom ≥ `LOD_ZOOM` (0.6):** full cards: entries, markdown, terminals.
+- **zoom ≥ `LOD_ZOOM` (0.65):** full cards: entries, markdown, terminals.
 - **`FAR_ZOOM` (0.22) ≤ zoom < 0.45:** branches as dots with labels under
   them; cluster titles at a fixed screen size (`LOD_TEXT`).
 - **zoom < `FAR_ZOOM`:** branch dots only.

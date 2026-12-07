@@ -1176,12 +1176,25 @@ pub fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The order sessions are in and where each sits (swarm, pinned), taken
+/// before a move so it can be undone.
+#[derive(Clone, Debug)]
+struct Arrangement {
+    order: Vec<SessionId>,
+    places: Vec<(SessionId, Option<SwarmId>, bool)>,
+    at: std::time::Instant,
+}
+
 /// Everything on the canvas.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Board {
     pub swarms: Vec<Swarm>,
     pub worktrees: Vec<Worktree>,
     pub sessions: Vec<Session>,
+    /// How sessions were arranged before each recent move or pin, newest
+    /// last (⌘Z takes them back). Not saved.
+    #[serde(skip)]
+    arrangements: Vec<Arrangement>,
     /// Next node id to hand out; derived from the tree, not stored.
     #[serde(skip)]
     next_node: u64,
@@ -1381,6 +1394,7 @@ impl Board {
             swarms,
             worktrees,
             sessions,
+            arrangements: Vec::new(),
             next_node: 0,
             subagent_binds: Vec::new(),
             missing_worktrees: Default::default(),
@@ -2373,12 +2387,110 @@ impl Board {
         }
     }
 
+    /// Remember how sessions are arranged now, before moving or pinning
+    /// one (the last 30 are kept).
+    pub fn remember_arrangement(&mut self) {
+        self.arrangements.push(Arrangement {
+            order: self.sessions.iter().map(|s| s.id).collect(),
+            places: self
+                .sessions
+                .iter()
+                .map(|s| (s.id, s.swarm, s.pinned))
+                .collect(),
+            at: std::time::Instant::now(),
+        });
+        if self.arrangements.len() > 30 {
+            self.arrangements.remove(0);
+        }
+    }
+
+    /// Drop the arrangement just remembered (the move it was for didn't
+    /// change anything).
+    pub fn forget_arrangement(&mut self) {
+        self.arrangements.pop();
+    }
+
+    /// When the newest undoable arrangement was taken.
+    pub fn last_arrangement_at(&self) -> Option<std::time::Instant> {
+        self.arrangements.last().map(|a| a.at)
+    }
+
+    /// Put sessions back as the newest remembered arrangement had them:
+    /// order, swarm and pin. Sessions made since keep their places after
+    /// the rest. Returns whether there was one.
+    pub fn undo_arrangement(&mut self) -> bool {
+        let Some(a) = self.arrangements.pop() else {
+            return false;
+        };
+        let rank = |id: SessionId| a.order.iter().position(|o| *o == id).unwrap_or(usize::MAX);
+        self.sessions.sort_by_key(|s| rank(s.id));
+        for (id, swarm, pinned) in a.places {
+            if let Some(s) = self.session_mut(id) {
+                s.swarm = swarm;
+                s.pinned = pinned;
+            }
+        }
+        true
+    }
+
     /// Pin a session first in its group, or unpin it. Returns its new state
     /// (`None`: no such session).
     pub fn toggle_pin(&mut self, id: SessionId) -> Option<bool> {
         let s = self.session_mut(id)?;
         s.pinned = !s.pinned;
         Some(s.pinned)
+    }
+
+    /// Reorder `id` among `group` (the sessions of its group, `id`
+    /// included): just before `before`, else just after `after`. Only the
+    /// places in the board's order those sessions already hold change
+    /// hands, so no other session moves, and neither do the groups (they're
+    /// laid out in order of their first session). Returns whether it moved.
+    pub fn reorder_within(
+        &mut self,
+        group: &[SessionId],
+        id: SessionId,
+        before: Option<SessionId>,
+        after: Option<SessionId>,
+    ) -> bool {
+        if before == Some(id) || after == Some(id) {
+            return false;
+        }
+        let slots: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| group.contains(&s.id))
+            .map(|(i, _)| i)
+            .collect();
+        let mut order: Vec<SessionId> = slots.iter().map(|&i| self.sessions[i].id).collect();
+        let Some(from) = order.iter().position(|s| *s == id) else {
+            return false;
+        };
+        let old = order.clone();
+        order.remove(from);
+        let at =
+            |a: Option<SessionId>, o: &[SessionId]| a.and_then(|a| o.iter().position(|s| *s == a));
+        let index = match (at(before, &order), at(after, &order)) {
+            (Some(i), _) => i,
+            (None, Some(i)) => i + 1,
+            (None, None) => order.len(),
+        };
+        order.insert(index, id);
+        if order == old {
+            return false;
+        }
+        let mut taken: Vec<Option<Session>> = slots
+            .iter()
+            .map(|&i| Some(self.sessions[i].clone()))
+            .collect();
+        for (slot, want) in slots.iter().zip(&order) {
+            let k = old.iter().position(|o| o == want).expect("same members");
+            if let Some(s) = taken[k].take() {
+                self.sessions[*slot] = s;
+            }
+        }
+        true
     }
 
     /// Move a session in the board's order, which is the order sessions
@@ -3331,6 +3443,43 @@ impl gpui::EventEmitter<BoardEvent> for Board {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reordering_within_a_group_leaves_everyone_else_in_place() {
+        let mut board = crate::mock::board();
+        let ids: Vec<SessionId> = board.sessions.iter().map(|s| s.id).collect();
+        // A "group" of the first and third: the second must not move.
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        assert!(board.reorder_within(&[a, c], a, None, Some(c)));
+        let now: Vec<SessionId> = board.sessions.iter().map(|s| s.id).collect();
+        assert_eq!(&now[..3], &[c, b, a]);
+        assert_eq!(&now[3..], &ids[3..]);
+        assert!(
+            !board.reorder_within(&[a, c], a, None, Some(c)),
+            "already there"
+        );
+    }
+
+    #[test]
+    fn arrangements_undo_moves_pins_and_swarms() {
+        let mut board = crate::mock::board();
+        let order = |b: &Board| b.sessions.iter().map(|s| s.id).collect::<Vec<_>>();
+        let start = order(&board);
+        let (a, c) = (start[0], start[2]);
+        let swarm_c = board.session(c).unwrap().swarm;
+        board.remember_arrangement();
+        board.move_session(c, Some(a), None);
+        board.remember_arrangement();
+        board.toggle_pin(a);
+        board.reswarm(a, None);
+        assert!(board.undo_arrangement());
+        assert!(!board.session(a).unwrap().pinned);
+        assert_eq!(board.session(c).unwrap().swarm, swarm_c);
+        assert_ne!(order(&board), start, "the move is still there");
+        assert!(board.undo_arrangement());
+        assert_eq!(order(&board), start);
+        assert!(!board.undo_arrangement(), "nothing left");
+    }
+
     #[test]
     fn sessions_move_before_after_or_to_the_end() {
         let mut board = crate::mock::board();

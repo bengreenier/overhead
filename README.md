@@ -270,7 +270,8 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 | ⌘E / ⌘V | in a terminal: back to the canvas / paste |
 | ⌘C | copy: the selected branch's latest reply, or a terminal's selection (drag; double/triple-click for words/lines). Hover an entry for "⧉ copy" |
 | ⌘⇧L | plan the selected swarm's loop (toggle) |
-| ⌘Z / ⌘⇧Z | undo a delete or plan edit / redo a plan edit |
+| ⌘Z / ⌘⇧Z | undo a delete, move, pin or plan edit / redo a plan edit |
+| ⌘⌥↑ / ⌘⌥↓ | move the selected session earlier / later in its group |
 | ⌘F / ⌘G / ⌘⇧G | find on the board / next / previous |
 | ← ↑ → ↓ | move between branches on the canvas |
 | ⌘, | settings (a window of its own; esc or ⌘W closes it) |
