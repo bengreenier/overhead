@@ -1332,6 +1332,8 @@ Built (`labels.rs`, `place_labels` in canvas.rs):
 - Verified in the demo at 23/28/35/44%: no overlaps; Proposal A/B/C step
   to their short forms at 23%; hover shows "Proposal B · 401
   interceptor".
+- Merged as #195 (2026-12-07, 3c09955): check.sh OK on main (380/382),
+  pr_validation dispatched on main, app reinstalled.
 
 ## Critique #2 fixes (2026-12-07)
 
