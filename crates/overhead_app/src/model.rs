@@ -1195,6 +1195,10 @@ pub struct Board {
     /// last (⌘Z takes them back). Not saved.
     #[serde(skip)]
     arrangements: Vec<Arrangement>,
+    /// Arrangements ⌘Z took back, newest last (⇧⌘Z puts them back again).
+    /// A new move clears them. Not saved.
+    #[serde(skip)]
+    undone_arrangements: Vec<Arrangement>,
     /// Next node id to hand out; derived from the tree, not stored.
     #[serde(skip)]
     next_node: u64,
@@ -1395,6 +1399,7 @@ impl Board {
             worktrees,
             sessions,
             arrangements: Vec::new(),
+            undone_arrangements: Vec::new(),
             next_node: 0,
             subagent_binds: Vec::new(),
             missing_worktrees: Default::default(),
@@ -2387,10 +2392,9 @@ impl Board {
         }
     }
 
-    /// Remember how sessions are arranged now, before moving or pinning
-    /// one (the last 30 are kept).
-    pub fn remember_arrangement(&mut self) {
-        self.arrangements.push(Arrangement {
+    /// How sessions are arranged right now.
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
             order: self.sessions.iter().map(|s| s.id).collect(),
             places: self
                 .sessions
@@ -2398,10 +2402,31 @@ impl Board {
                 .map(|s| (s.id, s.swarm, s.pinned))
                 .collect(),
             at: std::time::Instant::now(),
-        });
+        }
+    }
+
+    /// Put sessions as `a` had them: order, swarm and pin. Sessions made
+    /// since keep their places after the rest.
+    fn apply_arrangement(&mut self, a: Arrangement) {
+        let rank = |id: SessionId| a.order.iter().position(|o| *o == id).unwrap_or(usize::MAX);
+        self.sessions.sort_by_key(|s| rank(s.id));
+        for (id, swarm, pinned) in a.places {
+            if let Some(s) = self.session_mut(id) {
+                s.swarm = swarm;
+                s.pinned = pinned;
+            }
+        }
+    }
+
+    /// Remember how sessions are arranged now, before moving or pinning
+    /// one (the last 30 are kept). A new move ends the redo trail.
+    pub fn remember_arrangement(&mut self) {
+        let now = self.arrangement();
+        self.arrangements.push(now);
         if self.arrangements.len() > 30 {
             self.arrangements.remove(0);
         }
+        self.undone_arrangements.clear();
     }
 
     /// Drop the arrangement just remembered (the move it was for didn't
@@ -2415,21 +2440,27 @@ impl Board {
         self.arrangements.last().map(|a| a.at)
     }
 
-    /// Put sessions back as the newest remembered arrangement had them:
-    /// order, swarm and pin. Sessions made since keep their places after
-    /// the rest. Returns whether there was one.
+    /// Put sessions back as the newest remembered arrangement had them,
+    /// keeping how they are now for redo. Returns whether there was one.
     pub fn undo_arrangement(&mut self) -> bool {
         let Some(a) = self.arrangements.pop() else {
             return false;
         };
-        let rank = |id: SessionId| a.order.iter().position(|o| *o == id).unwrap_or(usize::MAX);
-        self.sessions.sort_by_key(|s| rank(s.id));
-        for (id, swarm, pinned) in a.places {
-            if let Some(s) = self.session_mut(id) {
-                s.swarm = swarm;
-                s.pinned = pinned;
-            }
-        }
+        let now = self.arrangement();
+        self.undone_arrangements.push(now);
+        self.apply_arrangement(a);
+        true
+    }
+
+    /// Put back the arrangement the last undo took away. Returns whether
+    /// there was one.
+    pub fn redo_arrangement(&mut self) -> bool {
+        let Some(a) = self.undone_arrangements.pop() else {
+            return false;
+        };
+        let now = self.arrangement();
+        self.arrangements.push(now);
+        self.apply_arrangement(a);
         true
     }
 
@@ -3478,6 +3509,18 @@ mod tests {
         assert!(board.undo_arrangement());
         assert_eq!(order(&board), start);
         assert!(!board.undo_arrangement(), "nothing left");
+
+        // Redo walks forward again, and a new move ends the trail.
+        assert!(board.redo_arrangement());
+        assert_ne!(order(&board), start, "the move is back");
+        assert!(!board.session(a).unwrap().pinned, "the pin isn't yet");
+        assert!(board.redo_arrangement());
+        assert!(board.session(a).unwrap().pinned);
+        assert!(!board.redo_arrangement(), "nothing left to redo");
+        assert!(board.undo_arrangement());
+        board.remember_arrangement();
+        board.toggle_pin(c);
+        assert!(!board.redo_arrangement(), "a new move clears redo");
     }
 
     #[test]

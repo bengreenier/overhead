@@ -7198,9 +7198,24 @@ impl Render for Workspace {
                 this.show_dry_run(cx);
             }))
             .on_action(cx.listener(|this, _: &crate::commands::RedoPlan, _, cx| {
-                if !this.step_plan_history(true, cx) {
-                    this.flash("Nothing to redo", cx);
+                if this.step_plan_history(true, cx) {
+                    return;
                 }
+                let redone = this.board.update(cx, |board, cx| {
+                    let redone = board.redo_arrangement();
+                    if redone {
+                        cx.notify();
+                    }
+                    redone
+                });
+                this.flash(
+                    if redone {
+                        "Redid the move"
+                    } else {
+                        "Nothing to redo"
+                    },
+                    cx,
+                );
             }))
             .on_action(
                 cx.listener(|this, _: &crate::commands::DeletePlanStep, _, cx| {

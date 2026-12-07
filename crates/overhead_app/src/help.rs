@@ -304,21 +304,7 @@ impl Render for HelpOverlay {
                             .child(shortcuts),
                     )
                     // More below: the sheet fades out at the bottom.
-                    .when(more_below, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(40.))
-                                .bg(gpui::linear_gradient(
-                                    180.,
-                                    gpui::linear_color_stop(theme.background.opacity(0.), 0.),
-                                    gpui::linear_color_stop(theme.background, 1.),
-                                )),
-                        )
-                    }),
+                    .when(more_below, |d| d.child(crate::theme::more_below(&theme))),
             );
         div()
             .id("help-overlay")

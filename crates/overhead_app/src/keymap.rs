@@ -179,7 +179,7 @@ pub fn shortcuts() -> Vec<Shortcut> {
         ),
         shortcut!(
             "redo",
-            "Redo plan edit",
+            "Redo move or plan edit",
             ["cmd-shift-z"],
             workspace,
             RedoPlan
