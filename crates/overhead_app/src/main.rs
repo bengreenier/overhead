@@ -21,6 +21,7 @@ mod help;
 mod input;
 mod jev;
 mod keymap;
+mod labels;
 mod layout;
 mod loop_library;
 mod loops;

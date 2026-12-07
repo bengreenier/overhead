@@ -1288,6 +1288,51 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Zoomed-out truncation: options (2026-12-07, discussion only)
+
+User: truncation across zoom levels still feels weird; wants a balance
+between overload and uselessly cut names. Inventory of what we do now
+(canvas.rs):
+- Five cutters, each with its own guessed glyph width: `fit_words` 0.52em,
+  `shorten`/`text_fits` 0.55em, `wrap_name` 0.58em, session titles
+  0.55×0.92. None measure, so names get cut while there's still room, or
+  run over the edge.
+- Each cuts differently: session titles mid-word ("Review auth/to…"),
+  branch names wrap to 2 lines at words, previews cut at a word, paths cut
+  from the front, cluster/session names hidden (hover) under 10 chars.
+- Room is decided per item (card width / `caption_width` / `title_width`),
+  so the same name flips full → cut → hidden as you zoom, with no
+  hysteresis.
+Options offered: (A) measure with the text system, one `fit_text`;
+(B) one cutting policy; (C) a short-form ladder (full → part before "·" →
+hidden) instead of cutting; (D) map-style labels placed by priority that
+drop instead of shrinking; (E) hysteresis at the zoom thresholds.
+Recommended A + C + D (E is cheap and comes with it). User: "do it all
+as you propose".
+
+Built (`labels.rs`, `place_labels` in canvas.rs):
+- [x] A: `GlyphWidths` measures with the font's advances (cached per
+      char, regular and medium); the five guessers (`fit_words`,
+      `wrap_name`, `shorten`, `shorten_path`, title/caption estimates)
+      are gone.
+- [x] C: `labels::forms`: whole → two lines (balanced, broken at " · ",
+      dot dropped) → part before " · " → path tails → hidden. With hover
+      titles off, a word cut with "…" is the last rung (the setting's
+      meaning).
+- [x] D: `Plan::place` places by priority (needs you, selected, failed,
+      running, idle, done; titles before branch names), in a 96px grid,
+      avoiding other stars. State words are reserved first (a done
+      branch's "done" was run over); chips are added afterwards via
+      `Plan::grow` (they had cost "Review auth/tokens" its name).
+      Previews go in a second pass in what room names left.
+- [x] E: `GROW_SLACK` 6px to grow back to a longer form than last frame.
+- [x] Group names use the same ladder (no more `.truncate()` zoomed out).
+- Not changed: full-size card/group headers still use gpui's truncate
+  (left-aligned, ≥65% zoom); terminal star lines are mono excerpts.
+- Verified in the demo at 23/28/35/44%: no overlaps; Proposal A/B/C step
+  to their short forms at 23%; hover shows "Proposal B · 401
+  interceptor".
+
 ## Critique #2 fixes (2026-12-07)
 
 Merged as #193 (2026-12-06); main checks green (368/370 tests), CI validation passed, app reinstalled.
@@ -1383,6 +1428,7 @@ User: "fix em all". Built on `review/reddit-5`:
       contrasts its track (was text-on-accent, near-invisible in light).
 - Docs: README hero/overview recaptured + light.png row, DESIGN.md light
   tokens and the new rules.
+- Merged as #194 (2026-12-07); main checks green (372/374), CI validation passed, app reinstalled.
 - Known: macOS draws the title bar in the system's appearance, so forcing
   Light on a dark Mac leaves a dark title bar (Match system agrees).
 
