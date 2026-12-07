@@ -1383,6 +1383,7 @@ User: "fix em all". Built on `review/reddit-5`:
       contrasts its track (was text-on-accent, near-invisible in light).
 - Docs: README hero/overview recaptured + light.png row, DESIGN.md light
   tokens and the new rules.
+- Merged as #194 (2026-12-07); main checks green (372/374), CI validation passed, app reinstalled.
 - Known: macOS draws the title bar in the system's appearance, so forcing
   Light on a dark Mac leaves a dark title bar (Match system agrees).
 
