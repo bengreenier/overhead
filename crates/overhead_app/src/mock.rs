@@ -411,6 +411,7 @@ pub fn board() -> Board {
     ];
 
     let forked_agent = Session {
+        pinned: false,
         id: SessionId(1),
         title: "Design token refresh".into(),
         status: Status::Running,
@@ -441,6 +442,7 @@ pub fn board() -> Board {
     };
 
     let nested_fork_agent = Session {
+        pinned: false,
         id: SessionId(2),
         title: "Migrate stored sessions".into(),
         status: Status::Running,
@@ -483,6 +485,7 @@ pub fn board() -> Board {
     };
 
     let reviewer = Session {
+        pinned: false,
         id: SessionId(3),
         title: "Review auth/tokens".into(),
         status: Status::Idle,
@@ -501,6 +504,7 @@ pub fn board() -> Board {
     };
 
     let perf_agent = Session {
+        pinned: false,
         id: SessionId(4),
         title: "Profile cold start".into(),
         status: Status::Running,
@@ -516,6 +520,7 @@ pub fn board() -> Board {
     };
 
     let perf_terminal = Session {
+        pinned: false,
         id: SessionId(5),
         title: "bench".into(),
         status: Status::Running,
@@ -531,6 +536,7 @@ pub fn board() -> Board {
     };
 
     let loose_terminal = Session {
+        pinned: false,
         id: SessionId(6),
         title: "scratch".into(),
         status: Status::Idle,

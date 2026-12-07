@@ -147,7 +147,12 @@ pub fn build_clusters(board: &Board, levels: &[GroupKey]) -> Cluster {
 
 fn fill(cluster: &mut Cluster, sessions: &[&Session], levels: &[GroupKey]) {
     let Some((&level, rest)) = levels.split_first() else {
-        cluster.sessions = sessions.iter().map(|s| s.id).collect();
+        // Pinned sessions first, each side keeping the board's order. Only
+        // here, at the innermost group: pinning one doesn't pull its whole
+        // swarm to the top of the canvas.
+        let pinned = sessions.iter().filter(|s| s.pinned);
+        let rest = sessions.iter().filter(|s| !s.pinned);
+        cluster.sessions = pinned.chain(rest).map(|s| s.id).collect();
         return;
     };
 
@@ -220,6 +225,44 @@ mod empty_swarm_tests {
 mod tests {
     use super::*;
     use crate::mock;
+
+    #[test]
+    fn pinned_sessions_lead_their_group_without_moving_groups() {
+        let mut board = crate::mock::board();
+        let levels = [GroupKey::Swarm, GroupKey::Worktree];
+        fn leaves(c: &Cluster, out: &mut Vec<Vec<crate::model::SessionId>>) {
+            if c.children.is_empty() {
+                out.push(c.sessions.clone());
+            }
+            for child in &c.children {
+                leaves(child, out);
+            }
+        }
+        let keys = |b: &Board| {
+            build_clusters(b, &levels)
+                .children
+                .iter()
+                .map(|c| c.key)
+                .collect::<Vec<_>>()
+        };
+        let before_keys = keys(&board);
+        let mut groups = Vec::new();
+        leaves(&build_clusters(&board, &levels), &mut groups);
+        let group = groups
+            .iter()
+            .find(|g| g.len() >= 2)
+            .expect("a group of two")
+            .clone();
+        let last = *group.last().unwrap();
+        assert_eq!(board.toggle_pin(last), Some(true));
+        let mut after = Vec::new();
+        leaves(&build_clusters(&board, &levels), &mut after);
+        let moved = after.iter().find(|g| g.contains(&last)).unwrap();
+        assert_eq!(moved[0], last, "pinned first");
+        assert_eq!(moved.len(), group.len());
+        assert_eq!(keys(&board), before_keys, "groups keep their order");
+        assert_eq!(board.toggle_pin(last), Some(false));
+    }
 
     #[test]
     fn swarm_then_worktree_nests_two_levels() {

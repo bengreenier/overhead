@@ -60,8 +60,10 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
   terminal's) shows the open hand; dragging it moves the session within its
   group or into another swarm. Where it would land is a 3px accent line,
   with a raised chip by the pointer saying what happens (or why it can't:
-  a session stays in its worktree). Auto-layout still places everything;
-  the drag only changes the order it follows.
+  a session stays in its worktree). Zoomed out, the band its title floats
+  in is the handle. Auto-layout still places everything; the drag only
+  changes the order it follows. A pinned session leads its group and says
+  "pinned" (faint) after its title.
 - **The top bar says what it costs** (the board's total, by swarm on hover)
   and names an adapter update as a quiet "update" link beside the agent,
   never a sentence across the bar.

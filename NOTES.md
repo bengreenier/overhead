@@ -1288,6 +1288,26 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Arrange anywhere + pin (2026-12-07)
+
+User picked from "what next": 2 drag at every zoom, 3 pin, then 4 a fresh
+critique. Built on `feat/arrange-anywhere`:
+- Drag works at every zoom: `session_handle` is the first card's header at
+  full size, else (compact layout) the band the title floats in; zoomed
+  out an invisible hand-cursor strip marks it. Verified at 25%.
+- Pin: `Session::pinned` (serde default, skipped when false),
+  `Board::toggle_pin`, `TogglePin` (⌘K "Pin/Unpin session", hover toolbar
+  "pin"/"unpin" on the first card), "pinned" after the title. Pinned
+  sessions lead only their innermost group (`grouping::fill`), so groups
+  keep their order. Test: `pinned_sessions_lead_their_group_without_moving_groups`.
+- Critique #2 (native, design review only): 31/40 (was 30). P2: blue is
+  both accent (Start, links, toolbar, update, drop line) and running;
+  amber adapter note in Settings; drag/pin invisible until tried. P3: 60%
+  body ~8px; middle band cuts branch names. Also: no ⌘Z for moves.
+- Known edge (from #190, not fixed): with "compact zoomed out" off, the
+  zoomed-out session title floats over the first dot (agent sessions have
+  no title band at full-size layout).
+
 ## Reddit-style review, round 4 (2026-12-07)
 
 Written as an /r/dev post from fresh screenshots after Graphite (#188) and
