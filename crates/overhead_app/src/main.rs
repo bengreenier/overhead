@@ -341,6 +341,9 @@ fn main() {
 /// Set the theme the appearance setting asks for (with "Match system", the
 /// system's light or dark mode right now); a no-op when it's already set.
 pub(crate) fn apply_theme(cx: &mut App) {
+    // The window's own chrome (title bar, menus) first: with "Match system"
+    // the app stops forcing a look, so the read below sees the system's.
+    set_native_appearance(cx.global::<Settings>().appearance);
     let system_light = matches!(
         cx.window_appearance(),
         gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
@@ -352,3 +355,27 @@ pub(crate) fn apply_theme(cx: &mut App) {
     cx.set_global(Theme::for_light(light));
     cx.refresh_windows();
 }
+
+/// Force macOS's own window chrome to the chosen look, so a light board
+/// doesn't sit under a dark title bar (or the reverse); `None` follows the
+/// system.
+#[cfg(target_os = "macos")]
+fn set_native_appearance(appearance: settings::Appearance) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let name = match appearance {
+        settings::Appearance::Dark => Some(unsafe { NSAppearanceNameDarkAqua }),
+        settings::Appearance::Light => Some(unsafe { NSAppearanceNameAqua }),
+        settings::Appearance::System => None,
+    };
+    let forced = name.and_then(NSAppearance::appearanceNamed);
+    NSApplication::sharedApplication(mtm).setAppearance(forced.as_deref());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_native_appearance(_: settings::Appearance) {}

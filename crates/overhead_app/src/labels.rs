@@ -377,6 +377,11 @@ impl Placed {
         self.named && !self.whole()
     }
 
+    /// It has a name and none of it shows.
+    pub fn dropped(&self) -> bool {
+        self.named && self.form.is_none()
+    }
+
     /// The name shows whole (no hover needed).
     pub fn whole(&self) -> bool {
         self.form.as_ref().is_some_and(|f| f.whole)

@@ -3619,6 +3619,9 @@ fn inner_title_fits(z: f32) -> bool {
     LayoutConfig::default().cluster_header * z >= size * 1.15 + 2.
 }
 
+/// The widest a far-out name may be under its star.
+const FAR_NAME_MAX: f32 = 160.;
+
 /// Where a far-out star's status word goes (its top-left): below the star,
 /// else above or to its right, whichever first covers no other star. None
 /// when each does (the ring still marks it, and the top bar counts it).
@@ -4761,6 +4764,64 @@ fn agent_details(session: &Session) -> Option<(String, Option<String>)> {
     Some((detail, cost))
 }
 
+/// The forms a session's model line can take, longest first, ending empty:
+/// "claude-opus-5-5 · 2 live branches" → "opus 5.5 · 2 live branches" →
+/// "opus 5.5 · 2 live" → "opus 5.5" → "".
+fn model_forms(detail: &str) -> Vec<String> {
+    let (model, rest) = match detail.split_once(" · ") {
+        Some((m, r)) => (m, Some(r)),
+        None => (detail, None),
+    };
+    let short = short_model(model);
+    let mut forms = vec![detail.to_string()];
+    if let Some(rest) = rest {
+        forms.push(format!("{short} · {rest}"));
+        if let Some(n) = rest.strip_suffix(" live branches") {
+            forms.push(format!("{short} · {n} live"));
+        }
+    }
+    forms.push(short);
+    forms.push(String::new());
+    forms.dedup();
+    forms
+}
+
+/// "claude-opus-5-5" → "opus 5.5", "claude-sonnet-4-20250514" → "sonnet 4";
+/// any other model name is already its own short form.
+fn short_model(model: &str) -> String {
+    let Some(rest) = model.strip_prefix("claude-") else {
+        return model.to_string();
+    };
+    let (mut words, mut version) = (Vec::new(), Vec::new());
+    for part in rest.split('-') {
+        if part.chars().all(|c| c.is_ascii_digit()) {
+            // A date stamp isn't part of the name.
+            if part.len() < 8 {
+                version.push(part);
+            }
+        } else {
+            words.push(part);
+        }
+    }
+    let mut short = words.join(" ");
+    if !version.is_empty() {
+        short.push(' ');
+        short.push_str(&version.join("."));
+    }
+    short
+}
+
+/// How wide the context meter draws: the bar, then "20% context".
+fn context_width(fraction: f32, z: f32, word: bool, widths: &dyn labels::Widths) -> f32 {
+    let pct = (fraction * 100.0).round() as u32;
+    let text = if word {
+        format!("{pct}% context")
+    } else {
+        format!("{pct}%")
+    };
+    27. * z + widths.width(&text, f32::from(legible(10., z)))
+}
+
 /// What the first branch of an agent session shows of the session in its
 /// header at full size: the title band there replaced a row above it.
 struct RootTitle<'a> {
@@ -4788,6 +4849,24 @@ fn marks_width(a: &crate::model::Annotation, z: f32) -> f32 {
     };
     let note = if a.note.is_empty() { 0. } else { 18. * z };
     chips + more + note
+}
+
+/// How wide `annotation_marks` draws, measured: what's left beside it is
+/// exact enough to choose the model's form by.
+fn marks_measured(a: &crate::model::Annotation, z: f32, widths: &dyn labels::Widths) -> f32 {
+    let all: Vec<&String> = a.labels.iter().chain(a.auto_labels.iter()).collect();
+    let mut parts: Vec<f32> = all
+        .iter()
+        .take(3)
+        .map(|l| widths.width(l, 10.5 * z) + 14. * z)
+        .collect();
+    if all.len() > 3 {
+        parts.push(widths.width(&format!("+{}", all.len() - 3), 10. * z));
+    }
+    if !a.note.is_empty() {
+        parts.push(widths.width("✎", 11. * z) + 6. * z);
+    }
+    parts.iter().sum::<f32>() + 4. * z * parts.len().saturating_sub(1) as f32
 }
 
 fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui::Div {
@@ -5344,7 +5423,13 @@ fn render_star(
                     d.children(lines(&name.text, theme.text))
                 }
             })
-            .child(div().whitespace_nowrap().text_color(color).child(word))
+            // A calm state word stays only with its name: alone, it sat
+            // beside a neighbour's name and read as part of it ("done
+            // Batch by created_at"). The dot's colour still says it.
+            .when(
+                !placed.dropped() || waiting || selected || frame.status == Status::Failed,
+                |d| d.child(div().whitespace_nowrap().text_color(color).child(word)),
+            )
             .when_some(words, |d, f| d.children(lines(&f.text, theme.text_faint)))
     });
 
@@ -5368,8 +5453,19 @@ fn render_star(
             // Under the star, unless another star is there (far out,
             // groups sit close): then above, right or left of it.
             let size = LOD_TEXT - 1.;
+            // Which branch it is, over the word, when a whole form of its
+            // name fits; "needs input" alone said something does, not what.
+            let name = labels::forms(&frame.label, size, FAR_NAME_MAX, 1, false, paint.widths)
+                .into_iter()
+                .next();
+            let line = size * 1.4;
             // Its box as drawn (the line is taller than the letters).
-            let (w, h) = (paint.widths.width(word, size) + 4., size * 1.4 + 2.);
+            let w = paint
+                .widths
+                .width(word, size)
+                .max(name.as_ref().map_or(0., |n| n.width))
+                + 4.;
+            let h = line * if name.is_some() { 2. } else { 1. } + 2.;
             let (x, y) = far_word_spot((sx, sy), core, (w, h), paint.stars)?;
             Some(
                 div()
@@ -5377,12 +5473,15 @@ fn render_star(
                     .left(px(x))
                     .top(px(y))
                     .w(px(w))
-                    .text_center()
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .whitespace_nowrap()
                     .font_family(UI_FONT)
                     .text_size(px(size))
-                    .text_color(color)
-                    .child(word),
+                    .line_height(px(line))
+                    .children(name.map(|n| div().text_color(theme.text).child(n.text)))
+                    .child(div().text_color(color).child(word)),
             )
         });
     let far_ring = (far && waiting).then(|| {
@@ -5642,7 +5741,10 @@ fn render_node(
     });
     // The first branch of an agent session carries the session: its title
     // (and labels) on the first line, the worktree, model and cost under it.
-    let context_meter = |fraction: f32| {
+    // On the session's first card the number says what it is ("20%
+    // context": the top bar's zoom is a percentage too); a fork's name row
+    // can't spare the word, and its tooltip says it.
+    let context_meter = |fraction: f32, word: bool| {
         let color = match crate::model::context_level(fraction) {
             crate::model::ContextLevel::Normal => theme.text_faint,
             crate::model::ContextLevel::High => theme.status(Status::Waiting),
@@ -5676,9 +5778,50 @@ fn render_node(
                 div()
                     .text_size(legible(10., z))
                     .text_color(color)
-                    .child(format!("{pct}%")),
+                    .child(if word {
+                        format!("{pct}% context")
+                    } else {
+                        format!("{pct}%")
+                    }),
             )
     };
+    // The model steps down to a short form, then leaves, instead of being
+    // cut ("claude-op" read as another model's name); the meter's word
+    // "context" gives way first, so the model keeps a form while one fits.
+    let model_line = root.map(|r| {
+        let size = f32::from(legible(11., z));
+        let gap = 6. * z;
+        let mut taken = 20. * z
+            + r.annotation
+                .map_or(0., |a| marks_measured(a, z, paint.widths) + gap)
+            + r.cost
+                .as_ref()
+                .map_or(0., |c| paint.widths.width(c, size) + gap);
+        if frame.worktree
+            && let Some(name) = paint.branch_name(frame)
+        {
+            taken +=
+                11. * z + paint.widths.width(name, size) + paint.widths.width("·", size) + 3. * gap;
+        }
+        let fit = |meter: f32| {
+            let room = frame.rect.w * z - taken - meter;
+            model_forms(&r.detail)
+                .into_iter()
+                .find(|f| paint.widths.width(f, size) <= room)
+                .unwrap_or_default()
+        };
+        match frame.context {
+            None => (fit(0.), true),
+            Some(f) => {
+                let with_word = fit(context_width(f, z, true, paint.widths) + gap);
+                if with_word.is_empty() {
+                    (fit(context_width(f, z, false, paint.widths) + gap), false)
+                } else {
+                    (with_word, true)
+                }
+            }
+        }
+    });
     let meta_row = root.map(|r| {
         div()
             .flex()
@@ -5703,8 +5846,20 @@ fn render_node(
             })
             // Labels before the model: they're the person's own words.
             .children(r.annotation.map(|a| annotation_marks(a, z, theme)))
-            .child(div().flex_1().min_w_0().truncate().child(r.detail.clone()))
-            .when_some(frame.context, |d, f| d.child(context_meter(f)))
+            .children(model_line.as_ref().map(|(shown, _)| {
+                div()
+                    .id(SharedString::from(format!("model-{session}")))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(*shown != r.detail, |d| {
+                        d.tooltip(crate::tooltip::tip(r.detail.clone()))
+                    })
+                    .child(shown.clone())
+            }))
+            .when_some(frame.context, |d, f| {
+                d.child(context_meter(f, model_line.as_ref().is_none_or(|m| m.1)))
+            })
             .when_some(r.cost.clone(), |d, cost| {
                 d.child(div().flex_none().text_color(theme.text_muted).child(cost))
             })
@@ -5799,7 +5954,7 @@ fn render_node(
                     .filter(|&f| {
                         crate::model::context_level(f) != crate::model::ContextLevel::Normal
                     })
-                    .map(context_meter),
+                    .map(|f| context_meter(f, false)),
             )
         })
         // While waiting on them, the status label says it instead.
@@ -7821,6 +7976,24 @@ fn context_candidates(rect: Rect, swarm: Rect) -> [Rect; 3] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_name_steps_down_whole_and_never_cut() {
+        assert_eq!(super::short_model("claude-opus-5-5"), "opus 5.5");
+        assert_eq!(super::short_model("claude-sonnet-4-20250514"), "sonnet 4");
+        assert_eq!(super::short_model("qwen3:8b"), "qwen3:8b");
+        assert_eq!(
+            super::model_forms("claude-opus-5-5 · 2 live branches"),
+            [
+                "claude-opus-5-5 · 2 live branches",
+                "opus 5.5 · 2 live branches",
+                "opus 5.5 · 2 live",
+                "opus 5.5",
+                "",
+            ]
+        );
+        assert_eq!(super::model_forms("qwen3:8b"), ["qwen3:8b", ""]);
+    }
+
     #[test]
     fn swarm_areas_grow_to_hold_their_titles() {
         let spot = |x: f32, need: f32| super::TitleSpot { x, top: 10., need };

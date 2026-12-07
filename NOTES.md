@@ -3446,3 +3446,16 @@ the model name ("claude-op") with no ellipsis; 23% leaves an orphan "done"
 beside a neighbour's name. P3: unlabeled "20%" context meter; 15% shows
 "needs input" without the session name. Snapshot in `.impeccable/critique/`.
 Awaiting the user's pick of what to fix.
+
+### Critique fixes (fix/critique-after-195)
+
+User chose all five, and "shorten, keep all" for the header.
+- Light/dark now sets NSApp's appearance (`set_native_appearance` in
+  main.rs), so the title bar matches; "Match system" passes nil first.
+- Root header: `model_forms`/`short_model` + measured room
+  (`marks_measured`, `context_width`); meter reads "20% context" when the
+  model still fits, else "20%" (tooltip says context). Verified: the demo's
+  main card shows "opus 5.5 · 20% · $1.01"; Review card "20% context".
+- 23%: a dropped name takes its calm state word with it (`Placed::dropped`).
+- 15%: needs-you/failed captions carry the branch name (FAR_NAME_MAX 160).
+- check.sh: CHECKS-OK (381/383).
