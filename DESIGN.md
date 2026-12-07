@@ -87,6 +87,13 @@ window's title bar is macOS's own and follows the system.
   measured from the font, never guessed. A label grows back to a longer
   form only with 6px to spare, so zooming doesn't flicker. Latest-words
   excerpts are the one thing cut with "…" (they're a glimpse, not a name).
+  A calm state word leaves with its name (alone it read as a neighbour's);
+  needs-you and failed keep theirs, and far out (dots only) they carry
+  their branch's name above the word. Full size, a card header's model
+  steps down the same way ("claude-opus-5-5" → "opus 5.5" → hidden, whole
+  on hover), and the meter's word "context" gives way before it.
+- **The window's chrome follows the theme.** The appearance setting sets
+  macOS's own title bar too; "Match system" leaves it to the system.
 - **Hover actions float.** A card header's actions (ask, changes,
   summarize) appear on hover as a small raised toolbar over the header's
   right end; hidden, they take no room from the branch's name. Shown, they

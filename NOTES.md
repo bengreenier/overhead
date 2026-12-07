@@ -1332,6 +1332,8 @@ Built (`labels.rs`, `place_labels` in canvas.rs):
 - Verified in the demo at 23/28/35/44%: no overlaps; Proposal A/B/C step
   to their short forms at 23%; hover shows "Proposal B · 401
   interceptor".
+- Merged as #195 (2026-12-07, 3c09955): check.sh OK on main (380/382),
+  pr_validation dispatched on main, app reinstalled.
 
 ## Critique #2 fixes (2026-12-07)
 
@@ -3435,3 +3437,25 @@ Landing notes:
 - Verified live (scratch data dirs, PATH=/usr/bin:/bin): fresh download →
   v0.114.0 running; a downloaded v0.113.0 in use → top-bar notice, Update →
   v0.114.0 running, v0.113.0 removed; present but unchosen → Use button.
+
+## Critique after #193-#195 (2026-12-07): 32/40, up from 31
+
+Native, design review only (demo at 35/23/15%, ⌘J at 100%, palette, ⌘/,
+light). P2: light theme keeps a dark window title bar; the root header clips
+the model name ("claude-op") with no ellipsis; 23% leaves an orphan "done"
+beside a neighbour's name. P3: unlabeled "20%" context meter; 15% shows
+"needs input" without the session name. Snapshot in `.impeccable/critique/`.
+Awaiting the user's pick of what to fix.
+
+### Critique fixes (fix/critique-after-195)
+
+User chose all five, and "shorten, keep all" for the header.
+- Light/dark now sets NSApp's appearance (`set_native_appearance` in
+  main.rs), so the title bar matches; "Match system" passes nil first.
+- Root header: `model_forms`/`short_model` + measured room
+  (`marks_measured`, `context_width`); meter reads "20% context" when the
+  model still fits, else "20%" (tooltip says context). Verified: the demo's
+  main card shows "opus 5.5 · 20% · $1.01"; Review card "20% context".
+- 23%: a dropped name takes its calm state word with it (`Placed::dropped`).
+- 15%: needs-you/failed captions carry the branch name (FAR_NAME_MAX 160).
+- check.sh: CHECKS-OK (381/383).
