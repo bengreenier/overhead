@@ -967,6 +967,16 @@ impl Render for Composer {
             ComposerMode::LoopText(_, crate::loops::TextField::JudgePrompt) => {
                 "What the judge is asked each round…"
             }
+            // Nothing to send to yet: an empty box read as broken.
+            ComposerMode::Reply | ComposerMode::Fork
+                if self.target(cx).is_none() && self.selected_terminal(cx).is_none() =>
+            {
+                if self.board.read(cx).sessions.is_empty() {
+                    "Start a session to have something to reply to"
+                } else {
+                    "Pick a branch on the canvas to reply to it"
+                }
+            }
             _ => "",
         };
         // Answering a form: name the field the text goes into.

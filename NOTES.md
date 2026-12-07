@@ -3461,3 +3461,21 @@ User chose all five, and "shorten, keep all" for the header.
 - check.sh: CHECKS-OK (381/383).
 
 #196 merged (a0dc42b): check.sh on main CHECKS-OK (381/383); install.sh done.
+pr_validation on main: success (run 47923558300).
+
+### Polish pass (fix/polish-pass)
+
+The five minor critique items:
+- ⇧⌘Z redoes moves/pins/reswarms too (`Board::redo_arrangement`; undo
+  keeps the arrangement it replaced; a new move clears redo). Plan edits
+  still win in planning mode. Keymap label "Redo move or plan edit".
+- Composer with nothing selected: placeholder "Pick a branch on the canvas
+  to reply to it" (empty board: "Start a session to have something to
+  reply to"). Submitting there still does nothing.
+- Light swarm tints: blue, teal, slate, olive (violet + rose went mauve on
+  the grey canvas). Dark tints unchanged.
+- ✎ has a tooltip: "Note: <first line, whole words, ≤60> · click to open".
+- ⌘/ and Settings share `theme::more_below`: taller fade + "More below ↓".
+- Verified by eye in the demo (dark/light, ⌘/, ⌘J→⌥⌘↓→⌘Z→⇧⌘Z flashes
+  "Redid the move", ✎ hover). check.sh CHECKS-OK (382/384).
+- shot.sh in scratchpad now maps `alt` to ⌥.

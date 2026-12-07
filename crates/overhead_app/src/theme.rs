@@ -127,11 +127,13 @@ impl Theme {
             selection: hex(0x1b1c20),
             backdrop: alpha(0x000000, 0.22),
             terminal_bg: hex(0xfbfbfc),
+            // Cool, quiet hues: on the grey canvas the violet and rose
+            // fills went mauve and read as a colour of their own.
             cluster_fills: vec![
                 alpha(0x3b6fd8, 0.05),
-                alpha(0x7a5cd6, 0.05),
                 alpha(0x2a9d84, 0.05),
-                alpha(0xd6577b, 0.045),
+                alpha(0x5a6b85, 0.06),
+                alpha(0x5f8f3e, 0.045),
             ],
             running: hex(0x2563d9),
             waiting: hex(0xa86400),
@@ -201,6 +203,30 @@ impl Theme {
             EntryKind::Notice => self.text_muted,
         }
     }
+}
+
+/// The fade over a scrolling sheet's bottom edge while there's more below
+/// (Settings, ⌘/). A fade alone was easy to miss, so it says so too.
+pub fn more_below(theme: &Theme) -> gpui::Div {
+    use gpui::{ParentElement, Styled, div, px};
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(56.))
+        .flex()
+        .items_end()
+        .justify_center()
+        .pb_1p5()
+        .bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(theme.background.opacity(0.), 0.),
+            gpui::linear_color_stop(theme.background, 0.75),
+        ))
+        .text_xs()
+        .text_color(theme.text_faint)
+        .child("More below ↓")
 }
 
 #[cfg(test)]

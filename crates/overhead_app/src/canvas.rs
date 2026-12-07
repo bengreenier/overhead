@@ -4913,12 +4913,37 @@ fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui
                     .text_color(theme.text_muted)
                     .cursor_pointer()
                     .hover(|d| d.text_color(theme.text).bg(theme.surface_raised))
+                    .tooltip(crate::tooltip::tip(note_tip(&a.note)))
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(Box::new(crate::commands::ToggleNote(subject)), cx)
                     })
                     .child("✎"),
             )
         })
+}
+
+/// What ✎ says on hover: that it's a note, how it starts, and that a
+/// click opens it (on its own the mark explained nothing).
+fn note_tip(note: &str) -> String {
+    const MAX: usize = 60;
+    let first = note
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let preview: String = if first.chars().count() > MAX {
+        // Whole words: a word cut short reads like a typo.
+        let cut: String = first.chars().take(MAX).collect();
+        let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+        format!("{}…", cut.trim_end())
+    } else {
+        first.to_string()
+    };
+    if preview.is_empty() {
+        "Note · click to open".to_string()
+    } else {
+        format!("Note: {preview} · click to open")
+    }
 }
 
 /// One label as a chip, in its own steady hue.
@@ -7976,6 +8001,19 @@ fn context_candidates(rect: Rect, swarm: Rect) -> [Rect; 3] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_note_mark_says_what_it_is() {
+        assert_eq!(
+            super::note_tip("\n  Keep the API frozen.\nMore."),
+            "Note: Keep the API frozen. · click to open"
+        );
+        let long = super::note_tip(&"word ".repeat(30));
+        assert!(long.ends_with("… · click to open"), "{long}");
+        assert!(long.chars().count() < 90, "{long}");
+        assert!(long.contains("word…"), "cut between words: {long}");
+        assert_eq!(super::note_tip("  "), "Note · click to open");
+    }
+
     #[test]
     fn a_model_name_steps_down_whole_and_never_cut() {
         assert_eq!(super::short_model("claude-opus-5-5"), "opus 5.5");
