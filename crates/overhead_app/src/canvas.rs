@@ -45,8 +45,11 @@ use crate::terminal::{CursorKind, Screen, Terminals};
 use crate::text::{GpuiTextMeasure, TextStyle, UI_FONT, mono_font};
 use crate::theme::Theme;
 
-/// Below this zoom (with level of detail on) cards render as outlines.
-const LOD_ZOOM: f32 = 0.45;
+/// Below this zoom (with level of detail on) branches are dots with their
+/// names and state instead of cards. At 60% a card's body text is ~8px; at
+/// the old 45% it was ~6px, cards no one could read in place of names one
+/// could.
+const LOD_ZOOM: f32 = 0.6;
 /// Screen-size text used when zoomed out, so labels stay legible.
 const LOD_TEXT: f32 = 11.0;
 /// Below this zoom the sky is stars only: no labels under the branches.
@@ -1419,8 +1422,15 @@ impl CanvasView {
             let (ax, ay) = self.local(event.position);
             let (wx, wy) = camera.to_world(ax, ay);
             let config = &self.layout_config;
+            let scene = &self.scene;
             let hit = self.hit_nodes.iter().rev().find_map(|(t, r)| {
-                let window = r.y + config.node_header + config.node_padding;
+                let header = scene
+                    .sessions
+                    .iter()
+                    .find(|f| f.id == t.session)
+                    .and_then(|f| f.nodes.iter().find(|n| n.id == t.node))
+                    .map_or(config.node_header, |n| n.header);
+                let window = r.y + header + config.node_padding;
                 (r.contains_point(wx, wy) && wy >= window).then_some(t)
             });
             let frame = hit.and_then(|t| {
@@ -1969,7 +1979,7 @@ impl Render for CanvasView {
                     let n = node?;
                     // Scroll the branch so the entry sits mid-window.
                     let at = entry_rect(config, n, 0.0, i)?;
-                    let offset = at.y - (n.rect.y + config.node_header + config.node_padding);
+                    let offset = at.y - (n.rect.y + n.header + config.node_padding);
                     let top = (offset - (n.entries_view - at.h) / 2.0).clamp(0.0, n.scroll_range());
                     set_scroll(&mut self.node_scroll, target.clone(), n, top);
                     entry_rect(config, n, top, i)
@@ -2688,7 +2698,7 @@ impl Render for CanvasView {
                             rect: a.rect.translate(card.rect.x, card.rect.y),
                             opacity: a.opacity * card.opacity,
                         };
-                        card_layer.extend(render_node(id, ghost, a, &paint));
+                        card_layer.extend(render_node(id, ghost, a, &paint, None));
                     }
                 }
             }
@@ -2703,6 +2713,7 @@ impl Render for CanvasView {
         // Lineage: a dashed arc from the branch whose agent started a
         // helper (board tools' spawn_agent) to the helper's trunk.
         let mut lineage: Vec<(Point<Pixels>, Point<Pixels>, Hsla)> = Vec::new();
+        let mut lineage_labels: Vec<(f32, f32)> = Vec::new();
         let board = self.board.read(cx);
         if intro.is_none() && !board.lineage.helpers.is_empty() {
             let at: HashMap<&Target, Rect> = hit_nodes.iter().map(|(t, r)| (t, *r)).collect();
@@ -2737,11 +2748,39 @@ impl Render for CanvasView {
                 } else {
                     0.45
                 };
-                lineage.push((start, end, theme.accent.opacity(alpha)));
+                // Neutral: blue means working. Named at its crest, so the
+                // arc says what it is.
+                lineage.push((start, end, theme.text_muted.opacity(alpha)));
+                if !paint.lod {
+                    let (x0, y0, x3, y3) = (
+                        f32::from(start.x),
+                        f32::from(start.y),
+                        f32::from(end.x),
+                        f32::from(end.y),
+                    );
+                    let bow = ((x3 - x0).abs() * 0.18).min(90. * z.max(0.3));
+                    lineage_labels.push(((x0 + x3) / 2., (y0 + y3) / 2. - bow * 0.75));
+                }
             }
         }
         // The open note, over everything (not zoomed out, not once empty).
         let mut popovers: Vec<AnyElement> = Vec::new();
+        for (x, y) in lineage_labels {
+            let size = (10. * z).max(10.);
+            popovers.push(
+                div()
+                    .absolute()
+                    .left(px(x - 40.))
+                    .top(px(y - size))
+                    .w(px(80.))
+                    .text_center()
+                    .text_size(px(size))
+                    .font_family(UI_FONT)
+                    .text_color(theme.text_faint)
+                    .child("started")
+                    .into_any_element(),
+            );
+        }
         if let Some(subject) = self.open_note
             && !paint.lod
             && intro.is_none()
@@ -2960,7 +2999,7 @@ fn push_session(
             let color = if frame.status.is_live() {
                 paint.theme.status(frame.status).opacity(0.85)
             } else {
-                paint.theme.text_muted.opacity(0.35)
+                paint.theme.text_muted.opacity(0.55)
             };
             let (start, end) = if paint.lod {
                 // Zoomed out: constellation lines, star to star, leaving
@@ -2994,14 +3033,23 @@ fn push_session(
             match lit {
                 Some(f) if f < 1.0 => {
                     let mid = point(end.x + (start.x - end.x) * f, end.y + (start.y - end.y) * f);
-                    let faint = paint.theme.text_muted.opacity(0.35);
+                    let faint = paint.theme.text_muted.opacity(0.55);
                     connectors.push((start, mid, faint.opacity(fade * a.opacity)));
                     connectors.push((mid, end, color.opacity(fade * a.opacity)));
                 }
                 _ => connectors.push((start, end, color.opacity(fade * a.opacity))),
             }
         }
-        out.extend(render_node(session.id, frame, *a, paint));
+        let root = (frame.parent.is_none() && !paint.lod)
+            .then(|| agent_details(session))
+            .flatten()
+            .map(|(detail, cost)| RootTitle {
+                title: session.title.clone().into(),
+                detail,
+                cost,
+                annotation: paint.annotation(crate::model::Subject::Session(session.id)),
+            });
+        out.extend(render_node(session.id, frame, *a, paint, root.as_ref()));
     }
     // Far out it's points of light under their swarm's name; session titles
     // join in the middle band.
@@ -3579,12 +3627,56 @@ fn render_cluster(
     // An untitled group (sessions outside any swarm) has no header row:
     // a bare "1 session" said nothing.
     let titled = !frame.title.is_empty();
+    // A group inside a swarm (a worktree): a small label naming it, not a
+    // second title row competing with the swarm's.
+    let inner = frame.path.len() > 1;
     placed(a, cam)
         .rounded(px(14. * z))
         // Not clipped: the nebula fades out past the cluster's edge.
         .font_family(UI_FONT)
         .children(nebula(frame, a, cam, theme).filter(|_| glow))
-        .when(titled, |d| {
+        .when(titled && inner, |d| {
+            let worktree = matches!(frame.key, ClusterKey::Worktree(Some(_)));
+            d.child(
+                div()
+                    .id(SharedString::from(format!("inner-{:?}", frame.path)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6. * z))
+                    .pl(px(16. * z + stick))
+                    .pr(px(16. * z))
+                    .pt(px(6. * z))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_size(px(12. * z))
+                    .when(worktree, |d| {
+                        d.child(
+                            gpui::svg()
+                                .path(crate::assets::GIT_ICON)
+                                .flex_none()
+                                .size(px(12. * z))
+                                .text_color(theme.text_muted),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_muted)
+                            .child(frame.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.text_faint)
+                            .child(crate::model::plural(frame.session_count, "session")),
+                    )
+                    // Where it lives, on hover (the full path was a second
+                    // headline).
+                    .when_some(frame.subtitle.clone(), |d, path| {
+                        d.tooltip(crate::tooltip::tip(path.to_string()))
+                    }),
+            )
+        })
+        .when(titled && !inner, |d| {
             d.child(
                 div()
                     .flex()
@@ -3753,31 +3845,7 @@ fn render_card(
 ) -> AnyElement {
     let z = cam.zoom;
     let (detail, cost) = match &session.body {
-        SessionBody::Agent(agent) => {
-            let live = agent.root.count_live();
-            let mut detail = agent.model.clone();
-            if live > 1 {
-                detail.push_str(&format!(" · {live} live branches"));
-            }
-            // Kept separate so a narrow card truncates the detail, not this.
-            // Not shown when it's a list-price guess for a local model.
-            let cost = agent
-                .root
-                .total_cost()
-                .filter(|_| !crate::backend::costs_are_estimates())
-                .map(|c| format!("${c:.2}"));
-            // The trunk's context fill, for the session at a glance.
-            let context = agent
-                .root
-                .usage
-                .and_then(|u| u.context_fraction())
-                .map(|f| format!("{}% ctx", (f * 100.0).round() as u32));
-            let cost = match (cost, context) {
-                (Some(c), Some(x)) => Some(format!("{c} · {x}")),
-                (c, x) => c.or(x),
-            };
-            (detail, cost)
-        }
+        SessionBody::Agent(_) => agent_details(session).unwrap_or_default(),
         SessionBody::Terminal(term) => {
             let mut detail = match term_view.and_then(|v| v.title.clone()) {
                 Some(title) => format!("{title} · {}", term.cwd),
@@ -3913,6 +3981,11 @@ fn render_card(
             .into_any_element();
     }
 
+    // At full size an agent session's title is in its first branch's
+    // header (`RootTitle`); its own card is only the area its branches share.
+    if agent {
+        return card.into_any_element();
+    }
     // Like a group header, a session running off the left edge keeps its
     // title on screen (stopping short of the card's right edge).
     let left = cam.to_screen(a.rect);
@@ -3984,6 +4057,42 @@ fn render_card(
         // Agent nodes are positioned separately (see `render_node`).
         SessionBody::Agent(_) => card.into_any_element(),
     }
+}
+
+/// A header's text size on screen: its size at this zoom, but never under
+/// 9px. Header text is one truncated line (never measured by layout), so
+/// its state stays readable down to `LOD_ZOOM`, where the box shrinks.
+fn legible(size: f32, z: f32) -> Pixels {
+    px((size * z).max(9.))
+}
+
+/// An agent session's model (and live branch count) and its cost, kept
+/// apart so a narrow header truncates the model, not the cost. No cost when
+/// it's a list-price guess for a local model.
+fn agent_details(session: &Session) -> Option<(String, Option<String>)> {
+    let SessionBody::Agent(agent) = &session.body else {
+        return None;
+    };
+    let live = agent.root.count_live();
+    let mut detail = agent.model.clone();
+    if live > 1 {
+        detail.push_str(&format!(" · {live} live branches"));
+    }
+    let cost = agent
+        .root
+        .total_cost()
+        .filter(|_| !crate::backend::costs_are_estimates())
+        .map(|c| format!("${c:.2}"));
+    Some((detail, cost))
+}
+
+/// What the first branch of an agent session shows of the session in its
+/// header at full size: the title band there replaced a row above it.
+struct RootTitle<'a> {
+    title: SharedString,
+    detail: String,
+    cost: Option<String>,
+    annotation: Option<&'a crate::model::Annotation>,
 }
 
 /// Label chips (the first few, then "+n") and ✎ when there's a note.
@@ -4059,7 +4168,8 @@ fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui
 
 /// One label as a chip, in its own steady hue.
 fn label_chip(label: &str, z: f32) -> gpui::Div {
-    let hue = label_hue(label);
+    // Neutral: on this board colour means state, and a hue per label put
+    // amber, red, green and blue chips beside the status dots.
     div()
         .flex_none()
         .px(px(6. * z))
@@ -4068,23 +4178,12 @@ fn label_chip(label: &str, z: f32) -> gpui::Div {
         .items_center()
         .rounded(px(9. * z))
         .border_1()
-        .border_color(gpui::hsla(hue, 0.55, 0.62, 0.35))
-        .bg(gpui::hsla(hue, 0.55, 0.55, 0.14))
+        .border_color(gpui::hsla(0., 0., 1., 0.16))
+        .bg(gpui::hsla(0., 0., 1., 0.04))
         .text_size(px(10.5 * z))
-        .text_color(gpui::hsla(hue, 0.6, 0.78, 1.))
+        .text_color(gpui::hsla(220. / 360., 0.06, 0.74, 1.))
         .whitespace_nowrap()
         .child(label.to_string())
-}
-
-/// A label's hue: picked from a few muted ones by its text, so the same
-/// label is always the same colour.
-fn label_hue(label: &str) -> f32 {
-    const HUES: [f32; 8] = [0.58, 0.75, 0.92, 0.03, 0.11, 0.30, 0.47, 0.66];
-    let h = label
-        .to_lowercase()
-        .bytes()
-        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-    HUES[(h % HUES.len() as u32) as usize]
 }
 
 /// An open note, over everything, under the header of what it's on
@@ -4797,6 +4896,7 @@ fn render_node(
     frame: &NodeFrame,
     a: Animated,
     paint: &Paint,
+    root: Option<&RootTitle>,
 ) -> Option<AnyElement> {
     let z = paint.cam.zoom;
     let theme = paint.theme;
@@ -4908,19 +5008,89 @@ fn render_node(
                 Box::new(crate::commands::RefreshNote(session)),
             ))
     });
+    // The first branch of an agent session carries the session: its title
+    // (and labels) on the first line, the worktree, model and cost under it.
+    let context_meter = |fraction: f32| {
+        let color = match crate::model::context_level(fraction) {
+            crate::model::ContextLevel::Normal => theme.text_faint,
+            crate::model::ContextLevel::High => theme.status(Status::Waiting),
+            crate::model::ContextLevel::Critical => theme.status(Status::Failed),
+        };
+        let pct = (fraction * 100.0).round() as u32;
+        div()
+            .id(SharedString::from(format!("ctx-{session}-{}", frame.id)))
+            .tooltip(crate::tooltip::tip(format!(
+                "Context window {pct}% full; the agent compacts it when it fills"
+            )))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(3. * z))
+            .child(
+                div()
+                    .w(px(24. * z))
+                    .h(px(3. * z))
+                    .rounded(px(2. * z))
+                    .bg(theme.border)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded(px(2. * z))
+                            .w(px(24. * z * fraction.max(0.04)))
+                            .bg(color),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(legible(10., z))
+                    .text_color(color)
+                    .child(format!("{pct}%")),
+            )
+    };
+    let meta_row = root.map(|r| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6. * z))
+            .min_w_0()
+            .text_size(legible(11., z))
+            .text_color(theme.text_faint)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .when(frame.worktree, |d| {
+                d.when_some(paint.branch_name(frame), |d, name| {
+                    d.child(git_icon(frame.id, 11. * z, theme))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .child(name.clone()),
+                        )
+                        .child("·")
+                })
+            })
+            // Labels before the model: they're the person's own words.
+            .children(r.annotation.map(|a| annotation_marks(a, z, theme)))
+            .child(div().flex_1().min_w_0().truncate().child(r.detail.clone()))
+            .when_some(frame.context, |d, f| d.child(context_meter(f)))
+            .when_some(r.cost.clone(), |d, cost| {
+                d.child(div().flex_none().text_color(theme.text_muted).child(cost))
+            })
+    });
     let header = div()
-        .group(header_group.clone())
-        .relative()
         .flex()
         .items_center()
         .gap(px(6. * z))
-        .h(px(config.node_header * z))
-        .px(px(10. * z))
-        .when(!frame.collapsed, |d| d.border_b_1())
-        .border_color(theme.border)
+        .min_w_0()
         .whitespace_nowrap()
         .overflow_hidden()
-        .child(star_dot(status, 6. * z, theme))
+        // The branch's own state, matching its status word (a session's
+        // aggregate "needs you" shows on the branch that needs you).
+        .child(star_dot(
+            status,
+            if root.is_some() { 8. } else { 6. } * z,
+            theme,
+        ))
         // A subagent's branch: say so, and what kind.
         .children(frame.subagent.clone().map(|kind| {
             div()
@@ -4932,89 +5102,66 @@ fn render_node(
                 .text_color(theme.text_muted)
                 .child(format!("subagent: {kind}"))
         }))
-        .when(frame.worktree && paint.branch_name(frame).is_some(), |d| {
-            d.child(git_icon(frame.id, 12. * z, theme))
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(12. * z))
-                .text_color(if frame.collapsed {
-                    theme.text_muted
-                } else {
-                    theme.text
-                })
-                .truncate()
-                .when(frame.collapsed, |d| d.line_through())
-                .map(|d| match paint.branch_name(frame) {
-                    Some(name) => d.child(name.clone()),
-                    // The first branch, named for the worktree the group
-                    // header above already names: no heading at all. The
-                    // session's name is on the line above and its prompt
-                    // is the first thing in the card ("Trunk" meant
-                    // nothing; either name repeated a neighbour).
-                    None => d,
-                }),
+        .when(
+            root.is_none() && frame.worktree && paint.branch_name(frame).is_some(),
+            |d| d.child(git_icon(frame.id, 12. * z, theme)),
         )
+        .when_some(root, |d, r| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(legible(14., z))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(r.title.clone()),
+            )
+            .child(div().flex_1())
+        })
+        .when(root.is_none(), |d| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(legible(12., z))
+                    .text_color(if frame.collapsed {
+                        theme.text_muted
+                    } else {
+                        theme.text
+                    })
+                    .truncate()
+                    .when(frame.collapsed, |d| d.line_through())
+                    .map(|d| match paint.branch_name(frame) {
+                        Some(name) => d.child(name.clone()),
+                        // The first branch, named for the worktree the group
+                        // header above already names: no heading at all. The
+                        // session's name is on the line above and its prompt
+                        // is the first thing in the card ("Trunk" meant
+                        // nothing; either name repeated a neighbour).
+                        None => d,
+                    }),
+            )
+        })
         .children(
             paint
                 .annotation(crate::model::Subject::Branch(session, frame.id))
                 .map(|a| annotation_marks(a, z, theme)),
         )
-        .when_some(frame.context, |d, fraction| {
-            let color = match crate::model::context_level(fraction) {
-                crate::model::ContextLevel::Normal => theme.text_faint,
-                crate::model::ContextLevel::High => theme.status(Status::Waiting),
-                crate::model::ContextLevel::Critical => theme.status(Status::Failed),
-            };
-            let pct = (fraction * 100.0).round() as u32;
-            d.child(
-                div()
-                    .id(SharedString::from(format!("ctx-{session}-{}", frame.id)))
-                    .tooltip(crate::tooltip::tip(format!(
-                        "Context window {pct}% full; the agent compacts it when it fills"
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap(px(3. * z))
-                    .child(
-                        div()
-                            .w(px(24. * z))
-                            .h(px(3. * z))
-                            .rounded(px(2. * z))
-                            .bg(theme.border)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded(px(2. * z))
-                                    .w(px(24. * z * fraction.max(0.04)))
-                                    .bg(color),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10. * z))
-                            .text_color(color)
-                            .child(format!("{pct}%")),
-                    ),
-            )
+        .when(root.is_none(), |d| {
+            d.children(frame.context.map(context_meter))
         })
         // While waiting on them, the status label says it instead.
         .when(frame.background > 0 && !frame.in_background(), |d| {
             d.child(
                 div()
-                    .text_size(px(11. * z))
+                    .text_size(legible(11., z))
                     .text_color(theme.text_muted)
                     .child(format!("⧗ {} background", frame.background)),
             )
         })
-        // Waiting on the human: a tinted header and the status as a
-        // filled pill, so it outranks everything else in the box.
-        .when(waiting, |d| d.bg(status_color.opacity(0.14)))
         .child(
             div()
-                .text_size(px(11. * z))
+                .text_size(legible(11., z))
                 .text_color(status_color)
                 .when(waiting, |d| {
                     d.px(px(6. * z))
@@ -5068,8 +5215,25 @@ fn render_node(
                 }),
         );
 
-    // Last, so it paints over the header's status.
-    let header = header.children(header_actions);
+    let header = div()
+        .group(header_group.clone())
+        .relative()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(3. * z))
+        .h(px(frame.header * z))
+        .px(px(10. * z))
+        .when(!frame.collapsed, |d| d.border_b_1())
+        .border_color(theme.border)
+        .overflow_hidden()
+        // Waiting on the human: a tinted header and the status as a
+        // filled pill, so it outranks everything else in the box.
+        .when(waiting, |d| d.bg(status_color.opacity(0.14)))
+        .child(header)
+        .children(meta_row)
+        // Last, so it paints over the header's status.
+        .children(header_actions);
     let line_h = config.line_height * z;
     let target = Target {
         session,
@@ -6889,7 +7053,7 @@ fn cull_entries(
 ) -> Vec<AnyElement> {
     let mut out = Vec::new();
     // Only what's both on screen and inside the branch's scroll window.
-    let window = rect.y + config.node_header + config.node_padding;
+    let window = rect.y + frame.header + config.node_padding;
     let lo = visible.y.max(window);
     let hi = (visible.y + visible.h).min(window + frame.entries_view);
     let mut y = window - top;
@@ -6971,7 +7135,7 @@ fn entry_rect(
     top: f32,
     index: usize,
 ) -> Option<Rect> {
-    let mut y = node.rect.y + config.node_header + config.node_padding - top;
+    let mut y = node.rect.y + node.header + config.node_padding - top;
     for entry in &node.entries {
         let h = entry.height(config);
         if entry.index == index && entry.fold.is_none() {

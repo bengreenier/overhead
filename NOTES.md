@@ -1288,6 +1288,35 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Critique of Graphite (2026-12-07)
+
+- `$impeccable critique` (native: design review only): 30/40. P1: header
+  hierarchy (swarm/worktree/session rows read alike, ~170px of meta before the
+  first card); root card header has no title. P2: amber adapter-update notice
+  spends the needs-you colour; connectors are the faintest ink and the dashed
+  cross-session link is unexplained; status/meta text 8–9px at fit zoom.
+  Snapshot in `.impeccable/critique/` (gitignored).
+- User picked: everything, restructure OK. Built:
+  - Session titles live in the first card's header (`RootTitle`,
+    `LayoutConfig::root_header` 46, `NodeFrame::header`); agent sessions no
+    longer get a 44px row above (`agent_header` is 0 at full size, the
+    compact band zoomed out). Labels, worktree, model, context, cost on the
+    card's second line.
+  - Worktree groups inside swarms: small muted label (`inner_cluster_header`
+    26), path on hover.
+  - Neutral: status-bar flash messages (were orange), label chips (were a
+    hue per label, incl. amber/red/green/blue), "started" lineage arcs (were
+    accent blue; now labelled "started" at the crest). Connectors brighter
+    (text_muted 0.55).
+  - `LOD_ZOOM` 0.45 → 0.6 (cards' body text was ~6px at 45%); header text
+    floored at 9px (`legible`).
+  - Palette lists "Review session's changes" in the demo too, with why it
+    can't; aside composer line shortened.
+  - Not changed (deliberate): far-band swarm names stay beside their areas
+    (the band is ~8px tall there); a selected card that needs input keeps
+    the white selection outline (amber stays in its header tint, pill and
+    ring).
+
 ## Redesign: Graphite, the category standard (2026-12-06)
 
 - Asked for a cybercore redesign; the direction round (The Cyber Homepage /

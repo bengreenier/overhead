@@ -6434,7 +6434,8 @@ impl Workspace {
                             .min_w_0()
                             .flex_shrink()
                             .truncate()
-                            .text_color(theme.status(crate::model::Status::Blocked))
+                            // Neutral: amber is for agents waiting on you.
+                            .text_color(theme.text_muted)
                             .tooltip(crate::tooltip::tip(message.to_string()))
                             .child(message.clone())
                     }),

@@ -786,7 +786,7 @@ impl Render for Composer {
             ),
             (ComposerMode::Aside(target), _) => (
                 format!(
-                    "Ask {} on the side · a copy of the agent answers; this branch isn't interrupted",
+                    "Aside · {} · a copy answers; the branch keeps going",
                     crate::commands::target_label(board, &target)
                 ),
                 true,
