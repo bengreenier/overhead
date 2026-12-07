@@ -1331,6 +1331,14 @@ User picked 1, 2, 4+7, 8 (all but 3 and 5). Built (`review/reddit-4`):
   `scripts/with-ollama.sh` (how real-agent tests run). The review judged
   from the UI (Claude model picker, "Agent: Claude Agent") without checking
   the README or settings; check the docs before claiming a gap.
+- The fair part (discoverability) fixed in-app, at the user's ask: Settings
+  → Agents says "the Claude adapter by default, or any ACP agent
+  (Choose…)" and has a visible line on local models (or, when
+  ANTHROPIC_BASE_URL points elsewhere, which server models come from);
+  Model says it's the Claude adapter's list (local servers map the names;
+  other agents pick their own). The top bar says "Agent: … via <host>"
+  (`backend::model_server`) and clicking it opens Settings → Agents. ⌘K
+  "Change agent or model…"; ⌘/ gained an "Agent" term.
 
 ## Critique of Graphite (2026-12-07)
 

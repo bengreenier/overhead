@@ -21,6 +21,10 @@ pub const TERMS: &[(&str, &str)] = &[
         "One agent conversation (or one terminal) on the canvas. Drag its header to move it.",
     ),
     (
+        "Agent",
+        "The program a session talks to: the Claude adapter, any ACP agent, or a local model (Settings → Agents).",
+    ),
+    (
         "Branch",
         "A line of a conversation. Fork a reply to try something else beside it, then choose the one to keep.",
     ),

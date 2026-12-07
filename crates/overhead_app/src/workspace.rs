@@ -6564,21 +6564,44 @@ impl Workspace {
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(crate::commands::OpenAgentSettings), cx)
                         })
-                        .child(
-                            div()
-                                .text_color(theme.text_faint)
-                                .child(format!("Agent: {name}")),
-                        )
+                        .child(div().text_color(theme.text_faint).child(
+                            match crate::backend::model_server() {
+                                Some(host) => format!("Agent: {name} via {host}"),
+                                None => format!("Agent: {name}"),
+                            },
+                        ))
                         .child(div().text_color(theme.accent).child("update"))
                         .into_any_element(),
-                    None => div()
-                        .id("agent")
-                        .tooltip(crate::tooltip::tip(
-                            "The agent new sessions run (Settings → Agents)",
-                        ))
-                        .text_color(theme.text_faint)
-                        .child(format!("Agent: {name}"))
-                        .into_any_element(),
+                    // Which agent, and the model server when it isn't
+                    // Anthropic's (Ollama, say): click to change either.
+                    None => {
+                        let server = crate::backend::model_server();
+                        let tip = match &server {
+                            Some(host) => format!(
+                                "The agent new sessions run, using the model server at {host} \
+                                 (ANTHROPIC_BASE_URL). Click to change the agent or model."
+                            ),
+                            None => "The agent new sessions run: the Claude adapter or any ACP \
+                                     agent. Click to change the agent or model."
+                                .to_string(),
+                        };
+                        div()
+                            .id("agent")
+                            .cursor_pointer()
+                            .tooltip(crate::tooltip::tip(tip))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::commands::OpenAgentSettings),
+                                    cx,
+                                )
+                            })
+                            .text_color(theme.text_faint)
+                            .child(match server {
+                                Some(host) => format!("Agent: {name} via {host}"),
+                                None => format!("Agent: {name}"),
+                            })
+                            .into_any_element()
+                    }
                 },
                 BackendStatus::Failed(e) => div()
                     .max_w(px(420.))
