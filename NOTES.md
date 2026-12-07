@@ -1307,8 +1307,31 @@ Options offered: (A) measure with the text system, one `fit_text`;
 (B) one cutting policy; (C) a short-form ladder (full → part before "·" →
 hidden) instead of cutting; (D) map-style labels placed by priority that
 drop instead of shrinking; (E) hysteresis at the zoom thresholds.
-Recommended A + C + D (E is cheap and comes with it). Waiting on the
-user's pick.
+Recommended A + C + D (E is cheap and comes with it). User: "do it all
+as you propose".
+
+Built (`labels.rs`, `place_labels` in canvas.rs):
+- [x] A: `GlyphWidths` measures with the font's advances (cached per
+      char, regular and medium); the five guessers (`fit_words`,
+      `wrap_name`, `shorten`, `shorten_path`, title/caption estimates)
+      are gone.
+- [x] C: `labels::forms`: whole → two lines (balanced, broken at " · ",
+      dot dropped) → part before " · " → path tails → hidden. With hover
+      titles off, a word cut with "…" is the last rung (the setting's
+      meaning).
+- [x] D: `Plan::place` places by priority (needs you, selected, failed,
+      running, idle, done; titles before branch names), in a 96px grid,
+      avoiding other stars. State words are reserved first (a done
+      branch's "done" was run over); chips are added afterwards via
+      `Plan::grow` (they had cost "Review auth/tokens" its name).
+      Previews go in a second pass in what room names left.
+- [x] E: `GROW_SLACK` 6px to grow back to a longer form than last frame.
+- [x] Group names use the same ladder (no more `.truncate()` zoomed out).
+- Not changed: full-size card/group headers still use gpui's truncate
+  (left-aligned, ≥65% zoom); terminal star lines are mono excerpts.
+- Verified in the demo at 23/28/35/44%: no overlaps; Proposal A/B/C step
+  to their short forms at 23%; hover shows "Proposal B · 401
+  interceptor".
 
 ## Critique #2 fixes (2026-12-07)
 

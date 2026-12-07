@@ -76,6 +76,17 @@ window's title bar is macOS's own and follows the system.
   swarm's area grows to hold its titles, and a terminal gets room for its
   three-line caption; near
   shows full cards. Card headers never draw text under 9px on screen.
+- **Zoomed out, names drop rather than shrink** (`labels.rs`). Each name
+  has whole forms, longest first: one line, two lines (broken at its
+  " · "), the part before " · ", a path's last segments ("…/tokens").
+  Labels are placed by importance (needs you, selected, failed, running,
+  idle, done), each taking the longest form that overlaps no other label
+  or star; with none left it's hidden and shown whole on hover. A
+  branch's state word is reserved before any name; a session's label
+  chips come last, only where they cost no neighbour its name. Widths are
+  measured from the font, never guessed. A label grows back to a longer
+  form only with 6px to spare, so zooming doesn't flicker. Latest-words
+  excerpts are the one thing cut with "…" (they're a glimpse, not a name).
 - **Hover actions float.** A card header's actions (ask, changes,
   summarize) appear on hover as a small raised toolbar over the header's
   right end; hidden, they take no room from the branch's name. Shown, they
