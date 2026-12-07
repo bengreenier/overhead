@@ -3459,3 +3459,5 @@ User chose all five, and "shorten, keep all" for the header.
 - 23%: a dropped name takes its calm state word with it (`Placed::dropped`).
 - 15%: needs-you/failed captions carry the branch name (FAR_NAME_MAX 160).
 - check.sh: CHECKS-OK (381/383).
+
+#196 merged (a0dc42b): check.sh on main CHECKS-OK (381/383); install.sh done.
