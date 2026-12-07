@@ -342,7 +342,7 @@ impl LayoutConfig {
         }
     }
 
-    fn axis(&self, depth: usize) -> Axis {
+    pub fn axis(&self, depth: usize) -> Axis {
         self.axes
             .get(depth)
             .or(self.axes.last())

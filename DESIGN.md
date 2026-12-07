@@ -53,9 +53,18 @@ Tokens live in `crates/overhead_app/src/theme.rs`; canvas rendering in
   far (< `FAR_ZOOM` 22%) branches are dots joined by lines, sized by output;
   middle (< `LOD_ZOOM` 60%) dots gain name, state and latest line; near
   shows full cards. Card headers never draw text under 9px on screen.
-- **Hover actions float.** A card header's actions (ask, changes, note)
-  appear on hover as a small raised toolbar over the header's right end;
-  hidden, they take no room from the branch's name.
+- **Hover actions float.** A card header's actions (ask, changes,
+  summarize) appear on hover as a small raised toolbar over the header's
+  right end; hidden, they take no room from the branch's name.
+- **Headers are handles.** A session's header (its first card's, or a
+  terminal's) shows the open hand; dragging it moves the session within its
+  group or into another swarm. Where it would land is a 3px accent line,
+  with a raised chip by the pointer saying what happens (or why it can't:
+  a session stays in its worktree). Auto-layout still places everything;
+  the drag only changes the order it follows.
+- **The top bar says what it costs** (the board's total, by swarm on hover)
+  and names an adapter update as a quiet "update" link beside the agent,
+  never a sentence across the bar.
 - **Only change moves.** New output sends one small dot down the branch's
   connection; a branch that needs you pulses its ring. A still board means
   nothing is happening. The launch intro is off by default (Settings →

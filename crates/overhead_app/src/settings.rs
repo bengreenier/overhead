@@ -1434,11 +1434,32 @@ pub fn announce_agent_update(cx: &mut App) {
     if cx.default_global::<AgentUpdates>().announced.as_deref() == Some(&latest) {
         return;
     }
-    cx.global_mut::<AgentUpdates>().announced = Some(latest.clone());
-    crate::workspace::AppWarnings::push(
-        format!("Claude adapter {latest} is out (you have {current}): Settings → Agents → {how}"),
-        cx,
-    );
+    // Not a sentence across the top bar (on a fresh install it was the
+    // first thing anyone read): the agent's name there gains a quiet
+    // "update" link (`available_update`). Just let windows redraw.
+    let _ = (current, how);
+    cx.global_mut::<AgentUpdates>().announced = Some(latest);
+    cx.refresh_windows();
+}
+
+/// A newer Claude adapter than the one in use: (current, latest, what the
+/// Settings → Agents button does: "Update" or "Download").
+pub fn available_update(cx: &App) -> Option<(String, String, &'static str)> {
+    agent_update(cx)
+        .map(|(c, l)| (c, l, "Update"))
+        .or_else(|| outside_update(cx).map(|(c, l)| (c, l, "Download")))
+}
+
+/// Open Settings on one section (the window if it's closed, else that
+/// section in it).
+pub fn open_window_at(cx: &mut App, section: Section) {
+    open_window(cx);
+    if let Some(handle) = cx.try_global::<SettingsWindow>().map(|w| w.0) {
+        let _ = handle.update(cx, |view, _, cx| {
+            view.section = section;
+            cx.notify();
+        });
+    }
 }
 
 /// At startup (real repos): drop downloaded adapter versions the agent no

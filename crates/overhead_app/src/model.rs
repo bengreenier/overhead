@@ -2368,6 +2368,35 @@ impl Board {
         }
     }
 
+    /// Move a session in the board's order, which is the order sessions
+    /// (and the groups they open) are laid out in: just before `before`, or
+    /// else just after `after`, or else to the end. Returns whether it moved.
+    pub fn move_session(
+        &mut self,
+        id: SessionId,
+        before: Option<SessionId>,
+        after: Option<SessionId>,
+    ) -> bool {
+        if before == Some(id) || after == Some(id) {
+            return false;
+        }
+        let Some(from) = self.sessions.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let old: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
+        let session = self.sessions.remove(from);
+        let at = |anchor: Option<SessionId>, sessions: &[Session]| {
+            anchor.and_then(|a| sessions.iter().position(|s| s.id == a))
+        };
+        let index = match (at(before, &self.sessions), at(after, &self.sessions)) {
+            (Some(i), _) => i,
+            (None, Some(i)) => i + 1,
+            (None, None) => self.sessions.len(),
+        };
+        self.sessions.insert(index, session);
+        self.sessions.iter().map(|s| s.id).ne(old)
+    }
+
     pub fn create_swarm(&mut self, name: impl Into<String>) -> SwarmId {
         let id = SwarmId(self.swarms.iter().map(|s| s.id.0).max().unwrap_or(0) + 1);
         self.swarms.push(Swarm {
@@ -3289,6 +3318,23 @@ impl gpui::EventEmitter<BoardEvent> for Board {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sessions_move_before_after_or_to_the_end() {
+        let mut board = crate::mock::board();
+        let ids = |b: &Board| b.sessions.iter().map(|s| s.id).collect::<Vec<_>>();
+        let start = ids(&board);
+        let (a, b, c) = (start[0], start[1], start[2]);
+        assert!(board.move_session(c, Some(a), None));
+        assert_eq!(&ids(&board)[..3], &[c, a, b]);
+        assert!(board.move_session(c, None, Some(b)));
+        assert_eq!(&ids(&board)[..3], &[a, b, c]);
+        assert!(!board.move_session(c, None, Some(b)), "already there");
+        assert!(!board.move_session(a, Some(a), None), "onto itself");
+        assert!(board.move_session(a, None, None));
+        assert_eq!(ids(&board).last(), Some(&a));
+        assert_eq!(ids(&board).len(), start.len());
+    }
+
     use super::*;
 
     #[test]

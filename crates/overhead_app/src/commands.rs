@@ -21,6 +21,7 @@ actions!(
     overhead,
     [
         ToggleSettings,
+        OpenAgentSettings,
         /// Open the sheet of shortcuts and terms.
         ToggleHelp,
         // The planning inspector's "How it runs" fields (model, limits).
