@@ -186,7 +186,8 @@ card each match is in, and ↵ flies to the next.
   silently starting empty.
 - **Infinite canvas, your order.** Sessions cluster by swarm and git
   worktree (or any grouping you pick) and never overlap. Drag a session by
-  its header to put it where you want in its group, or into another swarm.
+  its header (zoomed out, by its title) to put it where you want in its
+  group, or into another swarm; pin one (⌘K) to keep it first.
   Pan, scroll-to-zoom, level-of-detail, everything animated with springs.
 - **What it costs.** The top bar shows what the board's agents have spent,
   by swarm on hover; each session's card shows its own.
@@ -275,7 +276,7 @@ press the new keys); arrows, scroll and the text-editing keys stay fixed.
 | ⌘, | settings (a window of its own; esc or ⌘W closes it) |
 | ⌘/ | shortcuts and terms |
 | scroll / drag | zoom at cursor / pan (⇧ or ⌘ + scroll pans) |
-| drag a header | move that session within its group, or into another swarm |
+| drag a header | move that session within its group, or into another swarm (zoomed out: drag its title) |
 | ⌘0 / ⌘1 / ⌘= / ⌘- | fit / 100% / zoom in / zoom out |
 
 ## Configuration and data

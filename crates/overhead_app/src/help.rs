@@ -18,7 +18,7 @@ actions!(help, [CloseHelp]);
 pub const TERMS: &[(&str, &str)] = &[
     (
         "Session",
-        "One agent conversation (or one terminal) on the canvas. Drag its header to move it.",
+        "One agent conversation (or one terminal) on the canvas. Drag its header to move it; pin it to keep it first.",
     ),
     (
         "Agent",

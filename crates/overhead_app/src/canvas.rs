@@ -397,9 +397,16 @@ fn render_far_dots(dots: Vec<FarDot>) -> impl IntoElement {
     .size_full()
 }
 
-/// Whether the canvas draws branches as dots at this zoom (no cards).
-fn settings_lod(cx: &gpui::App, zoom: f32) -> bool {
-    cx.global::<Settings>().level_of_detail && zoom < LOD_ZOOM
+/// Where a session is picked up to move it (world): its first card's
+/// header, or a terminal's; zoomed out (the compact layout), the band its
+/// title floats in above its dots, at every zoom.
+fn session_handle(f: &SessionFrame, config: &LayoutConfig) -> Rect {
+    match f.nodes.first() {
+        Some(root) if config.compact.is_none() => {
+            Rect::new(root.rect.x, root.rect.y, root.rect.w, root.header)
+        }
+        _ => Rect::new(f.rect.x, f.rect.y, f.rect.w, config.card_header()),
+    }
 }
 
 /// Dragging a session by its header (its first card's, or a terminal's).
@@ -1685,23 +1692,13 @@ impl CanvasView {
         }
         // A press on a session's header (its first card's, or a terminal's)
         // picks the session up to move it; anywhere else pans.
-        let lod = settings_lod(cx, self.current_camera().zoom);
-        let header_of = |f: &SessionFrame| match f.nodes.first() {
-            Some(root) => Rect::new(root.rect.x, root.rect.y, root.rect.w, root.header),
-            None => Rect::new(
-                f.rect.x,
-                f.rect.y,
-                f.rect.w,
-                self.layout_config.card_header(),
-            ),
-        };
-        let grabbed = (!lod && event.click_count == 1)
+        let grabbed = (event.click_count == 1)
             .then(|| {
                 self.scene
                     .sessions
                     .iter()
                     .rev()
-                    .find(|f| header_of(f).contains_point(wx, wy))
+                    .find(|f| session_handle(f, &self.layout_config).contains_point(wx, wy))
                     .map(|f| f.id)
             })
             .flatten();
@@ -3332,6 +3329,7 @@ fn push_session(
             .flatten()
             .map(|(detail, cost)| RootTitle {
                 title: session.title.clone().into(),
+                pinned: session.pinned,
                 detail,
                 cost,
                 annotation: paint.annotation(crate::model::Subject::Session(session.id)),
@@ -3342,6 +3340,21 @@ fn push_session(
     // join in the middle band.
     if paint.lod && paint.cam.zoom >= FAR_ZOOM {
         out.push(lod_title(session, card, paint));
+    }
+    // Zoomed out, the band its title floats in is its handle (as a card's
+    // header is up close): say so with the hand, at every zoom.
+    if paint.lod {
+        let r = paint.cam.to_screen(card.rect);
+        out.push(
+            div()
+                .absolute()
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px((paint.card_header * paint.cam.zoom).max(6.)))
+                .cursor(gpui::CursorStyle::OpenHand)
+                .into_any_element(),
+        );
     }
 }
 
@@ -4310,6 +4323,15 @@ fn render_card(
                 .text_color(theme.text)
                 .child(session.title.clone()),
         )
+        .when(session.pinned, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11. * z))
+                    .text_color(theme.text_faint)
+                    .child("pinned"),
+            )
+        })
         .children(marks.map(|a| annotation_marks(a, z, theme)))
         // No kind badge: the body (branches or a terminal) says what it is.
         .child(
@@ -4378,6 +4400,7 @@ fn agent_details(session: &Session) -> Option<(String, Option<String>)> {
 /// header at full size: the title band there replaced a row above it.
 struct RootTitle<'a> {
     title: SharedString,
+    pinned: bool,
     detail: String,
     cost: Option<String>,
     annotation: Option<&'a crate::model::Annotation>,
@@ -5289,6 +5312,18 @@ fn render_node(
                 "See what this session changed: a diff, with Merge",
                 Box::new(crate::commands::ReviewChanges(session)),
             ))
+            .when_some(root, |d, r| {
+                d.child(button(
+                    "pin",
+                    if r.pinned { "unpin" } else { "pin" },
+                    if r.pinned {
+                        "Unpin: back into its group's order"
+                    } else {
+                        "Pin: keep this session first in its group"
+                    },
+                    Box::new(crate::commands::TogglePin(session)),
+                ))
+            })
             .child(button(
                 "note",
                 "summarize",
@@ -5405,6 +5440,15 @@ fn render_node(
                     .text_color(theme.text)
                     .child(r.title.clone()),
             )
+            .when(r.pinned, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(legible(11., z))
+                        .text_color(theme.text_faint)
+                        .child("pinned"),
+                )
+            })
             .child(div().flex_1())
         })
         .when(root.is_none(), |d| {

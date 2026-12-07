@@ -124,6 +124,9 @@ pub struct Session {
     pub swarm: Option<SwarmId>,
     pub worktree: Option<WorktreeId>,
     pub body: SessionBody,
+    /// Kept first in its group, wherever the rest are moved (⌘K "Pin").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl Session {
@@ -2262,6 +2265,7 @@ impl Board {
             .with_entries([Entry::new(EntryKind::User, prompt)]);
         root.id = node;
         self.sessions.push(Session {
+            pinned: false,
             id,
             title: title_from(prompt),
             status: Status::Running,
@@ -2282,6 +2286,7 @@ impl Board {
             .and_then(|w| self.worktree(w))
             .map_or_else(|| "~".into(), |w| w.path.clone());
         self.sessions.push(Session {
+            pinned: false,
             id,
             title: format!("shell {}", id.0),
             status: Status::Running,
@@ -2366,6 +2371,14 @@ impl Board {
             }
             _ => false,
         }
+    }
+
+    /// Pin a session first in its group, or unpin it. Returns its new state
+    /// (`None`: no such session).
+    pub fn toggle_pin(&mut self, id: SessionId) -> Option<bool> {
+        let s = self.session_mut(id)?;
+        s.pinned = !s.pinned;
+        Some(s.pinned)
     }
 
     /// Move a session in the board's order, which is the order sessions

@@ -222,6 +222,11 @@ pub struct AddLoopNote(pub crate::model::SwarmId, pub String, pub bool);
 #[action(namespace = overhead, no_json)]
 pub struct RemoveLoopNote(pub crate::model::SwarmId, pub usize);
 
+/// Pin session `.0` first in its group, or unpin it.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct TogglePin(pub crate::model::SessionId);
+
 /// Have the metadata model write session `.0`'s note (and labels) now.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
@@ -1288,6 +1293,23 @@ pub fn palette_items(cx: &CommandContext) -> Vec<PaletteItem> {
                 );
             }
             if let crate::model::Subject::Session(session) = subject {
+                let pinned = cx.board.session(session).is_some_and(|s| s.pinned);
+                items.push(
+                    PaletteItem::run(
+                        category,
+                        if pinned {
+                            "Unpin session"
+                        } else {
+                            "Pin session"
+                        },
+                        TogglePin(session),
+                    )
+                    .detail(if pinned {
+                        format!("{name} · back into its group's order")
+                    } else {
+                        format!("{name} · keep it first in its group")
+                    }),
+                );
                 items.push(
                     PaletteItem::run(category, "Update session note now", RefreshNote(session))
                         .detail(format!("{name} · the metadata model sums it up again")),

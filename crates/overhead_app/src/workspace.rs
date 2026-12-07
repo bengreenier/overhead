@@ -4198,6 +4198,26 @@ impl Workspace {
         .detach();
     }
 
+    fn toggle_pin(
+        &mut self,
+        action: &crate::commands::TogglePin,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pinned = self.board.update(cx, |board, cx| {
+            let pinned = board.toggle_pin(action.0);
+            if pinned.is_some() {
+                cx.notify();
+            }
+            pinned
+        });
+        match pinned {
+            Some(true) => self.flash("Pinned first in its group", cx),
+            Some(false) => self.flash("Unpinned", cx),
+            None => {}
+        }
+    }
+
     /// "Update this note now": summarize (and label) one session right away,
     /// whatever the refresh interval says.
     fn refresh_note(
@@ -6860,6 +6880,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::steer_message))
             .on_action(cx.listener(Self::ask_aside))
             .on_action(cx.listener(Self::refresh_note))
+            .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::review_changes))
             .on_action(cx.listener(Self::merge_reviewed))
             .on_action(cx.listener(Self::remove_reviewed_worktree))
