@@ -1300,6 +1300,10 @@ critique. Built on `feat/arrange-anywhere`:
   "pin"/"unpin" on the first card), "pinned" after the title. Pinned
   sessions lead only their innermost group (`grouping::fill`), so groups
   keep their order. Test: `pinned_sessions_lead_their_group_without_moving_groups`.
+- Critique #2 (native, design review only): 31/40 (was 30). P2: blue is
+  both accent (Start, links, toolbar, update, drop line) and running;
+  amber adapter note in Settings; drag/pin invisible until tried. P3: 60%
+  body ~8px; middle band cuts branch names. Also: no ⌘Z for moves.
 - Known edge (from #190, not fixed): with "compact zoomed out" off, the
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
