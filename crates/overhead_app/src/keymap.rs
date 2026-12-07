@@ -157,8 +157,22 @@ pub fn shortcuts() -> Vec<Shortcut> {
             DeleteSelectedSession
         ),
         shortcut!(
+            "move_session_earlier",
+            "Move selected session earlier",
+            ["cmd-alt-up", "cmd-alt-left"],
+            Some(CANVAS_KEYS),
+            MoveSessionEarlier
+        ),
+        shortcut!(
+            "move_session_later",
+            "Move selected session later",
+            ["cmd-alt-down", "cmd-alt-right"],
+            Some(CANVAS_KEYS),
+            MoveSessionLater
+        ),
+        shortcut!(
             "undo",
-            "Undo delete or plan edit",
+            "Undo delete, move or plan edit",
             ["cmd-z"],
             workspace,
             UndoDelete

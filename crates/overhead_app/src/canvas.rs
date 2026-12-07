@@ -46,10 +46,10 @@ use crate::text::{GpuiTextMeasure, TextStyle, UI_FONT, mono_font};
 use crate::theme::Theme;
 
 /// Below this zoom (with level of detail on) branches are dots with their
-/// names and state instead of cards. At 60% a card's body text is ~8px; at
+/// names and state instead of cards. At 65% a card's body text is ~8.5px; at
 /// the old 45% it was ~6px, cards no one could read in place of names one
 /// could.
-const LOD_ZOOM: f32 = 0.6;
+const LOD_ZOOM: f32 = 0.65;
 /// Screen-size text used when zoomed out, so labels stay legible.
 const LOD_TEXT: f32 = 11.0;
 /// Below this zoom the sky is stars only: no labels under the branches.
@@ -397,6 +397,38 @@ fn render_far_dots(dots: Vec<FarDot>) -> impl IntoElement {
     .size_full()
 }
 
+/// Two columns of three dots in a header's left margin, shown while the
+/// header is hovered: it can be dragged.
+fn drag_grip(z: f32, theme: &Theme, group: SharedString) -> gpui::Div {
+    let dot = || {
+        div()
+            .size(px((2. * z).max(1.)))
+            .rounded_full()
+            .bg(theme.text_faint)
+    };
+    let column = || {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px((2. * z).max(1.)))
+            .child(dot())
+            .child(dot())
+            .child(dot())
+    };
+    div()
+        .absolute()
+        .left(px(2. * z))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .gap(px((2. * z).max(1.)))
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .child(column())
+        .child(column())
+}
+
 /// Where a session is picked up to move it (world): its first card's
 /// header, or a terminal's; zoomed out (the compact layout), the band its
 /// title floats in above its dots, at every zoom.
@@ -430,6 +462,10 @@ struct DropSlot {
     /// Why it can't go there (another worktree, say), instead of a move.
     blocked: Option<&'static str>,
     line: Rect,
+    /// It's already in this group: reorder among `group` (its sessions,
+    /// it included) so nothing outside the group moves.
+    same_group: bool,
+    group: Vec<SessionId>,
 }
 
 /// Where `dragged` would land with the pointer at world `(wx, wy)`: in the
@@ -460,6 +496,19 @@ fn drop_slot(
             let (cx, cy) = center(f.rect);
             deepest(cx, cy).is_some_and(|c| c.path == target.path)
         })
+        .collect();
+    let same_group = scene
+        .sessions
+        .iter()
+        .find(|f| f.id == dragged)
+        .is_some_and(|f| {
+            let (cx, cy) = center(f.rect);
+            deepest(cx, cy).is_some_and(|c| c.path == target.path)
+        });
+    let group: Vec<SessionId> = siblings
+        .iter()
+        .map(|f| f.id)
+        .chain(std::iter::once(dragged))
         .collect();
     let mut swarm = None;
     let mut blocked = None;
@@ -523,6 +572,8 @@ fn drop_slot(
         swarm,
         blocked,
         line,
+        same_group,
+        group,
     })
 }
 
@@ -929,6 +980,71 @@ impl CanvasView {
     /// Shared list of waiting branches on screen (canvas-local coordinates).
     pub fn pulse_rings(&self) -> Rc<RefCell<Vec<PulseRing>>> {
         self.rings.clone()
+    }
+
+    /// Move the selected session one place back (or on) among the sessions
+    /// of its group, in the order they're laid out. Returns whether it
+    /// moved.
+    pub fn move_selected_session(&mut self, later: bool, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.selected_session() else {
+            return false;
+        };
+        let center = |r: Rect| (r.x + r.w / 2., r.y + r.h / 2.);
+        let deepest = |x: f32, y: f32| {
+            self.scene
+                .clusters
+                .iter()
+                .filter(|c| c.rect.contains_point(x, y))
+                .max_by_key(|c| c.path.len())
+                .map(|c| c.path.clone())
+        };
+        let Some(me) = self.scene.sessions.iter().find(|f| f.id == id) else {
+            return false;
+        };
+        let (mx, my) = center(me.rect);
+        let group = deepest(mx, my);
+        let depth = group.as_ref().map_or(0, |p| p.len());
+        let horizontal = self.layout_config.axis(depth) == Axis::Horizontal;
+        let mut siblings: Vec<(SessionId, f32)> = self
+            .scene
+            .sessions
+            .iter()
+            .filter(|f| {
+                let (x, y) = center(f.rect);
+                deepest(x, y) == group
+            })
+            .map(|f| {
+                let (x, y) = center(f.rect);
+                (f.id, if horizontal { x } else { y })
+            })
+            .collect();
+        siblings.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let Some(at) = siblings.iter().position(|(s, _)| *s == id) else {
+            return false;
+        };
+        let neighbor = if later {
+            siblings.get(at + 1)
+        } else {
+            at.checked_sub(1).and_then(|i| siblings.get(i))
+        };
+        let Some(&(other, _)) = neighbor else {
+            return false;
+        };
+        self.board.update(cx, |board, cx| {
+            board.remember_arrangement();
+            let group: Vec<SessionId> = siblings.iter().map(|(s, _)| *s).collect();
+            let moved = if later {
+                board.reorder_within(&group, id, None, Some(other))
+            } else {
+                board.reorder_within(&group, id, Some(other), None)
+            };
+            if moved {
+                cx.notify();
+            } else {
+                board.forget_arrangement();
+            }
+            moved
+        })
     }
 
     pub fn zoom(&self) -> f32 {
@@ -1854,13 +1970,20 @@ impl CanvasView {
             );
             if let Some(slot) = slot.filter(|s| s.blocked.is_none()) {
                 self.board.update(cx, |board, cx| {
+                    board.remember_arrangement();
                     let mut moved = false;
                     if let Some(swarm) = slot.swarm {
                         moved |= board.reswarm(drag.id, swarm);
                     }
-                    moved |= board.move_session(drag.id, slot.before, slot.after);
+                    moved |= if slot.same_group {
+                        board.reorder_within(&slot.group, drag.id, slot.before, slot.after)
+                    } else {
+                        board.move_session(drag.id, slot.before, slot.after)
+                    };
                     if moved {
                         cx.notify();
+                    } else {
+                        board.forget_arrangement();
                     }
                 });
             }
@@ -4537,22 +4660,11 @@ fn note_panel(
         .flex_col()
         .gap(px(6. * z))
         .p(px(12. * z))
-        .pl(px(15. * z))
-        .rounded(px(8. * z))
-        .border_1()
-        .border_color(theme.border)
+        // One elevation: it floats (raised surface and its shadow), no
+        // border under the shadow and no coloured edge.
+        .rounded(px(12. * z))
         .bg(theme.surface_raised)
         .font_family(UI_FONT)
-        // The accent edge (one border side can't take its own colour).
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                .w(px(3. * z))
-                .bg(theme.accent.opacity(0.8)),
-        )
         .child(
             div()
                 .flex()
@@ -4892,10 +5004,22 @@ fn star_caption(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<(bool, usiz
 
 /// The box a star's caption takes on screen (estimated, a little
 /// generous), so lines to its children can keep out of the words.
+/// Whether a zoomed-out branch name wraps to a second line: it doesn't fit
+/// one and there's a line to spare under the star (taken from its latest
+/// words). "Proposal A ·…" said nothing a second line couldn't.
+fn name_wraps(frame: &NodeFrame, width: f32, whole: bool, room: usize) -> bool {
+    whole
+        && !frame.worktree
+        && room >= 1
+        && frame.label.chars().count() as f32 * LOD_TEXT * 0.55 > width
+}
+
 fn star_caption_box(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<Rect> {
     let (whole, room) = star_caption(frame, r, paint)?;
     let line_h = LOD_TEXT + 4.;
     let width = caption_width(r, paint.stars);
+    let wraps = name_wraps(frame, width, whole, room);
+    let room = room - usize::from(wraps);
     // Text runs about 0.52em a character (as `fit_words` estimates).
     let em = LOD_TEXT * 0.55;
     let mut text_w = frame.status.label().chars().count().max(11) as f32 * em;
@@ -4914,7 +5038,7 @@ fn star_caption_box(frame: &NodeFrame, r: Rect, paint: &Paint) -> Option<Rect> {
     let text_w = text_w.min(width);
     let (sx, sy) = star_point(r);
     let top = sy + star_core(frame) + 4.;
-    let lines = usize::from(whole) + 1 + preview;
+    let lines = usize::from(whole) + usize::from(wraps) + 1 + preview;
     Some(Rect::new(
         sx - text_w / 2. - 4.,
         top,
@@ -4986,6 +5110,8 @@ fn render_star(
         };
         let line_h = LOD_TEXT + 4.;
         let width = caption_width(r, paint.stars);
+        let wraps = name_wraps(frame, width, whole, room);
+        let room = room - usize::from(wraps);
         div()
             .absolute()
             .left(px(sx - width / 2.))
@@ -4998,11 +5124,19 @@ fn render_star(
             .line_height(px(line_h))
             .font_family(UI_FONT)
             .when(whole, |d| {
-                let name = div()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .text_color(theme.text)
-                    .child(frame.label.clone());
+                let name = if wraps {
+                    div()
+                        .whitespace_normal()
+                        .line_clamp(2)
+                        .text_color(theme.text)
+                        .child(fit_words(&frame.label, width, 2))
+                } else {
+                    div()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_color(theme.text)
+                        .child(frame.label.clone())
+                };
                 d.child(if frame.worktree {
                     // The logo, then the name, centred together. gpui only
                     // adds "…" to text of a fixed width, which a centred row
@@ -5567,6 +5701,10 @@ fn render_node(
         .when(waiting, |d| d.bg(status_color.opacity(0.14)))
         .child(header)
         .children(meta_row)
+        // The session's handle, said on hover: a grip in the left margin.
+        .when(root.is_some(), |d| {
+            d.child(drag_grip(z, theme, header_group.clone()))
+        })
         // Last, so it paints over the header's status.
         .children(header_actions);
     let line_h = config.line_height * z;

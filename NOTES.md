@@ -1288,6 +1288,32 @@ Ollama.
 - [x] install.sh's closing hint names Settings → Board tools (the outside
       agents setting moved there in #171).
 
+## Critique #2 fixes (2026-12-07)
+
+User: fix all four groups; #192 merged first. Built on `design/critique-2`:
+- Blue means working only: `accent` is now a light neutral (#cfd2d7) for
+  controls, links and focus (▶ Start, toolbar buttons, "update", drop line,
+  markdown links, plan selection). Settings' adapter note and "Edits apply
+  from the next round" went neutral. The note popover lost its one-sided
+  accent edge and its border-under-shadow (one elevation).
+- Drag is visible: `drag_grip` (two dot columns, drawn) in the first card
+  header's left margin on hover; a one-time tip on a real board's second
+  session (`Settings::seen_drag_hint`, `SettingChange::SeenDragHint`).
+- Undo and keys: `Board::remember_arrangement` / `undo_arrangement` (last
+  30, not saved) before every drag, pin, swarm move and keyboard move; ⌘Z
+  takes the newer of the last delete and the last arrangement. ⌘⌥↑/←
+  and ⌘⌥↓/→ (`MoveSessionEarlier/Later`, also in ⌘K) move the selected
+  session in its group.
+- Found while verifying: moving a session within its group could reorder
+  the groups (they follow their first session's place in the board's
+  order). `Board::reorder_within` only permutes the slots the group's own
+  sessions hold; drags in the same group and keyboard moves use it.
+- Zoom bands: `LOD_ZOOM` 0.65; a long branch name wraps to two lines when
+  there's a line to spare (`name_wraps`), which there isn't at 25% (rows
+  too short), so names still cut there; from ~38% they're whole.
+- Tests: `arrangements_undo_moves_pins_and_swarms`,
+  `reordering_within_a_group_leaves_everyone_else_in_place`.
+
 ## Arrange anywhere + pin (2026-12-07)
 
 User picked from "what next": 2 drag at every zoom, 3 pin, then 4 a fresh
