@@ -635,6 +635,46 @@ fn fit_words(text: &str, width: f32, lines: usize) -> SharedString {
     format!("{}…", cut.trim_end_matches([',', ';', ':', '.', ' '])).into()
 }
 
+/// A name broken into at most `lines` lines of whole words that fit
+/// `width` (a generous 0.58em a character), joined by newlines, the last
+/// ending in "…" when it doesn't all fit. Wrapped by gpui instead, the
+/// "…" of "Proposal C · sliding…" went to a line of its own.
+fn wrap_name(text: &str, width: f32, lines: usize) -> SharedString {
+    if lines == 0 {
+        return SharedString::default();
+    }
+    let per_line = ((width / (LOD_TEXT * 0.58)) as usize).max(6);
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let fits = out
+            .last()
+            .is_some_and(|line| line.chars().count() + 1 + word.chars().count() <= per_line);
+        if fits {
+            let line = out.last_mut().expect("fits needs a line");
+            line.push(' ');
+            line.push_str(word);
+        } else if out.len() == lines {
+            // Out of lines: end the last with "…" (dropping words until it
+            // fits).
+            let last = out.last_mut().expect("lines >= 1");
+            while last.chars().count() + 1 > per_line {
+                match last.rsplit_once(' ') {
+                    Some((head, _)) => *last = head.to_string(),
+                    None => *last = last.chars().take(per_line - 1).collect(),
+                }
+            }
+            let trimmed = last
+                .trim_end_matches([',', ';', ':', '.', ' ', '·'])
+                .to_string();
+            *last = format!("{trimmed}…");
+            return out.join("\n").into();
+        } else {
+            out.push(word.chars().take(per_line).collect());
+        }
+    }
+    out.join("\n").into()
+}
+
 /// Where `query` occurs in `line`, ignoring ASCII case (byte ranges).
 fn match_ranges(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     let q = query.trim().to_ascii_lowercase();
@@ -1568,6 +1608,43 @@ impl CanvasView {
     }
 
     /// Camera target that frames `rect` in the viewport.
+    /// What a jump to `rect` (inside the session at `session`) should frame
+    /// at `zoom`: as much of its swarm's top-left as fits too, so the view
+    /// opens on the swarm's name and the branch's siblings rather than
+    /// mid-board under a loop row nobody can place. Falls back to the
+    /// swarm's top alone, then to `rect`.
+    fn with_context(&self, rect: Rect, session: Rect, zoom: f32) -> Rect {
+        let (w, h) = self.viewport_size();
+        let fits = |r: &Rect| r.w * zoom <= w - 96.0 && r.h * zoom <= h - 96.0;
+        let Some(swarm) = self.scene.clusters.iter().find(|c| {
+            c.path.len() == 1
+                && c.rect.x <= session.x
+                && c.rect.y <= session.y
+                && c.rect.x + c.rect.w >= session.x + session.w
+                && c.rect.y + c.rect.h >= session.y + session.h
+        }) else {
+            return rect;
+        };
+        context_candidates(rect, swarm.rect)
+            .into_iter()
+            .find(fits)
+            .unwrap_or(rect)
+    }
+
+    /// Like `frame_rect`, but a rect shorter than the window sits near its
+    /// top rather than in the middle: a jump shows the swarm's name at the
+    /// top and what follows below it, not a band of empty canvas above.
+    fn frame_top(&self, rect: Rect, settings: &Settings, max_zoom: f32) -> (f32, f32, f32) {
+        let (x, y, z) = self.frame_rect(rect, settings, max_zoom);
+        let (_, h) = self.viewport_size();
+        let spare = h - 96.0 - rect.h * z;
+        if spare > 0.0 {
+            (x, y + spare / 2.0 / z, z)
+        } else {
+            (x, y, z)
+        }
+    }
+
     fn frame_rect(&self, rect: Rect, settings: &Settings, max_zoom: f32) -> (f32, f32, f32) {
         let (w, h) = self.viewport_size();
         let margin = 48.0;
@@ -2307,7 +2384,14 @@ impl Render for CanvasView {
                 let rect = entry.or(node.map(|n| n.rect)).unwrap_or(frame.rect);
                 // At least 100%, the size text is set for (closer if
                 // already closer), so a jump lands somewhere readable.
-                let (x, y, z) = self.frame_rect(rect, &settings, self.rig.zoom_target().max(1.0));
+                let zoom = self.rig.zoom_target().max(1.0);
+                let session_rect = frame.rect;
+                let framed = if framed_entry {
+                    rect
+                } else {
+                    self.with_context(rect, session_rect, zoom)
+                };
+                let (x, y, z) = self.frame_top(framed, &settings, zoom);
                 self.rig.animate_to(x, y, z);
                 self.focus_hold = (!framed_entry)
                     .then(|| (target, rect, self.rig.target(), std::time::Instant::now()));
@@ -2321,10 +2405,12 @@ impl Render for CanvasView {
                     .iter()
                     .find(|s| s.id == target.session)
                     .map(|f| {
-                        f.nodes
+                        let node = f
+                            .nodes
                             .iter()
                             .find(|n| n.id == target.node)
-                            .map_or(f.rect, |n| n.rect)
+                            .map_or(f.rect, |n| n.rect);
+                        (node, f.rect)
                     });
                 // (Loosely: clamping the zoom round-trips it through logs.)
                 let (tx, ty, tz) = self.rig.target();
@@ -2333,11 +2419,12 @@ impl Render for CanvasView {
                     || (tz - aim.2).abs() > 1e-3;
                 if since.elapsed() > FOCUS_HOLD || moved {
                     self.focus_hold = None;
-                } else if let Some(now) = now
+                } else if let Some((now, session)) = now
                     && now != rect
                 {
-                    let (x, y, z) =
-                        self.frame_rect(now, &settings, self.rig.zoom_target().max(1.0));
+                    let zoom = self.rig.zoom_target().max(1.0);
+                    let framed = self.with_context(now, session, zoom);
+                    let (x, y, z) = self.frame_top(framed, &settings, zoom);
                     self.rig.animate_to(x, y, z);
                     self.focus_hold = Some((target, now, self.rig.target(), since));
                 }
@@ -2667,6 +2754,7 @@ impl Render for CanvasView {
                         .then(|| paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))),
                     paint.annotations,
                     settings.swarm_glow,
+                    area_reach(cam.to_screen(a.rect), paint.titles),
                 ));
             }
         }
@@ -2987,6 +3075,7 @@ impl Render for CanvasView {
                                 }),
                                 paint.annotations,
                                 settings.swarm_glow,
+                                (0., 0.),
                             ),
                         );
                     }
@@ -3051,7 +3140,7 @@ impl Render for CanvasView {
         // Lineage: a dashed arc from the branch whose agent started a
         // helper (board tools' spawn_agent) to the helper's trunk.
         let mut lineage: Vec<(Point<Pixels>, Point<Pixels>, Hsla)> = Vec::new();
-        let mut lineage_labels: Vec<(f32, f32)> = Vec::new();
+        let mut lineage_labels: Vec<(f32, f32, bool)> = Vec::new();
         let board = self.board.read(cx);
         if intro.is_none() && !board.lineage.helpers.is_empty() {
             let at: HashMap<&Target, Rect> = hit_nodes.iter().map(|(t, r)| (t, *r)).collect();
@@ -3089,15 +3178,22 @@ impl Render for CanvasView {
                 // Neutral: blue means working. Named at its crest, so the
                 // arc says what it is.
                 lineage.push((start, end, theme.text_muted.opacity(alpha)));
+                // Named at every zoom (zoomed out, an unnamed dashed line
+                // between two titles said nothing), with an arrow toward
+                // the session that was started. Zoomed out the line is
+                // straight: the word sits just above it, where there's room.
+                let (x0, y0, x3, y3) = (
+                    f32::from(start.x),
+                    f32::from(start.y),
+                    f32::from(end.x),
+                    f32::from(end.y),
+                );
+                let rightward = x3 >= x0;
                 if !paint.lod {
-                    let (x0, y0, x3, y3) = (
-                        f32::from(start.x),
-                        f32::from(start.y),
-                        f32::from(end.x),
-                        f32::from(end.y),
-                    );
                     let bow = ((x3 - x0).abs() * 0.18).min(90. * z.max(0.3));
-                    lineage_labels.push(((x0 + x3) / 2., (y0 + y3) / 2. - bow * 0.75));
+                    lineage_labels.push(((x0 + x3) / 2., (y0 + y3) / 2. - bow * 0.75, rightward));
+                } else if (x3 - x0).abs() > 90. {
+                    lineage_labels.push(((x0 + x3) / 2., (y0 + y3) / 2. - 7., rightward));
                 }
             }
         }
@@ -3172,7 +3268,7 @@ impl Render for CanvasView {
                     .into_any_element(),
             );
         }
-        for (x, y) in lineage_labels {
+        for (x, y, rightward) in lineage_labels {
             let size = (10. * z).max(10.);
             popovers.push(
                 div()
@@ -3184,7 +3280,11 @@ impl Render for CanvasView {
                     .text_size(px(size))
                     .font_family(UI_FONT)
                     .text_color(theme.text_faint)
-                    .child("started")
+                    .child(if rightward {
+                        "started →"
+                    } else {
+                        "← started"
+                    })
                     .into_any_element(),
             );
         }
@@ -3541,14 +3641,25 @@ fn lod_title(session: &Session, card: Animated, paint: &Paint) -> AnyElement {
         .justify_center()
         .items_center()
         .gap(px(6.))
-        .child(star_dot(session.status, 7., theme))
+        // The first branch's own state, like its header at full size: the
+        // session's roll-up (amber when any fork needs you) made "Design
+        // token refresh" amber here and grey up close. Forks that need you
+        // show on their own dots just below.
+        .child(star_dot(
+            match &session.body {
+                SessionBody::Agent(agent) => agent.root.status,
+                SessionBody::Terminal(_) => session.status,
+            },
+            7.,
+            theme,
+        ))
         .when(whole, |d| d.child(div().whitespace_nowrap().child(title)))
         .when(show_chips, |d| {
             d.child(
                 div()
                     .flex()
                     .gap(px(4.))
-                    .children(labels.into_iter().map(|l| label_chip(l, 1.))),
+                    .children(labels.into_iter().map(|l| label_chip(l, 1., theme))),
             )
         })
         .when(!whole && hovered, |d| {
@@ -3728,6 +3839,26 @@ struct TitleSpot {
     urgent: bool,
 }
 
+/// How far (screen px) the zoomed-out titles of the sessions inside a
+/// group's screen rect `r` reach past its left and right edges. A title is
+/// screen-sized and centred over its card, so over a narrow card at the
+/// group's edge it ran out of the swarm's area ("Profile cold start"'s dot
+/// sat outside perf-sweep at 25%).
+fn area_reach(r: Rect, titles: &[TitleSpot]) -> (f32, f32) {
+    const MARGIN: f32 = 6.;
+    const MOST: f32 = 160.;
+    let (left, right) = titles
+        .iter()
+        .filter(|t| t.x >= r.x && t.x <= r.x + r.w && t.top >= r.y && t.top <= r.y + r.h)
+        .fold((0f32, 0f32), |(l, rt), t| {
+            (
+                l.max(r.x - (t.x - t.need - MARGIN)),
+                rt.max(t.x + t.need + MARGIN - (r.x + r.w)),
+            )
+        });
+    (left.clamp(0., MOST), right.clamp(0., MOST))
+}
+
 /// Half the width a session title needs zoomed out: its dot and its name
 /// (estimated as `shorten` does).
 fn title_need(title: &str) -> f32 {
@@ -3868,7 +3999,18 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
         .items_center()
         .gap(px(6. * z))
         .text_size(px(11. * z))
-        .child(div().text_color(color).child(format!("↺ {}", rail.status)))
+        // Named as a loop, with what it does on hover: "↺ Repeat until done
+        // · not started" alone read as a stray status nobody could place.
+        .child(
+            div()
+                .id(SharedString::from(format!("loop-status-{}", rail.swarm)))
+                .text_color(color)
+                .tooltip(crate::tooltip::tip(
+                    "This swarm's loop: Start runs rounds of its agents toward the \
+                     goal until it's done or hits a limit; Plan shows and edits the steps",
+                ))
+                .child(format!("↺ Loop: {}", rail.status)),
+        )
         .when(!rail.planning, |d| {
             d.child({
                 let action = TogglePlanning(rail.swarm);
@@ -3929,6 +4071,9 @@ fn render_cluster(
     annotations: &[crate::model::Annotation],
     // The swarm's coloured glow (Settings → Swarm glow).
     glow: bool,
+    // Zoomed out: how far (screen px, left and right) its sessions' titles
+    // reach past its edges; its area grows to hold them (`area_reach`).
+    reach: (f32, f32),
 ) -> AnyElement {
     let (hover_titles, hovered) = (hover.is_some(), hover.unwrap_or(false));
     let z = cam.zoom;
@@ -3964,7 +4109,7 @@ fn render_cluster(
             .rounded(px(14. * z))
             // Not clipped: the nebula fades out past the cluster's edge.
             .font_family(UI_FONT)
-            .children(nebula(frame, a, cam, theme).filter(|_| glow))
+            .children(nebula(frame, a, cam, theme, reach).filter(|_| glow))
             .when(beside, |d| {
                 d.child(
                     div()
@@ -4031,7 +4176,7 @@ fn render_cluster(
                                     .flex_none()
                                     .flex()
                                     .gap(px(4.))
-                                    .children(labels.iter().map(|l| label_chip(l, 1.))),
+                                    .children(labels.iter().map(|l| label_chip(l, 1., theme))),
                             )
                         }),
                 )
@@ -4057,7 +4202,7 @@ fn render_cluster(
         .rounded(px(14. * z))
         // Not clipped: the nebula fades out past the cluster's edge.
         .font_family(UI_FONT)
-        .children(nebula(frame, a, cam, theme).filter(|_| glow))
+        .children(nebula(frame, a, cam, theme, reach).filter(|_| glow))
         .when(titled && inner, |d| {
             let worktree = matches!(frame.key, ClusterKey::Worktree(Some(_)));
             d.child(
@@ -4221,7 +4366,13 @@ fn render_cluster(
 /// A swarm's section area: a faint tint of its colour over the cluster's
 /// whole rect, rounded, behind its sessions (outermost clusters only; inner
 /// ones are just their label).
-fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Option<gpui::Div> {
+fn nebula(
+    frame: &ClusterFrame,
+    a: Animated,
+    cam: &Camera,
+    theme: &Theme,
+    (left, right): (f32, f32),
+) -> Option<gpui::Div> {
     if frame.path.len() != 1 {
         return None;
     }
@@ -4234,9 +4385,9 @@ fn nebula(frame: &ClusterFrame, a: Animated, cam: &Camera, theme: &Theme) -> Opt
     Some(
         div()
             .absolute()
-            .left_0()
+            .left(px(-left))
             .top_0()
-            .w(px(r.w.max(1.)))
+            .w(px((r.w + left + right).max(1.)))
             .h(px(r.h.max(1.)))
             .rounded(px((16. * cam.zoom).max(4.)))
             .bg(color),
@@ -4564,7 +4715,7 @@ fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui
         .items_center()
         .gap(px(4. * z))
         .children(all.into_iter().take(SHOWN).map(|(l, auto)| {
-            let chip = label_chip(l, z);
+            let chip = label_chip(l, z, theme);
             if auto {
                 // Fainter than yours, and italic; 0.75 keeps every hue above
                 // 4.5:1 on the canvas (0.6 dropped some to 3.6).
@@ -4601,7 +4752,7 @@ fn annotation_marks(a: &crate::model::Annotation, z: f32, theme: &Theme) -> gpui
 }
 
 /// One label as a chip, in its own steady hue.
-fn label_chip(label: &str, z: f32) -> gpui::Div {
+fn label_chip(label: &str, z: f32, theme: &Theme) -> gpui::Div {
     // Neutral: on this board colour means state, and a hue per label put
     // amber, red, green and blue chips beside the status dots.
     div()
@@ -4612,10 +4763,10 @@ fn label_chip(label: &str, z: f32) -> gpui::Div {
         .items_center()
         .rounded(px(9. * z))
         .border_1()
-        .border_color(gpui::hsla(0., 0., 1., 0.16))
-        .bg(gpui::hsla(0., 0., 1., 0.04))
+        .border_color(theme.chip_border)
+        .bg(theme.chip_fill)
         .text_size(px(10.5 * z))
-        .text_color(gpui::hsla(220. / 360., 0.06, 0.74, 1.))
+        .text_color(theme.chip_text)
         .whitespace_nowrap()
         .child(label.to_string())
 }
@@ -5129,7 +5280,7 @@ fn render_star(
                         .whitespace_normal()
                         .line_clamp(2)
                         .text_color(theme.text)
-                        .child(fit_words(&frame.label, width, 2))
+                        .child(wrap_name(&frame.label, width, 2))
                 } else {
                     div()
                         .whitespace_nowrap()
@@ -5418,22 +5569,25 @@ fn render_node(
                 .child(label)
         };
         // Floating over the header's right end (its status), so hidden
-        // buttons never take room from the branch's name.
-        div()
-            .absolute()
-            .right(px(6. * z))
-            .top(px(4. * z))
-            .bottom(px(4. * z))
+        // buttons never take room from the branch's name. Shown, it sits on
+        // the header's own ground with a short fade before it, so a long
+        // name fades out instead of running into "ask".
+        let ground = if waiting {
+            theme.surface.blend(status_color.opacity(0.14))
+        } else {
+            theme.surface
+        };
+        let toolbar = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(2. * z))
             .px(px(3. * z))
+            .py(px(2. * z))
             .rounded(px(6. * z))
             .border_1()
             .border_color(theme.border_strong)
             .bg(theme.surface_raised)
-            .opacity(0.)
-            .group_hover(header_group.clone(), |s| s.opacity(1.))
             .child(button(
                 "aside",
                 "ask",
@@ -5464,7 +5618,31 @@ fn render_node(
                 "Have the small model rewrite this session's note now: what it's \
                  doing and what's left (✎ on the card opens it)",
                 Box::new(crate::commands::RefreshNote(session)),
-            ))
+            ));
+        div()
+            .absolute()
+            .right_0()
+            .top_0()
+            // The title row only: a session's second line (worktree, model,
+            // cost) stays readable under it.
+            .h(px(config.node_header * z))
+            .flex()
+            .opacity(0.)
+            .group_hover(header_group.clone(), |s| s.opacity(1.))
+            .child(div().w(px(28. * z)).h_full().bg(gpui::linear_gradient(
+                90.,
+                gpui::linear_color_stop(ground.opacity(0.), 0.),
+                gpui::linear_color_stop(ground, 1.),
+            )))
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .pr(px(6. * z))
+                    .bg(ground)
+                    .child(toolbar),
+            )
     });
     // The first branch of an agent session carries the session: its title
     // (and labels) on the first line, the worktree, model and cost under it.
@@ -5614,8 +5792,19 @@ fn render_node(
                 .annotation(crate::model::Subject::Branch(session, frame.id))
                 .map(|a| annotation_marks(a, z, theme)),
         )
+        // A fork's title row is its name's room: its context shows only once
+        // it's filling up (a meter on every fork cut "Proposal C · sliding
+        // sessions" to "Proposal C · sliding ses"). The session's first card
+        // always shows it, on its second line.
         .when(root.is_none(), |d| {
-            d.children(frame.context.map(context_meter))
+            d.children(
+                frame
+                    .context
+                    .filter(|&f| {
+                        crate::model::context_level(f) != crate::model::ContextLevel::Normal
+                    })
+                    .map(context_meter),
+            )
         })
         // While waiting on them, the status label says it instead.
         .when(frame.background > 0 && !frame.in_background(), |d| {
@@ -7619,8 +7808,76 @@ fn entry_rect(
     None
 }
 
+/// What a jump to `rect` could frame instead, widest first: its whole
+/// swarm, the swarm's top-left down to `rect` (the swarm's name and the
+/// siblings before it), or the swarm's top above `rect`. The first that
+/// fits the window wins.
+fn context_candidates(rect: Rect, swarm: Rect) -> [Rect; 3] {
+    let (right, bottom) = (rect.x + rect.w, rect.y + rect.h);
+    let top = swarm.y.min(rect.y);
+    let left = swarm.x.min(rect.x);
+    [
+        swarm,
+        Rect::new(left, top, right - left, bottom - top),
+        Rect::new(rect.x, top, rect.w, bottom - top),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wrapped_names_break_between_words_and_keep_their_ellipsis() {
+        // 11px text at 0.58em: about 15 characters a line in 100px.
+        let two = super::wrap_name("Proposal C · sliding sessions", 100., 2);
+        assert_eq!(two.as_ref(), "Proposal C ·\nsliding…");
+        let fits = super::wrap_name("Proposal B · 401 interceptor", 120., 2);
+        assert_eq!(fits.as_ref(), "Proposal B · 401\ninterceptor");
+        assert_eq!(super::wrap_name("short", 200., 2).as_ref(), "short");
+        for line in
+            super::wrap_name("a fairly long branch name that keeps going", 100., 2).split('\n')
+        {
+            assert!(line.chars().count() <= 15, "{line}");
+        }
+    }
+
+    #[test]
+    fn swarm_areas_grow_to_hold_their_titles() {
+        let spot = |x: f32, need: f32| super::TitleSpot {
+            x,
+            top: 10.,
+            need,
+            chips: 0.,
+            urgent: false,
+        };
+        let area = Rect::new(100., 0., 200., 100.);
+        // A wide title over a card at the left edge reaches past it.
+        assert_eq!(super::area_reach(area, &[spot(120., 60.)]), (46., 0.));
+        // One that fits inside, or a title outside the area, adds nothing.
+        assert_eq!(
+            super::area_reach(area, &[spot(200., 30.), spot(500., 90.)]),
+            (0., 0.)
+        );
+        // Right edge too, and never more than the cap.
+        assert_eq!(super::area_reach(area, &[spot(290., 500.)]).1, 160.);
+    }
+
+    #[test]
+    fn a_jump_takes_in_its_swarms_name_when_it_fits() {
+        let swarm = Rect::new(0., 0., 2000., 900.);
+        let card = Rect::new(900., 400., 300., 200.);
+        let [whole, corner, top] = context_candidates(card, swarm);
+        assert_eq!(whole, swarm);
+        // Corner: from the swarm's top-left to the card's bottom-right.
+        assert_eq!(corner, Rect::new(0., 0., 1200., 600.));
+        // Top: the card's column, up to the swarm's name.
+        assert_eq!(top, Rect::new(900., 0., 300., 600.));
+        // Each still holds the card.
+        for r in [whole, corner, top] {
+            assert!(r.x <= card.x && r.y <= card.y);
+            assert!(r.x + r.w >= card.x + card.w && r.y + r.h >= card.y + card.h);
+        }
+    }
+
     #[test]
     fn dragged_sessions_land_between_siblings_and_stay_in_their_worktree() {
         use crate::grouping::{GroupKey, build_clusters};

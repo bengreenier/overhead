@@ -64,6 +64,37 @@ impl ClusterFlow {
     }
 }
 
+/// Light or dark: the app's colours (`Theme::dark` / `Theme::light`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+    /// Follow macOS's light or dark mode, as it changes.
+    System,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::Dark, Appearance::Light, Appearance::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::Dark => "Dark",
+            Appearance::Light => "Light",
+            Appearance::System => "Match system",
+        }
+    }
+
+    /// Whether to draw light, given whether the system is light now.
+    pub fn is_light(self, system_light: bool) -> bool {
+        match self {
+            Appearance::Dark => false,
+            Appearance::Light => true,
+            Appearance::System => system_light,
+        }
+    }
+}
+
 /// What agents may do to the board through the app's board tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentTools {
@@ -184,6 +215,7 @@ pub enum BoolSetting {
 pub enum SettingChange {
     /// The one-time "drag a header to arrange" tip has been shown.
     SeenDragHint,
+    Appearance(Appearance),
     Toggle(BoolSetting),
     Grouping(usize),
     Flow(ClusterFlow),
@@ -214,6 +246,8 @@ pub enum SettingChange {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Dark, light, or following the system.
+    pub appearance: Appearance,
     pub grouping: usize,
     pub flow: ClusterFlow,
     pub show_grid: bool,
@@ -334,6 +368,7 @@ impl Default for Settings {
             cleanup_worktrees: true,
             merge_winner: false,
             agent_command: None,
+            appearance: Appearance::Dark,
             seen_drag_hint: false,
             notifications: true,
             visible_turns: 3,
@@ -475,6 +510,7 @@ impl Settings {
                 self.agent_command = c.filter(|c| !c.trim().is_empty());
             }
             SettingChange::SeenDragHint => self.seen_drag_hint = true,
+            SettingChange::Appearance(a) => self.appearance = a,
             SettingChange::Shortcut(id, change) => {
                 crate::keymap::change(&mut self.keybindings, id, &change);
             }
@@ -505,6 +541,7 @@ impl Settings {
             SettingChange::AgentModel(m) => self.agent_model == m,
             SettingChange::AgentCommand(c) => self.agent_command == c,
             SettingChange::SeenDragHint => self.seen_drag_hint,
+            SettingChange::Appearance(a) => self.appearance == a,
             SettingChange::Shortcut(..) | SettingChange::ResetShortcuts => false,
         }
     }
@@ -587,6 +624,18 @@ fn percent_options(
 /// Every user-facing setting, once.
 pub fn definitions() -> Vec<SettingDef> {
     vec![
+        SettingDef {
+            section: Section::General,
+            title: "Appearance",
+            description: "Dark, light, or whatever macOS is set to.",
+            details: "Match system switches with macOS's own light and dark mode. Colour still means only state: blue working, amber needs you, red failed.",
+            control: Control::Choice(|| {
+                Appearance::ALL
+                    .into_iter()
+                    .map(|a| (a.label().into(), SettingChange::Appearance(a)))
+                    .collect()
+            }),
+        },
         SettingDef {
             section: Section::General,
             title: "Grouping",
@@ -1954,7 +2003,13 @@ fn render_setting(
                         .p(px(2.))
                         .flex()
                         .when(value, |d| d.justify_end())
-                        .child(div().size(px(16.)).rounded_full().bg(theme.text)),
+                        // On, the knob takes the card's ground: it stands
+                        // out against the accent track in either theme.
+                        .child(div().size(px(16.)).rounded_full().bg(if value {
+                            theme.surface
+                        } else {
+                            theme.text
+                        })),
                 )
                 .into_any_element()
         }

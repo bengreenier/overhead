@@ -11,7 +11,7 @@
 [![ACP](https://img.shields.io/badge/agents-ACP-f97316)](https://agentclientprotocol.com)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
 
-<img src="docs/media/hero.png" alt="overhead: a swarm's branching agent sessions laid out on a dark graphite canvas, one card outlined amber because it needs input" width="900">
+<img src="docs/media/hero.png" alt="overhead after ⌘J: the auth-rewrite swarm on a dark graphite canvas, its name and loop at the top, three proposals forked from a design session, the one that needs input outlined, and the board's spend ($3.46) in the top bar" width="900">
 
 *Native. GPU-drawn. No Electron, no browser tab.*
 
@@ -86,7 +86,7 @@ on what needs you first.
 **The whole board at a glance.** Zoomed out, each branch is a dot with
 its status in words, so a failed or waiting branch stands out.
 
-<img src="docs/media/overview.png" alt="The board zoomed out to 25%: swarms as small trees of status dots labelled done, needs input, running and failed">
+<img src="docs/media/overview.png" alt="The board zoomed out to 28%: swarms as small trees of status dots labelled done, needs input, running and failed, each inside its swarm's area">
 
 </td>
 <td width="50%" valign="top">
@@ -113,6 +113,16 @@ words mean: session, branch, swarm, worktree, loop, round.
 card each match is in, and ↵ flies to the next.
 
 <img src="docs/media/find.png" alt="Find for 'token': 1 of 3 in Design token refresh, the match highlighted in its card">
+
+</td>
+</tr>
+<tr>
+<td colspan="2" valign="top">
+
+**Light or dark.** Settings → General → Appearance: Dark, Light, or Match
+system. Either way, colour only means state.
+
+<img src="docs/media/light.png" alt="The same board in the light appearance: white cards on a pale grey canvas, the needs-input card outlined, its header tinted ochre">
 
 </td>
 </tr>
@@ -191,6 +201,8 @@ card each match is in, and ↵ flies to the next.
   Pan, scroll-to-zoom, level-of-detail, everything animated with springs.
 - **What it costs.** The top bar shows what the board's agents have spent,
   by swarm on hover; each session's card shows its own.
+- **Light or dark.** Settings → General → Appearance (or match macOS);
+  terminals follow too.
 
 > Status: early. See [Platforms](#platforms) for what runs where.
 

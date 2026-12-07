@@ -1349,7 +1349,42 @@ says "click a branch to reply" with no branches; 6 vocabulary carried over
 (loop row, "q3", unlabeled dashed "started" line when zoomed out); 7 demo
 has no costs so the board-spend total never shows in the demo or README
 shots; 8 no light theme (carried). Praise: neutral accent makes amber pop,
-⌘K context-first, first-run panel, zoom bands. Awaiting the user's picks.
+⌘K context-first, first-run panel, zoom bands.
+User: "fix em all". Built on `review/reddit-5`:
+- [x] 1. Jumps (⌘J, any `focus`) frame the branch with its swarm's context:
+      `context_candidates` (whole swarm, swarm top-left → branch, swarm top
+      above branch), the first that fits at the jump's zoom
+      (`Canvas::with_context`), placed near the window's top (`frame_top`);
+      the focus hold re-frames the same way. Launch itself is a fit with
+      nothing selected (the clipped view came from ⌘J).
+- [x] 2. Hover toolbar on the header's own ground (tinted when waiting)
+      behind a 28px fade, title row only, so names fade out before "ask".
+- [x] 3. Zoomed-out session title dot = its first branch's own status (was
+      the session roll-up: amber at 38%, grey at 100%).
+- [x] 4. `area_reach`: a swarm's area grows (screen px, capped 160) to hold
+      its sessions' zoomed-out titles; compact terminals get
+      `COMPACT_TERMINAL_HEIGHT` 280 for their three-line caption.
+      Also: `wrap_name` breaks long zoomed-out names between words itself
+      (gpui put "Proposal C · sliding…"'s "…" on a line of its own).
+- [x] 5. Empty board's composer: "Nothing here yet: ⌘N (or New session)
+      starts an agent".
+- [x] 6. Loop row "↺ Loop: <template> · <state>" with a tooltip; "started →"
+      / "← started" names the lineage arc at every zoom; demo label "q3" →
+      "ship by Q3".
+- [x] 7. Demo branches report usage (`mock::spend`, steady figures): top
+      bar $3.46, cards' context and cost. Exposed fork headers cramming a
+      context meter into the title row: forks now show it only at 80%+.
+- [x] 8. Light theme: `Settings.appearance` (Dark default / Light / Match
+      system), `Theme::light`, state/chip/diff/syntax/tool colours moved
+      into `Theme` fields, `Palette::light` for terminals, `apply_theme` in
+      main (on settings changes and `observe_window_appearance`), workspace
+      observes `Theme` to repaint the cached canvas and swap terminal
+      palettes. Contrast test for both themes. Settings switch knob now
+      contrasts its track (was text-on-accent, near-invisible in light).
+- Docs: README hero/overview recaptured + light.png row, DESIGN.md light
+  tokens and the new rules.
+- Known: macOS draws the title bar in the system's appearance, so forcing
+  Light on a dark Mac leaves a dark title bar (Match system agrees).
 
 ## Reddit-style review, round 4 (2026-12-07)
 

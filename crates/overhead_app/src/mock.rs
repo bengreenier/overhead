@@ -573,7 +573,7 @@ pub fn board() -> Board {
              invalidated each other's tokens in staging.\n\nAsk the API team \
              whether rotation can be made idempotent before we ship.",
         );
-        board.add_labels(Subject::Swarm(SwarmId(1)), "q3");
+        board.add_labels(Subject::Swarm(SwarmId(1)), "ship by Q3");
     }
     // The token-refresh agent started the reviewer with the board tools
     // (a lineage arc on the canvas).
@@ -586,7 +586,30 @@ pub fn board() -> Board {
             board.record_spawn(&by, &reviewer, false);
         }
     }
+    // What each branch has cost so far, and how full its context is, as an
+    // agent reports them: the cards' meta lines and the top bar's total
+    // show what a real board looks like. (Made-up figures, steady from run
+    // to run so screenshots match.)
+    for session in &mut board.sessions {
+        if let SessionBody::Agent(agent) = &mut session.body {
+            spend(&mut agent.root);
+        }
+    }
     board
+}
+
+/// Demo usage on `node` and its forks, from the length of each label.
+fn spend(node: &mut crate::model::ReasoningNode) {
+    let n = node.label.len() as u64;
+    node.usage = Some(crate::model::Usage {
+        context_used: 24_000 + (n * 3_100) % 90_000,
+        context_size: 200_000,
+        cost_usd: Some(0.06 + (n % 9) as f64 * 0.07),
+        reported_cost: None,
+    });
+    for fork in &mut node.forks {
+        spend(fork);
+    }
 }
 
 #[cfg(test)]

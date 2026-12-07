@@ -890,6 +890,14 @@ impl Render for Composer {
                 }
                 (hint, false)
             }
+            // An empty board has no branch to click: say what starts one.
+            (_, None) if board.sessions.is_empty() => (
+                match keys(cx, &commands::ComposeNewSession) {
+                    Some(k) => format!("Nothing here yet: {k} (or New session) starts an agent"),
+                    None => "Nothing here yet: New session starts an agent".to_string(),
+                },
+                false,
+            ),
             (_, None) => (
                 match keys(cx, &commands::ComposeNewSession) {
                     Some(k) => format!(
