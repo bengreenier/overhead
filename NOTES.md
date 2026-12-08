@@ -3674,3 +3674,5 @@ action, and a live canvas in the hero. Built `site/`:
   detector clean on / and /docs/agents/. Finish review run in-thread (no
   subagent).
 - User reviewed the site: "lgtm" (awaiting "merge"; then enable Pages → GitHub Actions).
+
+#205 merged (ed0c3d8): check.sh on main CHECKS-OK; zola build OK; install.sh done; pr_validation run 48108025169. Site workflow: build OK, deploy 404 until Pages is enabled (Settings → Pages → Source: GitHub Actions).
