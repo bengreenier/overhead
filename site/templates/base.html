@@ -1,14 +1,15 @@
 <!doctype html>
 <html lang="en">
 <head>
+  <!-- Assets load root-relative, so they always come over the page's own scheme and host. -->
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{{ config.title }}{% endblock %}</title>
   <meta name="description" content="{% block description %}{{ config.description }}{% endblock %}">
   <meta name="color-scheme" content="dark light">
-  <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
-  <link rel="preload" href="{{ get_url(path='fonts/hanken-grotesk-latin.woff2') }}" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="{{ get_url(path='site.css') }}">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/hanken-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/site.css">
 </head>
 <body class="{% block body_class %}{% endblock %}">
   <a class="skip" href="#main">Skip to content</a>

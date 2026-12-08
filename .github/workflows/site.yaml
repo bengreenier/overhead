@@ -1,8 +1,9 @@
 name: Site
 
 # Builds the website in site/ with Zola. Pull requests only check that it
-# builds; main deploys it to GitHub Pages (Settings → Pages → Source:
-# GitHub Actions).
+# builds; main deploys it to GitHub Pages at overhead.spaghetti.systems
+# (Settings → Pages → Source: GitHub Actions, custom domain set there; DNS:
+# a CNAME from overhead.spaghetti.systems to bengreenier.github.io).
 
 permissions:
   contents: read

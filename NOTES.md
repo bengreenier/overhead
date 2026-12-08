@@ -3701,3 +3701,20 @@ tags; `publish = false` packages still tag and release).
 - Verified: actionlint clean; release-plz update dry-run in a scratch clone
   (0.1.0, changelog); the macOS packaging steps run locally (8.4 MB zip).
 - Needs repo setting: Actions may create and approve PRs.
+
+## Site domain (site/domain, 2026-12-08)
+
+The site lives at https://overhead.spaghetti.systems: `base_url` set,
+`static/CNAME` added (ignored by Actions deploys, harmless; the domain is
+set in Settings → Pages), repo homepage set. Repo description updated to
+the site's tagline. Still needed: the repo is private (Pages and public
+release downloads need it public, or a paid plan for Pages), Pages enabled
+with Source: GitHub Actions and the custom domain, and DNS: CNAME
+overhead → bengreenier.github.io.
+- Live site (DNS/TLS done by the user) loaded board.js over http: the main
+  build still had base_url bengreenier.github.io/overhead, whose redirect
+  to the custom domain goes via http. Fixed two ways: base_url is the
+  domain, and css/js/fonts/favicon load root-relative (`/board.js`) so they
+  follow the page's scheme whatever base_url says.
+- Site copy in American English (user): color, colored, colors; class
+  dot-grey → dot-gray. `aria-labelledby` stays (it's the attribute name).

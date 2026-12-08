@@ -22,5 +22,5 @@ so screen readers (VoiceOver) can't read it. What it does today:
   branches.
 - Text meets WCAG AA contrast (4.5:1) on the canvas, swarm areas included,
   in both appearances.
-- State is never colour alone: status words on cards and dots, and a ring on
+- State is never color alone: status words on cards and dots, and a ring on
   dots that need you when zoomed far out.

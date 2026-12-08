@@ -21,11 +21,11 @@ Sessions cluster by swarm and worktree (or any grouping you pick) and never
 overlap. Drag a session by its header to put it where you want in its group,
 or into another swarm; pin one from <kbd>⌘K</kbd> to keep it first.
 
-## Colour means state
+## Color means state
 
-Colour on the board only ever means state: **blue** is running, **amber**
+Color on the board only ever means state: **blue** is running, **amber**
 needs you, **red** failed, and finished work stays neutral. State is never
-colour alone: every dot and card also says it in words.
+color alone: every dot and card also says it in words.
 
 The top bar counts sessions, live agents and what the board's agents have
 spent, and shows how many branches need you. Press <kbd>⌘J</kbd> to go to

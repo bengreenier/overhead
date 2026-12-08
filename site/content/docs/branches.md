@@ -50,7 +50,7 @@ Dismiss it with ⎋, or keep the exchange as a branch.
 ## Reviewing changes
 
 "changes" on a session's header (or ⌘K → Review session's changes) shows its
-worktree since it branched: files, untracked files and a coloured diff. Merge
+worktree since it branched: files, untracked files and a colored diff. Merge
 into the branch you pick, or remove the worktree and its branch.
 
 ## Labels and notes
