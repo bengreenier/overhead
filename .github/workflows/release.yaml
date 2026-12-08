@@ -4,9 +4,12 @@ name: Release
 # to main:
 #   - release-pr keeps a "release" PR open with the next version and its
 #     CHANGELOG, worked out from Conventional Commits;
-#   - release tags vX.Y.Z and creates the GitHub release once that PR's
+#   - release tags vX.Y.Z and creates a draft GitHub release once that PR's
 #     version bump is on main;
-#   - macos then builds Overhead.app for the new tag and attaches it.
+#   - macos then builds Overhead.app for the new tag, attaches it and
+#     publishes the release. The repo has immutable releases on, so assets
+#     must go on before publishing; a failed build leaves an unpublished
+#     draft rather than a release with no app.
 # The app is built here, in the same run, because a release made with the
 # default token doesn't start other workflows.
 #
@@ -20,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Build and attach the macOS app to this existing release (e.g. v0.1.0); empty runs release-plz as usual"
+        description: "Build and attach the macOS app to this existing draft release (e.g. v0.1.2), then publish it; empty runs release-plz as usual"
         required: false
         default: ""
 
@@ -110,3 +113,8 @@ jobs:
           echo "NAME=$NAME" >> "$GITHUB_ENV"
       - name: Attach to the release
         run: gh release upload "$TAG" "$NAME" "$NAME.sha256" --clobber
+      - name: Publish the release
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
