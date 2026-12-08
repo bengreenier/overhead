@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/bengreenier/overhead/compare/v0.1.1...v0.1.2) - 2026-12-08
+
+### Fixed
+
+- *(release)* create releases as drafts and publish after the app is attached ([#212](https://github.com/bengreenier/overhead/pull/212)); v0.1.1 shipped without the macOS download
+
 ## [0.1.1](https://github.com/bengreenier/overhead/compare/v0.1.0...v0.1.1) - 2026-12-08
 
 ### Added
