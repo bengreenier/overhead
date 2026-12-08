@@ -392,9 +392,11 @@ impl Placed {
 /// last frame (each side).
 pub const GROW_SLACK: f32 = 6.;
 
-/// Clear space a name keeps from the next one (each side): boxes that only
-/// had to not overlap set "silent refreshProposal B" edge to edge.
-pub const LABEL_GAP: f32 = 6.;
+/// Clear space a name keeps from the next one: boxes that only had to not
+/// overlap set "silent refreshProposal B" edge to edge. Small: 6px dropped
+/// "Review auth/tokens" between its neighbours at 23%, and a title's box
+/// already holds its dot and padding.
+pub const LABEL_GAP: f32 = 2.;
 
 /// Every placed label this frame.
 #[derive(Default)]
@@ -444,7 +446,38 @@ impl Plan {
         for c in candidates.iter().filter(|c| c.fixed_lines > 0) {
             taken.insert_owned(c.boxed(None), Some(c.key));
         }
-        for c in candidates {
+        // What needs you is placed first, whole if it can be. Then every
+        // other name holds its shortest whole form before any grows: placed
+        // one by one, "Proposal A · silent refresh" took its full name and
+        // left Proposal B, beside it, with none.
+        let calm_from = candidates
+            .iter()
+            .position(|c| c.rank.0 > 0)
+            .unwrap_or(candidates.len());
+        let mut reserved = false;
+        for (index, c) in candidates.iter().enumerate() {
+            if index >= calm_from && !reserved {
+                reserved = true;
+                for c in &candidates[calm_from..] {
+                    let shortest = (0..c.forms.len()).rev().find(|&i| {
+                        let r = c.boxed(Some(i));
+                        !taken.hits(
+                            Rect::new(r.x - LABEL_GAP, r.y, r.w + 2. * LABEL_GAP, r.h),
+                            Some(c.key),
+                        )
+                    });
+                    if let Some(i) = shortest {
+                        taken.insert_owned(c.boxed(Some(i)), Some(c.key));
+                    }
+                }
+            }
+            if reserved {
+                // Its own hold goes; what it takes now replaces it.
+                taken.remove_owned(c.key);
+                if c.fixed_lines > 0 {
+                    taken.insert_owned(c.boxed(None), Some(c.key));
+                }
+            }
             let prev = previous.get(&c.key).copied().unwrap_or(usize::MAX);
             let boxed = |i: Option<usize>| c.boxed(i);
             let pick = (0..c.forms.len()).find(|&i| {
@@ -571,6 +604,13 @@ impl Grid {
     fn insert_owned(&mut self, r: Rect, owner: Option<LabelKey>) {
         for cell in Self::span(r) {
             self.cells.entry(cell).or_default().push((r, owner));
+        }
+    }
+
+    /// Drops every box `owner` holds.
+    fn remove_owned(&mut self, owner: LabelKey) {
+        for boxes in self.cells.values_mut() {
+            boxes.retain(|(_, o)| *o != Some(owner));
         }
     }
 
@@ -724,6 +764,29 @@ mod tests {
             &HashMap::from([(key, 0)]),
         );
         assert_eq!(shown(&plan).as_ref(), name);
+    }
+
+    #[test]
+    fn a_name_for_everyone_beats_one_long_name() {
+        let (a, b) = (SessionId(1), SessionId(2));
+        let long = "Proposal A · silent refresh";
+        // Same importance; B sits where A's full name would reach.
+        let x = 100. + W.width(long, 11.) / 2. + W.width("Proposal B", 11.) / 2. - 20.;
+        let left = candidate(LabelKey::Session(a), 5, 100., long);
+        let right = candidate(LabelKey::Session(b), 5, x, "Proposal B");
+        let mut plan = Plan::default();
+        plan.place(vec![left, right], &[], &HashMap::new());
+        let shown = |k| {
+            plan.get(LabelKey::Session(k))
+                .and_then(|p| p.form.clone())
+                .map(|f| f.text.to_string())
+        };
+        assert_eq!(shown(b).as_deref(), Some("Proposal B"), "B keeps a name");
+        assert_eq!(
+            shown(a).as_deref(),
+            Some("Proposal A"),
+            "A steps down for it"
+        );
     }
 
     #[test]

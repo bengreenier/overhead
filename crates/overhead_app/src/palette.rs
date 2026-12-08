@@ -9,7 +9,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 
-use crate::commands::{PaletteItem, PaletteKind, fuzzy_score};
+use crate::commands::{PaletteItem, PaletteKind, fuzzy_score, tight_match};
 use crate::input::{self, InputEvent, TextInput};
 use crate::theme::Theme;
 
@@ -97,6 +97,19 @@ impl CommandPalette {
             .filter(|(_, item)| !(query.is_empty() && item.search_only))
             .filter_map(|(i, item)| fuzzy_score(query, &item.search_text()).map(|s| (s, i)))
             .collect();
+        // Letters scattered across words only when nothing matches closely:
+        // "for" listed seven settings that merely contain f, o and r.
+        let tight: Vec<bool> = scored
+            .iter()
+            .map(|&(_, i)| tight_match(query, &self.page().items[i].search_text()))
+            .collect();
+        if tight.iter().any(|t| *t) {
+            scored = scored
+                .into_iter()
+                .zip(tight)
+                .filter_map(|(m, t)| t.then_some(m))
+                .collect();
+        }
         // Stable: equal scores keep registry order.
         scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
         self.matches = scored.into_iter().map(|(_, i)| i).collect();
