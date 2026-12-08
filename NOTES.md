@@ -1383,6 +1383,19 @@ critique. Built on `feat/arrange-anywhere`:
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
 
+## Reddit-style review, round 8 (2026-12-08)
+
+Fresh shots after #202 (⌘J → ⌘⇧D fork composer, ⌘N new-session composer,
+⌘/, light 23%). Verdict 9/10 (same). Issues: 1 at 23% "started →" butts
+into the session titles above it ("refresh" sits on "started"); lineage
+labels aren't obstacles to the label planner; 2 the first entry's hover
+"copy" chip is clipped by the entries viewport (its top is cut off under
+the header line); 3 the new-session line "New agent in auth-rewrite ›
+auth/tokens" is a click-to-change control that looks like plain text; 4
+Fork mode's line is identical to Reply's, so nothing says the text starts
+a new branch beside Proposal C rather than replying to it.
+Awaiting the user's pick.
+
 ## Reddit-style review, round 7 (2026-12-08)
 
 Fresh shots after #199 (demo: ⌘F "token", ⌘K "for", scroll-zoom to 30%,
