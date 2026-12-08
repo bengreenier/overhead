@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/brand/overhead-icon.svg" alt="" width="112">
+
 # overhead
 
 ### Mission control for coding agents.
