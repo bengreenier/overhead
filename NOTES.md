@@ -3623,3 +3623,28 @@ labels place whole before others reserve (a hole in #200's rule). P3: find
 Awaiting the user's pick.
 
 #202 merged: check.sh on main CHECKS-OK (391/393); install.sh done; pr_validation run 47977440253.
+
+#203 merged: check.sh on main CHECKS-OK (391/393); install.sh done; pr_validation run 47980990300.
+
+## Critique after #203 (2026-12-08): 32/40 (first look at a running loop)
+
+Native, design review only (started auth-rewrite's loop; rounds 1-3 at
+100%). P2: each round card repeats the full loop prompt (goal, "This is
+round N…", <promise>DONE</promise>) so the result is the last line; round
+titles cut mid-word ("Replace session cooki") and repeat the goal. P3:
+pause/stop icon-only beside "✎ Plan". Minor: demo loop $0.00 spent; ⌘⌫
+needs canvas focus.
+User: all; prompt as one folded line. Built on `fix/loop-rounds`:
+- [x] `Entry::loop_prompt` (persisted) set by `Board::mark_loop_prompt`
+      wherever a loop starts a round (same branch, fork, new session,
+      best-of-N candidates, judge). Layout turns it into a one-line
+      `prompt_toggle` row ("▸ This round's prompt"); `ReasoningNode::
+      prompt_open` (runtime) shows it under "▾ Hide this round's prompt".
+      `ToggleLoopPrompt` action. Test `a_loops_prompt_is_marked_and_folds_on_demand`.
+- [x] Full-size card titles and branch names cut at a word with "…" to the
+      measured room (card less padding, dot, marks, pinned, status word;
+      `status_text` now computed before the header). Round titles keep
+      their "↺ N · goal" form: `loop_prefix` depends on it.
+- [x] Loop row: "⏸ Pause" / "■ Stop".
+- Noticed: a round's reply ends with the agent's own <promise>DONE</promise>.
+- check.sh CHECKS-OK (392/394).

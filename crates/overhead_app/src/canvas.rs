@@ -4241,11 +4241,11 @@ fn render_rail(rail: &Rail, z: f32, theme: &Theme) -> impl IntoElement {
                 d.child(button("▶ Start", LoopControl::Start, accent))
             }
             Some(RunState::Running) => d
-                .child(button("⏸", LoopControl::Pause, muted))
-                .child(button("■", LoopControl::Stop, danger)),
+                .child(button("⏸ Pause", LoopControl::Pause, muted))
+                .child(button("■ Stop", LoopControl::Stop, danger)),
             Some(RunState::Paused) => d
                 .child(button("▶ Resume", LoopControl::Resume, accent))
-                .child(button("■", LoopControl::Stop, danger)),
+                .child(button("■ Stop", LoopControl::Stop, danger)),
         })
 }
 
@@ -5991,6 +5991,69 @@ fn render_node(
                 d.child(div().flex_none().text_color(theme.text_muted).child(cost))
             })
     });
+    let status_text: String = {
+        // Settled branches say how long ago they last spoke; one
+        // waiting on you says how long it has been waiting.
+        let mark = paint.changed.get(&Target {
+            session,
+            node: frame.id,
+        });
+        // Saved with the board, so it outlasts a restart; this
+        // run's own mark for boards from before it was saved.
+        let since = frame
+            .output_at
+            .map(since_unix)
+            .or_else(|| mark.and_then(|m| m.changed).map(|t| t.elapsed()))
+            .filter(|_| !live && !frame.collapsed);
+        let running_for = mark
+            .and_then(|m| m.running)
+            .map(|t| t.elapsed())
+            .filter(|d| live && !frame.collapsed && d.as_secs() >= 60);
+        let word: String = if frame.collapsed {
+            "folded".into()
+        } else if frame.in_background() {
+            format!("⧗ {} in background", frame.background)
+        } else if status == Status::Waiting {
+            "needs input".into()
+        } else if status == Status::Blocked
+            && frame.question.is_some()
+            && frame.permission.is_none()
+        {
+            "needs answer".into()
+        } else {
+            status.label().to_string()
+        };
+        // Messages waiting for the agent's next step.
+        let queued = frame.entries.iter().filter(|e| e.queued).count();
+        let word = if queued > 0 && !frame.collapsed {
+            format!("{word} · {queued} queued")
+        } else {
+            word
+        };
+        match (since, running_for) {
+            (Some(d), _) => format!("{word} · {}", ago(d)),
+            (None, Some(d)) => format!("{word} · {}", duration_short(d)),
+            (None, None) => word,
+        }
+    };
+    // Room the title row leaves its name: the card less its padding, the
+    // dot, label marks and the status word. A name that doesn't fit is cut
+    // at a word with "…" (gpui cut "Replace session cooki" mid-word).
+    let title_room = {
+        let card_w = a.rect.w * z;
+        let status_w = paint.widths.width(&status_text, f32::from(legible(11., z)))
+            + if waiting { 12. * z } else { 0. };
+        let marks_w = paint
+            .annotation(crate::model::Subject::Branch(session, frame.id))
+            .map_or(0., |m| marks_measured(m, z, paint.widths) + 6. * z);
+        let pinned_w = if root.is_some_and(|r| r.pinned) {
+            paint.widths.width("pinned", f32::from(legible(11., z))) + 6. * z
+        } else {
+            0.
+        };
+        (card_w - 20. * z - 8. * z - 6. * z - status_w - 6. * z - marks_w - pinned_w - 4. * z)
+            .max(0.)
+    };
     let header = div()
         .flex()
         .items_center()
@@ -6028,7 +6091,12 @@ fn render_node(
                     .text_size(legible(14., z))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
-                    .child(r.title.clone()),
+                    .child(labels::cut_words(
+                        &r.title,
+                        f32::from(legible(14., z)) * 1.04,
+                        title_room,
+                        paint.widths,
+                    )),
             )
             .when(r.pinned, |d| {
                 d.child(
@@ -6055,7 +6123,12 @@ fn render_node(
                     .truncate()
                     .when(frame.collapsed, |d| d.line_through())
                     .map(|d| match paint.branch_name(frame) {
-                        Some(name) => d.child(name.clone()),
+                        Some(name) => d.child(labels::cut_words(
+                            name,
+                            f32::from(legible(12., z)),
+                            title_room,
+                            paint.widths,
+                        )),
                         // The first branch, named for the worktree the group
                         // header above already names: no heading at all. The
                         // session's name is on the line above and its prompt
@@ -6102,51 +6175,7 @@ fn render_node(
                         .rounded(px(4. * z))
                         .bg(status_color.opacity(0.22))
                 })
-                .child({
-                    // Settled branches say how long ago they last spoke; one
-                    // waiting on you says how long it has been waiting.
-                    let mark = paint.changed.get(&Target {
-                        session,
-                        node: frame.id,
-                    });
-                    // Saved with the board, so it outlasts a restart; this
-                    // run's own mark for boards from before it was saved.
-                    let since = frame
-                        .output_at
-                        .map(since_unix)
-                        .or_else(|| mark.and_then(|m| m.changed).map(|t| t.elapsed()))
-                        .filter(|_| !live && !frame.collapsed);
-                    let running_for = mark
-                        .and_then(|m| m.running)
-                        .map(|t| t.elapsed())
-                        .filter(|d| live && !frame.collapsed && d.as_secs() >= 60);
-                    let word: String = if frame.collapsed {
-                        "folded".into()
-                    } else if frame.in_background() {
-                        format!("⧗ {} in background", frame.background)
-                    } else if status == Status::Waiting {
-                        "needs input".into()
-                    } else if status == Status::Blocked
-                        && frame.question.is_some()
-                        && frame.permission.is_none()
-                    {
-                        "needs answer".into()
-                    } else {
-                        status.label().to_string()
-                    };
-                    // Messages waiting for the agent's next step.
-                    let queued = frame.entries.iter().filter(|e| e.queued).count();
-                    let word = if queued > 0 && !frame.collapsed {
-                        format!("{word} · {queued} queued")
-                    } else {
-                        word
-                    };
-                    match (since, running_for) {
-                        (Some(d), _) => format!("{word} · {}", ago(d)),
-                        (None, Some(d)) => format!("{word} · {}", duration_short(d)),
-                        (None, None) => word,
-                    }
-                }),
+                .child(status_text.clone()),
         );
 
     let header = div()
@@ -6202,6 +6231,36 @@ fn render_node(
             &config,
             z,
             |entry, at_top| {
+                // A loop round's prompt, folded to a line (or the row that
+                // folds it again): click to toggle.
+                if entry.prompt_toggle {
+                    let target = Target {
+                        session,
+                        node: frame.id,
+                    };
+                    return div()
+                        .id(SharedString::from(format!(
+                            "loop-prompt-{session}-{}",
+                            frame.id
+                        )))
+                        .p(px(config.entry_padding * z))
+                        .rounded(px(5. * z))
+                        .bg(theme.surface_raised)
+                        .text_size(px(entry.style.size() * z))
+                        .line_height(px(line_h))
+                        .text_color(theme.text_muted)
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(theme.text))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(
+                                Box::new(crate::commands::ToggleLoopPrompt(target.clone())),
+                                cx,
+                            )
+                        })
+                        .children(entry.lines.iter().cloned())
+                        .into_any_element();
+                }
                 // The fold row: one clickable line that shows/folds older turns.
                 if entry.fold.is_some() {
                     let target = Target {

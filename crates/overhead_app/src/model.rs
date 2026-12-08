@@ -228,6 +228,9 @@ pub struct ReasoningNode {
     /// Showing all its turns, not just the latest few (runtime).
     #[serde(skip)]
     pub history_open: bool,
+    /// A loop round's prompt shown whole, not folded to a line (runtime).
+    #[serde(skip)]
+    pub prompt_open: bool,
     /// Tool entries whose output the human opened or closed by hand (flips
     /// the default: open in the latest turn, folded before it). Runtime.
     #[serde(skip)]
@@ -257,6 +260,7 @@ impl ReasoningNode {
             seed: None,
             queued: Vec::new(),
             history_open: false,
+            prompt_open: false,
             tools_toggled: Default::default(),
             output_at: None,
         }
@@ -469,6 +473,10 @@ pub struct Entry {
     /// started a turn: tagged where it went in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steered: bool,
+    /// The prompt a loop sent to start this round: folded to one line on
+    /// the card (every round repeats the template; the result matters).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loop_prompt: bool,
 }
 
 impl Entry {
@@ -502,6 +510,7 @@ impl Entry {
             detail: None,
             images: Vec::new(),
             steered: false,
+            loop_prompt: false,
         }
     }
 }
@@ -1941,6 +1950,30 @@ impl Board {
         self.swarms.iter_mut().find(|s| s.id == id)
     }
 
+    /// Mark `target`'s newest message as the prompt a loop sent (folded to
+    /// a line on the card).
+    pub fn mark_loop_prompt(&mut self, target: &Target) {
+        if let Some(entry) = self.node_mut(target).and_then(|n| {
+            n.entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.kind == EntryKind::User)
+        }) {
+            entry.loop_prompt = true;
+        }
+    }
+
+    /// Show or fold a loop round's prompt on its card.
+    pub fn toggle_loop_prompt(&mut self, target: &Target) -> bool {
+        match self.node_mut(target) {
+            Some(n) => {
+                n.prompt_open = !n.prompt_open;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn retitle(&mut self, id: SessionId, title: String) -> bool {
         match self.session_mut(id) {
             Some(s) if s.title != title => {
@@ -2742,6 +2775,7 @@ impl Board {
             seed: node.seed.take(),
             queued: std::mem::take(&mut node.queued),
             history_open: node.history_open,
+            prompt_open: node.prompt_open,
             // Indexes are per node; the split's tail starts over.
             tools_toggled: Default::default(),
             output_at: None,
@@ -2949,6 +2983,7 @@ impl Board {
                         detail: None,
                         images: Vec::new(),
                         steered: false,
+                        loop_prompt: false,
                     }),
                 }
                 true
@@ -2990,6 +3025,7 @@ impl Board {
                         detail,
                         images: Vec::new(),
                         steered: false,
+                        loop_prompt: false,
                     }),
                 }
                 true
@@ -3303,6 +3339,7 @@ impl Board {
                         detail: None,
                         images: Vec::new(),
                         steered: false,
+                        loop_prompt: false,
                     }),
                 }
                 true
@@ -4494,6 +4531,18 @@ mod tests {
         let old: Entry =
             serde_json::from_value(serde_json::json!({"kind": "User", "text": "x"})).unwrap();
         assert!(old.images.is_empty());
+    }
+
+    #[test]
+    fn a_loops_prompt_is_marked_and_folds_on_demand() {
+        let mut board = Board::default();
+        let t = board.create_agent_session(Placement::default(), "goal\n\nThis is round 1", "m");
+        board.mark_loop_prompt(&t);
+        let node = board.node(&t).unwrap();
+        assert!(node.entries[0].loop_prompt, "the prompt is the loop's");
+        assert!(!node.prompt_open, "folded by default");
+        assert!(board.toggle_loop_prompt(&t));
+        assert!(board.node(&t).unwrap().prompt_open);
     }
 
     #[test]

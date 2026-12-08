@@ -4755,6 +4755,7 @@ fn start_worker(
             target
         }
     };
+    board.mark_loop_prompt(&target);
     Some(vec![Active {
         target,
         iteration,
@@ -4827,6 +4828,7 @@ fn start_candidates(
              a judge will compare the results. Work only in the current directory and commit your changes."
         );
         let target = board.create_agent_session(placement, &prompt, env.model_label);
+        board.mark_loop_prompt(&target);
         board.retitle(
             target.session,
             format!("↺ {tag}.{n} · {}", excerpt(goal, 36)),
@@ -4957,6 +4959,7 @@ fn start_judge(
         }
     };
     let target = board.create_agent_session(placement, &prompt, env.model_label);
+    board.mark_loop_prompt(&target);
     let title = if many { "judge" } else { "review" };
     board.retitle(
         target.session,

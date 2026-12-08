@@ -484,6 +484,11 @@ pub struct ToggleToolOutput(pub Target, pub usize);
 #[action(namespace = overhead, no_json)]
 pub struct ToggleHistory(pub Target);
 
+/// Show or fold the prompt a loop round was started with.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = overhead, no_json)]
+pub struct ToggleLoopPrompt(pub Target);
+
 /// Select a branch and bring it into view.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = overhead, no_json)]
