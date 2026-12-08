@@ -1,4 +1,4 @@
-/* overhead's site: the app's own world (graphite, hairlines, colour only
+/* overhead's site: the app's own world (graphite, hairlines, color only
    for state) at page scale. Hanken Grotesk for words, Geist Mono for keys and code. */
 
 @font-face {
@@ -267,7 +267,7 @@ kbd {
 .dot-blue { background: var(--blue); }
 .dot-amber { background: var(--amber); }
 .dot-red { background: var(--red); }
-.dot-grey { background: var(--faint); }
+.dot-gray { background: var(--faint); }
 
 .states { list-style: none; margin: 40px 0 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--border); }
 .states li { padding: 22px 20px 0 0; display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: baseline; }

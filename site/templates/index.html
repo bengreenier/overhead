@@ -40,13 +40,13 @@
 </section>
 
 <section class="glance" aria-labelledby="glance-h">
-  <h2 id="glance-h" class="section-h">Colour only ever means state.</h2>
+  <h2 id="glance-h" class="section-h">Color only ever means state.</h2>
   <p class="section-lede">Zoomed all the way out, every branch is a dot with its state in words. The one that needs you is the only warm thing on the board.</p>
   <ul class="states">
     <li><i class="dot dot-blue"></i><b>running</b><span>An agent is working.</span></li>
     <li><i class="dot dot-amber"></i><b>needs input</b><span>A permission, a question, or the end of its turn.</span></li>
     <li><i class="dot dot-red"></i><b>failed</b><span>It stopped and says why.</span></li>
-    <li><i class="dot dot-grey"></i><b>done</b><span>Finished work stays quiet.</span></li>
+    <li><i class="dot dot-gray"></i><b>done</b><span>Finished work stays quiet.</span></li>
   </ul>
 </section>
 
@@ -75,7 +75,7 @@
     </article>
     <article class="feature">
       <h3>Real terminals on the canvas</h3>
-      <p>Your login shell in the session's worktree, full VT emulation: colours, vim, htop, scrollback. Right beside the agents.</p>
+      <p>Your login shell in the session's worktree, full VT emulation: colors, vim, htop, scrollback. Right beside the agents.</p>
       <p class="how"><kbd>⌘T</kbd> open · <kbd>⌘E</kbd> back to the canvas</p>
     </article>
     <article class="feature">
@@ -128,4 +128,4 @@ cd overhead && scripts/install.sh
 overhead ~/src/your-repo</code></pre>
 </section>
 {% endblock %}
-{% block scripts %}<script src="{{ get_url(path='board.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="/board.js" defer></script>{% endblock %}

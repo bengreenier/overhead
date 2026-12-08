@@ -3711,3 +3711,10 @@ the site's tagline. Still needed: the repo is private (Pages and public
 release downloads need it public, or a paid plan for Pages), Pages enabled
 with Source: GitHub Actions and the custom domain, and DNS: CNAME
 overhead → bengreenier.github.io.
+- Live site (DNS/TLS done by the user) loaded board.js over http: the main
+  build still had base_url bengreenier.github.io/overhead, whose redirect
+  to the custom domain goes via http. Fixed two ways: base_url is the
+  domain, and css/js/fonts/favicon load root-relative (`/board.js`) so they
+  follow the page's scheme whatever base_url says.
+- Site copy in American English (user): color, colored, colors; class
+  dot-grey → dot-gray. `aria-labelledby` stays (it's the attribute name).
