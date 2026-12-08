@@ -3648,3 +3648,5 @@ User: all; prompt as one folded line. Built on `fix/loop-rounds`:
 - [x] Loop row: "⏸ Pause" / "■ Stop".
 - Noticed: a round's reply ends with the agent's own <promise>DONE</promise>.
 - check.sh CHECKS-OK (392/394).
+
+#204 merged: check.sh on main CHECKS-OK (392/394); install.sh done; pr_validation run 47985488296.
