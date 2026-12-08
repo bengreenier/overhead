@@ -80,10 +80,10 @@ window's title bar is macOS's own and follows the system.
   has whole forms, longest first: one line, two lines (broken at its
   " · "), the part before " · ", a path's last segments ("…/tokens").
   Labels are placed by importance (needs you, selected, failed, running,
-  idle, done). What needs you goes first, whole if it can; then every
-  other name holds its shortest whole form before any grows into the
-  longest that keeps 2px clear of every other label and star (a name for
-  everyone beats one long name); with none left it's hidden and shown whole on hover. A
+  idle, done). Every name first holds its shortest whole form, then
+  each grows, in that order (what needs you first), into the longest that
+  keeps 2px clear of every other label and star (a name for everyone
+  beats one long name, even a needs-you one); with none left it's hidden and shown whole on hover. A
   branch's state word is reserved before any name; a session's label
   chips come last, only where they cost no neighbour its name. Widths are
   measured from the font, never guessed. A label grows back to a longer

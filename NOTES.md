@@ -3590,3 +3590,13 @@ User: all three; hover actions above the card. Built on `fix/critique-p3`:
       of the worktree row while shown.
 - [x] Demo terminal line shortened under 80 columns (no lone ".").
 - check.sh CHECKS-OK (389/391).
+
+#201 merged: check.sh on main CHECKS-OK (389/391); install.sh done; pr_validation run 47968906795.
+
+## Critique after #201 (2026-12-08): 33/40
+
+Native, design review only (⌘F/⌘K empty states, 15%, click at 28%, light
+hover toolbar). P2: selecting at 28% drops Proposal B's name: needs-you
+labels place whole before others reserve (a hole in #200's rule). P3: find
+"No matches" still shows next/prev hints; empty palette has no next step.
+Awaiting the user's pick.

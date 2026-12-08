@@ -24,6 +24,8 @@ pub struct FindBar {
     input: Entity<TextInput>,
     /// "3 of 12", "No matches".
     status: SharedString,
+    /// Something to step through (↵ / ⇧⌘G are offered only then).
+    has_hits: bool,
     _subscription: Subscription,
 }
 
@@ -55,13 +57,27 @@ impl FindBar {
         Self {
             input,
             status: SharedString::default(),
+            has_hits: false,
             _subscription: subscription,
         }
     }
 
-    pub fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+    /// What the bar says ("3 of 12 · …", "No matches") and whether there's
+    /// anything to step through (else ↵/⇧⌘G aren't offered).
+    pub fn set_status(
+        &mut self,
+        status: impl Into<SharedString>,
+        has_hits: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.status = status.into();
+        self.has_hits = has_hits;
         cx.notify();
+    }
+
+    /// Start with `query` typed (from the palette: no command matched).
+    pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_text(query, cx));
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -82,7 +98,7 @@ impl Render for FindBar {
             .justify_center()
             .child(
                 div()
-                    .w(px(420.))
+                    .w(px(520.))
                     .flex()
                     .items_center()
                     .gap_3()
@@ -95,10 +111,17 @@ impl Render for FindBar {
                     .shadow_lg()
                     .font_family(UI_FONT)
                     .text_size(px(13.))
-                    .child(div().flex_1().min_w_0().child(self.input.clone()))
+                    // The query keeps room to be read; a long status gives
+                    // way (it squeezed the query to nothing and pushed "esc"
+                    // out of the bar).
+                    .child(div().flex_none().w(px(130.)).child(self.input.clone()))
                     .child(
                         div()
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .truncate()
                             .text_xs()
                             .text_color(theme.text_muted)
                             .child(self.status.clone()),
@@ -110,6 +133,7 @@ impl Render for FindBar {
                             .text_color(theme.text_faint)
                             .child(
                                 match crate::keymap::keys(cx, &crate::commands::FindPrevious) {
+                                    _ if !self.has_hits => "esc".to_string(),
                                     Some(k) => format!("↵ next · {k} prev · esc"),
                                     None => "↵ next · esc".to_string(),
                                 },

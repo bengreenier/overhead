@@ -446,14 +446,12 @@ impl Plan {
         for c in candidates.iter().filter(|c| c.fixed_lines > 0) {
             taken.insert_owned(c.boxed(None), Some(c.key));
         }
-        // What needs you is placed first, whole if it can be. Then every
-        // other name holds its shortest whole form before any grows: placed
-        // one by one, "Proposal A · silent refresh" took its full name and
-        // left Proposal B, beside it, with none.
-        let calm_from = candidates
-            .iter()
-            .position(|c| c.rank.0 > 0)
-            .unwrap_or(candidates.len());
+        // Every name holds its shortest whole form before any grows, then
+        // they grow in importance order (what needs you first). Placed one
+        // by one, "Proposal A · silent refresh" took its full name and left
+        // Proposal B with none; letting needs-you skip the hold did the same
+        // the moment a neighbour was clicked.
+        let calm_from = 0;
         let mut reserved = false;
         for (index, c) in candidates.iter().enumerate() {
             if index >= calm_from && !reserved {
@@ -767,6 +765,29 @@ mod tests {
     }
 
     #[test]
+    fn what_needs_you_grows_first_but_never_starves_a_neighbour() {
+        let (urgent, calm) = (SessionId(1), SessionId(2));
+        let long = "Proposal C · sliding sessions";
+        let x = 100. + W.width(long, 11.) / 2. + W.width("Proposal B", 11.) / 2. - 20.;
+        let mut plan = Plan::default();
+        plan.place(
+            vec![
+                candidate(LabelKey::Session(urgent), 0, 100., long),
+                candidate(LabelKey::Session(calm), 5, x, "Proposal B"),
+            ],
+            &[],
+            &HashMap::new(),
+        );
+        let shown = |k| {
+            plan.get(LabelKey::Session(k))
+                .and_then(|p| p.form.clone())
+                .map(|f| f.text.to_string())
+        };
+        assert_eq!(shown(calm).as_deref(), Some("Proposal B"));
+        assert_eq!(shown(urgent).as_deref(), Some("Proposal C"));
+    }
+
+    #[test]
     fn a_name_for_everyone_beats_one_long_name() {
         let (a, b) = (SessionId(1), SessionId(2));
         let long = "Proposal A · silent refresh";
@@ -804,10 +825,10 @@ mod tests {
             plan.get(LabelKey::Session(a)).unwrap(),
             plan.get(LabelKey::Session(b)).unwrap(),
         );
-        assert!(l.whole(), "the urgent one keeps its name");
+        assert!(l.form.is_some() && r.form.is_some(), "both keep a name");
         assert!(
-            r.form.is_none() || r.rect.x - l.rect.right() >= LABEL_GAP,
-            "a gap between names, or the calmer one drops"
+            r.rect.x - l.rect.right() >= LABEL_GAP,
+            "with a gap between them"
         );
     }
 
