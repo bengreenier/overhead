@@ -392,6 +392,10 @@ impl Placed {
 /// last frame (each side).
 pub const GROW_SLACK: f32 = 6.;
 
+/// Clear space a name keeps from the next one (each side): boxes that only
+/// had to not overlap set "silent refreshProposal B" edge to edge.
+pub const LABEL_GAP: f32 = 6.;
+
 /// Every placed label this frame.
 #[derive(Default)]
 pub struct Plan {
@@ -445,7 +449,7 @@ impl Plan {
             let boxed = |i: Option<usize>| c.boxed(i);
             let pick = (0..c.forms.len()).find(|&i| {
                 let r = boxed(Some(i));
-                let slack = if i < prev { GROW_SLACK } else { 0. };
+                let slack = LABEL_GAP + if i < prev { GROW_SLACK } else { 0. };
                 !taken.hits(
                     Rect::new(r.x - slack, r.y, r.w + 2. * slack, r.h),
                     Some(c.key),
@@ -498,7 +502,8 @@ impl Plan {
         }
         let w = form.width + extra;
         let r = Rect::new(p.rect.x + p.rect.w / 2. - w / 2., p.rect.y, w, p.rect.h);
-        if self.taken.hits(r, Some(key)) {
+        let clear = Rect::new(r.x - LABEL_GAP, r.y, r.w + 2. * LABEL_GAP, r.h);
+        if self.taken.hits(clear, Some(key)) {
             return;
         }
         self.taken.insert_owned(r, Some(key));
@@ -697,7 +702,7 @@ mod tests {
         let obstacle = |gap: f32| {
             let mut plan = Plan::default();
             plan.taken.insert_owned(
-                Rect::new(0., 0., 100. - full_w / 2. - gap, 15.),
+                Rect::new(0., 0., 100. - full_w / 2. - LABEL_GAP - gap, 15.),
                 Some(LabelKey::Session(SessionId(9))),
             );
             plan
@@ -719,6 +724,28 @@ mod tests {
             &HashMap::from([(key, 0)]),
         );
         assert_eq!(shown(&plan).as_ref(), name);
+    }
+
+    #[test]
+    fn neighbouring_names_never_touch() {
+        let (a, b) = (SessionId(1), SessionId(2));
+        let name = "Proposal A · silent refresh";
+        let full_w = W.width(name, 11.);
+        let left = candidate(LabelKey::Session(a), 0, 100., name);
+        // Its box would start right where the first one's full name ends.
+        let x = 100. + full_w / 2. + W.width("Proposal B", 11.) / 2. + 1.;
+        let right = candidate(LabelKey::Session(b), 4, x, "Proposal B");
+        let mut plan = Plan::default();
+        plan.place(vec![left, right], &[], &HashMap::new());
+        let (l, r) = (
+            plan.get(LabelKey::Session(a)).unwrap(),
+            plan.get(LabelKey::Session(b)).unwrap(),
+        );
+        assert!(l.whole(), "the urgent one keeps its name");
+        assert!(
+            r.form.is_none() || r.rect.x - l.rect.right() >= LABEL_GAP,
+            "a gap between names, or the calmer one drops"
+        );
     }
 
     #[test]

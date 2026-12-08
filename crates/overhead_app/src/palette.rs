@@ -196,6 +196,36 @@ impl CommandPalette {
     }
 }
 
+/// Row text sizes and spacing, as `render` lays a row out (600 wide).
+const PANEL_W: f32 = 600.;
+const ROW_PAD: f32 = 16.;
+const ROW_GAP: f32 = 12.;
+const TITLE_SIZE: f32 = 14.;
+const DETAIL_SIZE: f32 = 12.;
+
+/// Width left for a row's detail: the panel less the check, category,
+/// title, shortcut and page arrow (with the gaps between them).
+fn detail_room(
+    w: &dyn crate::labels::Widths,
+    title: &str,
+    shortcut: Option<&str>,
+    is_page: bool,
+) -> f32 {
+    let mut used = 2. * ROW_PAD + 14. + ROW_GAP + 64. + ROW_GAP + w.width(title, TITLE_SIZE);
+    // The detail's own gap and left padding.
+    used += ROW_GAP + 16.;
+    if let Some(keys) = shortcut {
+        // ⌘ ⇧ ⌥ come from a fallback font the UI font can't measure:
+        // count each key glyph as a full em.
+        used += ROW_GAP + 8. + keys.chars().count() as f32 * DETAIL_SIZE;
+    }
+    if is_page {
+        used += ROW_GAP + w.width("›", TITLE_SIZE);
+    }
+    // A few px for rounding and kerning the sums don't see.
+    (PANEL_W - used - 6.).max(0.)
+}
+
 impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
@@ -234,6 +264,7 @@ impl Render for CommandPalette {
                     .child(self.input.clone()),
             );
 
+        let widths = crate::labels::GlyphWidths::new(cx.text_system().clone());
         let rows = self.matches.iter().enumerate().map(|(row, &item_ix)| {
             let item = &page.items[item_ix];
             let selected = row == self.selected;
@@ -242,6 +273,17 @@ impl Render for CommandPalette {
                 PaletteKind::Page(_) => None,
             };
             let is_page = matches!(item.kind, PaletteKind::Page(_));
+            // gpui clipped long details mid-word with no "…": cut them at a
+            // word ourselves, to the room the row leaves them.
+            let detail = item.detail.as_ref().map(|d| {
+                let room = detail_room(
+                    &widths,
+                    &item.title,
+                    shortcut.as_ref().map(|k| k.as_ref()),
+                    is_page,
+                );
+                crate::labels::cut_words(d, DETAIL_SIZE, room, &widths)
+            });
 
             div()
                 .id(("palette-row", row))
@@ -296,7 +338,7 @@ impl Render for CommandPalette {
                         .text_xs()
                         .text_color(theme.text_faint)
                         .truncate()
-                        .children(item.detail.clone()),
+                        .children(detail),
                 )
                 .when_some(shortcut, |d, keys| {
                     d.child(
@@ -353,7 +395,9 @@ impl Render for CommandPalette {
             .child(
                 div()
                     .id("palette")
-                    .w(px(600.))
+                    .w(px(PANEL_W))
+                    // The font details are measured in, so a cut fits.
+                    .font_family(crate::text::UI_FONT)
                     .flex()
                     .flex_col()
                     .rounded_lg()
@@ -388,5 +432,27 @@ impl Render for CommandPalette {
                             .child(note)
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::labels::{Estimate, Widths};
+
+    #[test]
+    fn a_long_detail_ends_at_a_word_within_its_room() {
+        let title = "Change agent or model…";
+        let detail = "Settings → Agents: the Claude adapter, any ACP agent, or a local model";
+        let room = detail_room(&Estimate, title, None, false);
+        let cut = crate::labels::cut_words(detail, DETAIL_SIZE, room, &Estimate);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(Estimate.width(&cut, DETAIL_SIZE) <= room);
+        assert!(
+            detail.starts_with(cut.trim_end_matches('…')),
+            "whole words: {cut}"
+        );
+        // A shortcut takes room too.
+        assert!(detail_room(&Estimate, title, Some("⌘⇧D"), false) < room);
     }
 }

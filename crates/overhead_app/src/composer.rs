@@ -652,11 +652,18 @@ impl Composer {
                     Box::new(crate::commands::SteerMessage(target, text, attachments))
                 }
                 Some(target) => Box::new(SendMessage(target, text, attachments)),
+                // An empty board: what's typed starts the first agent.
+                None if self.board.read(cx).sessions.is_empty() => {
+                    Box::new(StartSession(Default::default(), text, attachments))
+                }
                 None => return,
             },
             ComposerMode::Fork => match self.target(cx) {
                 Some(target) if self.board.read(cx).is_subagent(&target) => return,
                 Some(target) => Box::new(ForkWithPrompt(target, text, attachments)),
+                None if self.board.read(cx).sessions.is_empty() => {
+                    Box::new(StartSession(Default::default(), text, attachments))
+                }
                 None => return,
             },
             ComposerMode::NewSession(placement) => {
@@ -891,13 +898,10 @@ impl Render for Composer {
                 (hint, false)
             }
             // An empty board has no branch to click: say what starts one.
-            (_, None) if board.sessions.is_empty() => (
-                match keys(cx, &commands::ComposeNewSession) {
-                    Some(k) => format!("Nothing here yet: {k} (or New session) starts an agent"),
-                    None => "Nothing here yet: New session starts an agent".to_string(),
-                },
-                false,
-            ),
+            // An empty board: typing here starts the first agent.
+            (_, None) if board.sessions.is_empty() => {
+                ("Nothing here yet: ↵ starts an agent".to_string(), true)
+            }
             (_, None) => (
                 match keys(cx, &commands::ComposeNewSession) {
                     Some(k) => format!(
@@ -937,6 +941,17 @@ impl Render for Composer {
         let subagent_text =
             format!("A subagent is run by its agent: reply on the parent branch.{stop_keys}");
         let placeholder: &str = match self.mode {
+            // Nothing to send to yet: an empty box read as broken. On an
+            // empty board what's typed starts the first agent.
+            ComposerMode::Reply | ComposerMode::Fork
+                if self.target(cx).is_none() && self.selected_terminal(cx).is_none() =>
+            {
+                if self.board.read(cx).sessions.is_empty() {
+                    "What should the first agent work on?"
+                } else {
+                    "Pick a branch on the canvas to reply to it"
+                }
+            }
             ComposerMode::Reply if ready && answering => "Answer the question…",
             ComposerMode::Reply if ready && approving => &approving_text,
             ComposerMode::Reply | ComposerMode::Fork if ready && subagent => &subagent_text,
@@ -966,16 +981,6 @@ impl Render for Composer {
             }
             ComposerMode::LoopText(_, crate::loops::TextField::JudgePrompt) => {
                 "What the judge is asked each round…"
-            }
-            // Nothing to send to yet: an empty box read as broken.
-            ComposerMode::Reply | ComposerMode::Fork
-                if self.target(cx).is_none() && self.selected_terminal(cx).is_none() =>
-            {
-                if self.board.read(cx).sessions.is_empty() {
-                    "Start a session to have something to reply to"
-                } else {
-                    "Pick a branch on the canvas to reply to it"
-                }
             }
             _ => "",
         };

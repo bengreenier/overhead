@@ -1383,6 +1383,38 @@ critique. Built on `feat/arrange-anywhere`:
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
 
+## Reddit-style review, round 6 (2026-12-07)
+
+Fresh shots after #197 (demo at 100% via ⌘J, 28%, 23%, ⌘K; empty repo).
+Verdict 8.5/10 (same; polish landed, new seams show). Issues:
+1 at 28% "Proposal A · silent refreshProposal B": neighbouring names touch,
+no gap (23% shortens them, so it's the band in between); 2 palette details
+clip mid-word with no ellipsis ("sliding session", "any ACP"); 3 empty
+board: the composer is right there but says "Start a session to have
+something to reply to" — you must ⌘N before typing; 4 ⌘J framing cuts the
+sibling session's card at the window's right edge; 5 "↓ ●" amber pill at
+the bottom-left has no words; 6 swarm areas are left-ragged (perf-sweep
+sticks out past auth-rewrite's left edge). Carried: Auto is the default.
+Praise: model ladder in headers, light theme, redo, first-run panel.
+User: "all". Built on `review/reddit-6`:
+- [x] 1. `labels::LABEL_GAP` (6px each side) in `Plan::place` and `grow`:
+      names keep clear of each other; at 28% the proposals show their
+      short forms. Test `neighbouring_names_never_touch`.
+- [x] 2. Palette details cut at a word with "…" (`detail_room` +
+      `labels::cut_words`). The palette now renders in `UI_FONT` (it used
+      the system font, so measured widths were short); key glyphs count a
+      full em (⌘⇧ come from a fallback font).
+- [x] 3. Empty board: Reply/Fork with no target start the first agent
+      (`StartSession(Default::default(), …)`); placeholder "What should the
+      first agent work on?", aim "Nothing here yet: ↵ starts an agent".
+      Not submitted live (would start a real agent).
+- [x] 4. `frame_top` slides sideways (`clear_center`) so window edges cut
+      no card while the target stays in view. ⌘J now shows Review whole.
+- [x] 5. Off-screen beacon reads "↓ needs you" / "↓ 3 need you".
+- [x] 6. Top-level areas lined up on the left share the widest left reach
+      (`aligned_reach`); perf-sweep no longer sticks out.
+- check.sh CHECKS-OK (385/387).
+
 ## Reddit-style review, round 5 (2026-12-06)
 
 Fresh shots after #193 (demo at 100/38/25%, ⌘K, ⌘J, empty repo). Verdict
@@ -3479,3 +3511,5 @@ The five minor critique items:
 - Verified by eye in the demo (dark/light, ⌘/, ⌘J→⌥⌘↓→⌘Z→⇧⌘Z flashes
   "Redid the move", ✎ hover). check.sh CHECKS-OK (382/384).
 - shot.sh in scratchpad now maps `alt` to ⌥.
+
+#197 merged (04e8f6b): check.sh on main CHECKS-OK (382/384); install.sh done.
