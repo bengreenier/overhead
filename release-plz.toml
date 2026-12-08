@@ -1,0 +1,29 @@
+# Releases: GitHub only. release-plz keeps a release PR open on main (the
+# next version and its CHANGELOG, from Conventional Commits); merging it tags
+# vX.Y.Z and creates the GitHub release, and .github/workflows/release.yaml
+# then builds and attaches the macOS app. Nothing is published to crates.io.
+
+[workspace]
+# Versions come from git tags, not a registry; `cargo publish` never runs.
+git_only = true
+# Only the app gets tags, releases and a changelog (below).
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
+semver_check = false
+dependencies_update = false
+pr_labels = ["release"]
+
+[[package]]
+name = "overhead_app"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "overhead v{{ version }}"
+changelog_update = true
+changelog_path = "./CHANGELOG.md"
+
+[[package]]
+# The template library crate is a placeholder.
+name = "overhead"
+release = false
