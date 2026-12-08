@@ -1,0 +1,104 @@
+name: Release
+
+# GitHub releases with release-plz (config: release-plz.toml). On every push
+# to main:
+#   - release-pr keeps a "release" PR open with the next version and its
+#     CHANGELOG, worked out from Conventional Commits;
+#   - release tags vX.Y.Z and creates the GitHub release once that PR's
+#     version bump is on main;
+#   - macos then builds Overhead.app for the new tag and attaches it.
+# The app is built here, in the same run, because a release made with the
+# default token doesn't start other workflows.
+#
+# Repository setting needed once: Settings → Actions → General → "Allow
+# GitHub Actions to create and approve pull requests" (for the release PR).
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      created: ${{ steps.release-plz.outputs.releases_created }}
+      tag: ${{ steps.release-plz.outputs.releases_created == 'true' && fromJSON(steps.release-plz.outputs.releases)[0].tag || '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run release-plz release
+        id: release-plz
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-pr:
+    name: Release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run release-plz release-pr
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  macos:
+    name: macOS app
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    # Apple silicon. The bundle is ad-hoc signed and not notarized (no
+    # Developer ID here), so macOS asks before the first launch.
+    runs-on: macos-14
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build Overhead.app
+        run: |
+          APP_DIR="$RUNNER_TEMP/dist" BIN_DIR="$RUNNER_TEMP/bin" scripts/install.sh
+      - name: Package
+        run: |
+          NAME="overhead-${TAG}-macos-arm64.zip"
+          ditto -c -k --keepParent "$RUNNER_TEMP/dist/Overhead.app" "$NAME"
+          shasum -a 256 "$NAME" > "$NAME.sha256"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+      - name: Attach to the release
+        run: gh release upload "$TAG" "$NAME" "$NAME.sha256" --clobber
