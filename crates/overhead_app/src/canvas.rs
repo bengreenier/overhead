@@ -4848,14 +4848,16 @@ fn agent_details(session: &Session) -> Option<(String, Option<String>)> {
 
 /// The forms a session's model line can take, longest first, ending empty:
 /// "claude-opus-5-5 · 2 live branches" → "opus 5.5 · 2 live branches" →
-/// "opus 5.5 · 2 live" → "opus 5.5" → "".
+/// "opus 5.5 · 2 live" → "opus 5.5" → "". Always the short model name
+/// (the full id is on hover): shortened only when crowded, the same model
+/// read two ways on two cards.
 fn model_forms(detail: &str) -> Vec<String> {
     let (model, rest) = match detail.split_once(" · ") {
         Some((m, r)) => (m, Some(r)),
         None => (detail, None),
     };
     let short = short_model(model);
-    let mut forms = vec![detail.to_string()];
+    let mut forms = Vec::new();
     if let Some(rest) = rest {
         forms.push(format!("{short} · {rest}"));
         if let Some(n) = rest.strip_suffix(" live branches") {
@@ -5770,15 +5772,6 @@ fn render_node(
                 .tooltip(crate::tooltip::tip(tip))
                 .child(label)
         };
-        // Floating over the header's right end (its status), so hidden
-        // buttons never take room from the branch's name. Shown, it sits on
-        // the header's own ground with a short fade before it, so a long
-        // name fades out instead of running into "ask".
-        let ground = if waiting {
-            theme.surface.blend(status_color.opacity(0.14))
-        } else {
-            theme.surface
-        };
         let toolbar = div()
             .flex()
             .flex_none()
@@ -5821,29 +5814,33 @@ fn render_node(
                  doing and what's left (✎ on the card opens it)",
                 Box::new(crate::commands::RefreshNote(session)),
             ));
+        // Just above the card's top edge, right-aligned: on the title row it
+        // covered the name it acts on ("Profile cold sta"). Its zone spans
+        // that strip and the header, so pointing at the header shows it and
+        // moving up onto it keeps it (a group only reaches its own children,
+        // and the toolbar sits outside the card's clip).
+        let card = paint.cam.to_screen(a.rect);
+        let tall = 24. * z;
+        let zone = SharedString::from(format!("{header_group}-zone"));
         div()
             .absolute()
-            .right_0()
-            .top_0()
-            // The title row only: a session's second line (worktree, model,
-            // cost) stays readable under it.
-            .h(px(config.node_header * z))
+            .left(px(card.x))
+            .top(px(card.y - tall))
+            .w(px(card.w))
+            .h(px(tall + frame.header * z))
+            .group(zone.clone())
             .flex()
-            .opacity(0.)
-            .group_hover(header_group.clone(), |s| s.opacity(1.))
-            .child(div().w(px(28. * z)).h_full().bg(gpui::linear_gradient(
-                90.,
-                gpui::linear_color_stop(ground.opacity(0.), 0.),
-                gpui::linear_color_stop(ground, 1.),
-            )))
+            .justify_end()
+            .items_start()
+            .pr(px(10. * z))
             .child(
-                div()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .pr(px(6. * z))
-                    .bg(ground)
-                    .child(toolbar),
+                div().h(px(tall)).flex().items_end().child(
+                    toolbar
+                        // Hidden, not transparent: a hidden element registers
+                        // no clicks, so the strip above a card never runs "pin".
+                        .invisible()
+                        .group_hover(zone, |s| s.visible()),
+                ),
             )
     });
     // The first branch of an agent session carries the session: its title
@@ -6151,9 +6148,7 @@ fn render_node(
         // The session's handle, said on hover: a grip in the left margin.
         .when(root.is_some(), |d| {
             d.child(drag_grip(z, theme, header_group.clone()))
-        })
-        // Last, so it paints over the header's status.
-        .children(header_actions);
+        });
     let line_h = config.line_height * z;
     let target = Target {
         session,
@@ -6793,14 +6788,24 @@ fn render_node(
             )
         });
 
-    Some(
-        panel
-            .child(header)
-            .when(!frame.collapsed, |d| d.child(viewport))
-            .children(permission)
-            .children(question)
+    let card = panel
+        .child(header)
+        .when(!frame.collapsed, |d| d.child(viewport))
+        .children(permission)
+        .children(question);
+    // The header's actions float above the card, outside its clip: a
+    // zero-size anchor at the layer's origin holds both (absolute children
+    // are placed against it).
+    Some(match header_actions {
+        Some(bar) => div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .child(card)
+            .child(bar)
             .into_any_element(),
-    )
+        None => card.into_any_element(),
+    })
 }
 
 /// One line of an agent's Markdown reply: indent and marker, then its
@@ -8347,7 +8352,6 @@ mod tests {
         assert_eq!(
             super::model_forms("claude-opus-5-5 · 2 live branches"),
             [
-                "claude-opus-5-5 · 2 live branches",
                 "opus 5.5 · 2 live branches",
                 "opus 5.5 · 2 live",
                 "opus 5.5",

@@ -92,15 +92,16 @@ window's title bar is macOS's own and follows the system.
   A calm state word leaves with its name (alone it read as a neighbour's);
   needs-you and failed keep theirs, and far out (dots only) they carry
   their branch's name above the word. Full size, a card header's model
-  steps down the same way ("claude-opus-5-5" → "opus 5.5" → hidden, whole
-  on hover), and the meter's word "context" gives way before it.
+  always reads short ("opus 5.5", the full id on hover; one model, one
+  name on every card) and drops when crowded; the meter's word "context"
+  gives way before it.
 - **The window's chrome follows the theme.** The appearance setting sets
   macOS's own title bar too; "Match system" leaves it to the system.
-- **Hover actions float.** A card header's actions (ask, changes,
-  summarize) appear on hover as a small raised toolbar over the header's
-  right end; hidden, they take no room from the branch's name. Shown, they
-  sit on the header's own ground behind a short fade, so a long name fades
-  out rather than running into "ask". A fork's title row is its name's: its
+- **Hover actions float.** A card header's actions (ask, changes, pin,
+  summarize) appear on hover as a small raised toolbar just above the
+  card's top-right edge, never over the name they act on. Hidden, they're
+  not there at all (no clicks); the strip above the card and the header
+  are one hover zone, so the pointer can move up onto them. A fork's title row is its name's: its
   context meter shows there only once it's filling (80%+).
 - **Headers are handles.** A session's header (its first card's, or a
   terminal's) shows the open hand; dragging it moves the session within its

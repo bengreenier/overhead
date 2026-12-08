@@ -3568,3 +3568,25 @@ Built on `fix/plan-mode-polish`:
 - check.sh CHECKS-OK (386/388).
 
 #199 merged (10c2a80): check.sh on main CHECKS-OK (386/388); install.sh done; pr_validation run 47961183264 dispatched.
+
+#200 merged: check.sh on main CHECKS-OK (389/391); install.sh done; pr_validation run 47966453937.
+
+## Critique after #199-#200 (2026-12-08): 33/40 (same; no P2s left)
+
+Native, design review only (demo ⌘J ×2, hover toolbar, 30/28/23%, ⌘F,
+⌘K, plan, light first run). P3s: same model reads "opus 5.5" and
+"claude-opus-5-5" on different cards; hover toolbar covers the title
+("Profile cold sta"); demo terminal wrap leaves a lone ".". Minor: demo
+bench terminal 20 rows for 8 lines; "⌘L to type" beside "↵ starts an
+agent"; "↑ needs you" on a swarm area's edge.
+User: all three; hover actions above the card. Built on `fix/critique-p3`:
+- [x] `model_forms` starts at the short name ("opus 5.5"); full id on hover.
+- [x] Header actions float above the card's top-right, outside its clip:
+      `render_node` returns the card plus a zone (strip above + header) that
+      is the hover group; the toolbar is `invisible()` (no clicks while
+      hidden) and `group_hover(zone)` shows it. Verified: header hover shows
+      it with the title whole; pointer on "pin" keeps it (tooltip); away
+      hides it. Trade-off: above a worktree's first card it covers the end
+      of the worktree row while shown.
+- [x] Demo terminal line shortened under 80 columns (no lone ".").
+- check.sh CHECKS-OK (389/391).
