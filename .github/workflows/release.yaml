@@ -18,6 +18,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Build and attach the macOS app to this existing release (e.g. v0.1.0); empty runs release-plz as usual"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -75,20 +80,23 @@ jobs:
   macos:
     name: macOS app
     needs: release
-    if: needs.release.outputs.created == 'true'
+    # A new release, or a manual run naming an existing one (to attach the
+    # app after the fact).
+    if: always() && (needs.release.outputs.created == 'true' || inputs.tag != '')
     # Apple silicon. The bundle is ad-hoc signed and not notarized (no
-    # Developer ID here), so macOS asks before the first launch.
-    runs-on: macos-14
+    # Developer ID here), so macOS asks before the first launch. macos-14 is
+    # no longer offered ("configuration … is not supported").
+    runs-on: macos-15
     permissions:
       contents: write
     env:
-      TAG: ${{ needs.release.outputs.tag }}
+      TAG: ${{ inputs.tag || needs.release.outputs.tag }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release.outputs.tag }}
+          ref: ${{ inputs.tag || needs.release.outputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Build Overhead.app
