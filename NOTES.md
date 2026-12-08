@@ -3718,3 +3718,13 @@ overhead → bengreenier.github.io.
   follow the page's scheme whatever base_url says.
 - Site copy in American English (user): color, colored, colors; class
   dot-grey → dot-gray. `aria-labelledby` stays (it's the attribute name).
+
+## Releases live (2026-12-08)
+
+#206 (merged by the user) cut **v0.1.0**: tag + "overhead v0.1.0" release
+with the CHANGELOG notes. Its macOS job never started: "The configuration
+'macos-14-arm64-us-xl' is not supported" (GitHub dropped macos-14), so the
+release has no app attached. #207 merged (domain, root-relative assets,
+American spelling). Fix on `ci/macos-runner`: `macos-15`, and a manual run
+input `tag` that builds and attaches the app to an existing release. After
+it merges: run Release with tag=v0.1.0.
