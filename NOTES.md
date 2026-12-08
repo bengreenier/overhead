@@ -3590,3 +3590,5 @@ User: all three; hover actions above the card. Built on `fix/critique-p3`:
       of the worktree row while shown.
 - [x] Demo terminal line shortened under 80 columns (no lone ".").
 - check.sh CHECKS-OK (389/391).
+
+#201 merged: check.sh on main CHECKS-OK (389/391); install.sh done; pr_validation run 47968906795.
