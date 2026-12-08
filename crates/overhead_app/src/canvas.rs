@@ -2402,7 +2402,9 @@ impl Render for CanvasView {
                     .iter()
                     .find(|c| c.key == ClusterKey::Swarm(Some(id)))
             {
-                let (x, y, z) = self.frame_rect(frame.rect, &settings, 1.0);
+                // Near the top, sliding clear of cards (as jumps do): centred,
+                // a plan opened under a band of empty canvas.
+                let (x, y, z) = self.frame_top(frame.rect, &settings, 1.0);
                 self.rig.animate_to(x, y, z);
             }
         }
@@ -2939,6 +2941,11 @@ impl Render for CanvasView {
                     .tracks
                     .place(&Key::PlanStep(plan.swarm, step.id), place(step.rect));
                 placed_steps.insert(step.id, a.rect);
+                // Zoomed out the diagram is drawn as one summary (below);
+                // its steps are still placed so they stay tracked.
+                if paint.lod {
+                    continue;
+                }
                 let selected = self.plan_step.map(|s| s.0) == Some(step.id);
                 let running = board
                     .swarm(plan.swarm)
@@ -2970,6 +2977,27 @@ impl Render for CanvasView {
                         &theme,
                     ));
                 }
+            }
+            if paint.lod {
+                if let Some(swarm) = board.swarm(plan.swarm) {
+                    let running: Vec<u8> = swarm
+                        .run
+                        .as_ref()
+                        .filter(|r| !matches!(r.state, crate::loops::RunState::Finished(_)))
+                        .map(|r| r.steps().iter().map(|s| s.0).collect())
+                        .unwrap_or_default();
+                    card_layer.push(render_plan_far(
+                        cam.to_screen(plan.rect),
+                        &plan_chips(&plan),
+                        plan.edges.iter().any(|e| e.back),
+                        &running,
+                        &crate::commands::loop_status(board, swarm),
+                        &swarm_work_line(board, plan.swarm),
+                        &theme,
+                        paint.widths,
+                    ));
+                }
+                continue;
             }
             // Each edge's shape comes from layout (a curve, or a route
             // through the gaps when the curve would touch a card), drawn
@@ -3256,14 +3284,18 @@ impl Render for CanvasView {
         }
         for (x, y, rightward) in lineage_labels {
             let size = (10. * z).max(10.);
+            // Clear of the arc's peak: sat on it, the dashes ran through
+            // the arrow ("started ⇢").
+            let line = size * 1.25;
             popovers.push(
                 div()
                     .absolute()
                     .left(px(x - 40.))
-                    .top(px(y - size))
+                    .top(px(y - line - 4.))
                     .w(px(80.))
                     .text_center()
                     .text_size(px(size))
+                    .line_height(px(line))
                     .font_family(UI_FONT)
                     .text_color(theme.text_faint)
                     .child(if rightward {
@@ -6270,12 +6302,30 @@ fn render_node(
                             .tooltip(crate::tooltip::tip(tip))
                             .child(label)
                     };
-                // Floats on the entry's top edge, not over its first line.
+                // Floats on the entry's top edge. The gap between entries
+                // can't hold it, so the words it overlaps fade out before
+                // it (cut off flat, they read as covered text).
+                let ground = if entry.kind == EntryKind::User {
+                    theme.surface_raised
+                } else {
+                    theme.surface
+                };
+                let fade = div().w(px(28. * z)).bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(ground.opacity(0.), 0.),
+                    gpui::linear_color_stop(ground, 1.),
+                ));
                 let base = base.relative().group(group.clone()).child(
                     div()
                         .absolute()
                         .top(px(-9. * z))
                         .right(px(6. * z))
+                        .flex()
+                        .opacity(0.)
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .child(fade)
+                        .child(
+                    div()
                         .flex()
                         .gap(px(4. * z))
                         .p(px(2. * z))
@@ -6283,8 +6333,6 @@ fn render_node(
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.surface_raised)
-                        .opacity(0.)
-                        .group_hover(group.clone(), |s| s.opacity(1.))
                         .child(hover_button(
                             "copy",
                             "⧉ copy",
@@ -6299,6 +6347,7 @@ fn render_node(
                                 Box::new(ComposeBranchAt(target.clone(), entry.index)),
                             ))
                         }),
+                        ),
                 );
                 // Where a steered message went into the running turn.
                 let base = base.when(entry.steered, |d| {
@@ -6947,6 +6996,149 @@ enum StepActivity {
     Running,
     /// Where a dry run is.
     DryRun,
+}
+
+/// A plan's steps in reading order (left to right, then top to bottom),
+/// for the zoomed-out summary.
+fn plan_chips(plan: &crate::layout::PlanFrame) -> Vec<(u8, SharedString)> {
+    let mut steps: Vec<&crate::layout::PlanStepFrame> = plan.steps.iter().collect();
+    steps.sort_by(|a, b| {
+        a.rect
+            .x
+            .total_cmp(&b.rect.x)
+            .then(a.rect.y.total_cmp(&b.rect.y))
+    });
+    steps.iter().map(|s| (s.id, s.title.clone())).collect()
+}
+
+/// How a swarm's work stands, in a line: its sessions, what needs you,
+/// what's running and what it has cost ("3 sessions · 2 need you · $1.42").
+fn swarm_work_line(board: &Board, swarm: SwarmId) -> String {
+    let mut sessions = 0;
+    let (mut need, mut running, mut cost) = (0, 0, 0.0f64);
+    for s in board.sessions.iter().filter(|s| s.swarm == Some(swarm)) {
+        sessions += 1;
+        if let crate::model::SessionBody::Agent(agent) = &s.body {
+            agent.root.walk(&mut Vec::new(), &mut |_, n| {
+                if n.collapsed {
+                    return;
+                }
+                if n.needs_input() {
+                    need += 1;
+                } else if n.status == Status::Running {
+                    running += 1;
+                }
+            });
+            cost += agent.root.total_cost().unwrap_or(0.0);
+        }
+    }
+    let mut parts = vec![match sessions {
+        1 => "1 session".to_string(),
+        n => format!("{n} sessions"),
+    }];
+    if need > 0 {
+        parts.push(match need {
+            1 => "1 needs you".to_string(),
+            n => format!("{n} need you"),
+        });
+    }
+    if running > 0 {
+        parts.push(format!("{running} running"));
+    }
+    if cost > 0.0 && !crate::backend::costs_are_estimates() {
+        parts.push(format!("${cost:.2}"));
+    }
+    parts.join(" · ")
+}
+
+/// A plan zoomed out: its steps as a row of title chips ("Goal → Agent →
+/// Done ↺"), and under them where the loop and the swarm's work stand.
+/// The full diagram at this size was a thumbnail of unreadable text.
+#[allow(clippy::too_many_arguments)]
+fn render_plan_far(
+    r: Rect,
+    chips: &[(u8, SharedString)],
+    repeats: bool,
+    running: &[u8],
+    loop_line: &str,
+    work_line: &str,
+    theme: &Theme,
+    widths: &dyn labels::Widths,
+) -> AnyElement {
+    const SIZE: f32 = 12.;
+    const GAP: f32 = 6.;
+    // Chips may run a little past a narrow diagram, never off into the
+    // next swarm.
+    let room = r.w.max(260.);
+    let chip_w = |t: &str| widths.width(t, SIZE) + 16.;
+    let arrow_w = widths.width("→", SIZE) + 2. * GAP;
+    let all: f32 = chips.iter().map(|(_, t)| chip_w(t)).sum::<f32>()
+        + arrow_w * chips.len().saturating_sub(1) as f32;
+    // Too many to show: the ends and how many between.
+    let shown: Vec<(Option<u8>, SharedString)> = if all <= room || chips.len() <= 3 {
+        chips.iter().map(|(id, t)| (Some(*id), t.clone())).collect()
+    } else {
+        let (first, last) = (&chips[0], &chips[chips.len() - 1]);
+        vec![
+            (Some(first.0), first.1.clone()),
+            (None, format!("{} steps", chips.len() - 2).into()),
+            (Some(last.0), last.1.clone()),
+        ]
+    };
+    let line = |text: &str, color: Hsla| {
+        div()
+            .text_size(px(SIZE))
+            .text_color(color)
+            .whitespace_nowrap()
+            .child(labels::cut_words(text, SIZE, room, widths))
+    };
+    let mut row = div().flex().items_center().gap(px(GAP));
+    for (i, (id, title)) in shown.into_iter().enumerate() {
+        if i > 0 {
+            row = row.child(div().text_color(theme.text_faint).child("→"));
+        }
+        let live = id.is_some_and(|id| running.contains(&id));
+        row = row.child(
+            div()
+                .px(px(8.))
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if live {
+                    theme.status(Status::Running)
+                } else {
+                    theme.chip_border
+                })
+                .bg(theme.surface)
+                .text_color(if id.is_some() {
+                    theme.text
+                } else {
+                    theme.text_faint
+                })
+                .child(title),
+        );
+    }
+    if repeats {
+        row = row.child(div().text_color(theme.status(Status::Blocked)).child("↺"));
+    }
+    let cx = r.x + r.w / 2.;
+    div()
+        .absolute()
+        .left(px(cx - room / 2.))
+        .top(px(r.y + (r.h - 70.).max(0.) / 2.))
+        .w(px(room))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(6.))
+        .font_family(UI_FONT)
+        .text_size(px(SIZE))
+        .child(row)
+        .child(line(loop_line, theme.text_muted))
+        .child(line(work_line, theme.text_faint))
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8088,6 +8280,20 @@ mod tests {
         assert!(long.chars().count() < 90, "{long}");
         assert!(long.contains("word…"), "cut between words: {long}");
         assert_eq!(super::note_tip("  "), "Note · click to open");
+    }
+
+    #[test]
+    fn a_swarms_work_reads_as_one_line() {
+        let board = crate::mock::board();
+        let auth = board
+            .swarms
+            .iter()
+            .find(|s| s.name == "auth-rewrite")
+            .expect("demo swarm")
+            .id;
+        let line = super::swarm_work_line(&board, auth);
+        assert!(line.starts_with("3 sessions"), "{line}");
+        assert!(line.contains("need"), "something waits on you: {line}");
     }
 
     #[test]
