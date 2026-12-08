@@ -133,3 +133,21 @@ window's title bar is macOS's own and follows the system.
   meta 11, nothing under 10.
 - **Diffs.** Review diffs colour code by file type (`syntax.rs`) on a
   tinted line background for added and removed lines.
+
+## Website (`site/`)
+
+The project site (Zola; landing page and docs) wears the app's world at
+page scale: the same graphite and light tokens, hairline borders, and colour
+only for state. Where it differs, and why:
+
+- **Type.** Hanken Grotesk for words (a plain grotesque near the app's
+  Helvetica Neue, self-hosted so every visitor gets it), Geist Mono for keys
+  and code. Keycaps (`kbd`) are the recurring component: an even border and
+  a soft shadow.
+- **Light-mode amber and faint** are a step deeper than the app's
+  (`#8a5200`, `#595e67`): on the site they sit on the grey page and swarm
+  areas, not on white cards, and still need 4.5:1.
+- **The hero is the board.** A scripted SVG demo of the canvas (the glance,
+  ⌘J, a reply, a fork), labelled "Sample data"; far out it shows dots and
+  words, close in the card, like the app. It pauses off screen and holds
+  still for reduced motion. `#board=<ms>` in the URL freezes it at a beat.

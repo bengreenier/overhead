@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}overhead · mission control for coding agents{% endblock %}
+{% block body_class %}landing{% endblock %}
+{% block content %}
+<section class="hero">
+  <div class="hero-copy">
+    <h1 class="wordmark">overhead</h1>
+    <p class="hero-line">Mission control for coding agents.</p>
+    <p class="hero-sub">Run a swarm of agents in loops until the work is done, see every one of them at once, and get taken straight to whichever one needs you.</p>
+    <div class="hero-actions">
+      <a class="btn" href="{{ config.extra.download }}">Download for macOS</a>
+      <a class="btn btn-ghost" href="{{ get_url(path='@/docs/_index.md') }}">Read the docs</a>
+    </div>
+    <p class="hero-fine">Or build it from source: <code>scripts/install.sh</code>. Free and open source.</p>
+  </div>
+
+  <figure class="board" aria-label="A demo of the overhead canvas">
+    <div class="window">
+      <div class="window-bar">
+        <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="wb-name">overhead</span>
+        <span class="wb-meta" id="wb-meta">6 sessions · 2 live · $3.46</span>
+        <span class="wb-demo">Sample data</span>
+        <span class="wb-needs" id="wb-needs"><i class="dot dot-amber"></i><span id="wb-needs-n">2 need input</span> <kbd>⌘J</kbd></span>
+      </div>
+      <div class="window-canvas">
+        <svg id="board" viewBox="0 0 1200 720" role="img" aria-labelledby="board-desc" preserveAspectRatio="xMidYMid meet">
+          <desc id="board-desc">A swarm called auth-rewrite with three sessions. One branch needs input; pressing ⌘J flies to it, a reply goes in, it runs and finishes, and a new branch forks.</desc>
+        </svg>
+        <div class="keycap-float" id="keycap" aria-hidden="true"><kbd>⌘J</kbd><span>next branch that needs you</span></div>
+      </div>
+      <div class="window-composer" aria-hidden="true">
+        <span class="cmp-mode">Reply</span>
+        <span class="cmp-aim" id="cmp-aim">Nothing selected</span>
+        <span class="cmp-input" id="cmp-input"><span class="cmp-ph">Pick a branch on the canvas to reply to it</span></span>
+      </div>
+    </div>
+    <figcaption>A scripted demo board, like <code>overhead --demo</code>. No agents are running in your browser.</figcaption>
+  </figure>
+</section>
+
+<section class="glance" aria-labelledby="glance-h">
+  <h2 id="glance-h" class="section-h">Colour only ever means state.</h2>
+  <p class="section-lede">Zoomed all the way out, every branch is a dot with its state in words. The one that needs you is the only warm thing on the board.</p>
+  <ul class="states">
+    <li><i class="dot dot-blue"></i><b>running</b><span>An agent is working.</span></li>
+    <li><i class="dot dot-amber"></i><b>needs input</b><span>A permission, a question, or the end of its turn.</span></li>
+    <li><i class="dot dot-red"></i><b>failed</b><span>It stopped and says why.</span></li>
+    <li><i class="dot dot-grey"></i><b>done</b><span>Finished work stays quiet.</span></li>
+  </ul>
+</section>
+
+<section class="features" aria-labelledby="features-h">
+  <h2 id="features-h" class="section-h">Everything an agent swarm needs, on one canvas.</h2>
+  <div class="feature-grid">
+    <article class="feature">
+      <h3>Loops, not babysitting</h3>
+      <p>Give a swarm a goal and a loop. <b>Best-of-N</b> runs parallel attempts in their own git worktrees and a judge picks the winner. <b>Implement ↔ Review</b> goes until a reviewer approves. <b>Repeat until done</b> runs one agent until it says it is.</p>
+      <p class="how">Bounded by rounds, budget, time and stalls.</p>
+    </article>
+    <article class="feature">
+      <h3>The next agent that needs you</h3>
+      <p>A permission prompt, a question, a finished turn: one key flies the camera there, wherever it is on the board, with the composer already aimed at it.</p>
+      <p class="how"><kbd>⌘J</kbd> then answer, <kbd>⌘J</kbd> again.</p>
+    </article>
+    <article class="feature">
+      <h3>Every session is a tree</h3>
+      <p>Fork with a prompt, let the agent explore alternatives side by side, branch from any earlier message, then choose a winner and fold the rest.</p>
+      <p class="how"><kbd>⌘⇧D</kbd> fork · <kbd>⌘D</kbd> explore · <kbd>⌘⇧↵</kbd> choose</p>
+    </article>
+    <article class="feature">
+      <h3>Steer while they work</h3>
+      <p>Reply mid-turn and it waits for the agent's next step, or <kbd>⌘↩</kbd> puts it in now. <b>Ask aside</b> has a copy of the agent tell you what it's doing without interrupting it.</p>
+      <p class="how">Queued and steered messages are marked on the card.</p>
+    </article>
+    <article class="feature">
+      <h3>Real terminals on the canvas</h3>
+      <p>Your login shell in the session's worktree, full VT emulation: colours, vim, htop, scrollback. Right beside the agents.</p>
+      <p class="how"><kbd>⌘T</kbd> open · <kbd>⌘E</kbd> back to the canvas</p>
+    </article>
+    <article class="feature">
+      <h3>Bring any ACP agent</h3>
+      <p>Agents are reached over the Agent Client Protocol, with Claude Code first. No adapter yet? Settings fetches and checks the latest one for you.</p>
+      <p class="how">Settings → Agents</p>
+    </article>
+  </div>
+</section>
+
+<section class="loop" aria-labelledby="loop-h">
+  <div class="loop-copy">
+    <h2 id="loop-h" class="section-h">Plan the loop, then press Start.</h2>
+    <p class="section-lede">✎ Plan turns a swarm into its loop's flow. Wire steps, edit the selected one from the bottom bar, undo with <kbd>⌘Z</kbd>, and dry-run before spending anything. Zoomed out, a plan reads as one line.</p>
+    <a class="text-link" href="{{ get_url(path='@/docs/loops.md') }}">How loops work →</a>
+  </div>
+  <div class="flow" aria-label="A Repeat until done loop: Goal, then Agent, then Done, looping back to Agent until it's done">
+    <div class="flow-row">
+      <span class="step">Goal</span><span class="arrow">→</span>
+      <span class="step step-live">Agent</span><span class="arrow">→</span>
+      <span class="step">Done</span>
+    </div>
+    <div class="flow-back"><span>not done ↺ new round</span></div>
+    <p class="flow-status">Repeat until done · round 3/5 · running<br><span>3 sessions · 1 needs you · $3.05</span></p>
+  </div>
+</section>
+
+<section class="keys" aria-labelledby="keys-h">
+  <h2 id="keys-h" class="section-h">Keyboard first. Your keys.</h2>
+  <p class="section-lede">Everything is a command: <kbd>⌘K</kbd> reaches every action and setting. Change any shortcut in Settings → Keybindings, and menus and hints follow.</p>
+  <dl class="keygrid">
+    <div><dt><kbd>⌘K</kbd></dt><dd>command palette</dd></div>
+    <div><dt><kbd>⌘J</kbd></dt><dd>next branch needing input</dd></div>
+    <div><dt><kbd>⌘L</kbd></dt><dd>reply to the selected branch</dd></div>
+    <div><dt><kbd>⌘F</kbd></dt><dd>find in every conversation</dd></div>
+    <div><dt><kbd>⌘⇧L</kbd></dt><dd>plan a swarm's loop</dd></div>
+    <div><dt><kbd>⌘/</kbd></dt><dd>shortcuts and terms</dd></div>
+  </dl>
+  <a class="text-link" href="{{ get_url(path='@/docs/shortcuts.md') }}">Every shortcut →</a>
+</section>
+
+<section class="close" aria-labelledby="close-h">
+  <h2 id="close-h" class="close-h">Native. GPU-drawn.<br>No Electron, no browser tab.</h2>
+  <div class="hero-actions">
+    <a class="btn" href="{{ config.extra.download }}">Download for macOS</a>
+    <a class="btn btn-ghost" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+  </div>
+  <pre class="close-code"><code>git clone {{ config.extra.repo }}
+cd overhead && scripts/install.sh
+overhead ~/src/your-repo</code></pre>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ get_url(path='board.js') }}" defer></script>{% endblock %}

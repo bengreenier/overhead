@@ -1,0 +1,7 @@
+{% set docs = get_section(path="docs/_index.md") %}
+<nav class="docs-nav" aria-label="Docs">
+  <a class="docs-nav-home {% if nav_current == docs.path %}on{% endif %}" href="{{ docs.permalink }}">Overview</a>
+  {% for p in docs.pages %}
+  <a class="{% if nav_current == p.path %}on{% endif %}" href="{{ p.permalink }}" {% if nav_current == p.path %}aria-current="page"{% endif %}>{{ p.title }}</a>
+  {% endfor %}
+</nav>
