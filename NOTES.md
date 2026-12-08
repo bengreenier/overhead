@@ -3649,4 +3649,4 @@ User: all; prompt as one folded line. Built on `fix/loop-rounds`:
 - Noticed: a round's reply ends with the agent's own <promise>DONE</promise>.
 - check.sh CHECKS-OK (392/394).
 
-#204 merged: check.sh on main CHECKS-OK (392/394); install.sh done; pr_validation run 47985488296.
+#204 merged: check.sh on main CHECKS-OK (392/394); install.sh done. pr_validation run 47985488296 failed on `acp::tests::an_agent_that_dies_at_launch_says_why` ("didn't answer": its 2s deadline beat the dead agent's exit on a slow runner; acp.rs untouched since #182); re-run 47988486634 passed. Follow-up: give that test a longer deadline.
