@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} · overhead docs{% endblock %}
+{% block description %}{{ page.description }}{% endblock %}
+{% block body_class %}docs{% endblock %}
+{% block content %}
+<div class="docs-shell">
+  {% set nav_current = page.path %}{% include "docs_nav.html" %}
+  <article class="doc">
+    <p class="doc-crumb"><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a></p>
+    <h1>{{ page.title }}</h1>
+    {% if page.toc | length > 1 %}
+    <nav class="doc-toc" aria-label="On this page">
+      <span>On this page</span>
+      {% for h in page.toc %}<a href="{{ h.permalink }}">{{ h.title }}</a>{% endfor %}
+    </nav>
+    {% endif %}
+    {{ page.content | safe }}
+    <nav class="doc-pager" aria-label="Previous and next">
+      {% if page.lower %}<a class="prev" href="{{ page.lower.permalink }}"><span>Previous</span>{{ page.lower.title }}</a>{% else %}<span></span>{% endif %}
+      {% if page.higher %}<a class="next" href="{{ page.higher.permalink }}"><span>Next</span>{{ page.higher.title }}</a>{% endif %}
+    </nav>
+  </article>
+</div>
+{% endblock %}

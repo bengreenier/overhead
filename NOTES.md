@@ -3650,3 +3650,26 @@ User: all; prompt as one folded line. Built on `fix/loop-rounds`:
 - check.sh CHECKS-OK (392/394).
 
 #204 merged: check.sh on main CHECKS-OK (392/394); install.sh done. pr_validation run 47985488296 failed on `acp::tests::an_agent_that_dies_at_launch_says_why` ("didn't answer": its 2s deadline beat the dead agent's exit on a slow runner; acp.rs untouched since #182); re-run 47988486634 passed. Follow-up: give that test a longer deadline.
+
+## Website (feat/site, 2026-12-08)
+
+User asked for a vite-like site: part flashy landing, part docs. Picked
+Zola (Rust SSG), Download (GitHub Releases, being set up next) as the main
+action, and a live canvas in the hero. Built `site/`:
+- Landing (`templates/index.html`): hero with a scripted SVG board
+  (`static/board.js`: overview → ⌘J → typed reply → running → done → fork
+  grows; camera = viewBox; narrow screens frame one session's tree;
+  `#board=<ms>` holds a beat), then the glance (state colours), six
+  features, the loop flow, keys, and a close with build-from-source.
+- Docs (`content/docs/`, 9 pages from README facts, checked against code:
+  permission-mode wording from `AgentMode::what`, `$OVERHEAD_AGENT` first).
+- Tera 2 (Zola 0.23): no `is starting_with`, no macro imports; sidebar is
+  an include reading `nav_current`.
+- Fonts self-hosted via impeccable font-fetch: Hanken Grotesk + Geist Mono
+  (Geist sans was flagged overused). Light amber/faint deepened for the
+  grey page (live detector caught 3.7–4.2:1).
+- `.github/workflows/site.yaml`: builds on PRs touching site/, deploys to
+  Pages from main. Needs Settings → Pages → Source: GitHub Actions.
+- Checks: impeccable first-viewport passes at 1440×900 and 390×844; live
+  detector clean on / and /docs/agents/. Finish review run in-thread (no
+  subagent).

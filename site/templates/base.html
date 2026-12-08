@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ config.title }}{% endblock %}</title>
+  <meta name="description" content="{% block description %}{{ config.description }}{% endblock %}">
+  <meta name="color-scheme" content="dark light">
+  <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
+  <link rel="preload" href="{{ get_url(path='fonts/hanken-grotesk-latin.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ get_url(path='site.css') }}">
+</head>
+<body class="{% block body_class %}{% endblock %}">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="top-inner">
+      <a class="mark" href="{{ get_url(path='/') }}">overhead</a>
+      <nav class="top-nav" aria-label="Site">
+        <a href="{{ get_url(path='@/docs/_index.md') }}" {% if current_path and "/docs" in current_path %}aria-current="page"{% endif %}>Docs</a>
+        <a href="{{ get_url(path='@/docs/shortcuts.md') }}">Shortcuts</a>
+        <a href="{{ config.extra.repo }}">GitHub</a>
+        <a class="btn btn-small" href="{{ config.extra.download }}">Download</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="foot">
+    <div class="foot-inner">
+      <span class="mark mark-quiet">overhead</span>
+      <span>Native. GPU-drawn. Dual-licensed MIT or Apache-2.0.</span>
+      <nav aria-label="Footer">
+        <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
+        <a href="{{ config.extra.repo }}">GitHub</a>
+        <a href="{{ config.extra.download }}">Releases</a>
+      </nav>
+    </div>
+  </footer>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

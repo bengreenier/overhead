@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Docs · overhead{% endblock %}
+{% block body_class %}docs{% endblock %}
+{% block content %}
+<div class="docs-shell">
+  {% set nav_current = section.path %}{% include "docs_nav.html" %}
+  <article class="doc">
+    <h1>{{ section.title }}</h1>
+    {{ section.content | safe }}
+    {% set pages = section.pages %}
+    <ol class="doc-index">
+      {% for p in pages %}
+      <li><a href="{{ p.permalink }}"><b>{{ p.title }}</b><span>{{ p.description }}</span></a></li>
+      {% endfor %}
+    </ol>
+  </article>
+</div>
+{% endblock %}

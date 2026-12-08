@@ -15,3 +15,6 @@ target/
 .impeccable/questions/
 .impeccable/review/
 .impeccable/critique/
+
+# Zola build output
+site/public/
