@@ -3539,3 +3539,5 @@ Built on `fix/plan-mode-polish`:
 - [x] Lineage label: explicit line height, 4px above the arc's peak.
 - [x] Hover copy/branch chip: 28px fade in the entry's ground on its left.
 - check.sh CHECKS-OK (386/388).
+
+#199 merged (10c2a80): check.sh on main CHECKS-OK (386/388); install.sh done; pr_validation run 47961183264 dispatched.
