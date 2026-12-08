@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn paths_keep_their_last_whole_segments() {
-        let f = forms("bengreenier/auth/tokens", 11., 80., 1, false, W);
+        let f = forms("someone/auth/tokens", 11., 80., 1, false, W);
         assert_eq!(texts(&f), ["…/auth/tokens", "…/tokens"]);
     }
 

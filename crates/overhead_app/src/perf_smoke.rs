@@ -7,7 +7,7 @@
 //! performance. CI's shared runners swing 2x from run to run, so CI runs
 //! them with `OVERHEAD_PERF_SLACK=10` (every limit ×10) and doesn't fail the
 //! build on them: there they only catch something catastrophic and print
-//! the numbers. Today's numbers are in docs/perf/plan-2026-11-26.md.
+//! the numbers.
 
 use std::time::{Duration, Instant};
 

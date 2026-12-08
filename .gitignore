@@ -18,3 +18,12 @@ target/
 
 # Zola build output
 site/public/
+
+# Local working notes and design-tool context (kept on disk, not shared)
+NOTES.md
+PRODUCT.md
+.impeccable/
+# Vendored third-party agent skills (installed locally, not shipped)
+.claude/skills/impeccable/
+.claude/skills/frontend-design/
+skills-lock.json

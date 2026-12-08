@@ -81,7 +81,7 @@ release keeps up.
   ```
   Default model on Apple silicon (arm64 macOS only): `gemma4:e4b-mxfp8`,
   the 8B gemma4 at 8 bits on Ollama's MLX engine, 6–19 s per tool-using
-  turn on an M3 Pro. Everywhere else: `gemma4:latest` (GGUF, llama.cpp,
+  turn on Apple silicon. Everywhere else: `gemma4:latest` (GGUF, llama.cpp,
   ~20 s). Both make tool calls reliably; the 4-bit `gemma4:e4b-mlx` doesn't
   (it skipped the tool in 6 of 9 runs), so don't use it. For harder prompts
   use `OVERHEAD_OLLAMA_MODEL=gemma4:12b-mlx` (MLX, reliable, ~55 s) or
@@ -180,7 +180,7 @@ screencapture -x -R 30,870,1450,100 $SCRATCH/part.png  # region in *points* (hal
 
 ## Performance checks
 
-- **Stress harness** (docs/perf/ has the reports): `cargo build --release -p
+- **Stress harness**: `cargo build --release -p
   overhead_app`, then `scripts/perf/run.sh LABEL "swarms=16,worktrees=3,
   sessions=3,branches=3,turns=3[,live=0.1]"`. It launches `--demo` with
   `OVERHEAD_STRESS` (a synthetic board of any size; `live` = fraction of

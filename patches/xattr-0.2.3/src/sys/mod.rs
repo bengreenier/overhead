@@ -1,6 +1,6 @@
 // overhead patch: libc >= 0.2.19x no longer exports `ENOATTR` on Linux. There it
-// is an alias of `ENODATA` (as in glibc, and as xattr 1.x uses). See the
-// repository's NOTES.md ("xattr patch") for why this vendored copy exists.
+// is an alias of `ENODATA` (as in glibc, and as xattr 1.x uses). The root
+// Cargo.toml's [patch.crates-io] says why this vendored copy exists.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const LIBC_ENOATTR: ::libc::c_int = ::libc::ENODATA;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

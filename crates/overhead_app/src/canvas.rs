@@ -8714,8 +8714,8 @@ mod tests {
     #[test]
     fn terminal_previews_drop_prompt_glyphs_and_bare_prompts() {
         assert_eq!(
-            readable_line("bengreenier \u{e0b0} ~  \u{f017} 22:04"),
-            Some("bengreenier ~ 22:04".into())
+            readable_line("me \u{e0b0} ~  \u{f017} 22:04"),
+            Some("me ~ 22:04".into())
         );
         assert_eq!(readable_line("❯ "), None);
         assert_eq!(readable_line("   "), None);

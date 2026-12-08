@@ -8,7 +8,7 @@
 # Env:
 #   OVERHEAD_OLLAMA_MODEL    base model; needs tool support. Default on Apple
 #                            silicon: gemma4:e4b-mxfp8 (8-bit, Ollama's MLX
-#                            engine: 6-19 s a tool turn on an M3 Pro vs ~20 s
+#                            engine: 6-19 s a tool turn on Apple silicon vs ~20 s
 #                            for GGUF); everywhere else gemma4:latest (GGUF,
 #                            llama.cpp), as MLX builds only run on arm64 macOS
 #   OVERHEAD_OLLAMA_CONTEXT  context window in tokens (default 65536; Claude

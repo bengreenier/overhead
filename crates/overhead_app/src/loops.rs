@@ -1,7 +1,7 @@
 //! Swarm loops: what differentiates a swarm from a single agent session.
 //!
-//! Every swarm has a [`LoopPlan`] (template + parameters; see NOTES.md
-//! "swarm loops") and at most one [`LoopRun`]. The app drives the loop: the
+//! Every swarm has a [`LoopPlan`] (template + parameters) and at most one
+//! [`LoopRun`]. The app drives the loop: the
 //! engine here is pure. It reads and changes the [`Board`] through its normal
 //! methods and returns the [`AgentCommand`]s to submit, so it's unit-tested
 //! against a plain board and the `MockBackend`.
