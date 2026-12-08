@@ -3513,3 +3513,16 @@ The five minor critique items:
 - shot.sh in scratchpad now maps `alt` to ⌥.
 
 #197 merged (04e8f6b): check.sh on main CHECKS-OK (382/384); install.sh done.
+
+#198 merged (dd8dea5): check.sh on main CHECKS-OK (385/387); install.sh done.
+
+## Critique after #196-#198 (2026-12-08): 33/40, up from 32
+
+Native, design review only (demo at 100/28/23%, ⌘J dark+light, ⌘K, ⌘/,
+plan mode at 100% and 21%, empty repo). Seams now cluster in plan mode.
+P2: plan diagram doesn't simplify zoomed out (21% = thumbnail of 3px text;
+swarm names flip to the left); plan mode frames low (~390px empty above).
+P3: "started →" label struck by its own arc; hover "copy" chip covers entry
+text. Minor: group plan file buttons, 1.5px light selection ring, long
+replies run off the window. Snapshot in `.impeccable/critique/`.
+Awaiting the user's pick.
