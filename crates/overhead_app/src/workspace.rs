@@ -6840,6 +6840,15 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this, a: &crate::commands::ToggleLoopPrompt, _, cx| {
+                    this.board.update(cx, |board, cx| {
+                        if board.toggle_loop_prompt(&a.0) {
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
+            .on_action(
                 cx.listener(|this, a: &crate::commands::ToggleHistory, _, cx| {
                     this.board.update(cx, |board, cx| {
                         if board.toggle_history(&a.0) {

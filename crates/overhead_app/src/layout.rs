@@ -520,6 +520,9 @@ pub struct EntryFrame {
     pub queued: bool,
     /// A message put into a running turn (`Entry::steered`): tagged.
     pub steered: bool,
+    /// Not an entry: the one-line row a loop round's prompt folds to (or,
+    /// shown, the row that folds it again). Click toggles.
+    pub prompt_toggle: bool,
 }
 
 impl EntryFrame {
@@ -1737,6 +1740,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             output_open: None,
             queued: false,
             steered: false,
+            prompt_toggle: false,
         }
     });
     let mut frames: Vec<EntryFrame> = fold_row
@@ -1746,7 +1750,34 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                 .iter()
                 .enumerate()
                 .skip(skip)
-                .map(|(i, entry)| {
+                .flat_map(|(i, entry)| {
+                    // A loop's prompt: one line, the round's own work below
+                    // it; shown whole under a row that folds it again.
+                    let toggle = entry.loop_prompt.then(|| {
+                        let text = if node.prompt_open {
+                            "▾ Hide this round's prompt"
+                        } else {
+                            "▸ This round's prompt"
+                        };
+                        EntryFrame {
+                            index: i,
+                            branchable: false,
+                            kind: EntryKind::Notice,
+                            style: TextStyle::Body,
+                            lines: vec![SharedString::from(text)].into(),
+                            tones: vec![None].into(),
+                            rich: None,
+                            fold: None,
+                            images: Arc::from([]),
+                            output_open: None,
+                            queued: false,
+                            steered: false,
+                            prompt_toggle: true,
+                        }
+                    });
+                    if entry.loop_prompt && !node.prompt_open {
+                        return toggle.into_iter().collect::<Vec<_>>();
+                    }
                     let live = node.status.is_live() && i == last;
                     let output_open = entry
                         .detail
@@ -1755,13 +1786,13 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
                         .map(|_| node.tool_output_open(i));
                     let key = entry_key(i, entry, live, output_open, width);
                     if let Some(frame) = cx.cache.as_deref_mut().and_then(|c| c.entry(key)) {
-                        return frame;
+                        return toggle.into_iter().chain(std::iter::once(frame)).collect();
                     }
                     let frame = measure_entry(cx, node, i, entry, live, width);
                     if let Some(cache) = cx.cache.as_deref_mut() {
                         cache.keep_entry(key, frame.clone());
                     }
-                    frame
+                    toggle.into_iter().chain(std::iter::once(frame)).collect()
                 }),
         )
         .collect();
@@ -1781,6 +1812,7 @@ fn measure_entries(cx: &mut LayoutCx, node: &ReasoningNode) -> Vec<EntryFrame> {
             output_open: None,
             queued: true,
             steered: false,
+            prompt_toggle: false,
         }
     }));
     frames
@@ -1857,6 +1889,7 @@ fn measure_entry(
             output_open: None,
             queued: false,
             steered: false,
+            prompt_toggle: false,
         };
     }
     let head = cx.measure.wrap(&text, style, width);
@@ -1908,6 +1941,7 @@ fn measure_entry(
         output_open,
         queued: false,
         steered: entry.steered,
+        prompt_toggle: false,
     }
 }
 
@@ -2653,6 +2687,7 @@ mod tests {
             images: Arc::from([]),
             queued: false,
             steered: false,
+            prompt_toggle: false,
         };
         let plain = frame.height(&config);
         frame.images = vec![std::path::PathBuf::from("/a.png")].into();

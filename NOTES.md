@@ -3633,4 +3633,18 @@ Native, design review only (started auth-rewrite's loop; rounds 1-3 at
 round N…", <promise>DONE</promise>) so the result is the last line; round
 titles cut mid-word ("Replace session cooki") and repeat the goal. P3:
 pause/stop icon-only beside "✎ Plan". Minor: demo loop $0.00 spent; ⌘⌫
-needs canvas focus. Awaiting the user's pick.
+needs canvas focus.
+User: all; prompt as one folded line. Built on `fix/loop-rounds`:
+- [x] `Entry::loop_prompt` (persisted) set by `Board::mark_loop_prompt`
+      wherever a loop starts a round (same branch, fork, new session,
+      best-of-N candidates, judge). Layout turns it into a one-line
+      `prompt_toggle` row ("▸ This round's prompt"); `ReasoningNode::
+      prompt_open` (runtime) shows it under "▾ Hide this round's prompt".
+      `ToggleLoopPrompt` action. Test `a_loops_prompt_is_marked_and_folds_on_demand`.
+- [x] Full-size card titles and branch names cut at a word with "…" to the
+      measured room (card less padding, dot, marks, pinned, status word;
+      `status_text` now computed before the header). Round titles keep
+      their "↺ N · goal" form: `loop_prefix` depends on it.
+- [x] Loop row: "⏸ Pause" / "■ Stop".
+- Noticed: a round's reply ends with the agent's own <promise>DONE</promise>.
+- check.sh CHECKS-OK (392/394).
