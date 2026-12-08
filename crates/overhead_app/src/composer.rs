@@ -1124,6 +1124,15 @@ impl Render for Composer {
                         None => format!("← → steps · {k} to edit"),
                     },
                     (false, false, Some(k)) if terminal_selected => format!("{k} to type"),
+                    // Nothing to reply to: an empty board's typing starts an
+                    // agent; otherwise the line to the left says what to do.
+                    (false, false, Some(k)) if self.target(cx).is_none() => {
+                        if self.board.read(cx).sessions.is_empty() {
+                            format!("{k} to type")
+                        } else {
+                            String::new()
+                        }
+                    }
                     (false, false, Some(k)) => format!("{k} to reply"),
                 }
             }));

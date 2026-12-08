@@ -2353,7 +2353,12 @@ impl Render for CanvasView {
                 let zoom = self.rig.zoom_target().max(1.0);
                 let session_rect = frame.rect;
                 let framed = if framed_entry {
-                    rect
+                    // With its branch's header when that fits: the entry
+                    // alone put the header (title, chips) under the find bar.
+                    let (_, vh) = self.viewport_size();
+                    node.map(|n| with_header(rect, n.rect))
+                        .filter(|r| r.h * zoom <= vh - 96.0)
+                        .unwrap_or(rect)
                 } else {
                     self.with_context(rect, session_rect, zoom)
                 };
@@ -3284,14 +3289,17 @@ impl Render for CanvasView {
         }
         for (x, y, rightward) in lineage_labels {
             let size = (10. * z).max(10.);
-            // Clear of the arc's peak: sat on it, the dashes ran through
-            // the arrow ("started ⇢").
+            // Full size, clear of the arc's peak: sat on it, the dashes ran
+            // through the arrow ("started ⇢"). Zoomed out the line is
+            // straight and the word already sits above it; lifted further,
+            // it ran into the session titles.
             let line = size * 1.25;
+            let top = if paint.lod { y - size } else { y - line - 4. };
             popovers.push(
                 div()
                     .absolute()
                     .left(px(x - 40.))
-                    .top(px(y - line - 4.))
+                    .top(px(top))
                     .w(px(80.))
                     .text_center()
                     .text_size(px(size))
@@ -8225,6 +8233,13 @@ fn entry_rect(
 /// swarm, the swarm's top-left down to `rect` (the swarm's name and the
 /// siblings before it), or the swarm's top above `rect`. The first that
 /// fits the window wins.
+/// An entry's rect stretched up to its branch's top, so framing it also
+/// shows the branch's header.
+fn with_header(entry: Rect, branch: Rect) -> Rect {
+    let top = branch.y.min(entry.y);
+    Rect::new(entry.x, top, entry.w, entry.y + entry.h - top)
+}
+
 /// Where to centre a view `view` wide that must show `lo..hi`, so its
 /// edges cut through as few `cards` (left, right) as it can, nearest
 /// `default` among the best. A view too narrow for `lo..hi` stays put.
@@ -8280,6 +8295,19 @@ mod tests {
         assert!(long.chars().count() < 90, "{long}");
         assert!(long.contains("word…"), "cut between words: {long}");
         assert_eq!(super::note_tip("  "), "Note · click to open");
+    }
+
+    #[test]
+    fn a_found_entry_is_framed_with_its_branchs_header() {
+        let branch = Rect::new(0., 100., 300., 600.);
+        let entry = Rect::new(10., 400., 280., 40.);
+        let r = super::with_header(entry, branch);
+        assert_eq!(
+            (r.y, r.y + r.h),
+            (100., 440.),
+            "from the header to the entry"
+        );
+        assert_eq!((r.x, r.w), (10., 280.));
     }
 
     #[test]

@@ -1522,6 +1522,37 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     Some(score)
 }
 
+/// Whether `query` matches `candidate` closely: as one run of letters
+/// ("for" in "Fork"), every word of it somewhere ("new ses"), or the
+/// initials of words in order ("zf" for "Zoom to fit"). Letters scattered
+/// across words ("for" in "Refresh names… hour") match `fuzzy_score` but
+/// not this; the palette shows those only when nothing matches closely.
+pub fn tight_match(query: &str, candidate: &str) -> bool {
+    let candidate = candidate.to_lowercase();
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    if words.iter().all(|w| candidate.contains(w)) {
+        return true;
+    }
+    let initials: Vec<char> = candidate
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|w| w.chars().next())
+        .collect();
+    let mut at = 0;
+    query.chars().filter(|c| !c.is_whitespace()).all(|q| {
+        match initials[at..].iter().position(|&c| c == q) {
+            Some(i) => {
+                at += i + 1;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
 /// `text` on one line: whitespace runs (newlines included) become single
 /// spaces, cut to `max` characters with an ellipsis.
 pub fn one_line(text: &str, max: usize) -> String {
@@ -1799,6 +1830,20 @@ mod tests {
         assert!(labels.contains(&"auth".to_string()), "{labels:?}");
         assert!(!labels.iter().any(|l| l.contains("No swarm")), "{labels:?}");
         let _ = (main, swarm);
+    }
+
+    #[test]
+    fn close_matches_are_runs_words_or_initials() {
+        assert!(tight_match("for", "Agent Fork selected branch"));
+        assert!(tight_match("new ses", "Agent New session"));
+        assert!(tight_match("zf", "View Zoom to fit"));
+        assert!(!tight_match(
+            "for",
+            "Settings Refresh names and notes: Every hour"
+        ));
+        assert!(!tight_match("for", "Settings Cluster flow: Rows"));
+        // Still a loose match, for when nothing matches closely.
+        assert!(fuzzy_score("for", "Settings Cluster flow: Rows").is_some());
     }
 
     #[test]

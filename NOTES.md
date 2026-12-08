@@ -1383,6 +1383,33 @@ critique. Built on `feat/arrange-anywhere`:
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
 
+## Reddit-style review, round 7 (2026-12-08)
+
+Fresh shots after #199 (demo: ⌘F "token", ⌘K "for", scroll-zoom to 30%,
+light 28%, plus round 6's set). Verdict 9/10 (up from 8.5). Issues:
+1 ⌘F frames the match with its card's header under the find bar (title
+and chips hidden); 2 ⌘K "for" lists 7 unrelated settings ("Refresh names
+and notes: Every hour") under the one real hit: fuzzy matches scattered
+letters across words; 3 at 30% "Proposal A · silent refresh" takes its
+full name and Proposal B gets none (greedy placement, ties left to right):
+a name for everyone should beat one long name; 4 nothing selected, the
+composer's right side still says "⌘L to reply". Carried: long replies run
+off the window at 100%.
+User: "fix them all". Built on `review/reddit-7`:
+- [x] 1. Found entries frame with their branch's header (`with_header`)
+      when it fits.
+- [x] 2. `commands::tight_match` (substring, every word, or word initials);
+      the palette drops scattered matches when any tight one exists.
+      "for" → Fork…, ask before risky… (was 8 rows).
+- [x] 3. `Plan::place`: needs-you first; then every calm name reserves its
+      shortest whole form before growing (`Grid::remove_owned`). Test
+      `a_name_for_everyone_beats_one_long_name`.
+- [x] 4. Nothing selected: no "⌘L to reply" (empty board: "⌘L to type").
+- Found while verifying: #198's 6px LABEL_GAP dropped "Review auth/tokens"
+  at 23% (titles there have 2.7px to spare). LABEL_GAP is now 2px. And
+  #199's lifted "started →" ran into titles zoomed out: lift full size only.
+- check.sh CHECKS-OK (389/391).
+
 ## Reddit-style review, round 6 (2026-12-07)
 
 Fresh shots after #197 (demo at 100% via ⌘J, 28%, 23%, ⌘K; empty repo).
@@ -3539,3 +3566,5 @@ Built on `fix/plan-mode-polish`:
 - [x] Lineage label: explicit line height, 4px above the arc's peak.
 - [x] Hover copy/branch chip: 28px fade in the entry's ground on its left.
 - check.sh CHECKS-OK (386/388).
+
+#199 merged (10c2a80): check.sh on main CHECKS-OK (386/388); install.sh done; pr_validation run 47961183264 dispatched.
