@@ -1,6 +1,6 @@
 # The overhead website: landing page and docs. Build with `zola build`
 # (or preview with `zola serve`) from this directory.
-base_url = "https://bengreenier.github.io/overhead"
+base_url = "https://overhead.spaghetti.systems"
 title = "overhead"
 description = "Mission control for coding agents. Watch and steer a swarm of agents on one native, zoomable canvas."
 compile_sass = false
