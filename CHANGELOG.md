@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/bengreenier/overhead/compare/v0.1.0...v0.1.1) - 2026-12-08
+
+### Added
+
+- *(brand)* use the overhead mark for the app icon, favicon and site header ([#211](https://github.com/bengreenier/overhead/pull/211))
+
+### Other
+
+- drop internal notes, vendored tooling and machine details from the repo ([#209](https://github.com/bengreenier/overhead/pull/209))
+
 ## [0.1.0](https://github.com/bengreenier/overhead/releases/tag/v0.1.0) - 2026-12-08
 
 ### Added
