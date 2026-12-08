@@ -8,6 +8,7 @@
   <meta name="description" content="{% block description %}{{ config.description }}{% endblock %}">
   <meta name="color-scheme" content="dark light">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="preload" href="/fonts/hanken-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/site.css">
 </head>
@@ -15,7 +16,7 @@
   <a class="skip" href="#main">Skip to content</a>
   <header class="top">
     <div class="top-inner">
-      <a class="mark" href="{{ get_url(path='/') }}">overhead</a>
+      <a class="mark" href="{{ get_url(path='/') }}">{% include "partials/mark.html" %}overhead</a>
       <nav class="top-nav" aria-label="Site">
         <a href="{{ get_url(path='@/docs/_index.md') }}" {% if current_path and "/docs" in current_path %}aria-current="page"{% endif %}>Docs</a>
         <a href="{{ get_url(path='@/docs/shortcuts.md') }}">Shortcuts</a>

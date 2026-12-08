@@ -33,8 +33,9 @@ case "$(uname -s)" in
 Darwin)
   APP="$APP_DIR/Overhead.app"
   STAGE="$(mktemp -d)/Overhead.app"
-  mkdir -p "$STAGE/Contents/MacOS"
+  mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
   cp "$ROOT/target/release/overhead_app" "$STAGE/Contents/MacOS/Overhead"
+  cp "$ROOT/assets/brand/Overhead.icns" "$STAGE/Contents/Resources/Overhead.icns"
   cat > "$STAGE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -45,6 +46,7 @@ Darwin)
   <key>CFBundleIdentifier</key><string>dev.overhead.app</string>
   <key>CFBundleExecutable</key><string>Overhead</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>Overhead</string>
   <key>CFBundleShortVersionString</key><string>${APP_VERSION:-0.0.0}</string>
   <key>CFBundleVersion</key><string>${APP_VERSION:-0.0.0}</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
