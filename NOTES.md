@@ -1383,6 +1383,20 @@ critique. Built on `feat/arrange-anywhere`:
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
 
+## Reddit-style review, round 7 (2026-12-08)
+
+Fresh shots after #199 (demo: ⌘F "token", ⌘K "for", scroll-zoom to 30%,
+light 28%, plus round 6's set). Verdict 9/10 (up from 8.5). Issues:
+1 ⌘F frames the match with its card's header under the find bar (title
+and chips hidden); 2 ⌘K "for" lists 7 unrelated settings ("Refresh names
+and notes: Every hour") under the one real hit: fuzzy matches scattered
+letters across words; 3 at 30% "Proposal A · silent refresh" takes its
+full name and Proposal B gets none (greedy placement, ties left to right):
+a name for everyone should beat one long name; 4 nothing selected, the
+composer's right side still says "⌘L to reply". Carried: long replies run
+off the window at 100%.
+Awaiting the user's pick.
+
 ## Reddit-style review, round 6 (2026-12-07)
 
 Fresh shots after #197 (demo at 100% via ⌘J, 28%, 23%, ⌘K; empty repo).
