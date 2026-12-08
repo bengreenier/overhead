@@ -3673,3 +3673,4 @@ action, and a live canvas in the hero. Built `site/`:
 - Checks: impeccable first-viewport passes at 1440×900 and 390×844; live
   detector clean on / and /docs/agents/. Finish review run in-thread (no
   subagent).
+- User reviewed the site: "lgtm" (awaiting "merge"; then enable Pages → GitHub Actions).
