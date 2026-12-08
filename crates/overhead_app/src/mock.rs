@@ -714,9 +714,10 @@ pub fn demo_shell(name: &str, dir: &str) -> ! {
             let _ = writeln!(out, "{line}");
         }
     }
+    // Under 80 columns: longer, its last word wrapped to a line of its own.
     let _ = writeln!(
         out,
-        "\x1b[2mThis is the demo: nothing you type here runs. Open a repository for a real shell.\x1b[0m"
+        "\x1b[2mDemo: nothing you type here runs. Open a repository for a real shell.\x1b[0m"
     );
     let stdin = std::io::stdin();
     loop {
