@@ -3600,3 +3600,5 @@ hover toolbar). P2: selecting at 28% drops Proposal B's name: needs-you
 labels place whole before others reserve (a hole in #200's rule). P3: find
 "No matches" still shows next/prev hints; empty palette has no next step.
 Awaiting the user's pick.
+
+#202 merged: check.sh on main CHECKS-OK (391/393); install.sh done; pr_validation run 47977440253.
