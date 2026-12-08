@@ -18,3 +18,8 @@ target/
 
 # Zola build output
 site/public/
+
+# Local working notes and design-tool context (kept on disk, not shared)
+NOTES.md
+PRODUCT.md
+.impeccable/

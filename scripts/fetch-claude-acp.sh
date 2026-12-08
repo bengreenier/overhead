@@ -2,8 +2,7 @@
 # Fetch the prebuilt, standalone Claude ACP adapter into
 # target/agents/claude-agent-acp/ for CI and local test runs (overhead
 # doesn't ship it: users bring any ACP agent). Prints the binary's path.
-# Version and checksums are pinned; bump all of them together. See NOTES.md ("Claude ACP adapter") for why this exists and
-# the plan to replace it with our own Rust adapter.
+# Version and checksums are pinned; bump all of them together.
 set -euo pipefail
 
 VERSION="v0.115.0"

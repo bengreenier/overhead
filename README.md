@@ -342,10 +342,8 @@ crates/
       acp.rs           ACP backend (v1, and v2 behind `acp-v2`)
       persist.rs       TOML persistence; repo.rs git worktrees; mock.rs demo
     examples/acp_probe.rs  print everything an ACP agent sends
-  overhead/            template library crate (placeholder)
 scripts/fetch-claude-acp.sh   pinned Claude ACP adapter for CI and test runs (not shipped)
 scripts/install.sh            install Overhead.app + the `overhead` command
-NOTES.md               decisions, findings and follow-ups (the project log)
 .claude/skills/        guides for agents working on this repo (see below)
 ```
 
@@ -363,8 +361,7 @@ Metal Toolchain isn't needed) and `acp-v2`.
 
 ### For agents (and humans) coming up to speed
 
-Start with **`NOTES.md`** (why things are the way they are, open follow-ups),
-then the skills in `.claude/skills/`:
+Start with the skills in `.claude/skills/`:
 
 | Skill | Read it when |
 |---|---|
@@ -374,7 +371,7 @@ then the skills in `.claude/skills/`:
 | `overhead-run-and-verify` | seeing changes in the running app, driving it, perf and cost checks |
 | `overhead-acp-agents` | anything touching agents, ACP, the adapter, v1/v2, board tools, the bridge, the metadata model |
 | `overhead-loops` | swarm loops: plans, steps, judges, checks, planning mode |
-| `overhead-workflow` | always: NOTES.md each turn, definition of done, PRs and merging |
+| `overhead-workflow` | always: definition of done, PRs and merging |
 
 ## License
 

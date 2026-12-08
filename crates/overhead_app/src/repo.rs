@@ -534,7 +534,7 @@ mod tests {
         assert_eq!(shorten_path("~/src/overhead"), "~/src/overhead");
         assert_eq!(
             shorten_path(
-                "/private/tmp/claude-501/-Users-someone-src-overhead/ff4794d6/scratchpad/bt/repo"
+                "/private/tmp/a-long-scratch-directory-name/another-long-directory/workspaces/bt/repo"
             ),
             "…/bt/repo"
         );

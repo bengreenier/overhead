@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stress/perf run (see docs/perf/): launch a release build on a synthetic
+# Stress/perf run: launch a release build on a synthetic
 # board, then measure idle, pan at zoom-to-fit, zoom sweeps and pan at 100%.
 #
 #   scripts/perf/run.sh LABEL "swarms=16,worktrees=3,sessions=3,branches=3,turns=3[,live=0.1]"
