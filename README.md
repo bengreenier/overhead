@@ -222,6 +222,15 @@ AA contrast (4.5:1) on the canvas, swarm areas included; and state is never
 colour alone (status words on cards and dots, and a ring on dots that need
 you when zoomed far out).
 
+## Download
+
+Grab `overhead-vX.Y.Z-macos-arm64.zip` (Apple silicon) from the
+[latest release](https://github.com/bengreenier/overhead/releases/latest).
+It isn't notarized yet: open it once from System Settings → Privacy &
+Security → Open Anyway, or run
+`xattr -dr com.apple.quarantine /Applications/Overhead.app`. Releases are cut
+by release-plz from Conventional Commits; see [CHANGELOG.md](CHANGELOG.md).
+
 ## Quick start
 
 Requirements: Rust (stable, edition 2024), macOS with Xcode command line tools,

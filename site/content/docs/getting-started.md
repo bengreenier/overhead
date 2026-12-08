@@ -6,10 +6,23 @@ weight = 1
 
 ## Download
 
-Download the latest build from the
-[releases page](https://github.com/bengreenier/overhead/releases/latest).
+Download `overhead-vX.Y.Z-macos-arm64.zip` from the
+[latest release](https://github.com/bengreenier/overhead/releases/latest)
+(Apple silicon), unzip it, and move **Overhead.app** to Applications. Each
+release lists what changed and carries a `.sha256` to check the download
+against.
+
+The app isn't notarized yet, so macOS stops the first launch. Open it once
+from System Settings → Privacy & Security → **Open Anyway**, or clear the
+download flag in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Overhead.app
+```
+
 macOS is where overhead is used and verified every day; see
-[Platforms](@/docs/platforms.md) for Linux and Windows.
+[Platforms](@/docs/platforms.md) for Linux and Windows. For the `overhead`
+command (open a repository from your terminal), build from source below.
 
 ## Build from source
 

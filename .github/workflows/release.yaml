@@ -97,7 +97,7 @@ jobs:
       - name: Package
         run: |
           NAME="overhead-${TAG}-macos-arm64.zip"
-          ditto -c -k --keepParent "$RUNNER_TEMP/dist/Overhead.app" "$NAME"
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/dist/Overhead.app" "$NAME"
           shasum -a 256 "$NAME" > "$NAME.sha256"
           echo "NAME=$NAME" >> "$GITHUB_ENV"
       - name: Attach to the release
