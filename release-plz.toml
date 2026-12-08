@@ -1,7 +1,7 @@
 # Releases: GitHub only. release-plz keeps a release PR open on main (the
 # next version and its CHANGELOG, from Conventional Commits); merging it tags
-# vX.Y.Z and creates the GitHub release, and .github/workflows/release.yaml
-# then builds and attaches the macOS app. Nothing is published to crates.io.
+# vX.Y.Z and creates a draft GitHub release, and .github/workflows/release.yaml
+# then builds and attaches the macOS app and publishes it. Nothing is published to crates.io.
 
 [workspace]
 # Versions come from git tags, not a registry; `cargo publish` never runs.
@@ -20,5 +20,9 @@ git_tag_enable = true
 git_tag_name = "v{{ version }}"
 git_release_enable = true
 git_release_name = "overhead v{{ version }}"
+# Created as a draft: the repo has immutable releases on, so assets can't be
+# added once a release is published. release.yaml attaches the macOS app,
+# then publishes the draft.
+git_release_draft = true
 changelog_update = true
 changelog_path = "./CHANGELOG.md"
