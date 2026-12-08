@@ -3625,3 +3625,12 @@ Awaiting the user's pick.
 #202 merged: check.sh on main CHECKS-OK (391/393); install.sh done; pr_validation run 47977440253.
 
 #203 merged: check.sh on main CHECKS-OK (391/393); install.sh done; pr_validation run 47980990300.
+
+## Critique after #203 (2026-12-08): 32/40 (first look at a running loop)
+
+Native, design review only (started auth-rewrite's loop; rounds 1-3 at
+100%). P2: each round card repeats the full loop prompt (goal, "This is
+round N…", <promise>DONE</promise>) so the result is the last line; round
+titles cut mid-word ("Replace session cooki") and repeat the goal. P3:
+pause/stop icon-only beside "✎ Plan". Minor: demo loop $0.00 spent; ⌘⌫
+needs canvas focus. Awaiting the user's pick.
