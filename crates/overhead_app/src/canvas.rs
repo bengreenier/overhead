@@ -3294,7 +3294,34 @@ impl Render for CanvasView {
             // straight and the word already sits above it; lifted further,
             // it ran into the session titles.
             let line = size * 1.25;
-            let top = if paint.lod { y - size } else { y - line - 4. };
+            let text = if rightward {
+                "started →"
+            } else {
+                "← started"
+            };
+            let top = if paint.lod {
+                // Zoomed out it shares the row under the session titles: just
+                // above the line if that's clear of every placed name, else
+                // just below it, else not at all (the dashed line still says
+                // it). Above, "started" ran into "refresh".
+                let w = paint.widths.width(text, size) + 4.;
+                let clear = |top: f32| {
+                    let r = Rect::new(x - w / 2., top, w, line);
+                    !paint
+                        .plan
+                        .placed
+                        .values()
+                        .any(|p| p.rect.h > 0. && p.rect.intersects(&r))
+                };
+                let (above, below) = (y - size, y + 7. + 3.);
+                match (clear(above), clear(below)) {
+                    (true, _) => above,
+                    (false, true) => below,
+                    (false, false) => continue,
+                }
+            } else {
+                y - line - 4.
+            };
             popovers.push(
                 div()
                     .absolute()
@@ -3306,11 +3333,7 @@ impl Render for CanvasView {
                     .line_height(px(line))
                     .font_family(UI_FONT)
                     .text_color(theme.text_faint)
-                    .child(if rightward {
-                        "started →"
-                    } else {
-                        "← started"
-                    })
+                    .child(text)
                     .into_any_element(),
             );
         }
@@ -6178,7 +6201,7 @@ fn render_node(
             paint.visible,
             &config,
             z,
-            |entry| {
+            |entry, at_top| {
                 // The fold row: one clickable line that shows/folds older turns.
                 if entry.fold.is_some() {
                     let target = Target {
@@ -6321,7 +6344,11 @@ fn render_node(
                 let base = base.relative().group(group.clone()).child(
                     div()
                         .absolute()
-                        .top(px(-9. * z))
+                        // On the entry's bottom edge when it's first in view:
+                        // on its top edge, the branch's scroll window cut the
+                        // chip off.
+                        .when(at_top, |d| d.bottom(px(-9. * z)))
+                        .when(!at_top, |d| d.top(px(-9. * z)))
                         .right(px(6. * z))
                         .flex()
                         .opacity(0.)
@@ -8137,7 +8164,7 @@ fn cull_entries(
     visible: Rect,
     config: &LayoutConfig,
     z: f32,
-    mut build: impl FnMut(&EntryFrame) -> AnyElement,
+    mut build: impl FnMut(&EntryFrame, bool) -> AnyElement,
 ) -> Vec<AnyElement> {
     let mut out = Vec::new();
     // Only what's both on screen and inside the branch's scroll window.
@@ -8154,7 +8181,8 @@ fn cull_entries(
                 out.push(spacer(hidden - config.entry_gap));
                 hidden = 0.0;
             }
-            out.push(build(entry));
+            // At the window's top edge: what floats above it would be cut.
+            out.push(build(entry, y - window < 12.0));
         } else {
             hidden += h + config.entry_gap;
         }

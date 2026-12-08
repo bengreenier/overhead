@@ -1394,7 +1394,15 @@ the header line); 3 the new-session line "New agent in auth-rewrite ›
 auth/tokens" is a click-to-change control that looks like plain text; 4
 Fork mode's line is identical to Reply's, so nothing says the text starts
 a new branch beside Proposal C rather than replying to it.
-Awaiting the user's pick.
+User: "fix all". Built on `review/reddit-8`:
+- [x] 1. Zoomed out, "started →" goes above the line only if clear of
+      every placed label (`paint.plan`), else below it, else not drawn.
+- [x] 2. `cull_entries` tells the builder an entry is at the window's top;
+      its hover chip then floats on the entry's bottom edge instead.
+- [x] 3. New-session placement drawn as a bordered control with ▾ (inner
+      element: a flex_none + truncate box collapsed to "N").
+- [x] 4. Fork mode's line: "Fork · a new branch beside <branch>".
+- check.sh CHECKS-OK.
 
 ## Reddit-style review, round 7 (2026-12-08)
 
