@@ -3513,3 +3513,29 @@ The five minor critique items:
 - shot.sh in scratchpad now maps `alt` to ⌥.
 
 #197 merged (04e8f6b): check.sh on main CHECKS-OK (382/384); install.sh done.
+
+#198 merged (dd8dea5): check.sh on main CHECKS-OK (385/387); install.sh done.
+
+## Critique after #196-#198 (2026-12-08): 33/40, up from 32
+
+Native, design review only (demo at 100/28/23%, ⌘J dark+light, ⌘K, ⌘/,
+plan mode at 100% and 21%, empty repo). Seams now cluster in plan mode.
+P2: plan diagram doesn't simplify zoomed out (21% = thumbnail of 3px text;
+swarm names flip to the left); plan mode frames low (~390px empty above).
+P3: "started →" label struck by its own arc; hover "copy" chip covers entry
+text. Minor: group plan file buttons, 1.5px light selection ring, long
+replies run off the window. Snapshot in `.impeccable/critique/`.
+Correction: names beside areas below 22% is the board's own far band
+(FAR_ZOOM), not plan mode; and the copy chip mostly sits in the gap.
+User: all four; zoomed out, step chips AND a work-status summary.
+Built on `fix/plan-mode-polish`:
+- [x] Plan zoomed out (`paint.lod`): `render_plan_far` draws step title
+      chips in reading order (`plan_chips`; running steps blue-ringed; ↺
+      when a back edge exists; "N steps" between the ends when they don't
+      fit), then `loop_status` and `swarm_work_line` ("3 sessions · 1 needs
+      you · $3.05"). Steps are still placed in Tracks. Test
+      `a_swarms_work_reads_as_one_line`.
+- [x] Plan/swarm focus uses `frame_top` (near the top, slides clear).
+- [x] Lineage label: explicit line height, 4px above the arc's peak.
+- [x] Hover copy/branch chip: 28px fade in the entry's ground on its left.
+- check.sh CHECKS-OK (386/388).
