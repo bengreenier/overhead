@@ -16,6 +16,8 @@ use crate::theme::Theme;
 pub enum PaletteEvent {
     Dismiss,
     Run(Box<dyn Action>),
+    /// Nothing matched: find these words on the board instead (⌘F).
+    SearchBoard(String),
 }
 
 struct Page {
@@ -135,7 +137,18 @@ impl CommandPalette {
         cx.notify();
     }
 
+    /// What ↵ does when nothing matched: search the board for the query
+    /// (top level only; a sub-page's choices aren't words on the board).
+    fn board_query(&self, cx: &App) -> Option<String> {
+        let query = self.input.read(cx).text().trim().to_string();
+        (self.matches.is_empty() && self.stack.len() == 1 && !query.is_empty()).then_some(query)
+    }
+
     fn confirm(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(query) = self.board_query(cx) {
+            cx.emit(PaletteEvent::SearchBoard(query));
+            return;
+        }
         let Some(&item_ix) = self.matches.get(index) else {
             return;
         };
@@ -377,13 +390,21 @@ impl Render for CommandPalette {
             .py_1()
             .children(rows)
             .when(self.matches.is_empty(), |d| {
+                // A way on, not a dead end: ↵ looks for the words on the board.
+                let empty = match self.board_query(cx) {
+                    Some(q) => format!(
+                        "No matching commands · ↵ searches the board for “{}”",
+                        crate::commands::one_line(&q, 40)
+                    ),
+                    None => "No matching commands".to_string(),
+                };
                 d.child(
                     div()
                         .px_4()
                         .py_3()
                         .text_sm()
                         .text_color(theme.text_faint)
-                        .child("No matching commands"),
+                        .child(empty),
                 )
             });
 

@@ -224,6 +224,29 @@ impl AppWarnings {
     }
 }
 
+/// `name` in at most `max` characters, cut between words with "…".
+fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for word in name.split_whitespace() {
+        let next = if out.is_empty() {
+            word.to_string()
+        } else {
+            format!("{out} {word}")
+        };
+        if next.chars().count() + 1 > max {
+            break;
+        }
+        out = next;
+    }
+    if out.is_empty() {
+        out = name.chars().take(max.saturating_sub(1)).collect();
+    }
+    format!("{}…", out.trim_end_matches([' ', '·', ',', ':']))
+}
+
 /// What the board's agent sessions have cost in all: the total and each
 /// swarm's share (most first). `None` when nothing has cost anything yet or
 /// costs are list-price guesses for a local model.
@@ -375,7 +398,7 @@ pub struct Workspace {
     fps: Entity<crate::fps::FpsMeter>,
     /// The find bar (⌘F), its matches (branch, entry) and the current one.
     find: Option<(Entity<crate::find::FindBar>, Subscription)>,
-    find_hits: Vec<(crate::model::Target, usize)>,
+    find_hits: Vec<(crate::model::Target, Option<usize>)>,
     find_at: usize,
     /// Listening for outside agents (Settings → "Let outside agents use the
     /// board"); see `bridge.rs`.
@@ -2908,6 +2931,16 @@ impl Workspace {
                 let action = match event {
                     PaletteEvent::Dismiss => None,
                     PaletteEvent::Run(action) => Some(action.boxed_clone()),
+                    // No command matched: look for the words on the board.
+                    PaletteEvent::SearchBoard(query) => {
+                        let query = query.clone();
+                        this.close_overlay(window, cx);
+                        this.open_find(window, cx);
+                        if let Some((bar, _)) = &this.find {
+                            bar.update(cx, |bar, cx| bar.set_query(query, cx));
+                        }
+                        return;
+                    }
                 };
                 this.close_overlay(window, cx);
                 if let Some(action) = action {
@@ -3102,23 +3135,35 @@ impl Workspace {
 
     /// Fly to the current match (unfolding its turn) and say where we are.
     fn show_hit(&mut self, cx: &mut Context<Self>) {
+        let has_hits = !self.find_hits.is_empty();
         let status = match self.find_hits.get(self.find_at).cloned() {
             Some((target, entry)) => {
                 let keep = cx.global::<Settings>().visible_turns;
-                self.board.update(cx, |board, cx| {
-                    if board.reveal(&target, entry, keep) {
-                        cx.notify();
-                    }
-                });
+                if let Some(entry) = entry {
+                    self.board.update(cx, |board, cx| {
+                        if board.reveal(&target, entry, keep) {
+                            cx.notify();
+                        }
+                    });
+                }
                 // Which card, since the match is also selected (the bar
                 // below now replies to it).
                 let card = commands::target_label(self.board.read(cx), &target);
-                self.with_canvas(cx, |c, cx| c.focus_entry(target, entry, cx));
+                self.with_canvas(cx, |c, cx| match entry {
+                    Some(entry) => c.focus_entry(target, entry, cx),
+                    // Its name matched: the branch itself.
+                    None => {
+                        c.clear_highlight(cx);
+                        c.focus(target, cx);
+                    }
+                });
                 format!(
                     "{} of {} · {}",
                     self.find_at + 1,
                     self.find_hits.len(),
-                    commands::one_line(&card, 40)
+                    // The branch's own name (the path didn't fit the bar),
+                    // cut at a word.
+                    short_name(card.rsplit(" › ").next().unwrap_or(&card), 26)
                 )
             }
             None => {
@@ -3127,7 +3172,7 @@ impl Workspace {
             }
         };
         if let Some((bar, _)) = &self.find {
-            bar.update(cx, |bar, cx| bar.set_status(status, cx));
+            bar.update(cx, |bar, cx| bar.set_status(status, has_hits, cx));
         }
     }
 
@@ -7585,6 +7630,18 @@ fn reveal_file(path: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_names_its_match_in_whole_words() {
+        assert_eq!(
+            super::short_name("Proposal C · sliding sessions", 26),
+            "Proposal C · sliding…"
+        );
+        assert_eq!(
+            super::short_name("Design token refresh", 26),
+            "Design token refresh"
+        );
+    }
+
     #[test]
     fn board_spend_adds_up_by_swarm() {
         // The demo reports spend; start from none.

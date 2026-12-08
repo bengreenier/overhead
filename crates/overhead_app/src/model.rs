@@ -3321,8 +3321,11 @@ impl Board {
     }
 
     /// An agent session's status summarizes its branches.
-    /// Entries whose text contains `query` (any case), in board order.
-    pub fn search(&self, query: &str) -> Vec<(Target, usize)> {
+    /// Entries whose text contains `query` (any case), in board order; a
+    /// branch whose name matches but none of its entries do is a hit with
+    /// no entry (the palette sends names here: "sliding" found nothing
+    /// when only "Proposal C · sliding sessions" said it).
+    pub fn search(&self, query: &str) -> Vec<(Target, Option<usize>)> {
         let query = query.to_lowercase();
         if query.is_empty() {
             return Vec::new();
@@ -3332,15 +3335,27 @@ impl Board {
             let SessionBody::Agent(agent) = &session.body else {
                 continue;
             };
+            let root = agent.root.id;
             agent.root.walk(&mut Vec::new(), &mut |_, node| {
+                let target = Target {
+                    session: session.id,
+                    node: node.id,
+                };
+                let before = hits.len();
                 for (i, entry) in node.entries.iter().enumerate() {
                     if entry.text.to_lowercase().contains(&query) {
-                        let target = Target {
-                            session: session.id,
-                            node: node.id,
-                        };
-                        hits.push((target, i));
+                        hits.push((target.clone(), Some(i)));
                     }
+                }
+                // What the card says: a session's first branch goes by
+                // the session's title.
+                let name = if node.id == root {
+                    &session.title
+                } else {
+                    &node.label
+                };
+                if hits.len() == before && name.to_lowercase().contains(&query) {
+                    hits.push((target, None));
                 }
             });
         }
@@ -4494,8 +4509,14 @@ mod tests {
         }
         let other = board.create_agent_session(Placement::default(), "parser docs", "m");
         // Any case, every session, in board order.
-        assert_eq!(board.search("PARSER"), vec![(t.clone(), 0), (other, 0)]);
+        assert_eq!(
+            board.search("PARSER"),
+            vec![(t.clone(), Some(0)), (other.clone(), Some(0))]
+        );
         assert!(board.search("").is_empty());
+        // A name alone matches too, as a hit with no entry.
+        board.session_mut(other.session).unwrap().title = "Docs: sliding sessions".into();
+        assert_eq!(board.search("sliding"), vec![(other, None)]);
         // Entry 0 is in turn 0, folded away when three turns show.
         assert!(board.reveal(&t, 0, 3));
         assert!(board.node(&t).unwrap().history_open);
