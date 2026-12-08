@@ -875,10 +875,16 @@ impl Render for Composer {
                     .find(|(_, q)| *q == p)
                     .map(|(l, _)| l);
                 match label {
-                    Some(label) => (format!("New agent in {label}"), true),
+                    Some(label) => (format!("New agent in {label} ▾"), true),
                     None => ("New agent".to_string(), true),
                 }
             }
+            // Forking reads differently from replying: the text starts a
+            // new branch, it doesn't go to this one.
+            (ComposerMode::Fork, Some(t)) => (
+                format!("Fork · a new branch beside {}", target_label(board, t)),
+                true,
+            ),
             (_, Some(t)) => {
                 let status = board.node(t).map(|n| n.status_label()).unwrap_or("");
                 (format!("{} · {status}", target_label(board, t)), true)
@@ -1087,7 +1093,9 @@ impl Render for Composer {
                         theme.text_faint
                     })
                     .when(matches!(self.mode, ComposerMode::NewSession(_)), |d| {
-                        // Click to cycle where the new session goes.
+                        // Click to cycle where the new session goes: drawn
+                        // as the control it is (as plain text, nothing said
+                        // it could change).
                         d.cursor_pointer()
                             .tooltip(crate::tooltip::tip(
                                 "Click to change where the new session goes",
@@ -1100,7 +1108,22 @@ impl Render for Composer {
                                 )
                             })
                     })
-                    .child(aim),
+                    .child(if matches!(self.mode, ComposerMode::NewSession(_)) {
+                        div()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(aim),
+                            )
+                            .into_any_element()
+                    } else {
+                        aim.into_any_element()
+                    }),
             )
             .child(div().text_color(theme.text_faint).child({
                 // The reply shortcut lands on the plan while one is open

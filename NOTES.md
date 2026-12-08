@@ -1383,6 +1383,27 @@ critique. Built on `feat/arrange-anywhere`:
   zoomed-out session title floats over the first dot (agent sessions have
   no title band at full-size layout).
 
+## Reddit-style review, round 8 (2026-12-08)
+
+Fresh shots after #202 (⌘J → ⌘⇧D fork composer, ⌘N new-session composer,
+⌘/, light 23%). Verdict 9/10 (same). Issues: 1 at 23% "started →" butts
+into the session titles above it ("refresh" sits on "started"); lineage
+labels aren't obstacles to the label planner; 2 the first entry's hover
+"copy" chip is clipped by the entries viewport (its top is cut off under
+the header line); 3 the new-session line "New agent in auth-rewrite ›
+auth/tokens" is a click-to-change control that looks like plain text; 4
+Fork mode's line is identical to Reply's, so nothing says the text starts
+a new branch beside Proposal C rather than replying to it.
+User: "fix all". Built on `review/reddit-8`:
+- [x] 1. Zoomed out, "started →" goes above the line only if clear of
+      every placed label (`paint.plan`), else below it, else not drawn.
+- [x] 2. `cull_entries` tells the builder an entry is at the window's top;
+      its hover chip then floats on the entry's bottom edge instead.
+- [x] 3. New-session placement drawn as a bordered control with ▾ (inner
+      element: a flex_none + truncate box collapsed to "N").
+- [x] 4. Fork mode's line: "Fork · a new branch beside <branch>".
+- check.sh CHECKS-OK.
+
 ## Reddit-style review, round 7 (2026-12-08)
 
 Fresh shots after #199 (demo: ⌘F "token", ⌘K "for", scroll-zoom to 30%,
@@ -3600,3 +3621,5 @@ hover toolbar). P2: selecting at 28% drops Proposal B's name: needs-you
 labels place whole before others reserve (a hole in #200's rule). P3: find
 "No matches" still shows next/prev hints; empty palette has no next step.
 Awaiting the user's pick.
+
+#202 merged: check.sh on main CHECKS-OK (391/393); install.sh done; pr_validation run 47977440253.
