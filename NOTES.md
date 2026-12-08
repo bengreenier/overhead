@@ -1396,7 +1396,24 @@ sibling session's card at the window's right edge; 5 "↓ ●" amber pill at
 the bottom-left has no words; 6 swarm areas are left-ragged (perf-sweep
 sticks out past auth-rewrite's left edge). Carried: Auto is the default.
 Praise: model ladder in headers, light theme, redo, first-run panel.
-Awaiting the user's pick.
+User: "all". Built on `review/reddit-6`:
+- [x] 1. `labels::LABEL_GAP` (6px each side) in `Plan::place` and `grow`:
+      names keep clear of each other; at 28% the proposals show their
+      short forms. Test `neighbouring_names_never_touch`.
+- [x] 2. Palette details cut at a word with "…" (`detail_room` +
+      `labels::cut_words`). The palette now renders in `UI_FONT` (it used
+      the system font, so measured widths were short); key glyphs count a
+      full em (⌘⇧ come from a fallback font).
+- [x] 3. Empty board: Reply/Fork with no target start the first agent
+      (`StartSession(Default::default(), …)`); placeholder "What should the
+      first agent work on?", aim "Nothing here yet: ↵ starts an agent".
+      Not submitted live (would start a real agent).
+- [x] 4. `frame_top` slides sideways (`clear_center`) so window edges cut
+      no card while the target stays in view. ⌘J now shows Review whole.
+- [x] 5. Off-screen beacon reads "↓ needs you" / "↓ 3 need you".
+- [x] 6. Top-level areas lined up on the left share the widest left reach
+      (`aligned_reach`); perf-sweep no longer sticks out.
+- check.sh CHECKS-OK (385/387).
 
 ## Reddit-style review, round 5 (2026-12-06)
 

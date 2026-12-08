@@ -1590,15 +1590,25 @@ impl CanvasView {
     /// Like `frame_rect`, but a rect shorter than the window sits near its
     /// top rather than in the middle: a jump shows the swarm's name at the
     /// top and what follows below it, not a band of empty canvas above.
+    ///
+    /// Sideways, it slides (keeping `rect` in view) so neither window edge
+    /// cuts through a card: a jump showed half of the next session's card.
     fn frame_top(&self, rect: Rect, settings: &Settings, max_zoom: f32) -> (f32, f32, f32) {
         let (x, y, z) = self.frame_rect(rect, settings, max_zoom);
-        let (_, h) = self.viewport_size();
+        let (w, h) = self.viewport_size();
         let spare = h - 96.0 - rect.h * z;
-        if spare > 0.0 {
-            (x, y + spare / 2.0 / z, z)
-        } else {
-            (x, y, z)
-        }
+        let y = if spare > 0.0 { y + spare / 2.0 / z } else { y };
+        let (top, bottom) = (y - h / 2.0 / z, y + h / 2.0 / z);
+        let cards: Vec<(f32, f32)> = self
+            .scene
+            .sessions
+            .iter()
+            .flat_map(|s| s.nodes.iter().map(|n| n.rect))
+            .filter(|r| r.y < bottom && r.y + r.h > top)
+            .map(|r| (r.x, r.x + r.w))
+            .collect();
+        let x = clear_center(rect.x, rect.x + rect.w, w / z, &cards, x);
+        (x, y, z)
     }
 
     fn frame_rect(&self, rect: Rect, settings: &Settings, max_zoom: f32) -> (f32, f32, f32) {
@@ -2678,6 +2688,19 @@ impl Render for CanvasView {
             opacity: if in_focus { a.opacity } else { a.opacity * 0.3 },
             ..a
         };
+        // Top-level areas that line up on the left keep lining up when a
+        // title widens one of them: the wider reach goes to all of them
+        // (one alone stuck out, and the board looked ragged).
+        let left_reach: Vec<(f32, f32)> = self
+            .scene
+            .clusters
+            .iter()
+            .filter(|f| f.path.len() == 1)
+            .map(|f| {
+                let r = cam.to_screen(f.rect);
+                (r.x, area_reach(r, paint.titles).0)
+            })
+            .collect();
         for frame in &self.scene.clusters {
             let a = self
                 .tracks
@@ -2706,7 +2729,16 @@ impl Render for CanvasView {
                         .then(|| paint.hovered == Some(&HoverTitle::Cluster(frame.path.clone()))),
                     paint.annotations,
                     settings.swarm_glow,
-                    area_reach(cam.to_screen(a.rect), paint.titles),
+                    {
+                        let r = cam.to_screen(a.rect);
+                        let (left, right) = area_reach(r, paint.titles);
+                        let shared = if frame.path.len() == 1 {
+                            aligned_reach(r.x, &left_reach)
+                        } else {
+                            0.
+                        };
+                        (left.max(shared), right)
+                    },
                     paint.widths,
                 ));
             }
@@ -3999,6 +4031,16 @@ fn area_reach(r: Rect, titles: &[TitleSpot]) -> (f32, f32) {
             )
         });
     (left.clamp(0., MOST), right.clamp(0., MOST))
+}
+
+/// The widest left reach among areas whose left edge is at `x` (to a
+/// pixel), so a column of areas grows its left edge together.
+fn aligned_reach(x: f32, areas: &[(f32, f32)]) -> f32 {
+    areas
+        .iter()
+        .filter(|(ax, _)| (ax - x).abs() < 1.)
+        .map(|(_, reach)| *reach)
+        .fold(0., f32::max)
 }
 
 /// A cluster's on-screen width.
@@ -7451,7 +7493,8 @@ fn render_beacons(
         return Vec::new();
     }
     // One small tab per edge, flush against it, at the average place its
-    // branches lie: an arrow and a warm dot ("↓ ●"), or how many ("↓ 3").
+    // branches lie: an arrow and what's there ("↓ needs you", "↓ 3 need
+    // you").
     // Small, so it covers next to nothing of the cards under it (a pill
     // with the title covered whole lines); the name is in its tooltip, and
     // the top bar's "2 need input ⌘J" names them too.
@@ -7515,6 +7558,12 @@ fn render_beacons(
                     None => format!("{n} branches need you this way · click for the nearest"),
                 }
             };
+            // Words, not just a dot: "↓ ●" alone didn't say what was there.
+            let words: SharedString = if n == 1 {
+                "needs you".into()
+            } else {
+                format!("{n} need you").into()
+            };
             let mx = items.iter().map(|i| i.2).sum::<f32>() / n as f32;
             let my = items.iter().map(|i| i.3).sum::<f32>() / n as f32;
             let pill = div()
@@ -7550,14 +7599,10 @@ fn render_beacons(
                     )
                 })
                 .child(arrow)
-                .child(if n == 1 {
-                    div().size(px(7.)).rounded_full().bg(color).into_any_element()
-                } else {
-                    div().child(n.to_string()).into_any_element()
-                });
-            // Its width (arrow, gap, dot or count, padding), to keep it on
-            // screen when centred on (mx, my).
-            let est = 12. + 4. + if n == 1 { 7. } else { 8. * n.to_string().len() as f32 } + 12.;
+                .child(words.clone());
+            // Its width (arrow, gap, words, padding), to keep it on screen
+            // when centred on (mx, my).
+            let est = 12. + 4. + words.chars().count() as f32 * 7. + 12.;
             // Along its edge, the nearest spot that covers no card (a tab
             // over a card hid the end of its text); where it would be if
             // the whole edge is covered.
@@ -7988,6 +8033,37 @@ fn entry_rect(
 /// swarm, the swarm's top-left down to `rect` (the swarm's name and the
 /// siblings before it), or the swarm's top above `rect`. The first that
 /// fits the window wins.
+/// Where to centre a view `view` wide that must show `lo..hi`, so its
+/// edges cut through as few `cards` (left, right) as it can, nearest
+/// `default` among the best. A view too narrow for `lo..hi` stays put.
+fn clear_center(lo: f32, hi: f32, view: f32, cards: &[(f32, f32)], default: f32) -> f32 {
+    const PAD: f32 = 16.0;
+    let (min, max) = (hi - view / 2.0, lo + view / 2.0);
+    if min > max {
+        return default;
+    }
+    let cuts = |c: f32| {
+        let (l, r) = (c - view / 2.0, c + view / 2.0);
+        cards
+            .iter()
+            .filter(|&&(a, b)| (a < l && l < b) || (a < r && r < b))
+            .count()
+    };
+    let mut options = vec![default.clamp(min, max)];
+    for &(a, b) in cards {
+        options.push((b + PAD + view / 2.0).clamp(min, max));
+        options.push((a - PAD - view / 2.0).clamp(min, max));
+    }
+    options
+        .into_iter()
+        .min_by(|&p, &q| {
+            cuts(p)
+                .cmp(&cuts(q))
+                .then((p - default).abs().total_cmp(&(q - default).abs()))
+        })
+        .unwrap_or(default)
+}
+
 fn context_candidates(rect: Rect, swarm: Rect) -> [Rect; 3] {
     let (right, bottom) = (rect.x + rect.w, rect.y + rect.h);
     let top = swarm.y.min(rect.y);
@@ -8012,6 +8088,21 @@ mod tests {
         assert!(long.chars().count() < 90, "{long}");
         assert!(long.contains("word…"), "cut between words: {long}");
         assert_eq!(super::note_tip("  "), "Note · click to open");
+    }
+
+    #[test]
+    fn a_jump_slides_so_no_card_is_cut_at_the_edge() {
+        // Must show 0..500 in a view 800 wide; a card at 700..1000 would
+        // be cut by the default centre's right edge (650).
+        let cards = [(0.0, 500.0), (700.0, 1000.0)];
+        let c = super::clear_center(0.0, 500.0, 800.0, &cards, 250.0);
+        let (l, r) = (c - 400.0, c + 400.0);
+        assert!(l <= 0.0 && r >= 500.0, "still shows the target");
+        assert!(r <= 700.0, "stops before the next card: {r}");
+        // Too narrow to show it all: no change.
+        assert_eq!(super::clear_center(0.0, 900.0, 800.0, &cards, 450.0), 450.0);
+        // Nothing in the way: the default.
+        assert_eq!(super::clear_center(0.0, 500.0, 800.0, &[], 250.0), 250.0);
     }
 
     #[test]
@@ -8045,6 +8136,10 @@ mod tests {
         );
         // Right edge too, and never more than the cap.
         assert_eq!(super::area_reach(area, &[spot(290., 500.)]).1, 160.);
+        // Areas lined up on the left grow together; one elsewhere doesn't.
+        let areas = [(100., 0.), (100.4, 24.), (300., 50.)];
+        assert_eq!(super::aligned_reach(100., &areas), 24.);
+        assert_eq!(super::aligned_reach(300., &areas), 50.);
     }
 
     #[test]
